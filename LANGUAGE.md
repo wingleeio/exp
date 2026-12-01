@@ -6,10 +6,11 @@ Exp is a statically typed, effect-inferred application language using `.exp` sou
 
 ## 1. Lexical structure
 
-### Keywords (13, reserved)
+### Keywords (23, reserved)
 
 ```
 fn  do  end  if  then  else  match  with  type  effect  handler  handle  use
+for  in  while  loop  break  continue  return  defer  import  export
 ```
 
 ### Literal and operator words (reserved)
@@ -24,7 +25,7 @@ Meaningful only in position, otherwise ordinary identifiers: `value` (handler re
 
 ### Library and effect names (not keywords)
 
-`import`, `export`, `for`, `while`, `loop`, `break`, `continue`, `escape`, `panic`, `assert`, `assertEq`, `test`, `fail`, `ensure`, `print`. All of these are ordinary functions or effect operations.
+`escape`, `panic`, `assert`, `assertEq`, `test`, `fail`, `print`. All of these are ordinary functions or effect operations.
 
 ### Identifiers and lexical capitalization
 
@@ -32,7 +33,7 @@ Meaningful only in position, otherwise ordinary identifiers: `value` (handler re
 - A leading **lowercase** letter marks the *value namespace*: functions, locals, modules and fields.
 - Patterns parse without symbol lookup: `Some(x)` is always a constructor pattern binding `x`, and `x` is always a binder.
 - Exception: top-level functions may be capitalized (for component or constructor-style APIs such as `fn ProfileCard()`), since functions never appear in patterns.
-- Keywords are allowed in record field positions (`x.end`, `{ type: 1 }`, `.match`), where they cannot be confused with syntax. In pattern shorthands, bind explicitly (`{ end: e }`).
+- Keywords are allowed in record field positions (`x.end`, `x.in`, `{ type: 1 }`, `.match`), where they cannot be confused with syntax. In pattern shorthands, bind explicitly (`{ end: e }`).
 
 ### Comments and shebang
 
@@ -52,7 +53,7 @@ Meaningful only in position, otherwise ordinary identifiers: `value` (handler re
 `#name` or `#name(args)` before a declaration. Attributes never silently change semantics; the compiler either proves the requested guarantee or emits a compile error:
 
 - `#tail` — every recursive/tail call in the function is proved to be a proper tail call.
-- `#inline_blocks` — every literal-block loop in the function is proved to compile to direct jumps.
+- `#inline_blocks` — every literal-block combinator call in the function is proved to inline without closure allocation.
 - `#extern(target, ...)` — declares a typed foreign binding across a backend boundary (§11).
 
 ### Operators (loosest to tightest)
@@ -125,17 +126,18 @@ fn add(a: Int, b: Int) -> Int
 end
 ```
 
-- The last expression of a block is its result; there is no `return` keyword.
+- The last expression of a block is its implicit result.
+- `return expr` (or `return` for `Unit`) exits the enclosing `fn` early, running all active `defer` statements and affine resource closes in LIFO order. `return` is disallowed inside lambdas and `do` blocks so it always lowers directly to a native function return with zero hidden handlers; use `escape` for non-local exit across callbacks.
 - Every `fn` declaration is generalized (rank-1) in strongly connected component (SCC) order. Local value bindings stay monomorphic.
 - Type and effect annotations are optional everywhere except higher-rank parameters and polymorphic recursion. Any subset may be annotated (`fn transfer(a, b) ! {Ledger, Fail<BankError>}`).
-- Every call in tail position is a guaranteed proper tail call (except when an affine resource close runs after the call; `#tail` turns that loss into an error).
+- Every call in tail position is a guaranteed proper tail call (except when a `defer` or affine resource close runs after the call; `#tail` turns that loss into an error).
 
 ### Lambdas and `do` blocks
 
 | Form | Syntax |
 |---|---|
 | Single-expression lambda | `x => x * 2`, `(a, b) => a + b` |
-| Zero-argument thunk | `=> i < n` |
+| Zero-argument thunk | `=> compute()` |
 | Field accessor | `.name` |
 | Multi-line trailing block | `xs.each do \|x\| ... end` |
 | Function reference | `xs.map(show)` |
@@ -177,14 +179,40 @@ Every function-typed parameter is inferred as either:
 
 Patterns support constructors, literals, records (`{ name, age: a }`), tuples (`(a, b)`), lists (`[head, ...tail]`), or-patterns (`A | B`, nested as `Some(1 | 2)` with matching binder sets), guards (`Rect(w, h) if w == h then`), and `_`. Exhaustiveness is checked by Maranget's algorithm relative to the scrutinee's restricted constructor set (§6).
 
-Loops and early exit are prelude functions over effects, specialized unconditionally to native jumps when called with literal blocks:
+### Loops and early exit
 
-- `xs.each do |x| ... end`
-- `for(0..n) do |i| ... end` (`0..n` half-open, `0..=n` closed)
-- `while(=> cond) do ... end`
-- `loop do ... end`
-- `break()` and `continue()` inside loops
-- `escape do |exit| ... exit(val) ... end` for structured non-local return
+Loops are first-class structured control flow that lower directly to native target loops (including native `await` when the body performs `Async`, and native `try`/`finally` cleanup on exit):
+
+```exp
+for i in 0..n do              -- 0..n half-open, 0..=n closed
+    if skip(i) then continue end
+    if done(i) then break end
+    work(i)
+end
+
+for x in xs do                -- Range, List, Vector, Map, String, Channel
+    total = total + x
+end
+
+for (k, v) in counts do       -- irrefutable pattern binding on the loop variable
+    print("{k}: {v}")
+end
+
+while i < n do
+    i = i + 1
+end
+
+loop do
+    msg = inbox.receive()
+    if msg == Stop then break end
+    process(msg)
+end
+```
+
+- `break` and `continue` target the innermost enclosing loop and have type `Unit`; using them outside a loop (or across a lambda/`do` block boundary) is a compile error.
+- `return expr` / `return` exits the enclosing `fn` early (§3).
+- `escape do |exit| ... exit(val) ... end` is a prelude effect for structured non-local exit with a value across nested loops or callbacks.
+- Higher-order combinators (`xs.each`, `xs.map`, `xs.filter`, `xs.fold`) remain ordinary library methods taking second-class blocks.
 
 ---
 
@@ -331,8 +359,8 @@ Errors are operations of the built-in `Fail<E>` effect raised via `fail(err)`. V
 
 - Types holding native/external handles or defining `fn T.close(self)` are **affine** (used at most once), as is any record, variant or list containing them.
 - Ownership is inferred per SCC: parameters are *lent* unless a path moves them (*sink*). Returning, storing, rebinding or passing to a sink moves a resource; method calls and reads lend it.
-- An owned resource closes automatically at the end of its lexical scope on every exit path (normal return, `Fail`, `escape`, cancellation, defect) in strict LIFO order.
-- `ensure(=> cleanup()) do ... end` attaches arbitrary lexical LIFO cleanup; cleanup blocks may not suspend.
+- An owned resource closes automatically at the end of its lexical scope on every exit path (normal return, `return`, `break`, `continue`, `Fail`, `escape`, cancellation, defect) in strict LIFO order.
+- `defer expr` and `defer do ... end` attach arbitrary lexical LIFO cleanup to the enclosing block, unified with affine resource drop elaboration in Core IR. Deferred cleanup runs on every exit path and may not suspend (`Async` is disallowed inside `defer`).
 - **Multi-shot safety:** an effect row entry inferred across a live affine resource carries the linearity qualifier `E¹` (at-most-once resumption). Applying a multi-shot handler to an `E¹` computation is a compile error.
 
 ---
@@ -365,20 +393,30 @@ Functions never carry `async`/`await` syntax. Calling a suspending operation sim
 ## 10. Modules and packages
 
 ```exp
-geo = import("lib/geometry")
-geo.area(Circle(1.0))
-export({ area, bounds })
+import geo = "lib/geometry"
+import "lib/colors"               -- binds `colors` from the final path segment
+
+export type Bounds
+    width: Float
+    height: Float
+end
+
+export fn area(shape)
+    geo.area(shape)
+end
 ```
 
+- `import` and `export` are static compile-time module directives, enabling O(top-level) module-graph extraction for incremental builds and exact `.d.ts` emission.
+- `export` marks top-level `fn`, `type`, `effect`, `handler` and constant bindings as part of a module's public interface.
 - Top-level bindings are pure (empty effect row); module import performs no side effects and there is no ambient mutable global state.
-- Functions and values are module-scoped through the import alias; colliding types, effects and handlers qualify through the module alias (`net.Error`, `net.Error.Timeout`).
+- Exported functions, values, types, effects and handlers are accessed through the import alias (`geo.area`, `net.Error`, `net.Error.Timeout`).
 - Program declarations shadow prelude declarations cleanly so prelude additions never break user code.
 
 ---
 
 ## 11. JavaScript / TypeScript interop (`#extern`)
 
-Exp interacts with host JavaScript/TypeScript code through explicit typed `#extern` declarations, adding no new keywords to the surface grammar:
+Exp interacts with host JavaScript/TypeScript code through explicit typed `#extern` declarations:
 
 ```exp
 #extern(js, module: "node:fs/promises", name: "readFile", async: true, throws: JsError)
@@ -392,29 +430,37 @@ end
 
 - `async: true` bridges a returned JS `Promise<T>` into Exp's `Async` effect (lowering directly to `await` in async JS output).
 - `throws: E` wraps the call boundary to catch thrown JS exceptions and convert them into typed `Fail<E>` values; without `throws`, unexpected JS exceptions surface as defects.
-- Every exported `.exp` function emits an ES module export and a matching strict TypeScript `.d.ts` signature.
+- Every `export` declaration emits an ES module export and a matching strict TypeScript `.d.ts` declaration.
 
 ---
 
 ## 12. Grammar summary
 
 ```ebnf
-module      ::= item*
-item        ::= attr* (fnDecl | typeDecl | effectDecl | handlerDecl | binding | expr)
-attr        ::= '#' ident ('(' args ')')?
-fnDecl      ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
-typeDecl    ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
-typeBody    ::= ( ctorDecl | fieldDecl | fnSig )*
-fieldDecl   ::= ident ':' type ('=' expr)?
-binding     ::= (Upper '.')? ident (':' type)? '=' expr
-effectDecl  ::= 'effect' Upper typeParams? opSig* 'end'
-handlerDecl ::= 'handler' Upper ('(' params ')')? ':' type block? clause* 'end'
-clause      ::= 'fn' opRef '(' patterns? ')' ('with' ident)? block 'end'
-handleExpr  ::= 'handle' (expr | NEWLINE block) 'with' (handlerRef | valueExpr | clause)* 'end'
-matchExpr   ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
-ctorRef     ::= Upper ('.' Upper)?
-ifExpr      ::= 'if' expr 'then' block ('else' block)? 'end'
-doBlock     ::= 'do' ('|' params '|')? block 'end'
-useStmt     ::= 'use' ( 'handle' handlerItem (','? handlerItem)* | (ident (',' ident)* '=')? expr )
-lambda      ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident
+module       ::= item*
+item         ::= importDecl | attr* 'export'? (fnDecl | typeDecl | effectDecl | handlerDecl | binding) | expr
+importDecl   ::= 'import' (ident '=')? stringLit
+attr         ::= '#' ident ('(' args ')')?
+fnDecl       ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
+typeDecl     ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
+typeBody     ::= ( ctorDecl | fieldDecl | fnSig )*
+fieldDecl    ::= ident ':' type ('=' expr)?
+binding      ::= (Upper '.')? ident (':' type)? '=' expr
+effectDecl   ::= 'effect' Upper typeParams? opSig* 'end'
+handlerDecl  ::= 'handler' Upper ('(' params ')')? ':' type block? clause* 'end'
+clause       ::= 'fn' opRef '(' patterns? ')' ('with' ident)? block 'end'
+handleExpr   ::= 'handle' (expr | NEWLINE block) 'with' (handlerRef | valueExpr | clause)* 'end'
+matchExpr    ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
+ctorRef      ::= Upper ('.' Upper)?
+ifExpr       ::= 'if' expr 'then' block ('else' block)? 'end'
+forExpr      ::= 'for' pattern 'in' expr 'do' block 'end'
+whileExpr    ::= 'while' expr 'do' block 'end'
+loopExpr     ::= 'loop' 'do' block 'end'
+breakStmt    ::= 'break'
+continueStmt ::= 'continue'
+returnStmt   ::= 'return' expr?
+deferStmt    ::= 'defer' ( 'do' block 'end' | expr )
+doBlock      ::= 'do' ('|' params '|')? block 'end'
+useStmt      ::= 'use' ( 'handle' handlerItem (','? handlerItem)* | (ident (',' ident)* '=')? expr )
+lambda       ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident
 ```

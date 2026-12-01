@@ -226,7 +226,7 @@ Exact inference is the foundation that lets emitted code drop runtime checks and
 
 One typed Core IR is the sole semantic contract between frontend and backends.
 
-1. All frontend semantics — name resolution, type and effect inference, capability elaboration, handler dependency wiring, Maranget match compilation, default-field insertion, `use` desugaring, affine resource drop elaboration (`ensure`) and escape/uniqueness annotations — complete before Core IR leaves the frontend. No backend re-implements any of these.
+1. All frontend semantics — name resolution, type and effect inference, capability elaboration, handler dependency wiring, Maranget match compilation, default-field insertion, `use` desugaring, affine resource drop elaboration (`defer`) and escape/uniqueness annotations — complete before Core IR leaves the frontend. No backend re-implements any of these.
 2. Core IR is explicitly typed, explicitly capability-passed, and carries purity, capability class, escape mode, linearity, uniqueness, tail-call and handler-shape metadata (tail-resumptive, abortive, one-shot control, multi-shot control) so every backend can select its fastest legal lowering without guessing.
 3. Every backend consumes verified Core IR through one explicit backend interface and emits target artifacts without mutating Core IR.
 4. Core IR passes an internal verifier in debug and test builds: every symbol bound, every type and capability slot matched, every tail-call and linearity invariant intact, before any backend runs.
@@ -240,12 +240,12 @@ Algebraic effects and Effect-TS-grade guarantees are paid for at compile time, n
 1. Emitted JavaScript follows strict pay-for-what-you-use stratification:
    - **Tier 0 (pure code):** empty effect row lowers to plain, idiomatic ES2022+ functions and expressions with zero capability parameters, zero runtime imports and zero wrapper objects (B1, B2).
    - **Tier 1 (known service handlers):** tail-resumptive handlers whose implementation is statically known inline or devirtualize to direct calls; polymorphic service capabilities pass as explicit function arguments or flat monomorphic handler records with fixed property order (B3).
-   - **Tier 2 (lexical loops and blocks):** standard loop combinators (`for`, `each`, `while`, `loop`) and lexical `break`/`continue`/`escape` with block literals specialize unconditionally into native JS `for`/`while` loops and labeled jumps, allocating zero closures and zero handler frames.
+   - **Tier 2 (native structured loops and lexical blocks):** `for`, `while`, `loop`, `break`, `continue` and `return` lower directly to native JS loops and control flow (including direct `await` inside `Async` loops); higher-order combinators (`each`, `map`, `filter`, `fold`) and lexical `escape` with literal blocks specialize inline with zero closure allocation.
    - **Tier 3 (synchronous `Fail<E>`):** expected typed errors lower to a monomorphic tagged-result protocol or structured local control flow with zero `new Error()` allocations and zero stack-trace capture (B4). JS `throw` is reserved for defects or explicitly bounded non-local abort where measured faster without `Error` allocation.
    - **Tier 4 (`Async` and structured concurrency):** functions whose concrete instantiation performs `Async` lower to native JS `async`/`await` carrying an explicit scope/cancellation token. Pure or synchronous instantiations of effect-polymorphic helpers specialize to synchronous JS functions with zero `Promise` allocations and zero microtask ticks (B6).
    - **Tier 5 (general control handlers with `resume`):** one-shot and multi-shot continuation machinery is emitted only for functions reachable inside a non-tail-resumptive handler; all other code pays zero cost for its existence (B7).
 2. Dependency-wired `handle ... with H1, H2, ...` lists lower at compile time to topologically ordered local declarations and direct capability arguments. No runtime service container, tag registry or dynamic lookup table is emitted.
-3. Affine resource closes and `ensure` blocks lower to lexical `try { ... } finally { ... }` (sync or async) in strict LIFO order across normal return, `Fail`, `escape` and scope cancellation. Cleanup never relies on JS `FinalizationRegistry` or GC timing.
+3. Affine resource closes and `defer` statements lower to lexical `try { ... } finally { ... }` (sync or async) in strict LIFO order across normal exit, `return`, `break`, `continue`, `Fail`, `escape` and scope cancellation. Cleanup never relies on JS `FinalizationRegistry` or GC timing.
 4. Mutable value semantics lower to in-place updates when Core IR uniqueness analysis proves a local record or list is uniquely owned; aliased values copy with fixed-shape object literals or slice/copy helpers.
 5. Engine-friendly shapes are mandatory:
    - Records of a given canonical row type always initialize their fields in identical canonical order so V8 hidden classes and JSC structures stay monomorphic.
@@ -330,7 +330,7 @@ Checks exist so that changes can land quickly and safely. A check that makes eve
 
 **Pool cursor and source spans:** zero-count reservation; exact capacity; one past capacity; addition overflow; empty source file; UTF-8 multibyte boundaries; cursor unchanged after each failure.
 
-**Effect and error boundaries:** empty effect row; deeply nested handlers; duplicate scoped labels; refutable `Fail` clause subtracting every constructor vs leaving one; unhandled effect rejected; scoped capability captured by escaping closure rejected; affine resource live across multi-shot operation rejected; LIFO cleanup order across normal return, `Fail`, `escape` and cancellation.
+**Effect and error boundaries:** empty effect row; deeply nested handlers; duplicate scoped labels; refutable `Fail` clause subtracting every constructor vs leaving one; unhandled effect rejected; scoped capability captured by escaping closure rejected; affine resource live across multi-shot operation rejected; `defer` and affine LIFO cleanup order across normal exit, `return`, `break`, `continue`, `Fail`, `escape` and cancellation.
 
 **JavaScript lowering boundaries:** pure module emits zero runtime bytes; synchronous instantiation of effect-polymorphic helper emits zero `async`/`Promise`; `Int` boundaries (`-2^63`, `2^63 - 1`, `2^53 - 1`, `2^53`, overflow traps, wrapping `+% -% *%`); `Float` NaN canonicalization and `-0.0`; record field order stability across structural rows; `.d.ts` strict typechecking under `tsc --strict`.
 

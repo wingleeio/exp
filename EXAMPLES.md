@@ -9,12 +9,12 @@ Idiomatic `.exp` examples covering the surface language, exact type and error in
 Pure `.exp` functions have an empty effect row and compile to plain ES2022+ JavaScript with zero runtime imports.
 
 ```exp
-type Shape
+export type Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
 
-fn area(shape)
+export fn area(shape)
     match shape with
         Circle(r) then Float.pi * r * r
         Rect(w, h) if w == h then w * w
@@ -23,19 +23,17 @@ fn area(shape)
 end
 -- exp sig:  fn area : (Shape) -> Float
 
-fn totalArea(shapes)
+export fn totalArea(shapes)
     sum = 0.0
-    shapes.each do |s|
+    for s in shapes do
         sum = sum + area(s)
     end
     sum
 end
 -- exp sig:  fn totalArea : (List<Shape>) -> Float
-
-export({ area, totalArea })
 ```
 
-Target JavaScript output (0 bytes of runtime imported, `each` specialized to a plain loop):
+Target JavaScript output (0 bytes of runtime imported, direct JS `for` loop):
 
 ```js
 export function area(shape) {
@@ -170,9 +168,9 @@ end
 
 ---
 
-## 4. Flat composition with `use` and deterministic resource cleanup
+## 4. `defer`, early `return` and deterministic resource cleanup
 
-`use` flattens nested scopes, transactions, cleanups and handlers without `yield*` generator wrappers. Affine resources (any type with `fn T.close(self)`) and `ensure` blocks run deterministically in LIFO order on every exit path.
+`defer` and affine resources (any type with `fn T.close(self)`) run deterministically in LIFO order on every exit path, while `use` flattens nested handlers and callback scopes without `yield*` generator wrappers.
 
 ```exp
 type Connection
@@ -188,10 +186,12 @@ fn openConnection(url: String) -> Connection
 end
 
 fn importBatch(url: String, rows: List<String>) -> Int ! {Logger, Fail<DbError>}
-    use ensure(=> Logger.info("import finished"))
+    if rows.isEmpty() then return 0 end
+    defer Logger.info("import finished")
+
     conn = openConnection(url)
     count = 0
-    rows.each do |row|
+    for row in rows do
         if row == "" then fail(Disconnected) end
         Logger.info("writing {row} to {conn.url}")
         count = count + 1
@@ -200,7 +200,7 @@ fn importBatch(url: String, rows: List<String>) -> Int ! {Logger, Fail<DbError>}
 end
 ```
 
-When `importBatch` exits — whether normally, via `fail(Disconnected)`, or via sibling cancellation — `conn.close()` runs first, then `Logger.info("import finished")`. In JavaScript this lowers directly to nested `try { ... } finally { ... }`.
+When `importBatch` exits — whether normally, via `return`, via `fail(Disconnected)`, or via sibling cancellation — `conn.close()` runs first, then `Logger.info("import finished")`. In JavaScript this lowers directly to nested `try { ... } finally { ... }`.
 
 ---
 
@@ -315,13 +315,11 @@ end
 fn jsResponseText(res: JsResponse) -> String ! {Async, Fail<FetchError>}
 end
 
-fn getText(url: String) -> String ! {Async, Fail<FetchError>}
+export fn getText(url: String) -> String ! {Async, Fail<FetchError>}
     res = jsFetch(url)
     if not res.ok then fail(BadStatus(res.status)) end
     jsResponseText(res)
 end
-
-export({ getText })
 ```
 
 Compiling with the JS backend emits clean ES2022+ `export async function getText(url)` plus a matching strict `.d.ts` file.
