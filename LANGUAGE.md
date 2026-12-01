@@ -1,0 +1,420 @@
+# Exp Language Specification
+
+Exp is a statically typed, effect-inferred application language using `.exp` source files. It combines minimal `end`-delimited syntax, Hindley–Milner type and row inference, lexically scoped algebraic effects, restrictable typed error sets, affine resource management and colorless structured concurrency — compiled by an Odin toolchain with interchangeable backends, targeting zero-overhead JavaScript first.
+
+---
+
+## 1. Lexical structure
+
+### Keywords (13, reserved)
+
+```
+fn  do  end  if  then  else  match  with  type  effect  handler  handle  use
+```
+
+### Literal and operator words (reserved)
+
+```
+true  false  and  or  not
+```
+
+### Contextual words
+
+Meaningful only in position, otherwise ordinary identifiers: `value` (handler return clause), `distinct`, `self`.
+
+### Library and effect names (not keywords)
+
+`import`, `export`, `for`, `while`, `loop`, `break`, `continue`, `escape`, `panic`, `assert`, `assertEq`, `test`, `fail`, `ensure`, `print`. All of these are ordinary functions or effect operations.
+
+### Identifiers and lexical capitalization
+
+- A leading **uppercase** letter marks the *type namespace*: types, effects, constructors, handlers and abilities.
+- A leading **lowercase** letter marks the *value namespace*: functions, locals, modules and fields.
+- Patterns parse without symbol lookup: `Some(x)` is always a constructor pattern binding `x`, and `x` is always a binder.
+- Exception: top-level functions may be capitalized (for component or constructor-style APIs such as `fn ProfileCard()`), since functions never appear in patterns.
+- Keywords are allowed in record field positions (`x.end`, `{ type: 1 }`, `.match`), where they cannot be confused with syntax. In pattern shorthands, bind explicitly (`{ end: e }`).
+
+### Comments and shebang
+
+- `--` starts a line comment to end of line.
+- `---` starts a doc comment attached to the following declaration.
+- `#!` at byte 0 ignores the first line.
+
+### Literals
+
+- **Integers:** decimal `42`, hex `0xff`, binary `0b1010`, octal `0o755`, with `_` separators (`1_000_000`, `0xffff_0000`). Decimal literals outside signed 64-bit range are compile errors; hex/binary/octal literals denote 64-bit bit patterns.
+- **Floats:** digits on both sides of `.` and optional exponent (`1.5`, `2.0e-3`, `6e23`). `.5` and `5.` are invalid so `5.abs()` parses unambiguously as a method call.
+- **Integer literal polymorphism:** an integer literal adopts `Int` or `Float` from context (`total = 0` followed by `total = total + 2.5` infers `Float`; `[1, 2.5]` is `List<Float>`). Unconstrained literals default to `Int` at generalization.
+- **Strings:** `"..."` with escapes `\n \t \r \0 \\ \" \{ \} \$` and `\u{1F600}` (1–6 hex digits). `{expr}` interpolates any value implementing `Show`; `{expr:spec}` checks Python/Rust-style format specs at compile time (`{price:.2}`, `{n:08x}`, `{s:>10}`, `{v:?}`). A `{` followed by `\`, `}`, end of line, or a regex count (`{3}`, `{2,5}`) is literal without escaping, so JSON and regex strings work cleanly. `'''...'''` delimits multi-line raw strings with no escapes or interpolation and leading indentation stripped to match the closing delimiter.
+
+### Attributes
+
+`#name` or `#name(args)` before a declaration. Attributes never silently change semantics; the compiler either proves the requested guarantee or emits a compile error:
+
+- `#tail` — every recursive/tail call in the function is proved to be a proper tail call.
+- `#inline_blocks` — every literal-block loop in the function is proved to compile to direct jumps.
+- `#extern(target, ...)` — declares a typed foreign binding across a backend boundary (§11).
+
+### Operators (loosest to tightest)
+
+```
+=>                         lambda
+or
+and
+not                        (prefix)
+== != < <= > >=            non-associative
+++                         concatenation (strings, lists)
+..  ..=                    ranges (half-open, closed)
+|                          bitwise or
+^                          bitwise xor
+&                          bitwise and
+<< >> >>>                  shifts (>> arithmetic, >>> logical)
++ - +% -%                  (+% -% wrap)
+* / % *%
+- ~                        (prefix: negation, bitwise not)
+. ( ) [ ]                  field/method, call, index
+```
+
+Bitwise operators bind more tightly than comparisons, so `x & mask == 0` means `(x & mask) == 0`. `|` also serves in or-patterns (`A | B`), block parameters (`do |x|`) and error unions (`Fail<A | B>`).
+
+### Newline rule
+
+Exp is free-form with one rule: a newline ends an expression unless the next line starts with a token that cannot begin an expression (a binary operator, `.`, `then`, `else`, `end`, `with`, `)`, `]`, `}`). Leading `.` chains calls cleanly across lines; leading `(` or `[` never attaches to the previous line.
+
+---
+
+## 2. Values, variables and mutable value semantics
+
+Values are immutable. Local variables can be reassigned. There is no `let`, `var` or `const`:
+
+- `x = expr` **assigns** if a local `x` is already in scope in the current function (or enclosing function when inside a second-class `do` block). Otherwise it **declares** `x`.
+- Shadowing is forbidden, and unused variables are compile errors (use `_ = expr` to discard explicitly).
+- Top-level bindings are pure constants and cannot be reassigned.
+- Optional type annotations on bindings: `limit: Int = 10`.
+
+Field and index assignments rebuild the value and assign it back:
+
+```exp
+user.age = 37        -- means: user = { ...user, age: 37 }
+scores[i] = 10       -- means: scores = scores.set(i, 10)
+```
+
+No aliasing is ever observable. When static uniqueness analysis proves the value is uniquely owned, backends emit an in-place update with zero allocation.
+
+### Pattern bindings and refinement
+
+Irrefutable patterns may appear on the left of `=`:
+
+```exp
+(total, count) = stats(xs)
+{ name, age: years } = user
+(_, last) = pair
+```
+
+Refutable patterns on `=` (such as `Some(x) = find(id)`) are compile errors; use `match`.
+
+Pattern binders always declare new names, with one exception — **refinement**: when a `match` scrutinee is a local variable, an arm may rebind that same name (`match user with Some(user) then ... end`). Inside that arm the name refers to the unwrapped value; after the `match` it refers to the original.
+
+---
+
+## 3. Functions, blocks and escape modes
+
+```exp
+fn add(a: Int, b: Int) -> Int
+    a + b
+end
+```
+
+- The last expression of a block is its result; there is no `return` keyword.
+- Every `fn` declaration is generalized (rank-1) in strongly connected component (SCC) order. Local value bindings stay monomorphic.
+- Type and effect annotations are optional everywhere except higher-rank parameters and polymorphic recursion. Any subset may be annotated (`fn transfer(a, b) ! {Ledger, Fail<BankError>}`).
+- Every call in tail position is a guaranteed proper tail call (except when an affine resource close runs after the call; `#tail` turns that loss into an error).
+
+### Lambdas and `do` blocks
+
+| Form | Syntax |
+|---|---|
+| Single-expression lambda | `x => x * 2`, `(a, b) => a + b` |
+| Zero-argument thunk | `=> i < n` |
+| Field accessor | `.name` |
+| Multi-line trailing block | `xs.each do \|x\| ... end` |
+| Function reference | `xs.map(show)` |
+
+A `do ... end` block after a call expression is passed as that call's final argument.
+
+### Flattening callbacks with `use`
+
+`use` passes the remainder of the enclosing block as a callback or handler body:
+
+- `use expr` desugars to `expr do <rest> end`
+- `use a, b = expr` desugars to `expr do |a, b| <rest> end`
+- `use handle H1, h2` desugars to `handle <rest> with H1 h2 end`
+
+Inline handler clauses stay in explicit `handle ... with ... end` because their return value replaces the entire expression.
+
+### Escape modes (inferred)
+
+Every function-typed parameter is inferred as either:
+
+- **Second-class (block):** only called or forwarded to other second-class parameters. May assign enclosing locals, may capture scoped-control capabilities, allocates no closure environment when inlined.
+- **First-class (closure):** may be stored, returned or captured by an escaping value. Cannot assign enclosing locals (use `Ref`) and cannot capture scoped-control capabilities (compile error).
+
+### Method resolution
+
+`x.f(a)` resolves in order:
+1. Record field `f` of `x` (if callable)
+2. Method `fn T.f(self, ...)` on `x`'s nominal type `T`
+3. Ability method `f` for `x`'s type
+4. Function `f` in lexical scope (uniform call syntax)
+
+`fn T.f(x, ...)` is a method when its first parameter is the receiver (`self` or `T`); otherwise it is a static function called as `T.f(...)`. `x.f` without parentheses (when `f` is not a field) forms a bound method reference.
+
+---
+
+## 4. Control flow
+
+`if/then/else/end` and `match/with/end` are expressions. Omitting `else` gives `Unit`. `else if` chains share a single closing `end`.
+
+Patterns support constructors, literals, records (`{ name, age: a }`), tuples (`(a, b)`), lists (`[head, ...tail]`), or-patterns (`A | B`, nested as `Some(1 | 2)` with matching binder sets), guards (`Rect(w, h) if w == h then`), and `_`. Exhaustiveness is checked by Maranget's algorithm relative to the scrutinee's restricted constructor set (§6).
+
+Loops and early exit are prelude functions over effects, specialized unconditionally to native jumps when called with literal blocks:
+
+- `xs.each do |x| ... end`
+- `for(0..n) do |i| ... end` (`0..n` half-open, `0..=n` closed)
+- `while(=> cond) do ... end`
+- `loop do ... end`
+- `break()` and `continue()` inside loops
+- `escape do |exit| ... exit(val) ... end` for structured non-local return
+
+---
+
+## 5. Types
+
+Exp uses Hindley–Milner type inference with level-based generalization, extended with scoped-label row polymorphism, restrictable variant sets, single-parameter abilities, escape modes, linearity qualifiers and Rose-style row mapping.
+
+### Primitives
+
+`Unit`, `Never`, `Bool`, `Int` (64-bit signed, trapping overflow; `+% -% *%` wrap), `Float` (IEEE-754 binary64, canonical NaN at observation points), `String` (UTF-8, scalar-indexed), `Bytes`.
+
+### Records
+
+Structural with row polymorphism (`{ name: a | r }`). Canonical field ordering ensures equal row types share identical layout and monomorphic object shapes across modules and backends.
+
+Named record types are structural aliases that may declare default values (`Option<T>` fields default to `None` automatically):
+
+```exp
+type Settings
+    theme: String
+    fontSize: Int = 14
+    note: Option<String>
+end
+```
+
+`Settings({ theme: "dark" })`, `Settings(theme: "dark")`, or `{ theme: "dark" }` where a `Settings` is expected fills defaults automatically.
+
+### Variants and nominal records
+
+```exp
+type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+end
+
+type Point
+    Point(x: Float, y: Float)
+end
+```
+
+Constructors belong to their type (`Type.Ctor`). A bare constructor name resolves by uniqueness, then expected type, then current file; otherwise it is ambiguous and qualified as `Type.Ctor`. A single-constructor variant with named fields (`Point`) acts as a nominal record supporting `p.x`, `{ ...p, x: 9.0 }` and `p.x = 9.0` while retaining nominal identity for ability instances.
+
+### Tuples, lists, vectors and maps
+
+- **Tuples:** `(a, b)` with zero-based positional access `t.0`, `t.1` (desugared to unboxed records).
+- **Named arguments:** trailing record argument; when the last parameter is a declared record type, defaults apply and the argument may be omitted if every field has a default or is `Option`.
+- **Lists:** `[1, 2, 3]` (`List<T>`), contiguous with value semantics.
+- **Vectors:** `Vector<T>`, persistent indexed sequence for frequent index updates (`O(log n)`).
+- **Maps:** `["a": 1, "b": 2]` (`[:]` empty), persistent sorted `Map<K, V>` iterating in deterministic key order.
+- **Indexing contract:** `xs[i]` and `m[k]` return the element and raise a **defect** when out of range/missing; `xs.get(i)` and `m.get(k)` return `Option<T>`.
+
+### Distinct types
+
+```exp
+type UserId = distinct Int
+```
+
+Zero-cost nominal wrapper erased at runtime. Constructed with `UserId(5)`, unwrapped with `id.value()` or pattern matching `UserId(n)`. Distinct numeric types keep their base arithmetic without implicit conversion.
+
+### Abilities
+
+A `type` body containing only method signatures declares a single-parameter, coherent ability (orphan rule applies, no overlap, no higher kinds):
+
+```exp
+type Measurable
+    fn area(self) -> Float
+end
+```
+
+`Show`, `Eq` and `Ord` are derived structurally for all data types; nominal variants may override them via pure `fn T.show`, `fn T.eq` and `fn T.compare`. Arithmetic operators (`+ - * / %` and unary `-`) map to split abilities (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`).
+
+---
+
+## 6. Algebraic effects, handlers and typed errors
+
+### Effect declarations
+
+```exp
+effect Users
+    find(id: Int) -> User ! {Fail<UserError[UserNotFound]>}
+    create(user: User) -> User
+end
+```
+
+Operations may declare effects of their own (bidirectional effects), making failure or dependency contracts visible at every perform site.
+
+### Lexical capability passing and tunneling
+
+Handlers are **lexically scoped**, never dynamically searched on a stack:
+
+1. Each concrete effect `E` in a function's inferred row becomes an implicit capability parameter.
+2. An effect row variable `e` passes as an opaque capability bundle that polymorphic code forwards without intercepting (tunneling). Accidental handling is impossible.
+3. Function values capture capabilities from their lexical definition site, except concrete effects declared in the expected parameter type (latent effects supplied by the callee, such as `Loop` for `for`).
+4. Pure functions (`! {}`) receive zero capability parameters and pay zero effect cost.
+
+### Handlers, initialization and first-class services
+
+```exp
+handler Postgres(url: String): Database
+    conn = Pg.connect(url)
+    fn find(id) conn.queryOne(id) end
+    fn create(user) conn.insert(user) end
+end
+```
+
+- Statements before clauses initialize the handler where it is constructed/installed; their effects appear in the handler constructor's signature, and their locals serve all clauses.
+- A clause without `with resume` is **tail-resumptive** (its result returns directly to the perform site).
+- A clause with `with resume` receives the deep continuation and may call `resume` zero, one or many times. `fn value(x) ... end` transforms the body's normal return value.
+- One-line clauses may omit `end` when unambiguous, or always close with `end` (canonical `exp fmt` output).
+
+Every handler belongs to one of three statically inferred **capability classes**:
+
+| Class | Definition | First-class (may escape)? |
+|---|---|---|
+| **Service** | All clauses are tail-resumptive | Yes — usable as a value (`db = Postgres(url)`, `db.find(1)`, `handle app() with db end`) |
+| **Root control** | Runtime-provided effects (`Async`, host effects) | Yes |
+| **Scoped control** | Uses `resume` non-tail, aborts (`Never`), or multi-shot | No — second-class; capturing in an escaping closure is a compile error |
+
+### Dependency-wired composition
+
+```exp
+handle app() with
+    LiveUsers
+    MemoryCache
+    Postgres(url)
+end
+```
+
+`handle` solves the dependency graph among its handlers at compile time. Unsatisfied needs propagate into the `handle` expression's effect row. Cycles are compile errors; unused handlers warn. Order matters only when two handlers handle the same effect (explicitly ordered inner-to-outer).
+
+### Restrictable typed errors vs defects
+
+Errors are operations of the built-in `Fail<E>` effect raised via `fail(err)`. Variant error types track the exact set of constructors that may be raised:
+
+- `fail(InvalidId(id))` contributes `Fail<UserError[InvalidId]>`.
+- Different error types are distinct row entries (`Fail<UserError[...]>, Fail<DbError[...]>`).
+- Handling a constructor pattern (`fn Fail.raise(UserNotFound(_)) ... end`) subtracts it from the set; handling all raised constructors removes the entry completely. Unmatched errors forward to the outer handler.
+- A catch-all over an open or multi-type union receives `Error<U>`, and `fail(e)` re-raises the exact union `U` (enabling exact error-polymorphic combinators like `Async.retry`).
+- **Defects** (`panic`, `assert`, `assertEq`, integer overflow, out-of-bounds `xs[i]`, missing `m[k]`, `unwrap`) represent bugs, never appear in effect rows, run all lexical cleanups, and surface only at supervisor boundaries.
+
+---
+
+## 7. Linearity and deterministic resource cleanup
+
+- Types holding native/external handles or defining `fn T.close(self)` are **affine** (used at most once), as is any record, variant or list containing them.
+- Ownership is inferred per SCC: parameters are *lent* unless a path moves them (*sink*). Returning, storing, rebinding or passing to a sink moves a resource; method calls and reads lend it.
+- An owned resource closes automatically at the end of its lexical scope on every exit path (normal return, `Fail`, `escape`, cancellation, defect) in strict LIFO order.
+- `ensure(=> cleanup()) do ... end` attaches arbitrary lexical LIFO cleanup; cleanup blocks may not suspend.
+- **Multi-shot safety:** an effect row entry inferred across a live affine resource carries the linearity qualifier `E¹` (at-most-once resumption). Applying a multi-shot handler to an `E¹` computation is a compile error.
+
+---
+
+## 8. Concurrency without coloring
+
+Functions never carry `async`/`await` syntax. Calling a suspending operation simply adds `Async` to the inferred effect row.
+
+- **`Async.scope do ... end`** introduces a lexical `Spawn<E>` capability. Every spawned fiber's error row merges into `E`. If any child or the scope body fails, all siblings are cancelled and the scope re-raises the failure with its exact typed error row. `fiber.join()` never fails. Nothing outlives its scope.
+- Spawning a fiber that can fail requires an enclosing `Async.scope`; root `Spawn` admits only infallible fibers.
+- **Prelude combinators** (all error-polymorphic):
+  - `Async.all([=> a(), => b()])` and row-mapped `Async.all({ users: => ..., posts: => ... })`
+  - `Async.race([=> primary(), => backup()])`
+  - `Async.timeout(500.ms(), => work()) -> Option<T>`
+  - `Async.retry(attempts: 3) do work() end`
+  - `Async.parallel(items, limit: 4) do |item| work(item) end`
+  - `Semaphore.new(n)` with `gate.hold do ... end`
+  - `Channel.new()` / `Channel.bounded(n)` with `send`, `receive`, `close`, `each`
+  - `Async.sleep(d)`, `Async.now()`, `Async.yield()`, `fiber.cancel()`, `fiber.status()`
+- **Determinism:** `exp test` runs with a deterministic virtual clock that advances instantaneously to the next timer deadline, making concurrent and timeout tests fast and reproducible.
+
+---
+
+## 9. Row-generic programming
+
+`Row.map(rec, x => ...)` and `Row.fold(rec, init, (acc, x) => ...)` operate across record fields at each field's concrete type using decidable first-order Rose-style row typing. This powers typed `Async.all` over records and schema-free typed JSON decoding (`Json.decode`).
+
+---
+
+## 10. Modules and packages
+
+```exp
+geo = import("lib/geometry")
+geo.area(Circle(1.0))
+export({ area, bounds })
+```
+
+- Top-level bindings are pure (empty effect row); module import performs no side effects and there is no ambient mutable global state.
+- Functions and values are module-scoped through the import alias; colliding types, effects and handlers qualify through the module alias (`net.Error`, `net.Error.Timeout`).
+- Program declarations shadow prelude declarations cleanly so prelude additions never break user code.
+
+---
+
+## 11. JavaScript / TypeScript interop (`#extern`)
+
+Exp interacts with host JavaScript/TypeScript code through explicit typed `#extern` declarations, adding no new keywords to the surface grammar:
+
+```exp
+#extern(js, module: "node:fs/promises", name: "readFile", async: true, throws: JsError)
+fn rawReadFile(path: String, encoding: String) -> String ! {Async, Fail<JsError>}
+end
+
+#extern(js, global: "fetch", async: true, throws: NetworkError)
+fn rawFetch(url: String) -> JsResponse ! {Async, Fail<NetworkError>}
+end
+```
+
+- `async: true` bridges a returned JS `Promise<T>` into Exp's `Async` effect (lowering directly to `await` in async JS output).
+- `throws: E` wraps the call boundary to catch thrown JS exceptions and convert them into typed `Fail<E>` values; without `throws`, unexpected JS exceptions surface as defects.
+- Every exported `.exp` function emits an ES module export and a matching strict TypeScript `.d.ts` signature.
+
+---
+
+## 12. Grammar summary
+
+```ebnf
+module      ::= item*
+item        ::= attr* (fnDecl | typeDecl | effectDecl | handlerDecl | binding | expr)
+attr        ::= '#' ident ('(' args ')')?
+fnDecl      ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
+typeDecl    ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
+typeBody    ::= ( ctorDecl | fieldDecl | fnSig )*
+fieldDecl   ::= ident ':' type ('=' expr)?
+binding     ::= (Upper '.')? ident (':' type)? '=' expr
+effectDecl  ::= 'effect' Upper typeParams? opSig* 'end'
+handlerDecl ::= 'handler' Upper ('(' params ')')? ':' type block? clause* 'end'
+clause      ::= 'fn' opRef '(' patterns? ')' ('with' ident)? block 'end'
+handleExpr  ::= 'handle' (expr | NEWLINE block) 'with' (handlerRef | valueExpr | clause)* 'end'
+matchExpr   ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
+ctorRef     ::= Upper ('.' Upper)?
+ifExpr      ::= 'if' expr 'then' block ('else' block)? 'end'
+doBlock     ::= 'do' ('|' params '|')? block 'end'
+useStmt     ::= 'use' ( 'handle' handlerItem (','? handlerItem)* | (ident (',' ident)* '=')? expr )
+lambda      ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident
+```
