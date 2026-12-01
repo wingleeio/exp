@@ -277,7 +277,7 @@ Performance claims require evidence, both for the compiler and for emitted code.
 6. No implementation is called optimal because it beats an existing one (including Effect-TS). Estimate the lower bound set by hand-written target code and hardware, and report actual divided by floor.
 7. A known inefficiency left in place has an open issue stating its cause and why it stays.
 8. Every subsystem with a budget in §2 has a benchmark that runs standalone.
-9. A change that claims no performance improvement needs no benchmark run before merging. The nightly suite catches regressions under B16.
+9. A change that claims no performance improvement needs no local benchmark run before submitting. The merge gate catches regressions under B16.
 10. Every gated metric has an estimated floor stored as data with its benchmark, and the benchmark reports `actual / floor`. A gap is either being worked on, tracked by an open issue, or recorded with the reason the remaining cost is unavoidable.
 
 ## 15. Backends
@@ -319,10 +319,10 @@ Correctness tests do not share the assumptions of the code they verify. Optimize
 
 Checks exist so that changes can land quickly and safely. A check that makes every change slow is a defect.
 
-1. The every-change suite meets B19. When a check pushes it over, that check moves to nightly. The budget does not move.
+1. The every-change suite meets B19. When a check pushes it over, that check moves to the merge gate. The budget does not move.
 2. Every-change checks are deterministic. They assert on outputs, emitted artifacts and work counters (14.2), never on wall-clock time.
-3. Before merging, a change runs the checks for the subsystems it touches, the differential `T0`-vs-JS tests for the features it touches, and the zero-overhead emitted-code assertions. Full fuzzing and cross-engine benchmark suites run nightly.
-4. A nightly failure is fixed, or its cause reverted, before other work continues in that subsystem.
+3. Every change runs the checks for the subsystems it touches, the differential `T0`-vs-JS tests for the features it touches, and the zero-overhead emitted-code assertions. Full fuzzing, idle checks and cross-engine benchmark suites run on every merge to main.
+4. A merge-gate failure is fixed, or its cause reverted, before other work continues in that subsystem.
 5. A flaky check is taken out of the suite the day it is found and tracked by an open issue until it is fixed.
 6. Incremental Odin rebuilds meet B20. Generated tables (diagnostic code catalogs, prelude reachability graphs) are regenerated only when their inputs change.
 
@@ -358,11 +358,11 @@ Checks exist so that changes can land quickly and safely. A check that makes eve
 | 5.5, 8.5, 8.7 | Failure injection: each allocation fails in turn, error is reported and state recovers | Every change |
 | 4.3 (B12) | 200-edit LSP/watch memory retention test | Every change |
 | 18.1, 18.6 (B19, B20) | Suite and rebuild times recorded by the test runner | Every change |
-| 1.1, 15.1 | Type-directed random well-typed effectful program fuzzer: differential `T0` vs JS (pinned V8 and JSC) | Nightly |
-| 7.1, 7.2, 8.6 | Fuzzing of lexer, parser, checker, formatter and JS emitter on malformed and adversarial inputs, with sanitizers and bounds checks on | Nightly |
-| B1, B3, B4, B5, B7 | Emitted-JS performance, heap-allocation, deopt/IC and bundle-size benchmarks against hand-written JS and Effect-TS on pinned V8 and JSC, gated by B16 | Nightly |
-| B8, B9, B11 | Compiler throughput, incremental latency and peak-memory benchmarks, gated by B16 | Nightly |
-| 3.1 (B13) | Idle LSP/watch test: open workspace, stop edits, sample counters for 60 s | Nightly |
+| 1.1, 15.1 | Type-directed random well-typed effectful program fuzzer: differential `T0` vs JS (pinned V8 and JSC) | Every merge to main |
+| 7.1, 7.2, 8.6 | Fuzzing of lexer, parser, checker, formatter and JS emitter on malformed and adversarial inputs, with sanitizers and bounds checks on | Every merge to main |
+| B1, B3, B4, B5, B7 | Emitted-JS performance, heap-allocation, deopt/IC and bundle-size benchmarks against hand-written JS and Effect-TS on pinned V8 and JSC, gated by B16 | Every merge to main |
+| B8, B9, B11 | Compiler throughput, incremental latency and peak-memory benchmarks, gated by B16 | Every merge to main |
+| 3.1 (B13) | Idle LSP/watch test: open workspace, stop edits, sample counters for 60 s | Every merge to main |
 | B14 | Stripped release compiler binary size check | Every merge to main |
 
 A check that is expensive in release builds (for example, full Core IR re-verification after every micro-pass) is disabled there only when its invariant is established by another check in this table.
