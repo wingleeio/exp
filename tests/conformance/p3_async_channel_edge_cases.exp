@@ -143,7 +143,9 @@ fn testHandoffCancelPreservesMessage() -> String ! {Async}
         Async.yield()
         ch.send("secret")
         r1.cancel()
-        _ = r1.join()
+        while not r1Cancelled.get() do
+            Async.yield()
+        end
         recovered = if r1Got.get() == "secret" then
             "secret"
         else

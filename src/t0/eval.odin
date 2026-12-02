@@ -257,6 +257,7 @@ Fiber_State :: struct {
 	wait_payload:     Val,
 	has_wait_payload: bool,
 	handoff_chan:     Chan_Id,
+	handoff_id:       u64,
 	handoff_val:      Val,
 	has_handoff:      bool,
 	handoff_for_each: bool,
@@ -299,18 +300,30 @@ Timer_Obj :: struct {
 }
 
 @(private = "package")
+Pending_Delivery :: struct {
+	id:    u64,
+	val:   Val,
+	state: u8,
+	owner: Fiber_Id,
+}
+
+@(private = "package")
 Chan_Obj :: struct {
-	id:           Chan_Id,
-	unbounded:    bool,
-	capacity:     u32,
-	closed:       bool,
-	buf:          []Val,
-	buf_head:     u32,
-	buf_len:      u32,
-	send_waiters: []Fiber_Id,
-	send_len:     u32,
-	recv_waiters: []Fiber_Id,
-	recv_len:     u32,
+	id:               Chan_Id,
+	unbounded:        bool,
+	capacity:         u32,
+	closed:           bool,
+	buf:              []Val,
+	buf_head:         u32,
+	buf_len:          u32,
+	pending:          []Pending_Delivery,
+	pending_len:      u32,
+	rb_count:         u32,
+	next_delivery_id: u64,
+	send_waiters:     []Fiber_Id,
+	send_len:         u32,
+	recv_waiters:     []Fiber_Id,
+	recv_len:         u32,
 }
 
 @(private = "package")
@@ -857,7 +870,7 @@ step_fiber_once :: proc(vm: ^T0_VM, f: ^Fiber_State) -> bool {
 		f.cancel_delivered = true
 		f.unwind = Unwind_State{kind = .Cancel}
 	} else if f.has_handoff && f.unwind.kind == .None {
-		f.has_handoff = false
+		commit_chan_handoff(vm, f)
 	}
 	if f.unwind.kind != .None {
 		return step_fiber_unwind(vm, f)

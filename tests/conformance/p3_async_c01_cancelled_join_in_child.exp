@@ -1,0 +1,40 @@
+-- feature: p3.async.scope_cancellation
+-- expect-stdout: child_join_cancel:scope_ok:c2_defer=true:never_reached=true:st=cancelled
+-- assert-js: try_finally, monomorphic_fields
+
+fn statusName(st: FiberStatus) -> String
+    match st with
+        Running then "running"
+        Completed then "completed"
+        Cancelled then "cancelled"
+        Failed then "failed"
+    end
+end
+
+export fn main()
+    c2Defer = Ref.new(false)
+    neverReached = Ref.new(true)
+    ready = Channel.new()
+    out = Async.scope do
+        c1 = Async.spawn do
+            ready.send(true)
+            Async.sleep(500.ms())
+            42
+        end
+        _ = ready.receive()
+        c2 = Async.spawn do
+            defer c2Defer.set(true)
+            v = c1.join()
+            neverReached.set(false)
+            v + 1
+        end
+        Async.yield()
+        c1.cancel()
+        while not c2Defer.get() do
+            Async.yield()
+        end
+        st = statusName(c2.status())
+        "scope_ok:c2_defer={c2Defer.get()}:never_reached={neverReached.get()}:st={st}"
+    end
+    print("child_join_cancel:{out}")
+end

@@ -1,0 +1,156 @@
+-- feature: p3.async.channel, p3.async.race, p3.async.timeout, p3.async.scope_cancellation
+-- expect-stdout: c04_fifo_fwd:1,2,none
+-- expect-stdout: c04_fifo_rev:1,2,none
+-- expect-stdout: c05_eof_terminal:42,none,none
+-- expect-stdout: c05_commit_then_eof:r1=42:r2=none:r3=none
+-- expect-stdout: c03_race_outer_timeout:none:loser_clean=true
+-- assert-js: try_finally, monomorphic_fields
+
+fn showOptInt(o: Option<Int>) -> String
+    match o with
+        Some(v) then "{v}"
+        None then "none"
+    end
+end
+
+fn testC04FifoRollback(reverseCancel: Bool) -> String ! {Async}
+    ch = Channel.new()
+    r1Ready = Channel.new()
+    r2Ready = Channel.new()
+    r1Done = Ref.new(false)
+    r2Done = Ref.new(false)
+    got1 = Ref.new(-1)
+    got2 = Ref.new(-1)
+    res = Async.scope do
+        r1 = Async.spawn do
+            defer r1Done.set(true)
+            r1Ready.send(true)
+            match ch.receive() with
+                Some(v) then got1.set(v)
+                None then ()
+            end
+        end
+        _ = r1Ready.receive()
+        r2 = Async.spawn do
+            defer r2Done.set(true)
+            r2Ready.send(true)
+            match ch.receive() with
+                Some(v) then got2.set(v)
+                None then ()
+            end
+        end
+        _ = r2Ready.receive()
+        Async.yield()
+        ch.send(1)
+        ch.send(2)
+        if reverseCancel then
+            r2.cancel()
+            r1.cancel()
+        else
+            r1.cancel()
+            r2.cancel()
+        end
+        while not (r1Done.get() and r2Done.get()) do
+            Async.yield()
+        end
+        ch.close()
+        out = []
+        if got1.get() > 0 then
+            out = out ++ ["{got1.get()}"]
+        end
+        if got2.get() > 0 then
+            out = out ++ ["{got2.get()}"]
+        end
+        for x in ch do
+            out = out ++ ["{x}"]
+        end
+        joined = out.join(",")
+        tail = showOptInt(ch.receive())
+        "{joined},{tail}"
+    end
+    label = if reverseCancel then "c04_fifo_rev" else "c04_fifo_fwd" end
+    "{label}:{res}"
+end
+
+fn testC05TerminalEofOnRollback() -> String ! {Async}
+    ch = Channel.new()
+    r1Ready = Channel.new()
+    r1Done = Ref.new(false)
+    r1Got = Ref.new(-1)
+    out = Async.scope do
+        r1 = Async.spawn do
+            defer r1Done.set(true)
+            r1Ready.send(true)
+            match ch.receive() with
+                Some(v) then r1Got.set(v)
+                None then ()
+            end
+        end
+        _ = r1Ready.receive()
+        Async.yield()
+        ch.send(42)
+        ch.close()
+        r2 = Async.spawn do
+            ch.receive()
+        end
+        r1.cancel()
+        while not r1Done.get() do
+            Async.yield()
+        end
+        first = r2.join()
+        second = ch.receive()
+        third = ch.receive()
+        v1 = if r1Got.get() > 0 then "{r1Got.get()}" else showOptInt(first) end
+        "{v1},{showOptInt(second)},{showOptInt(third)}"
+    end
+    "c05_eof_terminal:{out}"
+end
+
+fn testC05CommitThenEof() -> String ! {Async}
+    ch = Channel.new()
+    r1Ready = Channel.new()
+    out = Async.scope do
+        r1 = Async.spawn do
+            r1Ready.send(true)
+            ch.receive()
+        end
+        _ = r1Ready.receive()
+        Async.yield()
+        ch.send(42)
+        ch.close()
+        r2 = Async.spawn do
+            ch.receive()
+        end
+        v1 = showOptInt(r1.join())
+        v2 = showOptInt(r2.join())
+        v3 = showOptInt(ch.receive())
+        "r1={v1}:r2={v2}:r3={v3}"
+    end
+    "c05_commit_then_eof:{out}"
+end
+
+fn testC03RaceOuterTimeout() -> String ! {Async}
+    loserClean = Ref.new(false)
+    res = Async.timeout(15.ms(), =>
+        Async.race([
+            =>
+                Async.sleep(200.ms())
+                42
+            ,
+            =>
+                defer loserClean.set(true)
+                Async.sleep(200.ms())
+                99
+            ,
+        ])
+    )
+    "c03_race_outer_timeout:{showOptInt(res)}:loser_clean={loserClean.get()}"
+end
+
+export fn main()
+    print(testC04FifoRollback(false))
+    print(testC04FifoRollback(true))
+    print(testC05TerminalEofOnRollback())
+    print(testC05CommitThenEof())
+    print(testC03RaceOuterTimeout())
+end

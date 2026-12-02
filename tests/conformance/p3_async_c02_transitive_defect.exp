@@ -1,0 +1,30 @@
+-- feature: p3.async.scope_cancellation
+-- expect-defect: grandchild_boom
+-- expect-stdout: cleaned_both=true
+-- assert-js: try_finally, monomorphic_fields
+
+export fn main()
+    pClean = Ref.new(false)
+    sClean = Ref.new(false)
+    ready = Channel.new()
+    defer print("cleaned_both={pClean.get() and sClean.get()}")
+    Async.scope do
+        _ = Async.spawn do
+            defer sClean.set(true)
+            ready.send(true)
+            Async.sleep(1000.ms())
+            1
+        end
+        _ = Async.spawn do
+            defer pClean.set(true)
+            _ = ready.receive()
+            _ = Async.spawn do
+                panic("grandchild_boom")
+                0
+            end
+            Async.sleep(1000.ms())
+            2
+        end
+        0
+    end
+end

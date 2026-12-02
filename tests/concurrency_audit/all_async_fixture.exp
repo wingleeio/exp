@@ -20,9 +20,13 @@ export fn exerciseAll() -> Int ! {Async}
     ps = Async.parallel([1, 2], limit: 1) do |x| x end
     s = Async.scope do
         f = Async.spawn do 1 end
+        f2 = Async.spawn do
+            Async.sleep(50.ms())
+            2
+        end
         _ = f.status()
-        f.cancel()
         _ = f.join()
+        f2.cancel()
         1
     end
     _ = r.a + w + rt + s + xs.len() + ps.len()

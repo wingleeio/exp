@@ -1,0 +1,17 @@
+-- feature: p3.async.scope_cancellation
+-- expect-defect: cancelled
+-- expect-stdout: join_defer_ran
+-- assert-js: try_finally, monomorphic_fields
+
+export fn main()
+    Async.scope do
+        defer print("join_defer_ran")
+        f = Async.spawn do
+            Async.sleep(200.ms())
+            42
+        end
+        f.cancel()
+        value = f.join()
+        print("BUG_INVALID_INT:{value + 1}")
+    end
+end

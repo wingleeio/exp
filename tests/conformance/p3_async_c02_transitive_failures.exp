@@ -1,0 +1,93 @@
+-- feature: p3.async.scope_cancellation
+-- expect-stdout: grandchild_fail:caught:grandchild:parent_defer=true:sib_defer=true
+-- expect-stdout: depth4_fail:caught:depth4:defers=3
+-- expect-stdout: drain_fail:caught:during_drain
+-- assert-js: try_finally, monomorphic_fields
+
+type DeepErr
+    DeepBoom(String)
+end
+
+fn testGrandchildFail() -> String ! {Async}
+    parentDefer = Ref.new(false)
+    sibDefer = Ref.new(false)
+    ready = Channel.new()
+    res = handle
+        _ = Async.scope do
+            _ = Async.spawn do
+                defer sibDefer.set(true)
+                ready.send(true)
+                Async.sleep(500.ms())
+                1
+            end
+            _ = Async.spawn do
+                defer parentDefer.set(true)
+                _ = ready.receive()
+                _ = Async.spawn do
+                    fail(DeepBoom("grandchild"))
+                end
+                Async.sleep(500.ms())
+                2
+            end
+            "ok"
+        end
+        "unexpected_ok"
+    with
+        fn Fail.raise(DeepBoom(m)) "caught:{m}" end
+    end
+    "grandchild_fail:{res}:parent_defer={parentDefer.get()}:sib_defer={sibDefer.get()}"
+end
+
+fn testDepth4Fail() -> String ! {Async}
+    defers = Ref.new(0)
+    res = handle
+        _ = Async.scope do
+            _ = Async.spawn do
+                defer defers.set(defers.get() + 1)
+                _ = Async.spawn do
+                    defer defers.set(defers.get() + 1)
+                    _ = Async.spawn do
+                        defer defers.set(defers.get() + 1)
+                        _ = Async.spawn do
+                            Async.yield()
+                            fail(DeepBoom("depth4"))
+                        end
+                        Async.sleep(500.ms())
+                    end
+                    Async.sleep(500.ms())
+                end
+                Async.sleep(500.ms())
+            end
+            "ok"
+        end
+        "unexpected_ok"
+    with
+        fn Fail.raise(DeepBoom(m)) "caught:{m}" end
+    end
+    "depth4_fail:{res}:defers={defers.get()}"
+end
+
+fn testFailDuringDrain() -> String ! {Async}
+    res = handle
+        _ = Async.scope do
+            _ = Async.spawn do
+                _ = Async.spawn do
+                    Async.yield()
+                    fail(DeepBoom("during_drain"))
+                end
+                1
+            end
+            2
+        end
+        "unexpected_ok"
+    with
+        fn Fail.raise(DeepBoom(m)) "caught:{m}" end
+    end
+    "drain_fail:{res}"
+end
+
+export fn main()
+    print(testGrandchildFail())
+    print(testDepth4Fail())
+    print(testFailDuringDrain())
+end

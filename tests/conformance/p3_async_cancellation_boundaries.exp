@@ -59,7 +59,9 @@ fn testCancelInterruptsJoin() -> String ! {Async}
         _ = joinStarted.receive()
         Async.yield()
         joiner.cancel()
-        _ = joiner.join()
+        while not deferRan.get() do
+            Async.yield()
+        end
         gate.send(true)
         _ = target.join()
     end

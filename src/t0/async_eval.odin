@@ -356,6 +356,27 @@ notify_scope_on_child_done :: proc(vm: ^T0_VM, f: ^Fiber_State) {
 }
 
 @(private = "file")
+deliver_join_outcome :: proc(vm: ^T0_VM, wf: ^Fiber_State, tf: ^Fiber_State) {
+	switch tf.status {
+	case .Completed:
+		_ = fiber_push_val(vm, wf, tf.result_val)
+	case .Cancelled:
+		wf.unwind = Unwind_State{kind = .Cancel}
+	case .Failed:
+		wf.unwind = Unwind_State{
+			kind      = .Fail,
+			err_type  = tf.fail_type,
+			error_tag = tf.fail_tag,
+			val       = tf.fail_val,
+		}
+	case .Defected:
+		vm_trap_defect(wf, tf.defect_kind, tf.defect_msg)
+	case .Ready, .Running, .Suspended:
+		unreachable()
+	}
+}
+
+@(private = "file")
 finish_fiber :: proc(vm: ^T0_VM, fid: Fiber_Id) {
 	f := vm.fibers[u32(fid)]
 	if f.unwind.kind == .None {
@@ -381,7 +402,7 @@ finish_fiber :: proc(vm: ^T0_VM, fid: Fiber_Id) {
 		wf := vm.fibers[u32(wid)]
 		if wf.status == .Suspended && wf.wait_kind == .Join_Fiber {
 			wf.wait_kind = .None
-			_ = fiber_push_val(vm, wf, f.result_val)
+			deliver_join_outcome(vm, wf, f)
 			_ = ready_enqueue(vm, wid)
 		}
 	}
@@ -504,61 +525,182 @@ chan_buf_push :: proc(vm: ^T0_VM, ch: ^Chan_Obj, v: Val) -> bool {
 }
 
 @(private = "file")
-chan_buf_push_front :: proc(vm: ^T0_VM, ch: ^Chan_Obj, v: Val) -> bool {
-	if int(ch.buf_len) >= len(ch.buf) {
-		new_cap := max(u32(8), u32(len(ch.buf)) * 2)
-		grown, ok := t0_alloc_slice(vm.eval_alloc, Val, new_cap)
+chan_pending_push :: proc(
+	vm: ^T0_VM,
+	ch: ^Chan_Obj,
+	payload: Val,
+) -> (u32, bool) {
+	if int(ch.pending_len) >= len(ch.pending) {
+		new_cap := max(u32(8), u32(len(ch.pending)) * 2)
+		grown, ok := t0_grow_slice(vm.eval_alloc, ch.pending, new_cap)
 		if !ok {
-			return false
+			return 0, false
 		}
-		old_cap := u32(len(ch.buf))
-		for i := u32(0); i < ch.buf_len; i += 1 {
-			grown[i + 1] = ch.buf[(ch.buf_head + i) % old_cap]
-		}
-		grown[0] = v
-		ch.buf = grown
-		ch.buf_head = 0
-		ch.buf_len += 1
-		return true
+		ch.pending = grown
 	}
-	cap_u := u32(len(ch.buf))
-	ch.buf_head = (ch.buf_head + cap_u - 1) % cap_u
-	ch.buf[ch.buf_head] = v
-	ch.buf_len += 1
-	return true
+	ch.next_delivery_id += 1
+	idx := ch.pending_len
+	ch.pending[idx] = Pending_Delivery{
+		id    = ch.next_delivery_id,
+		val   = payload,
+		state = 0,
+		owner = INVALID_FIBER,
+	}
+	ch.pending_len += 1
+	return idx, true
 }
 
 @(private = "file")
-chan_deliver_to_waiter :: proc(vm: ^T0_VM, cid: Chan_Id, payload: Val) -> (bool, bool) {
-	ch := &vm.chans[u32(cid)]
-	for ch.recv_len > 0 {
-		rid := ch.recv_waiters[0]
-		remove_fiber_id(ch.recv_waiters, &ch.recv_len, rid)
-		rf := vm.fibers[u32(rid)]
-		if rf.cancelled || is_fiber_terminal(rf.status) {
-			continue
-		}
-		rf.wait_kind = .None
-		rf.has_handoff = true
-		rf.handoff_chan = cid
-		rf.handoff_val = payload
-		if rf.frame_len > 0 && rf.frames[rf.frame_len - 1].kind == .Loop_For_Each {
-			rf.wait_payload = payload
-			rf.has_wait_payload = true
-			rf.handoff_for_each = true
-		} else {
-			rf.handoff_for_each = false
-			ov, ok := val_option_some(vm.eval_alloc, payload)
-			if !ok {
-				rf.has_handoff = false
-				return false, false
-			}
-			_ = fiber_push_val(vm, rf, ov)
-		}
-		_ = ready_enqueue(vm, rid)
-		return true, true
+chan_pending_remove_at :: proc(ch: ^Chan_Obj, idx: u32) {
+	for j := idx + 1; j < ch.pending_len; j += 1 {
+		ch.pending[j - 1] = ch.pending[j]
 	}
-	return false, true
+	ch.pending_len -= 1
+}
+
+@(private = "file")
+chan_peek_live_waiter :: proc(vm: ^T0_VM, buf: []Fiber_Id, count: ^u32) -> (Fiber_Id, bool) {
+	for count^ > 0 {
+		fid := buf[0]
+		f := vm.fibers[u32(fid)]
+		if !f.cancelled && !is_fiber_terminal(f.status) {
+			return fid, true
+		}
+		remove_fiber_id(buf, count, fid)
+	}
+	return INVALID_FIBER, false
+}
+
+@(private = "file")
+chan_assign_delivery :: proc(vm: ^T0_VM, cid: Chan_Id, d_idx: u32) -> (bool, bool) {
+	ch := &vm.chans[u32(cid)]
+	rid, has_r := chan_peek_live_waiter(vm, ch.recv_waiters, &ch.recv_len)
+	if !has_r {
+		return false, true
+	}
+	remove_fiber_id(ch.recv_waiters, &ch.recv_len, rid)
+	rf := vm.fibers[u32(rid)]
+	d := &ch.pending[d_idx]
+	if d.state == 2 {
+		ch.rb_count -= 1
+	}
+	d.state = 0
+	d.owner = rid
+	rf.wait_kind = .None
+	rf.has_handoff = true
+	rf.handoff_chan = cid
+	rf.handoff_id = d.id
+	rf.handoff_val = d.val
+	if rf.frame_len > 0 && rf.frames[rf.frame_len - 1].kind == .Loop_For_Each {
+		rf.wait_payload = d.val
+		rf.has_wait_payload = true
+		rf.handoff_for_each = true
+	} else {
+		rf.handoff_for_each = false
+		ov, ok := val_option_some(vm.eval_alloc, d.val)
+		if !ok {
+			rf.has_handoff = false
+			d.state = 2
+			d.owner = INVALID_FIBER
+			ch.rb_count += 1
+			return false, false
+		}
+		_ = fiber_push_val(vm, rf, ov)
+	}
+	_ = ready_enqueue(vm, rid)
+	return true, true
+}
+
+@(private = "file")
+chan_flush :: proc(vm: ^T0_VM, cid: Chan_Id) {
+	ch := &vm.chans[u32(cid)]
+	for i := u32(0); i < ch.pending_len; i += 1 {
+		if ch.pending[i].state != 2 {
+			break
+		}
+		assigned, _ := chan_assign_delivery(vm, cid, i)
+		if !assigned {
+			break
+		}
+	}
+	for !ch.closed && ch.send_len > 0 && (ch.unbounded || ch.buf_len + ch.pending_len < ch.capacity) {
+		sid, has_s := chan_peek_live_waiter(vm, ch.send_waiters, &ch.send_len)
+		if !has_s {
+			break
+		}
+		remove_fiber_id(ch.send_waiters, &ch.send_len, sid)
+		sf := vm.fibers[u32(sid)]
+		sf.wait_kind = .None
+		_ = chan_buf_push(vm, ch, sf.wait_payload)
+		_ = fiber_push_val(vm, sf, val_unit())
+		_ = ready_enqueue(vm, sid)
+	}
+	for ch.pending_len == 0 && ch.buf_len > 0 && ch.recv_len > 0 {
+		if _, has_r := chan_peek_live_waiter(vm, ch.recv_waiters, &ch.recv_len); !has_r {
+			break
+		}
+		item := chan_buf_pop(ch)
+		d_idx, p_ok := chan_pending_push(vm, ch, item)
+		if !p_ok {
+			break
+		}
+		_, _ = chan_assign_delivery(vm, cid, d_idx)
+	}
+	for !ch.closed && ch.pending_len == 0 && ch.buf_len == 0 && ch.send_len > 0 && ch.recv_len > 0 {
+		if _, has_r := chan_peek_live_waiter(vm, ch.recv_waiters, &ch.recv_len); !has_r {
+			break
+		}
+		sid, has_s := chan_peek_live_waiter(vm, ch.send_waiters, &ch.send_len)
+		if !has_s {
+			break
+		}
+		remove_fiber_id(ch.send_waiters, &ch.send_len, sid)
+		sf := vm.fibers[u32(sid)]
+		sf.wait_kind = .None
+		d_idx, p_ok := chan_pending_push(vm, ch, sf.wait_payload)
+		if p_ok {
+			_, _ = chan_assign_delivery(vm, cid, d_idx)
+		}
+		_ = fiber_push_val(vm, sf, val_unit())
+		_ = ready_enqueue(vm, sid)
+	}
+	if ch.closed && ch.pending_len == 0 && ch.buf_len == 0 {
+		for i := u32(0); i < ch.recv_len; i += 1 {
+			rid := ch.recv_waiters[i]
+			rf := vm.fibers[u32(rid)]
+			rf.wait_kind = .None
+			if !(rf.frame_len > 0 && rf.frames[rf.frame_len - 1].kind == .Loop_For_Each) {
+				_ = fiber_push_val(vm, rf, val_option_none())
+			}
+			_ = ready_enqueue(vm, rid)
+		}
+		ch.recv_len = 0
+	}
+}
+
+@(private = "package")
+commit_chan_handoff :: proc(vm: ^T0_VM, f: ^Fiber_State) {
+	if !f.has_handoff {
+		return
+	}
+	cid := f.handoff_chan
+	did := f.handoff_id
+	f.has_handoff = false
+	f.handoff_chan = INVALID_CHAN
+	f.handoff_id = 0
+	f.handoff_val = val_unit()
+	f.handoff_for_each = false
+	if u32(cid) == 0 || u32(cid) >= vm.chan_len {
+		return
+	}
+	ch := &vm.chans[u32(cid)]
+	for i := u32(0); i < ch.pending_len; i += 1 {
+		if ch.pending[i].id == did {
+			chan_pending_remove_at(ch, i)
+			break
+		}
+	}
+	chan_flush(vm, cid)
 }
 
 @(private = "package")
@@ -567,10 +709,11 @@ rollback_chan_handoff :: proc(vm: ^T0_VM, f: ^Fiber_State) {
 		return
 	}
 	cid := f.handoff_chan
-	payload := f.handoff_val
+	did := f.handoff_id
 	is_for_each := f.handoff_for_each
 	f.has_handoff = false
 	f.handoff_chan = INVALID_CHAN
+	f.handoff_id = 0
 	f.handoff_val = val_unit()
 	f.handoff_for_each = false
 	if is_for_each {
@@ -582,10 +725,18 @@ rollback_chan_handoff :: proc(vm: ^T0_VM, f: ^Fiber_State) {
 	if u32(cid) == 0 || u32(cid) >= vm.chan_len {
 		return
 	}
-	delivered, _ := chan_deliver_to_waiter(vm, cid, payload)
-	if !delivered {
-		_ = chan_buf_push_front(vm, &vm.chans[u32(cid)], payload)
+	ch := &vm.chans[u32(cid)]
+	for i := u32(0); i < ch.pending_len; i += 1 {
+		if ch.pending[i].id == did {
+			if ch.pending[i].state == 0 {
+				ch.pending[i].state = 2
+				ch.pending[i].owner = INVALID_FIBER
+				ch.rb_count += 1
+			}
+			break
+		}
 	}
+	chan_flush(vm, cid)
 }
 
 @(private = "file")
@@ -678,16 +829,23 @@ eval_chan_send :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id, paylo
 		finish_eval_node(vm, f, vb, val_unit())
 		return
 	}
-	delivered, ok := chan_deliver_to_waiter(vm, cid, payload)
-	if !ok {
-		vm_fail_oom(f)
-		return
+	if ch.buf_len == 0 && ch.rb_count == 0 {
+		if _, has_r := chan_peek_live_waiter(vm, ch.recv_waiters, &ch.recv_len); has_r {
+			d_idx, p_ok := chan_pending_push(vm, ch, payload)
+			if !p_ok {
+				vm_fail_oom(f)
+				return
+			}
+			_, ok := chan_assign_delivery(vm, cid, d_idx)
+			if !ok {
+				vm_fail_oom(f)
+				return
+			}
+			finish_eval_node(vm, f, vb, val_unit())
+			return
+		}
 	}
-	if delivered {
-		finish_eval_node(vm, f, vb, val_unit())
-		return
-	}
-	if ch.unbounded || ch.buf_len < ch.capacity {
+	if ch.unbounded || ch.buf_len + ch.pending_len < ch.capacity {
 		if !chan_buf_push(vm, ch, payload) {
 			vm_fail_oom(f)
 			return
@@ -705,44 +863,54 @@ eval_chan_send :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id, paylo
 }
 
 @(private = "file")
-eval_chan_recv :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id) {
+chan_try_take_ready :: proc(vm: ^T0_VM, cid: Chan_Id) -> (Val, bool, bool) {
 	ch := &vm.chans[u32(cid)]
+	if ch.pending_len > 0 {
+		if ch.pending[0].state == 2 {
+			item := ch.pending[0].val
+			ch.rb_count -= 1
+			chan_pending_remove_at(ch, 0)
+			chan_flush(vm, cid)
+			return item, true, false
+		}
+		return val_unit(), false, false
+	}
 	if ch.buf_len > 0 {
 		item := chan_buf_pop(ch)
-		if !ch.closed && (ch.unbounded || ch.buf_len < ch.capacity) && ch.send_len > 0 {
-			sid := ch.send_waiters[0]
+		chan_flush(vm, cid)
+		return item, true, false
+	}
+	if !ch.closed {
+		if sid, has_s := chan_peek_live_waiter(vm, ch.send_waiters, &ch.send_len); has_s {
 			remove_fiber_id(ch.send_waiters, &ch.send_len, sid)
 			sf := vm.fibers[u32(sid)]
 			sf.wait_kind = .None
-			_ = chan_buf_push(vm, ch, sf.wait_payload)
+			item := sf.wait_payload
 			_ = fiber_push_val(vm, sf, val_unit())
 			_ = ready_enqueue(vm, sid)
+			return item, true, false
 		}
-		ov, ok := val_option_some(vm.eval_alloc, item)
-		if !ok {
-			vm_fail_oom(f)
-			return
-		}
-		finish_eval_node(vm, f, vb, ov)
-		return
-	}
-	if !ch.closed && ch.send_len > 0 {
-		sid := ch.send_waiters[0]
-		remove_fiber_id(ch.send_waiters, &ch.send_len, sid)
-		sf := vm.fibers[u32(sid)]
-		sf.wait_kind = .None
-		item := sf.wait_payload
-		_ = fiber_push_val(vm, sf, val_unit())
-		_ = ready_enqueue(vm, sid)
-		ov, ok := val_option_some(vm.eval_alloc, item)
-		if !ok {
-			vm_fail_oom(f)
-			return
-		}
-		finish_eval_node(vm, f, vb, ov)
-		return
 	}
 	if ch.closed {
+		return val_unit(), false, true
+	}
+	return val_unit(), false, false
+}
+
+@(private = "file")
+eval_chan_recv :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id) {
+	ch := &vm.chans[u32(cid)]
+	item, got, is_eof := chan_try_take_ready(vm, cid)
+	if got {
+		ov, ok := val_option_some(vm.eval_alloc, item)
+		if !ok {
+			vm_fail_oom(f)
+			return
+		}
+		finish_eval_node(vm, f, vb, ov)
+		return
+	}
+	if is_eof {
 		finish_eval_node(vm, f, vb, val_option_none())
 		return
 	}
@@ -767,30 +935,11 @@ chan_try_recv_for_each :: proc(vm: ^T0_VM, f: ^Fiber_State, cid: Chan_Id) -> (Va
 		f.has_wait_payload = false
 		return v, true, false
 	}
-	if ch.buf_len > 0 {
-		item := chan_buf_pop(ch)
-		if !ch.closed && (ch.unbounded || ch.buf_len < ch.capacity) && ch.send_len > 0 {
-			sid := ch.send_waiters[0]
-			remove_fiber_id(ch.send_waiters, &ch.send_len, sid)
-			sf := vm.fibers[u32(sid)]
-			sf.wait_kind = .None
-			_ = chan_buf_push(vm, ch, sf.wait_payload)
-			_ = fiber_push_val(vm, sf, val_unit())
-			_ = ready_enqueue(vm, sid)
-		}
+	item, got, is_eof := chan_try_take_ready(vm, cid)
+	if got {
 		return item, true, false
 	}
-	if !ch.closed && ch.send_len > 0 {
-		sid := ch.send_waiters[0]
-		remove_fiber_id(ch.send_waiters, &ch.send_len, sid)
-		sf := vm.fibers[u32(sid)]
-		sf.wait_kind = .None
-		item := sf.wait_payload
-		_ = fiber_push_val(vm, sf, val_unit())
-		_ = ready_enqueue(vm, sid)
-		return item, true, false
-	}
-	if ch.closed {
+	if is_eof {
 		return val_unit(), false, false
 	}
 	f.wait_kind = .Chan_Recv
@@ -804,16 +953,6 @@ chan_try_recv_for_each :: proc(vm: ^T0_VM, f: ^Fiber_State, cid: Chan_Id) -> (Va
 eval_chan_close :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id) {
 	ch := &vm.chans[u32(cid)]
 	ch.closed = true
-	for i := u32(0); i < ch.recv_len; i += 1 {
-		rid := ch.recv_waiters[i]
-		rf := vm.fibers[u32(rid)]
-		rf.wait_kind = .None
-		if !(rf.frame_len > 0 && rf.frames[rf.frame_len - 1].kind == .Loop_For_Each) {
-			_ = fiber_push_val(vm, rf, val_option_none())
-		}
-		_ = ready_enqueue(vm, rid)
-	}
-	ch.recv_len = 0
 	for i := u32(0); i < ch.send_len; i += 1 {
 		sid := ch.send_waiters[i]
 		sf := vm.fibers[u32(sid)]
@@ -822,6 +961,7 @@ eval_chan_close :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id) {
 		_ = ready_enqueue(vm, sid)
 	}
 	ch.send_len = 0
+	chan_flush(vm, cid)
 	finish_eval_node(vm, f, vb, val_unit())
 }
 
@@ -1071,7 +1211,9 @@ step_async_fiber_prim :: proc(
 		return
 	}
 	if is_fiber_terminal(tf.status) {
-		finish_eval_node(vm, f, vb, tf.result_val)
+		f.val_len = vb
+		f.frame_len -= 1
+		deliver_join_outcome(vm, f, tf)
 		return
 	}
 	f.val_len = vb
@@ -1361,7 +1503,7 @@ step_async_race :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		return
 	}
 	sc := &vm.scopes[st.scope_id]
-	if !sc.has_race_win {
+	if st.body_unwind.kind != .None || f.cancelled || !sc.has_race_win {
 		complete_scope_frame(vm, f, frame)
 		return
 	}
@@ -1432,7 +1574,14 @@ step_async_timeout :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		finish_eval_node(vm, f, vb, val_option_none())
 		return
 	}
-	ov, o_ok := val_option_some(vm.eval_alloc, vm.fibers[u32(st.timeout_fiber)].result_val)
+	tf := vm.fibers[u32(st.timeout_fiber)]
+	if tf.status == .Cancelled {
+		f.val_len = vb
+		f.frame_len -= 1
+		f.unwind = Unwind_State{kind = .Cancel}
+		return
+	}
+	ov, o_ok := val_option_some(vm.eval_alloc, tf.result_val)
 	if !o_ok {
 		vm_fail_oom(f)
 		return

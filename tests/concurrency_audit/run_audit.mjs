@@ -11,6 +11,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runAdditionalConcurrencyAudit } from "./additional_cases.mjs";
+import { runStateMachineOracleSuite, withWatchdog } from "./state_machine_oracle.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -553,7 +555,7 @@ async function runRandomizedSchedulerStress(vcRt) {
 
       for (const p of producers) await vcRt.$aJn(sf, p);
       vcRt.$cCl(ch);
-      for (const cons of consumers) await vcRt.$aJn(sf, cons);
+      for (const cons of consumers) await cons.p;
     });
 
     // Drain anything left in channel (should be empty because live consumers drained until close)
@@ -635,9 +637,20 @@ async function main() {
     const rt = await loadEmittedRuntime(tmpDir, "real", false);
     const vcRt = await loadEmittedRuntime(tmpDir, "vclock", true);
 
-    const audit = await runAuditCases(rt, vcRt);
-    const retention = await runMemoryRetentionTests(rt, vcRt);
-    const stress = await runRandomizedSchedulerStress(vcRt);
+    const audit = await withWatchdog("runAuditCases", 10_000, () => runAuditCases(rt, vcRt));
+    const additionalReal = await withWatchdog("additionalCases(real)", 10_000, () =>
+      runAdditionalConcurrencyAudit(rt)
+    );
+    const additionalVc = await withWatchdog("additionalCases(vclock)", 10_000, () =>
+      runAdditionalConcurrencyAudit(vcRt, { makeClock: () => vcRt.$makeVClock() })
+    );
+    const oracle = await runStateMachineOracleSuite(rt);
+    const retention = await withWatchdog("runMemoryRetentionTests", 15_000, () =>
+      runMemoryRetentionTests(rt, vcRt)
+    );
+    const stress = await withWatchdog("runRandomizedSchedulerStress", 15_000, () =>
+      runRandomizedSchedulerStress(vcRt)
+    );
 
     await flushMicrotasks(8);
     assert.equal(
@@ -648,7 +661,7 @@ async function main() {
 
     const elapsed = (performance.now() - t0).toFixed(1);
     console.log(
-      `PASS [${IS_BUN ? "bun" : "node"}] audit=${audit.length} retention=${retention.length} ${stress} (${elapsed} ms)`
+      `PASS [${IS_BUN ? "bun" : "node"}] audit=${audit.length} round2=${additionalReal.length}+${additionalVc.length}vh oracle_perms=${oracle.chanScenarios} retention=${retention.length} ${stress} (${elapsed} ms)`
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
