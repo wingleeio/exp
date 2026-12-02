@@ -256,8 +256,12 @@ Fiber_State :: struct {
 	wait_target:      u32,
 	wait_payload:     Val,
 	has_wait_payload: bool,
+	handoff_chan:     Chan_Id,
+	handoff_val:      Val,
+	has_handoff:      bool,
+	handoff_for_each: bool,
 	join_waiters:     []Fiber_Id,
-	join_len:     u32,
+	join_len:         u32,
 }
 
 @(private = "package")
@@ -847,8 +851,13 @@ step_fiber_once :: proc(vm: ^T0_VM, f: ^Fiber_State) -> bool {
 	}
 	vm.steps += 1
 	if f.cancelled && !f.cancel_delivered && f.unwind.kind == .None {
+		if f.has_handoff {
+			rollback_chan_handoff(vm, f)
+		}
 		f.cancel_delivered = true
 		f.unwind = Unwind_State{kind = .Cancel}
+	} else if f.has_handoff && f.unwind.kind == .None {
+		f.has_handoff = false
 	}
 	if f.unwind.kind != .None {
 		return step_fiber_unwind(vm, f)

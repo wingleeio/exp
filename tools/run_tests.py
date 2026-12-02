@@ -22,6 +22,7 @@ BUILD_DIR = REPO_ROOT / "build"
 CONFORMANCE_DIR = REPO_ROOT / "tests" / "conformance"
 TS_BOUNDARY_DIR = REPO_ROOT / "tests" / "ts_boundary"
 TS_BOUNDARY_EXP = CONFORMANCE_DIR / "p3_interop_nodenext_ts_boundary.exp"
+CONCURRENCY_AUDIT_SCRIPT = REPO_ROOT / "tests" / "concurrency_audit" / "run_audit.mjs"
 TOOLS_DIR = REPO_ROOT / "tools"
 FEATURES_FILE = REPO_ROOT / "features.json"
 
@@ -528,6 +529,52 @@ def run_batched_tsc(dts_map: dict[Path, str]) -> tuple[bool, dict[str, list[str]
             errors_by_test.setdefault(tid, []).extend(unattributed)
 
     return False, errors_by_test, elapsed_ms, combined
+
+
+def should_run_concurrency_audit(phase: int | None, pattern: str | None) -> bool:
+    if phase is not None and phase != 3:
+        return False
+    if not CONCURRENCY_AUDIT_SCRIPT.is_file():
+        return False
+    if pattern:
+        haystack = (
+            "tests/concurrency_audit/run_audit.mjs "
+            "p3.async.scope_cancellation p3.async.channel p3.async.race "
+            "p3.async.timeout p3.async.retry p3.async.semaphore concurrency_audit"
+        )
+        if not re.search(pattern, haystack):
+            return False
+    return True
+
+
+def run_concurrency_audit(
+    compiler_bin: Path,
+    skip_bun: bool,
+) -> tuple[bool, float, list[str], str]:
+    t0 = time.perf_counter()
+    failures: list[str] = []
+    has_bun = not skip_bun and shutil.which("bun") is not None
+    mode_tag = "node + bun" if has_bun else "node"
+
+    if shutil.which("node") is None:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return False, elapsed_ms, ["node not found in PATH"], mode_tag
+
+    runners = ["node", "bun"] if has_bun else ["node"]
+    for runner in runners:
+        proc = subprocess.run(
+            [runner, str(CONCURRENCY_AUDIT_SCRIPT), str(compiler_bin)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stdout + "\n" + proc.stderr).strip()
+            failures.append(f"[{runner}] concurrency audit failed (rc={proc.returncode}): {detail}")
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return len(failures) == 0, elapsed_ms, failures, mode_tag
 
 
 def should_run_ts_nodenext_boundary(
@@ -1115,6 +1162,31 @@ def main(argv: list[str] | None = None) -> int:
             "failures": ts_errs,
         }
         if not ts_ok:
+            overall_ok = False
+
+    if compiler_bin is not None and should_run_concurrency_audit(args.phase, args.filter):
+        ca_ok, ca_ms, ca_errs, ca_mode = run_concurrency_audit(
+            compiler_bin, skip_bun=args.skip_bun
+        )
+        print(
+            f"[concurrency-audit] {'PASS' if ca_ok else 'FAIL'} "
+            f"({ca_mode}, {ca_ms:.1f} ms)"
+        )
+        for err in ca_errs:
+            print(f"  {err}")
+        conf_results["tests/concurrency_audit/run_audit.mjs"] = {
+            "status": "pass" if ca_ok else "fail",
+            "features": [
+                "p3.async.scope_cancellation",
+                "p3.async.channel",
+                "p3.async.race",
+                "p3.async.timeout",
+                "p3.async.retry",
+                "p3.async.semaphore",
+            ],
+            "failures": ca_errs,
+        }
+        if not ca_ok:
             overall_ok = False
 
     partial = args.phase is not None or args.filter is not None

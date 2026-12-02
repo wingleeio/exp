@@ -1,0 +1,30 @@
+-- feature: p3.async.scope_cancellation
+-- expect-defect: body_boom
+-- expect-stdout: child_close:c1
+-- expect-stdout: child_defer
+-- assert-js: try_finally, monomorphic_fields
+
+type ChildLease
+    ChildLease(name: String)
+end
+
+fn ChildLease.close(l: ChildLease)
+    print("child_close:{l.name}")
+end
+
+export fn main()
+    ready = Channel.new()
+    Async.scope do
+        _ = Async.spawn do
+            defer print("child_defer")
+            lease = ChildLease("c1")
+            _ = lease.name
+            ready.send(true)
+            Async.sleep(2000.ms())
+            1
+        end
+        _ = ready.receive()
+        panic("body_boom")
+        0
+    end
+end

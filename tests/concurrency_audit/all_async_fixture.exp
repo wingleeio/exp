@@ -1,0 +1,33 @@
+export fn exerciseAll() -> Int ! {Async}
+    ch = Channel.bounded(1)
+    u = Channel.new()
+    sem = Semaphore.new(1)
+    ch.send(1)
+    _ = ch.receive()
+    ch.close()
+    u.close()
+    _ = sem.hold do
+        Async.yield()
+        Async.sleep(0.ms())
+        _ = Async.now()
+        1
+    end
+    xs = Async.all([=> 1, => 2])
+    r = Async.all({ a: => 1, b: => 2 })
+    w = Async.race([=> 1, => 2])
+    t = Async.timeout(10.ms(), => 1)
+    rt = Async.retry(2, 0.ms()) do 1 end
+    ps = Async.parallel([1, 2], limit: 1) do |x| x end
+    s = Async.scope do
+        f = Async.spawn do 1 end
+        _ = f.status()
+        f.cancel()
+        _ = f.join()
+        1
+    end
+    _ = r.a + w + rt + s + xs.len() + ps.len()
+    match t with
+        Some(v) then v
+        None then 0
+    end
+end

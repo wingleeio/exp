@@ -1,0 +1,198 @@
+-- feature: p3.async.scope_cancellation, p3.async.race, p3.async.timeout, p3.async.semaphore, p3.async.parallel_limit
+-- expect-stdout: cancel_join:interrupted_before_target=true:defer_ran=true
+-- expect-stdout: nested_scope_timeout:none:close:inner,defer:inner
+-- expect-stdout: nested_timeout:none:inner_clean=true
+-- expect-stdout: timeout_cancels_all:none:all_cleaned=2
+-- expect-stdout: timeout_cancels_race:none:race_cleaned=2
+-- expect-stdout: race_win_over_fail:42
+-- expect-stdout: race_win_over_defect:42
+-- expect-stdout: neg_sem_clamped:none
+-- expect-stdout: parallel_zero_limit:2,4,6
+-- assert-js: try_finally, monomorphic_fields
+
+type RaceErr
+    LoserFail(String)
+end
+
+type Guard
+    Guard(name: String, log: Ref<List<String>>)
+end
+
+fn Guard.close(g: Guard)
+    g.log.set(g.log.get() ++ ["close:{g.name}"])
+end
+
+fn push(log: Ref<List<String>>, msg: String)
+    log.set(log.get() ++ [msg])
+end
+
+fn showOptInt(o: Option<Int>) -> String
+    match o with
+        Some(v) then "{v}"
+        None then "none"
+    end
+end
+
+fn testCancelInterruptsJoin() -> String ! {Async}
+    gate = Channel.new()
+    joinStarted = Channel.new()
+    deferRan = Ref.new(false)
+    targetFinished = Ref.new(false)
+    interruptedBeforeTarget = Ref.new(false)
+    Async.scope do
+        target = Async.spawn do
+            _ = gate.receive()
+            targetFinished.set(true)
+            99
+        end
+        joiner = Async.spawn do
+            defer do
+                deferRan.set(true)
+                if not targetFinished.get() then
+                    interruptedBeforeTarget.set(true)
+                end
+            end
+            joinStarted.send(true)
+            _ = target.join()
+            1
+        end
+        _ = joinStarted.receive()
+        Async.yield()
+        joiner.cancel()
+        _ = joiner.join()
+        gate.send(true)
+        _ = target.join()
+    end
+    "cancel_join:interrupted_before_target={interruptedBeforeTarget.get()}:defer_ran={deferRan.get()}"
+end
+
+fn testNestedScopeRespectsTimeout() -> String ! {Async}
+    log = Ref.new([])
+    res = Async.timeout(20.ms(), =>
+        Async.scope do
+            _ = Async.spawn do
+                defer push(log, "defer:inner")
+                g = Guard("inner", log)
+                _ = g.name
+                Async.sleep(2000.ms())
+                1
+            end
+            42
+        end
+    )
+    joined = log.get().join(",")
+    "nested_scope_timeout:{showOptInt(res)}:{joined}"
+end
+
+fn testNestedTimeoutRespectsOuterTimeout() -> String ! {Async}
+    cleaned = Ref.new(false)
+    res = Async.timeout(20.ms(), =>
+        inner = Async.timeout(2000.ms(), =>
+            defer cleaned.set(true)
+            Async.sleep(5000.ms())
+            7
+        )
+        match inner with
+            Some(v) then v
+            None then 0
+        end
+    )
+    "nested_timeout:{showOptInt(res)}:inner_clean={cleaned.get()}"
+end
+
+fn testTimeoutCancelsAllAndRace() -> (String, String) ! {Async}
+    allCount = Ref.new(0)
+    rAll = Async.timeout(20.ms(), =>
+        xs = Async.all([
+            =>
+                defer allCount.set(allCount.get() + 1)
+                Async.sleep(2000.ms())
+                1
+            ,
+            =>
+                defer allCount.set(allCount.get() + 1)
+                Async.sleep(2000.ms())
+                2
+            ,
+        ])
+        xs.len()
+    )
+    raceCount = Ref.new(0)
+    rRace = Async.timeout(20.ms(), =>
+        Async.race([
+            =>
+                defer raceCount.set(raceCount.get() + 1)
+                Async.sleep(2000.ms())
+                1
+            ,
+            =>
+                defer raceCount.set(raceCount.get() + 1)
+                Async.sleep(2000.ms())
+                2
+            ,
+        ])
+    )
+    (
+        "timeout_cancels_all:{showOptInt(rAll)}:all_cleaned={allCount.get()}",
+        "timeout_cancels_race:{showOptInt(rRace)}:race_cleaned={raceCount.get()}"
+    )
+end
+
+fn testRaceWinnerNotOverwrittenByLoserFail() -> String ! {Async}
+    out = handle
+        v = Async.race([
+            => 42,
+            =>
+                if true then fail(LoserFail("boom")) end
+                0
+            ,
+        ])
+        "{v}"
+    with
+        fn Fail.raise(LoserFail(m)) "overwritten:{m}" end
+    end
+    "race_win_over_fail:{out}"
+end
+
+fn testRaceWinnerNotOverwrittenByLoserDefect() -> String ! {Async}
+    v = Async.race([
+        => 42,
+        =>
+            Async.yield()
+            panic("loser_defect")
+            0
+        ,
+    ])
+    "race_win_over_defect:{v}"
+end
+
+fn testNegativeSemaphoreClamped() -> String ! {Async}
+    sem = Semaphore.new(-5)
+    res = Async.timeout(20.ms(), =>
+        sem.hold do
+            1
+        end
+    )
+    "neg_sem_clamped:{showOptInt(res)}"
+end
+
+fn testParallelZeroLimitClamped() -> String ! {Async}
+    xs = Async.parallel([1, 2, 3], limit: 0) do |x|
+        Async.yield()
+        x * 2
+    end
+    "parallel_zero_limit:{xs[0]},{xs[1]},{xs[2]}"
+end
+
+export fn main()
+    print(testCancelInterruptsJoin())
+    print(testNestedScopeRespectsTimeout())
+    print(testNestedTimeoutRespectsOuterTimeout())
+    (sAll, sRace) = testTimeoutCancelsAllAndRace()
+    print(sAll)
+    print(sRace)
+    print(testRaceWinnerNotOverwrittenByLoserFail())
+    print(testRaceWinnerNotOverwrittenByLoserDefect())
+    print(testNegativeSemaphoreClamped())
+    print(testParallelZeroLimitClamped())
+end

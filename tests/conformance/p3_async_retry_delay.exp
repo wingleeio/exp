@@ -1,0 +1,82 @@
+-- feature: p3.async.retry
+-- expect-stdout: retry_delay_ok:ok:tries=3:elapsed_ok=true
+-- expect-stdout: retry_delay_exhaust:transient:io:tries=2:elapsed_ok=true
+-- expect-stdout: retry_delay_timeout:none:clean=true:few_tries=true
+-- expect-stdout: retry_zero_clamp:ok:tries=1
+-- assert-js: try_finally, monomorphic_fields
+
+type NetErr
+    Transient(String)
+end
+
+fn failUntilThird(counter: Ref<Int>) -> String ! {Async, Fail<NetErr[Transient]>}
+    n = counter.get() + 1
+    counter.set(n)
+    if n < 3 then
+        fail(Transient("net"))
+    end
+    "ok"
+end
+
+fn alwaysFail(counter: Ref<Int>) -> String ! {Async, Fail<NetErr[Transient]>}
+    counter.set(counter.get() + 1)
+    fail(Transient("io"))
+end
+
+fn showOptStr(o: Option<String>) -> String
+    match o with
+        Some(s) then s
+        None then "none"
+    end
+end
+
+export fn main()
+    c1 = Ref.new(0)
+    t0 = Async.now()
+    r1 = handle
+        Async.retry(3, 10.ms()) do
+            failUntilThird(c1)
+        end
+    with
+        fn Fail.raise(Transient(s)) "err:{s}" end
+    end
+    e1 = Async.now() - t0
+    print("retry_delay_ok:{r1}:tries={c1.get()}:elapsed_ok={e1 >= 15}")
+
+    c2 = Ref.new(0)
+    t1 = Async.now()
+    r2 = handle
+        Async.retry(2, 10.ms()) do
+            alwaysFail(c2)
+        end
+    with
+        fn Fail.raise(Transient(s)) "transient:{s}" end
+    end
+    e2 = Async.now() - t1
+    print("retry_delay_exhaust:{r2}:tries={c2.get()}:elapsed_ok={e2 >= 8}")
+
+    c3 = Ref.new(0)
+    cleaned = Ref.new(false)
+    r3 = handle
+        Async.timeout(25.ms(), =>
+            defer cleaned.set(true)
+            Async.retry(5, 80.ms()) do
+                alwaysFail(c3)
+            end
+        )
+    with
+        fn Fail.raise(Transient(_)) Some("unexpected") end
+    end
+    print("retry_delay_timeout:{showOptStr(r3)}:clean={cleaned.get()}:few_tries={c3.get() <= 2}")
+
+    c4 = Ref.new(0)
+    r4 = handle
+        Async.retry(0, 5.ms()) do
+            c4.set(c4.get() + 1)
+            "ok"
+        end
+    with
+        fn Fail.raise(_) "err" end
+    end
+    print("retry_zero_clamp:{r4}:tries={c4.get()}")
+end

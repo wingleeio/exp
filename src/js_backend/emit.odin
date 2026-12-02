@@ -1244,6 +1244,15 @@ scan_mark_call_eff_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 		em.needs += {.Cps_Rt}
 	case .Async_Prim:
 		em.needs += {.Async_Rt}
+		switch core_ir.Async_Prim_Kind(d.b) {
+		case .All_List, .All_Record, .Race, .Timeout, .Retry, .Parallel:
+			em.needs += {.Async_Comb_Rt}
+		case .Sem_New, .Sem_Hold:
+			em.needs += {.Async_Sem_Rt}
+		case .Chan_New, .Chan_Bounded, .Chan_Send, .Chan_Recv, .Chan_Close:
+			em.needs += {.Async_Chan_Rt}
+		case .Scope, .Spawn, .Join, .Cancel, .Status, .Sleep, .Now, .Yield:
+		}
 		if em.opts.virtual_clock {
 			em.needs += {.Vclock_Rt}
 		}
@@ -1305,7 +1314,7 @@ scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32
 			} else if ck == .Map {
 				em.needs += {.Map_Rt}
 			} else if ck == .Channel {
-				em.needs += {.Async_Rt}
+				em.needs += {.Async_Rt, .Async_Chan_Rt}
 			} else if ck != .List && ck != .Bytes && ck != .String {
 				em.needs += {.Generic_Iter}
 			}

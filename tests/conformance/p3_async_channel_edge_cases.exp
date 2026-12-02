@@ -1,0 +1,184 @@
+-- feature: p3.async.channel
+-- expect-stdout: close_wakes_sender:woke=true:vals=A,none
+-- expect-stdout: send_after_close:none
+-- expect-stdout: bounded_zero_s_first:10,20,30
+-- expect-stdout: bounded_zero_r_first:100,200
+-- expect-stdout: bounded_zero_close:woke=true:none
+-- expect-stdout: bounded_neg_clamp:77
+-- expect-stdout: handoff_cancel_no_loss:r1_cancel=true:recovered=secret:after=none
+-- expect-stdout: opt_chan:some_none,some_42,closed
+-- assert-js: try_finally, monomorphic_fields
+
+fn showOptStr(o: Option<String>) -> String
+    match o with
+        Some(s) then s
+        None then "none"
+    end
+end
+
+fn showOptInt(o: Option<Int>) -> String
+    match o with
+        Some(v) then "{v}"
+        None then "none"
+    end
+end
+
+fn showOptOptInt(o: Option<Option<Int>>) -> String
+    match o with
+        Some(Some(v)) then "some_{v}"
+        Some(None) then "some_none"
+        None then "closed"
+    end
+end
+
+fn testCloseWakesBlockedSender() -> String ! {Async}
+    ch = Channel.bounded(1)
+    ch.send("A")
+    woke = Ref.new(false)
+    started = Channel.new()
+    vals = Async.scope do
+        s = Async.spawn do
+            started.send(true)
+            ch.send("B")
+            woke.set(true)
+        end
+        _ = started.receive()
+        Async.yield()
+        ch.close()
+        _ = s.join()
+        v1 = showOptStr(ch.receive())
+        v2 = showOptStr(ch.receive())
+        "{v1},{v2}"
+    end
+    "close_wakes_sender:woke={woke.get()}:vals={vals}"
+end
+
+fn testSendAfterClose() -> String ! {Async}
+    ch = Channel.bounded(2)
+    ch.close()
+    ch.send("ignored")
+    v = showOptStr(ch.receive())
+    "send_after_close:{v}"
+end
+
+fn testBoundedZeroSenderFirst() -> String ! {Async}
+    ch = Channel.bounded(0)
+    res = Async.scope do
+        _ = Async.spawn do
+            ch.send(10)
+            ch.send(20)
+            ch.send(30)
+            ch.close()
+        end
+        Async.yield()
+        a = showOptInt(ch.receive())
+        b = showOptInt(ch.receive())
+        c = showOptInt(ch.receive())
+        "{a},{b},{c}"
+    end
+    "bounded_zero_s_first:{res}"
+end
+
+fn testBoundedZeroReceiverFirst() -> String ! {Async}
+    ch = Channel.bounded(0)
+    ready = Channel.new()
+    res = Async.scope do
+        rf = Async.spawn do
+            ready.send(true)
+            a = showOptInt(ch.receive())
+            b = showOptInt(ch.receive())
+            "{a},{b}"
+        end
+        _ = ready.receive()
+        Async.yield()
+        ch.send(100)
+        ch.send(200)
+        rf.join()
+    end
+    "bounded_zero_r_first:{res}"
+end
+
+fn testBoundedZeroCloseWakesSender() -> String ! {Async}
+    ch = Channel.bounded(0)
+    started = Channel.new()
+    woke = Ref.new(false)
+    tail = Async.scope do
+        sf = Async.spawn do
+            started.send(true)
+            ch.send(1)
+            woke.set(true)
+        end
+        _ = started.receive()
+        Async.yield()
+        ch.close()
+        _ = sf.join()
+        showOptInt(ch.receive())
+    end
+    "bounded_zero_close:woke={woke.get()}:{tail}"
+end
+
+fn testBoundedNegativeClamp() -> String ! {Async}
+    ch = Channel.bounded(-3)
+    got = Async.scope do
+        _ = Async.spawn do
+            ch.send(77)
+        end
+        showOptInt(ch.receive())
+    end
+    "bounded_neg_clamp:{got}"
+end
+
+fn testHandoffCancelPreservesMessage() -> String ! {Async}
+    ch = Channel.bounded(0)
+    ready = Channel.new()
+    r1Cancelled = Ref.new(false)
+    r1Got = Ref.new("none")
+    out = Async.scope do
+        r1 = Async.spawn do
+            defer r1Cancelled.set(true)
+            ready.send(true)
+            r1Got.set(showOptStr(ch.receive()))
+        end
+        _ = ready.receive()
+        Async.yield()
+        ch.send("secret")
+        r1.cancel()
+        _ = r1.join()
+        recovered = if r1Got.get() == "secret" then
+            "secret"
+        else
+            showOptStr(ch.receive())
+        end
+        ch.close()
+        after = showOptStr(ch.receive())
+        "r1_cancel={r1Cancelled.get()}:recovered={recovered}:after={after}"
+    end
+    "handoff_cancel_no_loss:{out}"
+end
+
+fn testNestedOptionChannel() -> String ! {Async}
+    ch = Channel.bounded(0)
+    out = Async.scope do
+        _ = Async.spawn do
+            ch.send(None)
+            ch.send(Some(42))
+            ch.close()
+        end
+        a = showOptOptInt(ch.receive())
+        b = showOptOptInt(ch.receive())
+        c = showOptOptInt(ch.receive())
+        "{a},{b},{c}"
+    end
+    "opt_chan:{out}"
+end
+
+export fn main()
+    print(testCloseWakesBlockedSender())
+    print(testSendAfterClose())
+    print(testBoundedZeroSenderFirst())
+    print(testBoundedZeroReceiverFirst())
+    print(testBoundedZeroCloseWakesSender())
+    print(testBoundedNegativeClamp())
+    print(testHandoffCancelPreservesMessage())
+    print(testNestedOptionChannel())
+end
