@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runAdditionalConcurrencyAudit } from "./additional_cases.mjs";
+import { runCompositionalAudit } from "./compositional_cases.mjs";
 import { runStateMachineOracleSuite, withWatchdog } from "./state_machine_oracle.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -49,13 +50,14 @@ async function loadEmittedRuntime(tmpDir, name, virtualClock) {
   const exportsList = [
     "$FAIL", "$CANCEL", "$rootFiber", "$aSc", "$aSp", "$aJn", "$aCn", "$aSt",
     "$aAl", "$aAr", "$aRc", "$aRt", "$aPr", "$aTo", "$aSl", "$aNw", "$aYd",
-    "$sNw", "$sHd", "$cNw", "$cSd", "$cRv", "$cCl", "$cS", "$cF", "$some", "$val",
+    "$sNw", "$sHd", "$cNw", "$cSd", "$cTk", "$cCm", "$cCl", "$cS", "$cF", "$some", "$val",
   ];
   if (virtualClock) exportsList.push("$makeVClock");
   const wrappedPath = path.join(outDir, "runtime_harness.mjs");
   fs.writeFileSync(
     wrappedPath,
-    `${raw}\nexport const __rt = { ${exportsList.join(", ")} };\n`,
+    `${raw}\nconst $cRv = async (f, c) => $cCm(f, await $cTk(f, c));\n` +
+      `export const __rt = { ${exportsList.join(", ")}, $cRv };\n`,
     "utf8"
   );
   const mod = await import(`${pathToFileURL(wrappedPath).href}?t=${Date.now()}`);
@@ -644,6 +646,13 @@ async function main() {
     const additionalVc = await withWatchdog("additionalCases(vclock)", 10_000, () =>
       runAdditionalConcurrencyAudit(vcRt, { makeClock: () => vcRt.$makeVClock() })
     );
+    const compositional = await withWatchdog("compositionalAudit", 15_000, () =>
+      runCompositionalAudit(vcRt, {
+        compilerBin: COMPILER_BIN,
+        tmpDir,
+        repoRoot: REPO_ROOT,
+      })
+    );
     const oracle = await runStateMachineOracleSuite(rt);
     const retention = await withWatchdog("runMemoryRetentionTests", 15_000, () =>
       runMemoryRetentionTests(rt, vcRt)
@@ -661,7 +670,7 @@ async function main() {
 
     const elapsed = (performance.now() - t0).toFixed(1);
     console.log(
-      `PASS [${IS_BUN ? "bun" : "node"}] audit=${audit.length} round2=${additionalReal.length}+${additionalVc.length}vh oracle_perms=${oracle.chanScenarios} retention=${retention.length} ${stress} (${elapsed} ms)`
+      `PASS [${IS_BUN ? "bun" : "node"}] audit=${audit.length} round2=${additionalReal.length}+${additionalVc.length}vc round3=${compositional.length} oracle_perms=${oracle.chanScenarios} retention=${retention.length} ${stress} (${elapsed} ms)`
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

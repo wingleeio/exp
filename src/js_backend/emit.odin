@@ -1343,6 +1343,15 @@ scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32
 }
 
 @(private = "file")
+is_async_extern_idx :: proc(em: ^Js_Emitter, ext_idx: u32) -> bool {
+	if em.cur_fn.abi_mode != .Async_Cps || ext_idx == 0 || int(ext_idx) >= len(em.mod.externs) {
+		return false
+	}
+	meta, is_js := em.mod.externs[ext_idx].target_meta.(core_ir.Js_Extern_Meta)
+	return is_js && meta.is_async_bridge
+}
+
+@(private = "file")
 node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 	if !em.has_cur_fn || (em.cur_fn.abi_mode != .Cps && em.cur_fn.abi_mode != .Async_Cps) {
 		return false
@@ -1357,31 +1366,30 @@ node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 		return true
 	case .Call_Direct:
 		fn_idx := mod.data[idx].b
-		if fn_idx > 0 && int(fn_idx) < len(mod.funcs) {
-			callee := mod.funcs[fn_idx]
-			if .Is_Extern in callee.flags && em.cur_fn.abi_mode == .Async_Cps &&
-				callee.extern_idx > 0 && int(callee.extern_idx) < len(mod.externs) {
-				if meta, is_js := mod.externs[callee.extern_idx].target_meta.(core_ir.Js_Extern_Meta);
-					is_js && meta.is_async_bridge {
-					return true
-				}
-			}
-			abi := callee.abi_mode
-			return abi == .Cps || abi == .Async_Cps
+		if fn_idx == 0 || int(fn_idx) >= len(mod.funcs) {
+			return false
 		}
-		return false
+		callee := mod.funcs[fn_idx]
+		if .Is_Extern in callee.flags && is_async_extern_idx(em, callee.extern_idx) {
+			return true
+		}
+		abi := callee.abi_mode
+		return abi == .Cps || abi == .Async_Cps ||
+			(em.cur_fn.abi_mode == .Async_Cps && (abi == .Async || abi == .Async_Fail))
 	case .Call_Extern:
-		ext_idx := mod.data[idx].b
-		if em.cur_fn.abi_mode == .Async_Cps && ext_idx > 0 && int(ext_idx) < len(mod.externs) {
-			if meta, is_js := mod.externs[ext_idx].target_meta.(core_ir.Js_Extern_Meta);
-				is_js && meta.is_async_bridge {
-				return true
-			}
-		}
-		return false
-	case .Call_Indirect:
+		return is_async_extern_idx(em, mod.data[idx].b)
+	case .Call_Indirect, .Dict_Call, .Perform_Service:
 		abi := mod.abi_modes[idx]
-		return abi == .Cps || abi == .Async_Cps
+		if em.cur_fn.abi_mode == .Async_Cps && (abi == .Async || abi == .Async_Fail) {
+			return true
+		}
+		return op == .Call_Indirect && (abi == .Cps || abi == .Async_Cps)
+	case .Async_Prim:
+		if em.cur_fn.abi_mode != .Async_Cps {
+			return false
+		}
+		_, is_await, _ := get_async_prim_js_info(core_ir.Async_Prim_Kind(mod.data[idx].b))
+		return is_await
 	case .Handle_Scope:
 		sh := core_ir.Handler_Shape(mod.data[idx].b)
 		return sh == .One_Shot_Control || sh == .Multi_Shot_Control
@@ -1395,9 +1403,9 @@ node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
 		.Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
 		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Labeled_Block, .Labeled_Break,
-		.Drop_Affine, .Defect_Trap, .Closure_New, .Dict_Make, .Dict_Call,
-		.Handler_New, .Perform_Service, .Perform_Fail, .Error_Wrap, .Error_Unwrap,
-		.Error_Match_Tag, .Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
+		.Drop_Affine, .Defect_Trap, .Closure_New, .Dict_Make,
+		.Handler_New, .Perform_Fail, .Error_Wrap, .Error_Unwrap,
+		.Error_Match_Tag, .Print_Val, .Assert_Cond, .Assert_Eq:
 		return false
 	}
 	unreachable()
@@ -1860,7 +1868,7 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 		case .Cps:
 			em.needs += {.Cps_Rt}
 		case .Async_Cps:
-			em.needs += {.Async_Cps_Rt}
+			em.needs += {.Async_Rt, .Async_Cps_Rt}
 			if em.opts.virtual_clock {
 				em.needs += {.Vclock_Rt}
 			}

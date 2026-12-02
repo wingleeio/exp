@@ -134,6 +134,18 @@ emit_fail_propagate :: proc(em: ^Js_Emitter, from_sync_to_async: bool) -> bool {
 	return js_str(em, "return $FAIL;")
 }
 
+@(private = "file")
+emit_await_check :: proc(em: ^Js_Emitter, res_t: u32, check_cancel: bool, bridge: bool) -> bool {
+	if !js_indent(em) || !js_str(em, "if (") || !js_temp_name(em, res_t) ||
+		!js_str(em, " === $FAIL") {
+		return false
+	}
+	if check_cancel && !js_str(em, " || $cF($fiber)") {
+		return false
+	}
+	return js_str(em, ") { ") && emit_fail_propagate(em, bridge) && js_str(em, " }\n")
+}
+
 @(private = "package")
 is_cur_fn_async :: proc(em: ^Js_Emitter) -> bool {
 	if !em.has_cur_fn {
@@ -1319,13 +1331,12 @@ emit_for_each_header :: proc(
 		}
 		em.indent += 1
 		return js_indent(em) && js_str(em, "const ") && js_temp_name(em, t_m) &&
-			js_str(em, " = await $cRv($fiber, ") &&
+			js_str(em, " = $cCm($fiber, await $cTk($fiber, ") &&
 			emit_for_each_coll(em, coll_id, iter_loc, coll_t) &&
-			js_str(em, ");\n") && js_indent(em) && js_str(em, "if (") &&
-			js_temp_name(em, t_m) && js_str(em, " === $FAIL) { ") &&
-			emit_fail_propagate(em, false) && js_str(em, " }\n") && js_indent(em) &&
-			js_str(em, "if (") && js_temp_name(em, t_m) && js_str(em, " === undefined) break;\n") &&
-			js_indent(em) && js_local_name(em, iter_loc) && js_str(em, " = $val(") &&
+			js_str(em, "));\n") && emit_await_check(em, t_m, false, false) &&
+			js_indent(em) && js_str(em, "if (") && js_temp_name(em, t_m) &&
+			js_str(em, " === undefined) break;\n") && js_indent(em) &&
+			js_local_name(em, iter_loc) && js_str(em, " = $val(") &&
 			js_temp_name(em, t_m) && js_str(em, ");\n")
 	}
 	wrap := ""
@@ -2410,7 +2421,7 @@ stmt_step_call_direct :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) ->
 	return ok
 }
 
-@(private = "file")
+@(private = "package")
 emit_call_target_and_args :: proc(
 	em: ^Js_Emitter,
 	fn_id: base.Func_Id,
@@ -2505,11 +2516,10 @@ emit_call_with_abi :: proc(
 	if !js_str(em, ";\n") {
 		return false
 	}
-	if callee_abi == .Fail || callee_abi == .Async || callee_abi == .Async_Fail {
+	if callee_abi == .Fail || callee_async {
 		bridge := caller_async && callee_abi == .Fail
-		if !js_indent(em) || !js_str(em, "if (") || !js_temp_name(em, res_t) ||
-			!js_str(em, " === $FAIL) { ") || !emit_fail_propagate(em, bridge) ||
-			!js_str(em, " }\n") {
+		check_cancel := callee_async && !caller_cps && caller_async
+		if !emit_await_check(em, res_t, check_cancel, bridge) {
 			return false
 		}
 	}
@@ -2986,6 +2996,12 @@ emit_extern_throws_catch :: proc(em: ^Js_Emitter, meta: core_ir.Js_Extern_Meta) 
 		return false
 	}
 	em.indent += 1
+	if meta.is_async_bridge && is_cur_fn_async(em) {
+		if !js_indent(em) || !js_str(em, "if ($cF($fiber)) { ") ||
+			!emit_fail_propagate(em, false) || !js_str(em, " }\n") {
+			return false
+		}
+	}
 	k_lhs := "$fiber.errK = " if is_cur_fn_async(em) else "$err.k = "
 	v_lhs := "; $fiber.errV = " if is_cur_fn_async(em) else "; $err.v = "
 	if !js_indent(em) || !js_str(em, k_lhs) || !js_u64(em, u64(meta.throws_fail_ty)) ||
@@ -3749,11 +3765,14 @@ emit_handle_fail_dispatch_body :: proc(
 	}
 	hdl := em.mod.handlers[u32(fail_hid)]
 	any_fail := false
+	any_async := false
 	for ci := u32(0); ci < u32(hdl.clauses_len); ci += 1 {
 		cls_fn := em.mod.funcs[u32(em.mod.handler_clauses[hdl.clauses_start + ci].clause_fn)]
+		if cls_fn.abi_mode == .Async || cls_fn.abi_mode == .Async_Fail {
+			any_async = true
+		}
 		if fail_clause_fn_may_fail(em, cls_fn) {
 			any_fail = true
-			break
 		}
 	}
 	direct_dest := !any_fail && !is_cur_fn_cps(em)
@@ -3782,11 +3801,8 @@ emit_handle_fail_dispatch_body :: proc(
 	if direct_dest {
 		return true
 	}
-	if any_fail {
-		if !js_indent(em) || !js_str(em, "if (") || !js_temp_name(em, r_t) ||
-			!js_str(em, " === $FAIL) { ") || !emit_fail_propagate(em, false) || !js_str(em, " }\n") {
-			return false
-		}
+	if any_fail && !emit_await_check(em, r_t, as_mode && any_async, false) {
+		return false
 	}
 	return emit_dest_value_temp(em, dest, r_t)
 }
@@ -3829,14 +3845,24 @@ emit_handle_fail_catch :: proc(
 	}
 	em.indent -= 1
 	if ret_fn != base.INVALID_FUNC {
+		rf := em.mod.funcs[u32(ret_fn)]
+		r_as := rf.abi_mode == .Async || rf.abi_mode == .Async_Fail
 		out_t := next_temp(em)
 		if !js_indent(em) || !js_str(em, "} else {\n") {
 			return false
 		}
 		em.indent += 1
 		if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, out_t) ||
-			!js_str(em, " = ") || !js_fn_name(em, ret_fn) || !js_byte(em, '(') ||
-			!js_temp_name(em, rt) || !js_str(em, ");\n") || !emit_dest_value_temp(em, dest, out_t) {
+			!js_str(em, " = ") || (r_as && !js_str(em, "await ")) || !js_fn_name(em, ret_fn) ||
+			!js_byte(em, '(') || (r_as && !js_str(em, "$fiber, ")) ||
+			!js_temp_name(em, rt) || !js_str(em, ");\n") {
+			return false
+		}
+		if (rf.abi_mode == .Fail || r_as) &&
+			!emit_await_check(em, out_t, r_as && is_cur_fn_async(em), is_cur_fn_async(em) && !r_as) {
+			return false
+		}
+		if !emit_dest_value_temp(em, dest, out_t) {
 			return false
 		}
 		em.indent -= 1
@@ -4061,9 +4087,7 @@ emit_perform_service_body :: proc(
 		}
 		if abi == .Fail || abi == .Async || abi == .Async_Fail {
 			bridge := is_cur_fn_async(em) && abi == .Fail
-			if !js_indent(em) || !js_str(em, "if (") || !js_temp_name(em, res_t) ||
-				!js_str(em, " === $FAIL) { ") || !emit_fail_propagate(em, bridge) ||
-				!js_str(em, " }\n") {
+			if !emit_await_check(em, res_t, is_as && is_cur_fn_async(em), bridge) {
 				return false
 			}
 		}
@@ -4086,9 +4110,7 @@ emit_perform_service_body :: proc(
 	}
 	if cls_fn.abi_mode == .Fail || cls_fn.abi_mode == .Async || cls_fn.abi_mode == .Async_Fail {
 		bridge := is_cur_fn_async(em) && cls_fn.abi_mode == .Fail
-		if !js_indent(em) || !js_str(em, "if (") || !js_temp_name(em, res_t) ||
-			!js_str(em, " === $FAIL) { ") || !emit_fail_propagate(em, bridge) ||
-			!js_str(em, " }\n") {
+		if !emit_await_check(em, res_t, cls_as && is_cur_fn_async(em), bridge) {
 			return false
 		}
 	}
@@ -4136,7 +4158,7 @@ emit_perform_body :: proc(
 	return js_str(em, "; throw $ABORT;\n")
 }
 
-@(private = "file")
+@(private = "package")
 get_async_prim_js_info :: proc(kind: core_ir.Async_Prim_Kind) -> (string, bool, bool) {
 	switch kind {
 	case .Scope:
@@ -4176,7 +4198,7 @@ get_async_prim_js_info :: proc(kind: core_ir.Async_Prim_Kind) -> (string, bool, 
 	case .Chan_Send:
 		return "$cSd", true, true
 	case .Chan_Recv:
-		return "$cRv", true, true
+		return "$cTk", true, true
 	case .Chan_Close:
 		return "$cCl", false, false
 	}
@@ -4207,9 +4229,14 @@ stmt_step_async_prim :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> 
 		return true
 	}
 	ts := em.temp_pool[frame.temp_base : frame.temp_base + cnt]
-	fn_nm, is_await, needs_fiber := get_async_prim_js_info(core_ir.Async_Prim_Kind(d.b))
+	kind := core_ir.Async_Prim_Kind(d.b)
+	fn_nm, is_await, needs_fiber := get_async_prim_js_info(kind)
+	is_crecv := kind == .Chan_Recv
 	res_t := next_temp(em)
 	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, res_t) || !js_str(em, " = ") {
+		return false
+	}
+	if is_crecv && !js_str(em, "$cCm($fiber, ") {
 		return false
 	}
 	if is_await && !js_str(em, "await ") {
@@ -4223,15 +4250,11 @@ stmt_step_async_prim :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> 
 			return false
 		}
 	}
-	if !emit_temp_list_args(em, ts) || !js_str(em, ");\n") {
+	if !emit_temp_list_args(em, ts) || !js_str(em, "));\n" if is_crecv else ");\n") {
 		return false
 	}
-	if is_await {
-		if !js_indent(em) || !js_str(em, "if (") || !js_temp_name(em, res_t) ||
-			!js_str(em, " === $FAIL) { ") || !emit_fail_propagate(em, false) ||
-			!js_str(em, " }\n") {
-			return false
-		}
+	if is_await && !emit_await_check(em, res_t, !is_crecv && is_cur_fn_async(em), false) {
+		return false
 	}
 	em.temp_pool_len = frame.temp_base
 	dest := frame.dest

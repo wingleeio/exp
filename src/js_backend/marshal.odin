@@ -854,13 +854,23 @@ emit_marshal_fn_body :: proc(em: ^Js_Emitter, td: core_ir.Core_Type_Desc, is_in:
 		return emit_marshal_fn_out_abi(em, td)
 	}
 	ret_needs := em_type_needs_marshal(em, td.fn_ret)
+	if is_in && is_as {
+		if !js_str(em, " { const $r = await v(") || !emit_marshal_fn_args(em, td, !is_in, false) ||
+			!js_str(em, "); if ($cF($f)) return $FAIL; return ") {
+			return false
+		}
+		if ret_needs && (!emit_marshal_fn_name(em, td.fn_ret, is_in) || !js_byte(em, '(')) {
+			return false
+		}
+		if !js_str(em, "$r") || (ret_needs && !js_byte(em, ')')) {
+			return false
+		}
+		return js_str(em, "; };\n")
+	}
 	if !js_byte(em, ' ') {
 		return false
 	}
 	if ret_needs && (!emit_marshal_fn_name(em, td.fn_ret, is_in) || !js_byte(em, '(')) {
-		return false
-	}
-	if is_in && is_as && !js_str(em, "await ") {
 		return false
 	}
 	if !js_str(em, "v(") || !emit_marshal_fn_args(em, td, !is_in, false) || !js_byte(em, ')') {

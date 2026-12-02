@@ -29,7 +29,7 @@ export const DOCS_SIDEBAR: NavGroup[] = [
         title: "Exp vs Effect-TS",
         href: "/docs/effect-ts",
         description: "Side-by-side comparison of Layers, TaggedErrors, Scopes, and verified benchmark numbers.",
-        badge: "19–20×",
+        badge: "21×",
       },
     ],
   },

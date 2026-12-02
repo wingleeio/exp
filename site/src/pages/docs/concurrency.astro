@@ -97,46 +97,38 @@ end`;
       transitively at arbitrary nesting depth.
     </li>
     <li>
-      <strong>Interrupt-Until-Resume cancellation boundary:</strong> every suspending primitive
-      (<code>join</code>, <code>channel.receive</code>, <code>channel.send</code>,
-      <code>semaphore.hold</code>, <code>Async.sleep</code>/<code>Async.yield</code>,
-      <code>Async.race</code>, <code>Async.timeout</code>, and <code>#extern(..., async: true)</code>
-      promises) progresses through <code>NotStarted → Waiting → Reserved/Settled → Committed</code>.
-      Cancellation wins at every transition strictly before <code>Committed</code>, atomically
-      rolling back any reserved channel delivery or semaphore permit and unwinding lexical cleanups.
+      <strong>Continuation-boundary Interrupt-Until-Resume &amp; channel reservation-commit:</strong>
+      every suspending call site (direct/indirect async calls, service ops, <code>join</code>,
+      <code>channel.receive</code>, <code>for x in ch</code>, <code>channel.send</code>,
+      <code>semaphore.hold</code>, combinators, <code>#extern(..., async: true)</code> promises,
+      foreign async callbacks, and <code>Async_Cps</code> continuations) enforces cancellation
+      synchronously at the caller's actual continuation boundary. Channel receives suspend with an
+      armed reservation token committed synchronously at resumption so microtask-boundary
+      cancellation rolls back ownership in place with zero lost messages.
     </li>
     <li>
-      <strong>Type-sound <code>Fiber&lt;T&gt;.join()</code>:</strong> always re-checks caller
-      cancellation upon resumption (even when the target is already terminal), detaches cancelled
-      waiters in <code>O(1)</code>, returns <code>T</code> for <code>Completed(v)</code>, interrupts
-      the joiner with <code>Cancelled</code> if the target was <code>Cancelled</code> (never
-      returning <code>undefined</code>), and propagates <code>Failed(e)</code> /
-      <code>Defected(cause)</code>.
+      <strong>Fail-fast typed aggregates &amp; all-cancelled race exhaustion:</strong>
+      <code>Async.all</code> (list and record) and <code>Async.parallel</code> (<code>O(limit)</code>
+      worker pool in both JS and T0) return a typed result iff every branch/item completes — any
+      cancelled branch immediately cancels siblings, drains cleanups, and preserves causal
+      classification (never returning sparse arrays or unclassified failures). Empty
+      <code>Async.race([])</code> panics, while a non-empty race where every branch cancels
+      reconciles cleanly as <code>Cancelled</code>; outer cancellation during losing-branch teardown
+      overrides any selected winner.
     </li>
     <li>
-      <strong><code>Async.race</code> outer cancellation precedence:</strong> the first branch to
-      reach <code>Completed</code>, <code>Failed</code>, or <code>Defected</code> claims the winner
-      synchronously and cancels all losers. Losing branches cannot overwrite the winner and always
-      finish their <code>defer</code> cleanups before exit, while outer cancellation arriving during
-      losing-branch teardown takes precedence over the selected winner.
-    </li>
-    <li>
-      <strong><code>Channel</code> lifecycle (<code>OPEN → CLOSING → CLOSED/EOF</code>) &amp; FIFO rollback:</strong>
-      bounded channels enforce capacity conservation (<code>buffered + in_flight_pending &lt;= capacity</code>).
-      In-flight deliveries preserve exact send order so a receiver cancelled before committing rolls
-      its item back <em>in place</em> without breaking strict FIFO ordering (no lost or duplicated
-      messages). While <code>CLOSING</code> (<code>pending &gt; 0</code>), <code>receive()</code>
-      waits rather than reporting premature EOF; once empty, <code>CLOSED/EOF</code> is terminal and
-      never resurrects.
+      <strong><code>Channel</code> lifecycle, queued-sender FIFO &amp; terminal EOF:</strong>
+      channels follow <code>OPEN → CLOSING → CLOSED/EOF</code> with capacity conservation
+      (<code>buffered + in_flight_pending &lt;= capacity</code>), strict FIFO admission for queued
+      senders (later senders never bypass or starve older blocked senders), in-place FIFO rollback on
+      cancellation, and non-resurrecting terminal EOF.
     </li>
     <li>
       <strong>Retry backoff, permit conservation &amp; <code>O(1)</code> retention:</strong>
-      <code>Async.retry(attempts, [delay,] thunk)</code> clamps <code>attempts &gt;= 1</code> and
-      <code>delay &gt;= 0</code>, retries only typed <code>Fail</code> (never defects or
-      cancellation), skips sleeping after the final failed attempt, and aborts immediately if
-      cancelled during backoff sleep. <code>Semaphore</code> conserves
-      <code>available + held + reserved == total</code> across every transition, and all wait sets
-      and active child registries reclaim cancelled/completed entries in <code>O(1)</code>.
+      <code>Async.retry(attempts, [delay,] thunk)</code> and <code>Semaphore.hold</code> both
+      reconcile caller cancellation on callback settlement (never returning a normal value after
+      cancellation), conserve <code>available + held + reserved == total</code> permits on every
+      exit path, and reclaim cancelled waiters and completed fibers in <code>O(1)</code>.
     </li>
   </ul>
 

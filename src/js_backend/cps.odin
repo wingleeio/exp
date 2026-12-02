@@ -805,6 +805,7 @@ emit_cps_tail_call_bounce :: proc(
 	kid: i32,
 	is_indirect: bool,
 	is_perform: bool,
+	pass_fiber: bool,
 	fn_id: base.Func_Id,
 	cap_loc: core_ir.Local_Id,
 	op_idx: u32,
@@ -818,7 +819,7 @@ emit_cps_tail_call_bounce :: proc(
 		return false
 	}
 	if !emit_cps_call_expr(
-		em, ts, wk, false, is_indirect, is_perform, fn_id, cap_loc, op_idx, callee_t,
+		em, ts, wk, false, is_indirect, is_perform, pass_fiber, fn_id, cap_loc, op_idx, callee_t,
 	) {
 		return false
 	}
@@ -826,7 +827,7 @@ emit_cps_tail_call_bounce :: proc(
 		return false
 	}
 	if !emit_cps_call_expr(
-		em, ts, wk, true, is_indirect, is_perform, fn_id, cap_loc, op_idx, callee_t,
+		em, ts, wk, true, is_indirect, is_perform, pass_fiber, fn_id, cap_loc, op_idx, callee_t,
 	) {
 		return false
 	}
@@ -841,6 +842,7 @@ emit_cps_call_expr :: proc(
 	reset_d: bool,
 	is_indirect: bool,
 	is_perform: bool,
+	pass_fiber: bool,
 	fn_id: base.Func_Id,
 	cap_loc: core_ir.Local_Id,
 	op_idx: u32,
@@ -856,6 +858,9 @@ emit_cps_call_expr :: proc(
 			return false
 		}
 	} else if !js_fn_name(em, fn_id) || !js_byte(em, '(') {
+		return false
+	}
+	if pass_fiber && !js_str(em, "$fiber, ") {
 		return false
 	}
 	if len(ts) > 0 {
@@ -927,6 +932,29 @@ emit_cps_extern_call :: proc(
 }
 
 @(private = "file")
+emit_cps_async_call_step :: proc(
+	em: ^Js_Emitter,
+	fn_id: base.Func_Id,
+	is_indirect: bool,
+	callee_t: u32,
+	m_idx: u32,
+	abi: core_ir.Abi_Mode,
+	ts: []u32,
+	cont_id: i32,
+) -> bool {
+	if em.cur_fn.abi_mode == .Async_Cps && (abi == .Async || abi == .Async_Fail) {
+		return js_indent(em) && js_str(em, "return { $t: 2, cf: $cf, p: ") &&
+			emit_call_target_and_args(em, fn_id, is_indirect, callee_t, m_idx, abi, ts) &&
+			js_str(em, ", k: ") && js_cps_k_name(em, cont_id) && js_str(em, " };\n")
+	}
+	rt := next_temp(em)
+	dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
+	return js_indent(em) && js_str(em, "let ") && js_temp_name(em, rt) && js_str(em, ";\n") &&
+		emit_call_with_abi(em, fn_id, is_indirect, callee_t, m_idx, abi, ts, dest) &&
+		emit_cps_call_k_temp(em, cont_id, rt)
+}
+
+@(private = "file")
 emit_cps_finish_ctrl_call :: proc(
 	em: ^Js_Emitter,
 	id: base.Core_Id,
@@ -940,7 +968,7 @@ emit_cps_finish_ctrl_call :: proc(
 		cap_loc := core_ir.Local_Id(mod.extra[d.a])
 		if .One_Shot in mod.eff_flags[u32(id)] || .Multi_Shot in mod.eff_flags[u32(id)] {
 			return emit_cps_tail_call_bounce(
-				em, ts, cont_id, false, true, base.INVALID_FUNC, cap_loc, d.b, 0,
+				em, ts, cont_id, false, true, false, base.INVALID_FUNC, cap_loc, d.b, 0,
 			)
 		}
 		return emit_perform_body(em, id, op, cap_loc, d.b, ts, Emit_Dest{kind = .Discard})
@@ -961,38 +989,79 @@ emit_cps_finish_ctrl_call :: proc(
 		callee := mod.funcs[d.b]
 		if callee.abi_mode == .Cps || callee.abi_mode == .Async_Cps {
 			return emit_cps_tail_call_bounce(
-				em, ts, cont_id, false, false, callee.id, core_ir.INVALID_LOCAL, 0, 0,
+				em, ts, cont_id, false, false, callee.abi_mode == .Async_Cps,
+				callee.id, core_ir.INVALID_LOCAL, 0, 0,
 			)
 		}
 		if .Is_Extern in callee.flags {
 			return emit_cps_extern_call(em, core_ir.Extern_Id(callee.extern_idx), ts, cont_id)
 		}
-		rt := next_temp(em)
-		dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
-		if !js_indent(em) || !js_str(em, "let ") || !js_temp_name(em, rt) || !js_str(em, ";\n") {
-			return false
-		}
-		if !emit_call_with_abi(em, callee.id, false, 0, 0, callee.abi_mode, ts, dest) {
-			return false
-		}
-		return emit_cps_call_k_temp(em, cont_id, rt)
+		return emit_cps_async_call_step(em, callee.id, false, 0, 0, callee.abi_mode, ts, cont_id)
 	}
 	abi := mod.abi_modes[u32(id)]
 	if op == .Call_Indirect && (abi == .Cps || abi == .Async_Cps) {
 		return emit_cps_tail_call_bounce(
-			em, ts[1:], cont_id, true, false, base.INVALID_FUNC, core_ir.INVALID_LOCAL, 0, ts[0],
+			em, ts[1:], cont_id, true, false, abi == .Async_Cps,
+			base.INVALID_FUNC, core_ir.INVALID_LOCAL, 0, ts[0],
 		)
+	}
+	m_idx := max(u32) if op == .Call_Indirect else d.b
+	return emit_cps_async_call_step(em, base.INVALID_FUNC, true, ts[0], m_idx, abi, ts[1:], cont_id)
+}
+
+@(private = "file")
+emit_cps_async_prim :: proc(
+	em: ^Js_Emitter,
+	kind: core_ir.Async_Prim_Kind,
+	ts: []u32,
+	cont_id: i32,
+) -> bool {
+	fn_nm, is_await, needs_fiber := get_async_prim_js_info(kind)
+	if is_await && em.cur_fn.abi_mode == .Async_Cps {
+		cm := ", cm: $cCm" if kind == .Chan_Recv else ""
+		if !js_indent(em) || !js_str(em, "return { $t: 2, cf: $cf, p: ") ||
+			!js_str(em, fn_nm) || !js_byte(em, '(') {
+			return false
+		}
+		if needs_fiber && (!js_str(em, "$fiber") || (len(ts) > 0 && !js_str(em, ", "))) {
+			return false
+		}
+		return emit_temp_list_args(em, ts) && js_byte(em, ')') && js_str(em, cm) &&
+			js_str(em, ", k: ") && js_cps_k_name(em, cont_id) && js_str(em, " };\n")
+	}
+	rt := next_temp(em)
+	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, rt) || !js_str(em, " = ") ||
+		!js_str(em, fn_nm) || !js_byte(em, '(') {
+		return false
+	}
+	if needs_fiber && (!js_str(em, "$fiber") || (len(ts) > 0 && !js_str(em, ", "))) {
+		return false
+	}
+	return emit_temp_list_args(em, ts) && js_str(em, ");\n") && emit_cps_call_k_temp(em, cont_id, rt)
+}
+
+@(private = "file")
+emit_cps_perform_service :: proc(
+	em: ^Js_Emitter,
+	id: base.Core_Id,
+	d: core_ir.Core_Node_Data,
+	ts: []u32,
+	cont_id: i32,
+) -> bool {
+	cap_loc := core_ir.Local_Id(em.mod.extra[d.a])
+	abi := em.mod.abi_modes[u32(id)]
+	if em.cur_fn.abi_mode == .Async_Cps && (abi == .Async || abi == .Async_Fail) {
+		return js_indent(em) && js_str(em, "return { $t: 2, cf: $cf, p: ") &&
+			js_local_name(em, cap_loc) && js_str(em, ".op") && js_u64(em, u64(d.b)) &&
+			js_str(em, "($fiber") && (js_str(em, ", ") if len(ts) > 0 else true) &&
+			emit_temp_list_args(em, ts) && js_str(em, "), k: ") &&
+			js_cps_k_name(em, cont_id) && js_str(em, " };\n")
 	}
 	rt := next_temp(em)
 	dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
-	if !js_indent(em) || !js_str(em, "let ") || !js_temp_name(em, rt) || !js_str(em, ";\n") {
-		return false
-	}
-	m_idx := max(u32) if op == .Call_Indirect else d.b
-	if !emit_call_with_abi(em, base.INVALID_FUNC, true, ts[0], m_idx, abi, ts[1:], dest) {
-		return false
-	}
-	return emit_cps_call_k_temp(em, cont_id, rt)
+	return js_indent(em) && js_str(em, "let ") && js_temp_name(em, rt) && js_str(em, ";\n") &&
+		emit_perform_body(em, id, .Perform_Service, cap_loc, d.b, ts, dest) &&
+		emit_cps_call_k_temp(em, cont_id, rt)
 }
 
 @(private = "file")
@@ -1006,12 +1075,10 @@ emit_cps_finish_side_eff :: proc(
 	op := mod.ops[u32(id)]
 	d := mod.data[u32(id)]
 	if op == .Perform_Service {
-		rt := next_temp(em)
-		dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
-		cap_loc := core_ir.Local_Id(mod.extra[d.a])
-		return js_indent(em) && js_str(em, "let ") && js_temp_name(em, rt) && js_str(em, ";\n") &&
-			emit_perform_body(em, id, op, cap_loc, d.b, ts, dest) &&
-			emit_cps_call_k_temp(em, cont_id, rt)
+		return emit_cps_perform_service(em, id, d, ts, cont_id)
+	}
+	if op == .Async_Prim {
+		return emit_cps_async_prim(em, core_ir.Async_Prim_Kind(d.b), ts, cont_id)
 	}
 	if op == .Call_Extern {
 		return emit_cps_extern_call(em, core_ir.Extern_Id(d.b), ts, cont_id)
@@ -1124,7 +1191,7 @@ emit_cps_finish_op :: proc(
 	case .Perform_Control, .Resume_Cont, .Call_Direct, .Call_Indirect, .Dict_Call:
 		return emit_cps_finish_ctrl_call(em, id, ts, cont_id)
 	case .Perform_Service, .Call_Extern, .Closure_New, .Handler_New, .Record_Update, .List_Set,
-		.Ref_Set, .Print_Val, .Perform_Fail:
+		.Ref_Set, .Print_Val, .Perform_Fail, .Async_Prim:
 		return emit_cps_finish_side_eff(em, id, ts, cont_id)
 	case .Unary_Op, .Binary_Op, .String_Concat, .String_Format, .Show_Value, .Eq_Value,
 		.Compare_Value:
@@ -1153,7 +1220,7 @@ emit_cps_finish_op :: proc(
 		.Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
 		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop, .Continue_Loop,
 		.Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally, .Drop_Affine, .Dict_Make,
-		.Handle_Scope, .Async_Prim:
+		.Handle_Scope:
 		unreachable()
 	}
 	unreachable()
@@ -1322,11 +1389,10 @@ emit_cps_node :: proc(
 		.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Defect_Trap, .Closure_New, .Call_Direct,
 		.Call_Indirect, .Call_Extern, .Dict_Call, .Handler_New, .Perform_Service, .Perform_Fail,
 		.Perform_Control, .Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
-		.Print_Val, .Assert_Cond, .Assert_Eq:
+		.Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
 		return emit_cps_compound_op(em, id, cont_id, fn_ret_k, depth)
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
-		.Const_Bytes, .Local_Get, .Global_Ref, .Fn_Ref, .Option_None, .Drop_Affine, .Dict_Make,
-		.Async_Prim:
+		.Const_Bytes, .Local_Get, .Global_Ref, .Fn_Ref, .Option_None, .Drop_Affine, .Dict_Make:
 		t, ok := emit_cps_sync_into_temp(em, id)
 		if !ok {
 			return false

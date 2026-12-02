@@ -16,7 +16,7 @@ Every fiber and structured scope terminates in **exactly one** of four disjoint 
 | `Cancelled` | Cooperative interruption propagated via scope/fiber cancellation | Untracked control flow; never catchable by `Fail.raise` |
 
 ### Causality & Precedence Rules
-1. **No invalid typed values (Type Soundness):** No internal sentinel (`$FAIL`, `$DEF`), `undefined` for non-`Unit` types, or missing value may ever be returned as `Completed(v)`.
+1. **No invalid typed values or unclassified failures (Type Soundness):** No internal sentinel (`$FAIL`, `$DEF`), `undefined` for non-`Unit` types, sparse/incomplete array, or missing value may ever be returned as `Completed(v)`. Every unsuccessful outcome leaving any combinator MUST preserve its causal classification (`Failed(e)`, `Defected(cause)`, or `Cancelled`); an unclassified `$FAIL` with error code `0` must never escape.
 2. **Failure causality preservation (Transitive Supervision):** Cancellation triggered by a child or descendant `Failed(e)` or `Defected(cause)` is a *control mechanism* to stop sibling and parent execution, **not** the final outcome.
    - When a fiber terminates, it MUST drain all owned descendant fibers (`defer` and affine `Resource.close()` cleanups included) before finalizing its own terminal state.
    - Outcome reconciliation order for a fiber `F` with body outcome `B` and child-scope recorded cause `C` (first-writer-wins across `Failed` and `Defected`):
@@ -43,35 +43,45 @@ NotStarted ──► Waiting ──► Reserved / Settled ──► Committed (u
 ### Universal Linearization Rule
 **Cancellation wins at every transition strictly before `Committed`.**
 
+- Commitment (`Committed`) occurs **synchronously at the caller's actual continuation boundary** (immediately upon resuming application code after any suspension point), never inside an inner helper Promise that may settle one or more microtask turns before user code resumes.
+- Every generated asynchronous call site (direct/indirect/dict async calls, service handler ops, `Fiber.join`, `Async.scope`/`all`/`race`/`timeout`/`retry`/`parallel`/`sleep`/`yield`, `Semaphore.hold`, `Channel.send`/`receive`/`for x in ch`, `#extern(..., async: true)`, foreign async callbacks, and `Async_Cps` continuation steps) enforces cancellation at the continuation boundary.
+- For ownership-transferring operations (`Channel.receive` and `for x in ch`), suspension returns a **reservation token** whose rollback listener remains armed across microtask hops until the caller's continuation synchronously commits ownership (or rolls back atomically on cancellation).
 - If the caller fiber is cancelled while `NotStarted`, `Waiting`, `Reserved/Settled`, or while draining descendants prior to returning:
   - The operation MUST NOT commit a normal value to user code.
   - Any reserved ownership (channel delivery token, semaphore permit) MUST be rolled back or released atomically.
   - The operation returns `Cancelled` and unwinds lexical `defer` and affine resource drops in strict LIFO order.
-- Once the awaiting continuation resumes with the caller fiber uncancelled, the operation transitions to `Committed` and delivers its typed result.
+- Once the awaiting continuation resumes with the caller fiber uncancelled and synchronously commits any reservation, the operation transitions to `Committed` and delivers its typed result.
 
 ### Primitive-Specific Contracts
 - **`Fiber<T>.join() -> T`:**
-  - Always checks caller cancellation upon resumption (even if the target fiber was already terminal when `join()` was invoked).
+  - Always checks caller cancellation at the caller's continuation boundary (even if the target fiber was already terminal when `join()` was invoked, or cancellation arrived in a microtask after helper resolution).
   - If the caller is cancelled while waiting, the join waiter detaches in O(1) immediately and interrupts the caller without waiting for the target.
   - Target `Completed(v)` → returns `v: T`.
   - Target `Cancelled` → interrupts the joining fiber with `Cancelled` (never fabricates `undefined` or a default `T`; if uncaught at the root entrypoint, terminates as a cancellation defect).
   - Target `Failed(e)` / `Defected(cause)` → propagates the failure/defect (or `Cancelled` when the enclosing scope has already cancelled the joiner to re-raise at scope exit).
+- **`Async.all(thunks)` & `Async.all({ k: thunk, ... })` (Fail-Fast Aggregate Cancellation):**
+  - Every branch is required to produce a typed result; an aggregate returns `Completed` if and only if **every** branch reaches `Completed(v)`.
+  - **C09 Semantic Policy (Fail-Fast Cancellation):** If any branch terminates as `Cancelled` (for example, by joining a cancelled fiber), a successful aggregate is impossible: `Async.all` immediately cancels all remaining sibling branches, drains all branch cleanups, and reconciles the aggregate outcome (`Failed(e)` / `Defected(cause)` take precedence if a branch failed/defected; otherwise `Cancelled` with preserved cancellation cause).
+- **`Async.parallel(items, limit:, fn)`:**
+  - Clamps `limit = max(1, limit)` and runs at most `min(items.len(), limit)` concurrent worker fibers (O(`limit`) worker memory in both JS and T0), preserving exact input order.
+  - Enforces the same fail-fast aggregate invariant as `Async.all`: returns `List<U>` if and only if every input index `0 ..< items.len()` completes with a valid `Completed(v)` result. Any worker termination by `Failed`, `Defected`, or `Cancelled` immediately cancels remaining workers, drains cleanups, and propagates the reconciled outcome without ever returning a sparse/incomplete array.
 - **`Async.race(thunks)`:**
-  - First branch to reach `Completed`, `Failed`, or `Defected` claims the race winner synchronously and cancels all losing branches.
+  - Empty `Async.race([])` traps with a `Panic` defect.
+  - On a non-empty list, the first branch to reach `Completed`, `Failed`, or `Defected` claims the race winner synchronously and cancels all losing branches.
   - Losing branches cannot overwrite the winner (even if a loser fails or defects before or during teardown).
   - All losing branches MUST finish their `defer` and resource cleanups before `Async.race` exits.
+  - **All-Cancelled Exhaustion (C10):** If a non-empty race drains with no `Completed`, `Failed`, or `Defected` winner (every branch terminated as `Cancelled`), `Async.race` reconciles explicitly as `Cancelled` (never `Panic`).
   - **Outer cancellation precedence:** Selecting a winner and completing the race are distinct events. If the caller's outer scope is cancelled before losing branches finish draining, outer `Cancelled` takes precedence over the selected winner.
 - **`Async.timeout(dur, thunk) -> Option<T>`:**
   - Returns `Some(v)` if `thunk` completes before timeout and outer scope is uncancelled.
-  - Returns `None` if and only if the timeout timer caused cancellation of `thunk` and the outer scope is uncancelled.
-  - Propagates `Failed(e)`, `Defected(cause)`, or outer `Cancelled` (never disguising outer cancellation or a cancelled join inside `thunk` as a timeout `None`).
+  - Returns `None` if and only if the timeout timer caused cancellation of `thunk` (`w` terminated as `Cancelled` due to timeout) and the outer scope is uncancelled.
+  - Propagates `Failed(e)`, `Defected(cause)`, or `Cancelled` (never disguising outer cancellation or a cancelled join inside `thunk` as a timeout `None`).
 - **`Async.retry(attempts, [delay,] thunk)`:**
   - Clamps `attempts = max(1, attempts)` and `delay = max(0, delay)`.
   - Retries only on typed `Failed(e)`; never retries `Defected` or `Cancelled`.
+  - Checks cancellation both before invoking `thunk` and upon `thunk` settlement (never returning a normal value if the caller was cancelled during or immediately after the attempt).
   - Sleeps `delay` between failed attempts (never after the final failed attempt) and aborts immediately if cancelled during backoff sleep.
-- **`Async.parallel(items, limit:, fn)`:**
-  - Clamps `limit = max(1, limit)` and runs at most `min(items.len(), limit)` concurrent worker fibers (O(`limit`) memory), preserving exact input order and fail-fast cancellation.
-- **`#extern(..., async: true)`:**
+- **`#extern(..., async: true)` & Foreign Async Callbacks:**
   - Checks caller cancellation upon Promise resumption before validating and delivering the returned value to user code.
 
 ---
@@ -89,9 +99,10 @@ OPEN ──(close())──► CLOSING (pending or buffered items > 0) ──(emp
    - `Channel.new()` has capacity `∞` (unbounded).
    - `Channel.bounded(n)` has capacity `max(0, n)` (`0` = zero-capacity rendezvous channel where sender blocks until a receiver matches).
    - Effective channel occupancy is `buffered + in_flight_pending`. A bounded channel admits new buffered writes only while `OPEN` and `buffered + in_flight_pending < capacity`.
-2. **Strict FIFO Ordering Across Cancellation Rollback:**
-   - Every item transferred to a receiver enters an ordered in-flight delivery queue (`pending`) in exact send order before the receiver resumes.
-   - If a receiver is cancelled before resuming (`Committed`), its delivery transitions to `RolledBack` **in place** without altering its relative FIFO position.
+2. **Strict FIFO Ordering Across Queued Senders & Cancellation Rollback (C15 Policy):**
+   - **Queued Sender Admission FIFO:** Queued senders participate in strict FIFO admission order. While any live (uncancelled) sender is already queued waiting to send on `ch`, newly arriving senders MUST enqueue behind existing queued senders — they MUST NEVER bypass queued senders via direct receiver handoff or buffer insertion. This prevents both FIFO inversion and starvation of blocked senders, with amortized O(1) head inspection (no sorting or global scans).
+   - **In-Flight Rollback FIFO:** Every item transferred to a receiver enters an ordered in-flight delivery queue (`pending`) in exact send order and stays reserved (with its cancellation rollback listener armed) until the receiver's actual continuation synchronously commits (`Committed`).
+   - If a receiver is cancelled at any point before `Committed` (including in a microtask after helper settlement and before caller continuation resumption), its delivery transitions to `RolledBack` **in place** without altering its relative FIFO position.
    - Rolled-back items are re-delivered (or claimed by subsequent receives) strictly in FIFO head order; a later rolled-back delivery never leapfrogs an earlier pending delivery.
    - No accepted message is lost and no message is delivered twice.
 3. **Close Semantics & Terminal EOF:**
@@ -111,6 +122,7 @@ For `Semaphore.new(n)`:
   available_permits + active_held_permits + reserved_handoff_permits == total
   ```
 - Cancelled waiters are removed from the wait queue in O(1) without altering `available_permits`.
+- `Semaphore.hold` checks caller cancellation both before invoking its body and upon body settlement (never returning a normal value if cancelled before resumption) while releasing its permit exactly once on all exit paths.
 
 ---
 

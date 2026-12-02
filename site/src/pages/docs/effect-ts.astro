@@ -92,7 +92,7 @@ const loadOrGuest = (id: number) =>
 
 <DocsLayout
   title="Exp vs Effect-TS"
-  description="Every core capability that motivates Effect-TS — exact typed errors, DI layers, scoped resource cleanup, structured concurrency, and virtual clocks — delivered at compile time with 19× faster V8 / 20× faster JSC runtime and 0.047× gzipped bundle size."
+  description="Every core capability that motivates Effect-TS — exact typed errors, DI layers, scoped resource cleanup, structured concurrency, and virtual clocks — delivered at compile time with 21–22× faster runtime and 0.049× gzipped bundle size."
   section="Guide"
   headings={headings}
 >
@@ -100,9 +100,9 @@ const loadOrGuest = (id: number) =>
     <p>
       On the identical end-to-end parity suite (DI layers, typed errors + narrowing, scoped resource
       acquisition, and structured concurrency with retry &amp; timeout), Exp runs in
-      <strong>0.052× Node wall time (19× faster on V8)</strong> and
-      <strong>0.050× Bun wall time (20× faster on JSC)</strong>, allocates <strong>0.06× heap</strong>,
-      and ships <strong>0.047× the gzipped bundle size</strong> of <code>effect@3.22.5</code>.
+      <strong>0.046× Node wall time (22× faster on V8)</strong> and
+      <strong>0.048× Bun wall time (21× faster on JSC)</strong>, allocates <strong>0.075× heap</strong>,
+      and ships <strong>0.049× the gzipped bundle size</strong> of <code>effect@3.22.5</code>.
     </p>
   </Callout>
 
@@ -198,8 +198,8 @@ const loadOrGuest = (id: number) =>
       <tr>
         <td>Wall time (pinned V8, Node 24)</td>
         <td class="font-mono tabular-nums">1.000×</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.052× (19× faster)</td>
-        <td class="font-mono tabular-nums">0.052×</td>
+        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.046× (22× faster)</td>
+        <td class="font-mono tabular-nums">0.048×</td>
         <td class="font-mono tabular-nums">≤ 0.25×</td>
       </tr>
       <tr>
@@ -219,8 +219,8 @@ const loadOrGuest = (id: number) =>
       <tr>
         <td>Gzipped bundle bytes</td>
         <td class="font-mono tabular-nums">1.000×</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.047× (21× smaller)</td>
-        <td class="font-mono tabular-nums">0.047×</td>
+        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.049× (20× smaller)</td>
+        <td class="font-mono tabular-nums">0.049×</td>
         <td class="font-mono tabular-nums">≤ 0.15×</td>
       </tr>
     </tbody>
