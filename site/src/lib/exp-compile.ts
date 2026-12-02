@@ -23,6 +23,118 @@ let resolvedBinaryPath: string | null | undefined = undefined;
 let inspectSupported: boolean | undefined = undefined;
 let binaryStamp = "none";
 
+interface NodeWasmExports {
+  memory: WebAssembly.Memory;
+  _start?: () => void;
+  exp_alloc: (size: number) => number;
+  exp_free: (ptr: number, size: number) => void;
+  exp_inspect: (ptr: number, len: number, flags: number) => number;
+  exp_result_ptr: () => number;
+}
+
+let cachedWasmExports: NodeWasmExports | null | undefined = undefined;
+let wasmStamp = "none";
+
+function loadNodeWasmCompiler(): NodeWasmExports | null {
+  if (cachedWasmExports !== undefined) return cachedWasmExports;
+  const wasmPath = path.join(SITE_ROOT, "public", "exp.wasm");
+  if (!fs.existsSync(wasmPath)) {
+    cachedWasmExports = null;
+    return null;
+  }
+  try {
+    const st = fs.statSync(wasmPath);
+    wasmStamp = `wasm:${st.size}:${Math.floor(st.mtimeMs)}`;
+    const bytes = fs.readFileSync(wasmPath);
+    let memRef: WebAssembly.Memory | null = null;
+    const decoder = new TextDecoder("utf-8");
+    const imports: WebAssembly.Imports = {
+      env: {
+        exp_log: () => {},
+        abort: () => {
+          throw new Error("exp.wasm aborted");
+        },
+      },
+      odin_env: {
+        write: (_fd: number, _ptr: number, _len: number) => {},
+        trap: () => {
+          throw new Error("exp.wasm trap");
+        },
+        alert: (ptr: number, len: number) => {
+          if (memRef && len > 0) {
+            console.warn("[exp.wasm]", decoder.decode(new Uint8Array(memRef.buffer, ptr, len)));
+          }
+        },
+        abort: () => {
+          throw new Error("exp.wasm aborted");
+        },
+        evaluate: () => {},
+        open: () => {},
+        time_now: () => BigInt(Date.now()),
+        tick_now: () => performance.now(),
+        time_sleep: () => {},
+        sqrt: Math.sqrt,
+        sin: Math.sin,
+        cos: Math.cos,
+        pow: Math.pow,
+        fmuladd: (x: number, y: number, z: number) => x * y + z,
+        ln: Math.log,
+        exp: Math.exp,
+        ldexp: (x: number, e: number) => x * Math.pow(2, e),
+        rand_bytes: (ptr: number, len: number) => {
+          if (!memRef || len <= 0) return;
+          crypto.randomFillSync(new Uint8Array(memRef.buffer, ptr, len));
+        },
+      },
+    };
+    const mod = new WebAssembly.Module(bytes);
+    const inst = new WebAssembly.Instance(mod, imports);
+    const exp = inst.exports as unknown as NodeWasmExports;
+    memRef = exp.memory;
+    if (typeof exp._start === "function") {
+      try {
+        exp._start();
+      } catch {
+        // -no-entry-point reactor module
+      }
+    }
+    if (typeof exp.exp_inspect === "function" && typeof exp.exp_alloc === "function") {
+      cachedWasmExports = exp;
+      return exp;
+    }
+  } catch (err) {
+    console.warn("[exp-compile] failed to load public/exp.wasm:", err);
+  }
+  cachedWasmExports = null;
+  return null;
+}
+
+function runNodeWasmInspect(exp: NodeWasmExports, source: string): ExpInspectResult | null {
+  const t0Start = performance.now();
+  const encoded = new TextEncoder().encode(source);
+  const ptr = exp.exp_alloc(encoded.length);
+  if (!ptr && encoded.length > 0) return null;
+  try {
+    if (encoded.length > 0) {
+      new Uint8Array(exp.memory.buffer, ptr, encoded.length).set(encoded);
+    }
+    // flags: 1=virtual_clock, 2=run_t0, 4=emit_c, 8=emit_core_ir => 15
+    const outLen = exp.exp_inspect(ptr, encoded.length, 15);
+    if (outLen <= 0) return null;
+    const outPtr = exp.exp_result_ptr();
+    const raw = new TextDecoder("utf-8").decode(new Uint8Array(exp.memory.buffer, outPtr, outLen));
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return normalizeInspectPayload(
+      parsed,
+      source,
+      "wasm",
+      Number((performance.now() - t0Start).toFixed(2))
+    );
+  } finally {
+    if (ptr) exp.exp_free(ptr, encoded.length);
+  }
+}
+
 function findExpBinary(): string | null {
   if (resolvedBinaryPath !== undefined) return resolvedBinaryPath;
   const candidates = [
@@ -236,11 +348,18 @@ function runNativeCliFallback(bin: string, source: string, hash: string): ExpIns
  */
 export function compileExpBuildTime(rawCode: string): ExpInspectResult {
   const source = rawCode.replace(/\r\n/g, "\n").trim();
-  const bin = findExpBinary();
+  const forceWasm = process.env.EXP_FORCE_WASM === "1";
+  const bin = forceWasm ? null : findExpBinary();
   const hasInspect = bin ? probeInspectCommand(bin) : false;
+  const wasmExp = !bin ? loadNodeWasmCompiler() : null;
+  const engineStamp = bin
+    ? `${binaryStamp}:${hasInspect ? "inspect" : "cli"}`
+    : wasmExp
+      ? wasmStamp
+      : "fallback";
   const cacheKey = crypto
     .createHash("sha256")
-    .update(`${CACHE_VERSION}:${binaryStamp}:${hasInspect ? "inspect" : "cli"}:${source}`)
+    .update(`${CACHE_VERSION}:${engineStamp}:${source}`)
     .digest("hex");
 
   const fromMem = memCache.get(cacheKey);
@@ -311,7 +430,11 @@ export function compileExpBuildTime(rawCode: string): ExpInspectResult {
     }
   } else if (bin) {
     result = runNativeCliFallback(bin, source, cacheKey);
-  } else {
+  } else if (wasmExp) {
+    result = runNodeWasmInspect(wasmExp, source);
+  }
+
+  if (!result) {
     const { tokens, hovers } = analyzeExpFallback(source, "");
     result = {
       source,
