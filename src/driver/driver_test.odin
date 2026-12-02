@@ -339,6 +339,7 @@ test_cli_end_to_end_build_and_test :: proc(t: ^testing.T) {
 	testing.expect(t, os.is_file("/tmp/exp_driver_test_cli_out/dist/sample.mjs"))
 	testing.expect(t, os.is_file("/tmp/exp_driver_test_cli_out/dist/sample.mjs.map"))
 	testing.expect(t, os.is_file("/tmp/exp_driver_test_cli_out/dist/sample.d.ts"))
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_cli_out/dist/sample.d.mts"))
 
 	rc_c := run_cli([]string{"exp", "check", src_path})
 	testing.expect(t, rc_c == 0)
@@ -626,4 +627,201 @@ test_cli_build_target_c_dispatch :: proc(t: ^testing.T) {
 	testing.expect(t, os.is_file("/tmp/exp_driver_test_target_c/out_js/app.mjs"))
 	testing.expect(t, os.is_file("/tmp/exp_driver_test_target_c/out_js/app.mjs.map"))
 	testing.expect(t, os.is_file("/tmp/exp_driver_test_target_c/out_js/app.d.ts"))
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_target_c/out_js/app.d.mts"))
+}
+
+@(test)
+test_build_emits_dmts_and_cache_validates_dmts :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_dmts"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	src_path := "/tmp/exp_driver_test_dmts/invoice.exp"
+	out_dir := "/tmp/exp_driver_test_dmts/dist"
+	testing.expect(t, os.write_entire_file(src_path, transmute([]u8)string(
+		"export type Invoice\n    id: Int\n    total: Int\nend\n" +
+		"export fn makeInvoice(id: Int, total: Int) -> Invoice\n" +
+		"    { id: id, total: total }\nend\n",
+	)) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	args := Cli_Args{cmd = .Build, file_path = src_path, out_dir = out_dir}
+	res1, hit1, rc1 := build_with_cache(&sess, args)
+	testing.expect(t, rc1 == 0 && !hit1 && res1.counters.modules_checked == 1)
+
+	mjs_p := "/tmp/exp_driver_test_dmts/dist/invoice.mjs"
+	map_p := "/tmp/exp_driver_test_dmts/dist/invoice.mjs.map"
+	dts_p := "/tmp/exp_driver_test_dmts/dist/invoice.d.ts"
+	dmts_p := "/tmp/exp_driver_test_dmts/dist/invoice.d.mts"
+	testing.expect(t, os.is_file(mjs_p) && os.is_file(map_p))
+	testing.expect(t, os.is_file(dts_p) && os.is_file(dmts_p))
+
+	dts_raw, err1 := os.read_entire_file(dts_p, context.allocator)
+	defer delete(dts_raw)
+	dmts_raw, err2 := os.read_entire_file(dmts_p, context.allocator)
+	defer delete(dmts_raw)
+	testing.expect(t, err1 == nil && err2 == nil && len(dts_raw) > 0)
+	testing.expect_value(t, string(dmts_raw), string(dts_raw))
+	testing.expect(t, strings.contains(string(dmts_raw), "export interface Invoice"))
+	testing.expect(t, strings.contains(string(dmts_raw), "export declare function makeInvoice("))
+
+	session_reset_compilation(&sess, true)
+	res2, hit2, rc2 := build_with_cache(&sess, args)
+	testing.expect(t, rc2 == 0 && hit2 && base.work_counters_is_zero(&res2.counters))
+
+	testing.expect(t, os.remove(dmts_p) == nil)
+	session_reset_compilation(&sess, true)
+	res3, hit3, rc3 := build_with_cache(&sess, args)
+	testing.expect(t, rc3 == 0 && !hit3 && res3.counters.modules_checked == 1)
+	testing.expect(t, os.is_file(dmts_p))
+
+	dmts_raw2, err3 := os.read_entire_file(dmts_p, context.allocator)
+	defer delete(dmts_raw2)
+	testing.expect(t, err3 == nil)
+	testing.expect_value(t, string(dmts_raw2), string(dts_raw))
+}
+
+@(private = "file")
+verify_js_and_c_stdout :: proc(
+	t: ^testing.T,
+	tmp_dir: string,
+	checkout_path: string,
+	js_bytes: []u8,
+	want_stdout: string,
+) {
+	mjs_path := fmt_concat2(context.allocator, tmp_dir, "/checkout.mjs")
+	defer delete(mjs_path)
+	runner_path := fmt_concat2(context.allocator, tmp_dir, "/run.mjs")
+	defer delete(runner_path)
+	testing.expect(t, os.write_entire_file(mjs_path, js_bytes) == nil)
+	testing.expect(t, os.write_entire_file(runner_path, transmute([]u8)string(
+		"import { main } from \"./checkout.mjs\";\nmain();\n",
+	)) == nil)
+
+	js_cmd := [2]string{"node", runner_path}
+	js_st, js_out, js_err, js_e := os.process_exec(
+		os.Process_Desc{command = js_cmd[:]}, context.allocator,
+	)
+	defer delete(js_out)
+	defer delete(js_err)
+	testing.expectf(
+		t, js_e == nil && js_st.exited && js_st.exit_code == 0,
+		"node failed: %s", string(js_err),
+	)
+	testing.expect_value(t, string(js_out), want_stdout)
+
+	out_c := fmt_concat2(context.allocator, tmp_dir, "/out_c")
+	defer delete(out_c)
+	c_path := fmt_concat2(context.allocator, tmp_dir, "/out_c/checkout.c")
+	defer delete(c_path)
+	bin_path := fmt_concat2(context.allocator, tmp_dir, "/out_c/checkout_bin")
+	defer delete(bin_path)
+	testing.expect_value(
+		t, run_cli([]string{"exp", "build", "--target=c", checkout_path, "--out-dir", out_c}), 0,
+	)
+	cc_cmd := [7]string{"/usr/bin/cc", "-std=c99", "-O1", c_path, "-o", bin_path, "-lm"}
+	cc_st, cc_out, cc_err, cc_e := os.process_exec(
+		os.Process_Desc{command = cc_cmd[:]}, context.allocator,
+	)
+	defer delete(cc_out)
+	defer delete(cc_err)
+	testing.expect(t, cc_e == nil && cc_st.exited && cc_st.exit_code == 0)
+	run_cmd := [1]string{bin_path}
+	c_st, c_out, c_err, c_e := os.process_exec(
+		os.Process_Desc{command = run_cmd[:]}, context.allocator,
+	)
+	defer delete(c_out)
+	defer delete(c_err)
+	testing.expect(t, c_e == nil && c_st.exited && c_st.exit_code == 0)
+	testing.expect_value(t, string(c_out), want_stdout)
+}
+
+@(private = "file")
+count_named_variant_types :: proc(res: ^Compile_Result, name: string) -> u32 {
+	sym, ok := base.find_string(res.core_mod.interner, name)
+	if !ok {
+		return 0
+	}
+	count: u32 = 0
+	for i := 1; i < len(res.core_mod.types_table); i += 1 {
+		td := res.core_mod.types_table[i]
+		if td.kind == .Variant && td.name == sym {
+			count += 1
+		}
+	}
+	return count
+}
+
+@(test)
+test_cross_module_fail_named_handler_t0_and_js :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_cross_mod_fail"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	err_src := `export type BillingError
+    Declined(String)
+    Timeout
+end
+export fn charge(amount: Int) -> Int ! {Fail<BillingError>}
+    if amount < 0 then
+        fail(BillingError.Declined("negative"))
+    end
+    if amount > 1000 then
+        fail(BillingError.Timeout)
+    end
+    amount
+end
+`
+	chk_src := `import errors = "errors"
+fn runCharge(amount: Int) -> String
+    handle
+        ok = errors.charge(amount)
+        "ok:{ok}"
+    with
+        fn Fail.raise(errors.BillingError.Declined(reason)) "declined:{reason}" end
+        fn Fail.raise(errors.BillingError.Timeout) "timeout" end
+    end
+end
+export fn main()
+    print(runCharge(50))
+    print(runCharge(-1))
+    print(runCharge(2000))
+end
+`
+	err_path := "/tmp/exp_driver_test_cross_mod_fail/errors.exp"
+	chk_path := "/tmp/exp_driver_test_cross_mod_fail/checkout.exp"
+	testing.expect(t, os.write_entire_file(err_path, transmute([]u8)err_src) == nil)
+	testing.expect(t, os.write_entire_file(chk_path, transmute([]u8)chk_src) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	opts := Compile_Options{
+		emit_js = true, emit_source_map = true, emit_dts = true,
+		need_core_ir = true, js_file_name = "checkout.mjs",
+	}
+	res := compile_file(&sess, chk_path, opts)
+	testing.expect(t, res.ok && res.error_count == 0)
+	if !res.ok {
+		return
+	}
+	testing.expect_value(t, count_named_variant_types(&res, "BillingError"), u32(1))
+	main_fn, found := find_root_func_by_name(&res, "main")
+	testing.expect(t, found)
+	out_buf: base.Byte_Builder
+	base.builder_init(&out_buf, sess.lifetimes.workspace)
+	t0_res := t0.t0_eval_module(
+		&res.core_mod, main_fn, sess.lifetimes.workspace,
+		&out_buf, sess.lifetimes.pass_scratch,
+	)
+	want := "ok:50\ndeclined:negative\ntimeout\n"
+	testing.expect_value(t, t0_res.outcome, t0.T0_Outcome.Ok)
+	testing.expect_value(t, base.get_builder_string(&out_buf), want)
+	verify_js_and_c_stdout(t, tmp_dir, chk_path, res.js_bytes, want)
 }

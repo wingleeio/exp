@@ -200,6 +200,32 @@ find_imported_type :: proc(
 	return INVALID_TYPE_DEF, false
 }
 
+find_imported_ctor :: proc(
+	s: ^Sema,
+	mod_id: base.Module_Id,
+	name: base.Str_Id,
+	expected_td: Type_Def_Id = INVALID_TYPE_DEF,
+) -> (Ctor_Def_Id, u32) {
+	hit := INVALID_CTOR_DEF
+	cnt: u32 = 0
+	for i := u32(1); i < s.ctor_defs.count; i += 1 {
+		cd := s.ctor_defs.items[i]
+		if cd.name != name {
+			continue
+		}
+		td := s.type_defs.items[u32(cd.owner_type)]
+		if !td.is_imported || td.origin_module != mod_id {
+			continue
+		}
+		if expected_td != INVALID_TYPE_DEF && cd.owner_type == expected_td {
+			return cd.id, 1
+		}
+		hit = cd.id
+		cnt += 1
+	}
+	return hit, cnt
+}
+
 @(private = "file")
 extract_import_alias_text :: proc(path: string) -> string {
 	start := 0

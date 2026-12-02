@@ -530,6 +530,7 @@ reserve_all_funcs_and_globals :: proc(lc: ^Lower_Ctx) {
 			if js_meta, is_js := meta.(core_ir.Js_Extern_Meta); is_js {
 				if fd.throws_sema_ty != base.INVALID_TYPE {
 					js_meta.throws_fail_ty = lower_type(lc, fd.throws_sema_ty)
+					js_meta.throws_ctor_tag = fd.throws_ctor_tag
 				}
 				meta = js_meta
 			}

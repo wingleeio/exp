@@ -2555,14 +2555,137 @@ stmt_step_call_indirect_dict :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^
 }
 
 @(private = "file")
-emit_extern_validate_val :: proc(
+Ext_Val_Ref :: struct {
+	temp_id:  u32,
+	is_field: bool,
+	is_pos:   bool,
+	pos_idx:  u32,
+	fld:      core_ir.Core_Type_Field,
+}
+
+@(private = "file")
+emit_ext_val_ref :: proc(em: ^Js_Emitter, vr: Ext_Val_Ref) -> bool {
+	if !js_temp_name(em, vr.temp_id) {
+		return false
+	}
+	if !vr.is_field {
+		return true
+	}
+	if vr.is_pos {
+		return js_str(em, "._") && js_u64(em, u64(vr.pos_idx))
+	}
+	return js_prop_access_field(em, vr.fld)
+}
+
+@(private = "file")
+emit_extern_validate_record :: proc(
 	em: ^Js_Emitter,
-	ty_id: base.Type_Id,
-	val_t: u32,
+	td: core_ir.Core_Type_Desc,
+	vr: Ext_Val_Ref,
 	depth: u32,
 ) -> bool {
-	if depth > 8 {
-		return js_temp_name(em, val_t)
+	mod := em.mod
+	if td.fields_len == 0 {
+		return js_str(em, "$eO(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
+	}
+	obj_t := next_temp(em)
+	cnt := u32(td.fields_len)
+	if !js_str(em, "((") || !js_temp_name(em, obj_t) || !js_str(em, ") => $eR(") ||
+		!js_temp_name(em, obj_t) || !js_str(em, ", { ") {
+		return false
+	}
+	for rank := u32(0); rank < cnt; rank += 1 {
+		if rank > 0 && !js_str(em, ", ") {
+			return false
+		}
+		f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, rank)
+		fld := mod.fields_table[td.fields_start + f_idx]
+		fvr := Ext_Val_Ref{temp_id = obj_t, is_field = true, fld = fld}
+		if !js_field_key(em, fld) || !js_str(em, ": ") ||
+			!emit_extern_validate_ref(em, fld.type_id, fvr, depth + 1) {
+			return false
+		}
+	}
+	return js_str(em, " }))($eO(") && emit_ext_val_ref(em, vr) && js_str(em, "))")
+}
+
+@(private = "file")
+emit_extern_validate_tuple :: proc(
+	em: ^Js_Emitter,
+	td: core_ir.Core_Type_Desc,
+	vr: Ext_Val_Ref,
+	depth: u32,
+) -> bool {
+	mod := em.mod
+	if td.fields_len == 0 {
+		return js_str(em, "$eO(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
+	}
+	obj_t := next_temp(em)
+	if !js_str(em, "((") || !js_temp_name(em, obj_t) || !js_str(em, ") => ({ ") {
+		return false
+	}
+	cnt := u32(td.fields_len)
+	for i := u32(0); i < cnt; i += 1 {
+		if i > 0 && !js_str(em, ", ") {
+			return false
+		}
+		fld := mod.fields_table[td.fields_start + i]
+		fvr := Ext_Val_Ref{temp_id = obj_t, is_field = true, is_pos = true, pos_idx = i}
+		if !js_byte(em, '_') || !js_u64(em, u64(i)) || !js_str(em, ": ") ||
+			!emit_extern_validate_ref(em, fld.type_id, fvr, depth + 1) {
+			return false
+		}
+	}
+	return js_str(em, " }))($eO(") && emit_ext_val_ref(em, vr) && js_str(em, "))")
+}
+
+@(private = "file")
+emit_extern_validate_option :: proc(
+	em: ^Js_Emitter,
+	td: core_ir.Core_Type_Desc,
+	vr: Ext_Val_Ref,
+	depth: u32,
+) -> bool {
+	nested := option_needs_box(em.mod, td.elem_type)
+	if vr.is_field {
+		ov_t := next_temp(em)
+		ovr := Ext_Val_Ref{temp_id = ov_t}
+		if !js_str(em, "((") || !js_temp_name(em, ov_t) || !js_str(em, ") => (") ||
+			!js_temp_name(em, ov_t) || !js_str(em, " == null ? undefined : ") {
+			return false
+		}
+		if nested && !js_str(em, "$some(") {
+			return false
+		}
+		if !emit_extern_validate_ref(em, td.elem_type, ovr, depth + 1) {
+			return false
+		}
+		if nested && !js_byte(em, ')') {
+			return false
+		}
+		return js_str(em, "))(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
+	}
+	if !js_byte(em, '(') || !emit_ext_val_ref(em, vr) || !js_str(em, " == null ? undefined : ") {
+		return false
+	}
+	if nested && !js_str(em, "$some(") {
+		return false
+	}
+	if !emit_extern_validate_ref(em, td.elem_type, vr, depth + 1) {
+		return false
+	}
+	return js_str(em, "))") if nested else js_byte(em, ')')
+}
+
+@(private = "file")
+emit_extern_validate_ref :: proc(
+	em: ^Js_Emitter,
+	ty_id: base.Type_Id,
+	vr: Ext_Val_Ref,
+	depth: u32,
+) -> bool {
+	if depth > 16 {
+		return emit_ext_val_ref(em, vr)
 	}
 	mod := em.mod
 	real_ty := unwrap_distinct_type(mod, ty_id)
@@ -2571,44 +2694,89 @@ emit_extern_validate_val :: proc(
 	case .Unit:
 		return js_str(em, "undefined")
 	case .Bool:
-		return js_str(em, "$eB(") && js_temp_name(em, val_t) && js_byte(em, ')')
+		return js_str(em, "$eB(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
 	case .Float:
-		return js_str(em, "$eF(") && js_temp_name(em, val_t) && js_byte(em, ')')
+		return js_str(em, "$eF(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
 	case .String:
-		return js_str(em, "$eS(") && js_temp_name(em, val_t) && js_byte(em, ')')
+		return js_str(em, "$eS(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
 	case .Bytes:
-		return js_str(em, "$eY(") && js_temp_name(em, val_t) && js_byte(em, ')')
+		return js_str(em, "$eY(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
 	case .Int:
-		return js_str(em, "$eI(") && js_temp_name(em, val_t) && js_byte(em, ')')
+		return js_str(em, "$eI(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
 	case .Option:
-		nested := option_needs_box(mod, td.elem_type)
-		if !js_byte(em, '(') || !js_temp_name(em, val_t) || !js_str(em, " == null ? undefined : ") {
-			return false
-		}
-		if nested && !js_str(em, "$some(") {
-			return false
-		}
-		if !emit_extern_validate_val(em, td.elem_type, val_t, depth + 1) {
-			return false
-		}
-		return (js_str(em, "))") if nested else js_byte(em, ')'))
+		return emit_extern_validate_option(em, td, vr, depth)
 	case .List:
 		el_t := next_temp(em)
-		return js_str(em, "$eA(") && js_temp_name(em, val_t) && js_str(em, ", (") &&
+		return js_str(em, "$eA(") && emit_ext_val_ref(em, vr) && js_str(em, ", (") &&
 			js_temp_name(em, el_t) && js_str(em, ") => ") &&
-			emit_extern_validate_val(em, td.elem_type, el_t, depth + 1) && js_byte(em, ')')
-	case .Record, .Tuple, .Variant, .Error_Union:
-		return js_str(em, "$eO(") && js_temp_name(em, val_t) && js_byte(em, ')')
+			emit_extern_validate_ref(em, td.elem_type, Ext_Val_Ref{temp_id = el_t}, depth + 1) &&
+			js_byte(em, ')')
+	case .Record:
+		return emit_extern_validate_record(em, td, vr, depth)
+	case .Tuple:
+		return emit_extern_validate_tuple(em, td, vr, depth)
+	case .Variant, .Error_Union:
+		if td.ctors_len > 0 {
+			layout, _ := get_variant_layout(mod, td)
+			if layout == .Enum_Int {
+				return js_str(em, "$eI(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
+			}
+		}
+		return js_str(em, "$eO(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
 	case .Fn:
-		return js_str(em, "$eC(") && js_temp_name(em, val_t) && js_byte(em, ')')
+		return js_str(em, "$eC(") && emit_ext_val_ref(em, vr) && js_byte(em, ')')
 	case .Never, .Vector, .Map, .Ref, .Handler, .Fiber, .Channel, .Semaphore, .Opaque_Extern,
 		.Poly_Var:
-		return js_temp_name(em, val_t)
+		return emit_ext_val_ref(em, vr)
 	}
 	unreachable()
 }
 
+@(private = "package")
+emit_extern_validate_val :: proc(
+	em: ^Js_Emitter,
+	ty_id: base.Type_Id,
+	val_t: u32,
+	depth: u32,
+) -> bool {
+	return emit_extern_validate_ref(em, ty_id, Ext_Val_Ref{temp_id = val_t}, depth)
+}
+
 @(private = "file")
+emit_extern_global_path :: proc(em: ^Js_Emitter, fname: string) -> bool {
+	if len(fname) == 0 {
+		return js_str(em, "globalThis[\"\"]")
+	}
+	seg_start := 0
+	for i := 0; i <= len(fname); i += 1 {
+		if i == len(fname) || fname[i] == '.' {
+			if i == seg_start {
+				return js_str(em, "globalThis[") && js_quoted_str(em, fname) && js_byte(em, ']')
+			}
+			seg_start = i + 1
+		}
+	}
+	if !js_str(em, "globalThis") {
+		return false
+	}
+	seg_start = 0
+	for i := 0; i <= len(fname); i += 1 {
+		if i == len(fname) || fname[i] == '.' {
+			seg := fname[seg_start:i]
+			if is_valid_js_ident(seg) {
+				if !js_byte(em, '.') || !js_str(em, seg) {
+					return false
+				}
+			} else if !js_byte(em, '[') || !js_quoted_str(em, seg) || !js_byte(em, ']') {
+				return false
+			}
+			seg_start = i + 1
+		}
+	}
+	return true
+}
+
+@(private = "package")
 emit_extern_invoke :: proc(
 	em: ^Js_Emitter,
 	ext_id: core_ir.Extern_Id,
@@ -2628,38 +2796,200 @@ emit_extern_invoke :: proc(
 		return js_str(em, "$ext_") && js_u64(em, u64(ext_id)) && js_byte(em, '(') &&
 			emit_temp_list_args(em, ts) && js_str(em, ");\n")
 	case .Global:
-		if is_valid_js_ident(fname) {
-			if !js_str(em, fname) {
-				return false
-			}
-		} else if !js_str(em, "globalThis[") || !js_quoted_str(em, fname) || !js_byte(em, ']') {
-			return false
-		}
-		return js_byte(em, '(') && emit_temp_list_args(em, ts) && js_str(em, ");\n")
+		return emit_extern_global_path(em, fname) && js_byte(em, '(') &&
+			emit_temp_list_args(em, ts) && js_str(em, ");\n")
 	case .Method:
 		if len(ts) == 0 {
 			return false
 		}
-		return js_temp_name(em, ts[0]) && js_byte(em, '.') && js_str(em, fname) &&
-			js_byte(em, '(') && emit_temp_list_args(em, ts[1:]) && js_str(em, ");\n")
+		if !js_temp_name(em, ts[0]) {
+			return false
+		}
+		if is_valid_js_ident(fname) {
+			if !js_byte(em, '.') || !js_str(em, fname) {
+				return false
+			}
+		} else if !js_byte(em, '[') || !js_quoted_str(em, fname) || !js_byte(em, ']') {
+			return false
+		}
+		return js_byte(em, '(') && emit_temp_list_args(em, ts[1:]) && js_str(em, ");\n")
 	}
 	unreachable()
 }
 
 @(private = "file")
-emit_extern_throws_catch :: proc(em: ^Js_Emitter, throws_ty: base.Type_Id) -> bool {
+pick_throws_variant_ctor :: proc(
+	mod: ^core_ir.Core_Module,
+	td: core_ir.Core_Type_Desc,
+	ctor_tag: i32,
+) -> (core_ir.Core_Ctor_Desc, bool) {
+	c_end, ok := base.checked_add_u32(td.ctors_start, u32(td.ctors_len))
+	if !ok || td.ctors_len == 0 || int(c_end) > len(mod.ctors_table) {
+		return {}, false
+	}
+	if ctor_tag >= 0 {
+		for ci := td.ctors_start; ci < c_end; ci += 1 {
+			c := mod.ctors_table[ci]
+			if i32(c.tag) == ctor_tag {
+				return c, true
+			}
+		}
+	}
+	for ci := td.ctors_start; ci < c_end; ci += 1 {
+		c := mod.ctors_table[ci]
+		f_end, f_ok := base.checked_add_u32(c.fields_start, u32(c.fields_len))
+		if !f_ok || int(f_end) > len(mod.fields_table) {
+			continue
+		}
+		for fi := c.fields_start; fi < f_end; fi += 1 {
+			ft := unwrap_distinct_type(mod, mod.fields_table[fi].type_id)
+			if u32(ft) > 0 && int(u32(ft)) < len(mod.types_table) &&
+				mod.types_table[u32(ft)].kind == .String {
+				return c, true
+			}
+		}
+	}
+	return mod.ctors_table[td.ctors_start], true
+}
+
+@(private = "file")
+emit_extern_ex_field_val :: proc(em: ^Js_Emitter, fld: core_ir.Core_Type_Field) -> bool {
+	mod := em.mod
+	real_ty := unwrap_distinct_type(mod, fld.type_id)
+	td := mod.types_table[u32(real_ty)]
+	switch td.kind {
+	case .String:
+		fname := get_str_from_mod(mod, fld.name)
+		if fname == "code" {
+			return js_str(em, "$exC($ex)")
+		}
+		if fname == "name" {
+			return js_str(
+				em,
+				"($ex && typeof $ex === \"object\" && typeof $ex.name === \"string\" ? $ex.name : \"Error\")",
+			)
+		}
+		return js_str(em, "$exM($ex)")
+	case .Int, .Float:
+		return js_byte(em, '0')
+	case .Bool:
+		return js_str(em, "false")
+	case .Option, .Unit:
+		return js_str(em, "undefined")
+	case .Bytes:
+		return js_str(em, "new Uint8Array(0)")
+	case .List:
+		return js_str(em, "[]")
+	case .Opaque_Extern:
+		return js_str(em, "$ex")
+	case .Variant, .Error_Union:
+		if td.ctors_len > 0 {
+			layout, _ := get_variant_layout(mod, td)
+			return js_byte(em, '0') if layout == .Enum_Int else js_str(em, "{ $tag: 0 }")
+		}
+		return js_str(em, "$ex")
+	case .Record, .Tuple:
+		return js_str(em, "{}")
+	case .Ref:
+		return js_str(em, "{ v: undefined }")
+	case .Never, .Vector, .Map, .Fn, .Handler, .Fiber, .Channel, .Semaphore, .Poly_Var:
+		return js_str(em, "$ex")
+	}
+	unreachable()
+}
+
+@(private = "file")
+emit_extern_throws_variant :: proc(
+	em: ^Js_Emitter,
+	td: core_ir.Core_Type_Desc,
+	ctor_tag: i32,
+) -> bool {
+	mod := em.mod
+	ctor, found := pick_throws_variant_ctor(mod, td, ctor_tag)
+	if !found {
+		return js_str(em, "$ex")
+	}
+	layout, max_arity := get_variant_layout(mod, td)
+	if layout == .Enum_Int {
+		return js_u64(em, u64(ctor.tag))
+	}
+	if !js_str(em, "{ $tag: ") || !js_u64(em, u64(ctor.tag)) {
+		return false
+	}
+	for fi := u32(0); fi < u32(ctor.fields_len); fi += 1 {
+		fld := mod.fields_table[ctor.fields_start + fi]
+		if !js_str(em, ", ") {
+			return false
+		}
+		if layout == .Named_Small && ctor.has_named_fields {
+			if !js_field_key(em, fld) {
+				return false
+			}
+		} else if !js_byte(em, '_') || !js_u64(em, u64(fi)) {
+			return false
+		}
+		if !js_str(em, ": ") || !emit_extern_ex_field_val(em, fld) {
+			return false
+		}
+	}
+	if layout == .Positional_Wide && max_arity <= 4 {
+		for pad := u32(ctor.fields_len); pad < u32(max_arity); pad += 1 {
+			if !js_str(em, ", _") || !js_u64(em, u64(pad)) || !js_str(em, ": undefined") {
+				return false
+			}
+		}
+	}
+	return js_str(em, " }")
+}
+
+@(private = "package")
+emit_extern_throws_value :: proc(em: ^Js_Emitter, meta: core_ir.Js_Extern_Meta) -> bool {
+	mod := em.mod
+	real_ty := unwrap_distinct_type(mod, meta.throws_fail_ty)
+	idx := u32(real_ty)
+	if idx == 0 || int(idx) >= len(mod.types_table) {
+		return js_str(em, "$ex")
+	}
+	td := mod.types_table[idx]
+	switch td.kind {
+	case .String:
+		return js_str(em, "$exM($ex)")
+	case .Variant, .Error_Union:
+		return emit_extern_throws_variant(em, td, meta.throws_ctor_tag)
+	case .Record:
+		if !js_str(em, "{ ") {
+			return false
+		}
+		cnt := u32(td.fields_len)
+		for rank := u32(0); rank < cnt; rank += 1 {
+			if rank > 0 && !js_str(em, ", ") {
+				return false
+			}
+			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, rank)
+			fld := mod.fields_table[td.fields_start + f_idx]
+			if !js_field_key(em, fld) || !js_str(em, ": ") || !emit_extern_ex_field_val(em, fld) {
+				return false
+			}
+		}
+		return js_str(em, " }")
+	case .Opaque_Extern, .Unit, .Never, .Bool, .Int, .Float, .Bytes, .Tuple, .Option, .List,
+		.Vector, .Map, .Ref, .Fn, .Handler, .Fiber, .Channel, .Semaphore, .Poly_Var:
+		return js_str(em, "$ex")
+	}
+	unreachable()
+}
+
+@(private = "file")
+emit_extern_throws_catch :: proc(em: ^Js_Emitter, meta: core_ir.Js_Extern_Meta) -> bool {
 	em.indent -= 1
 	if !js_indent(em) || !js_str(em, "} catch ($ex) {\n") {
 		return false
 	}
 	em.indent += 1
-	if is_cur_fn_async(em) {
-		if !js_indent(em) || !js_str(em, "$fiber.errK = ") || !js_u64(em, u64(throws_ty)) ||
-			!js_str(em, "; $fiber.errV = $ex;\n") {
-			return false
-		}
-	} else if !js_indent(em) || !js_str(em, "$err.k = ") || !js_u64(em, u64(throws_ty)) ||
-		!js_str(em, "; $err.v = $ex;\n") {
+	k_lhs := "$fiber.errK = " if is_cur_fn_async(em) else "$err.k = "
+	v_lhs := "; $fiber.errV = " if is_cur_fn_async(em) else "; $err.v = "
+	if !js_indent(em) || !js_str(em, k_lhs) || !js_u64(em, u64(meta.throws_fail_ty)) ||
+		!js_str(em, v_lhs) || !emit_extern_throws_value(em, meta) || !js_str(em, ";\n") {
 		return false
 	}
 	if !js_indent(em) || !emit_fail_propagate(em, false) || !js_nl(em) {
@@ -2696,7 +3026,7 @@ emit_extern_call_body :: proc(
 	if !emit_extern_invoke(em, ext_id, meta, raw_t, ts) {
 		return false
 	}
-	if has_throws && !emit_extern_throws_catch(em, meta.throws_fail_ty) {
+	if has_throws && !emit_extern_throws_catch(em, meta) {
 		return false
 	}
 	if meta.is_async_bridge && is_cur_fn_async(em) {
@@ -4047,153 +4377,6 @@ emit_stmt_tree :: proc(em: ^Js_Emitter, root: base.Core_Id, dest: Emit_Dest) -> 
 	return true
 }
 
-@(private = "file")
-Bound_Val_Kind :: enum u8 {
-	Var_Name,
-	Param_Idx,
-	Global_Ref,
-}
-
-@(private = "file")
-Bound_Val :: struct {
-	kind:      Bound_Val_Kind,
-	var_name:  string,
-	param_idx: u32,
-	global_id: core_ir.Global_Id,
-}
-
-@(private = "file")
-emit_bound_val :: proc(em: ^Js_Emitter, bv: Bound_Val) -> bool {
-	switch bv.kind {
-	case .Var_Name:
-		return js_str(em, bv.var_name)
-	case .Param_Idx:
-		return js_str(em, "$p") && js_u64(em, u64(bv.param_idx))
-	case .Global_Ref:
-		return js_global_name(em, bv.global_id)
-	}
-	unreachable()
-}
-
-@(private = "file")
-emit_boundary_rec_tuple_conv :: proc(
-	em: ^Js_Emitter,
-	td: core_ir.Core_Type_Desc,
-	is_in: bool,
-	bv: Bound_Val,
-	depth: u32,
-) -> bool {
-	mod := em.mod
-	if !js_str(em, "(($o) => ({ ") {
-		return false
-	}
-	if td.kind == .Tuple {
-		cnt := u32(td.fields_len)
-		for i := u32(0); i < cnt; i += 1 {
-			if i > 0 && !js_str(em, ", ") {
-				return false
-			}
-			fld := mod.fields_table[td.fields_start + i]
-			if !js_byte(em, '_') || !js_u64(em, u64(i)) || !js_str(em, ": ") {
-				return false
-			}
-			if !emit_boundary_int_conv_field(em, fld.type_id, is_in, i, fld, true, depth + 1) {
-				return false
-			}
-		}
-	} else {
-		cnt := u32(td.fields_len)
-		for rank := u32(0); rank < cnt; rank += 1 {
-			if rank > 0 && !js_str(em, ", ") {
-				return false
-			}
-			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, rank)
-			fld := mod.fields_table[td.fields_start + f_idx]
-			if !js_field_key(em, fld) || !js_str(em, ": ") {
-				return false
-			}
-			if !emit_boundary_int_conv_field(em, fld.type_id, is_in, f_idx, fld, false, depth + 1) {
-				return false
-			}
-		}
-	}
-	return js_str(em, " }))(") && emit_bound_val(em, bv) && js_byte(em, ')')
-}
-
-@(private = "file")
-emit_boundary_int_conv_field :: proc(
-	em: ^Js_Emitter,
-	ty_id: base.Type_Id,
-	is_in: bool,
-	tuple_idx: u32,
-	fld: core_ir.Core_Type_Field,
-	is_tuple: bool,
-	depth: u32,
-) -> bool {
-	if !type_contains_int(em.mod, ty_id) || depth > 8 {
-		if !js_str(em, "$o") {
-			return false
-		}
-		if is_tuple {
-			return js_str(em, "._") && js_u64(em, u64(tuple_idx))
-		}
-		return js_prop_access_field(em, fld)
-	}
-	if !js_str(em, "(($v) => ") ||
-		!emit_boundary_int_conv(em, ty_id, is_in, Bound_Val{kind = .Var_Name, var_name = "$v"}, depth) ||
-		!js_str(em, ")($o") {
-		return false
-	}
-	if is_tuple {
-		return js_str(em, "._") && js_u64(em, u64(tuple_idx)) && js_byte(em, ')')
-	}
-	return js_prop_access_field(em, fld) && js_byte(em, ')')
-}
-
-@(private = "file")
-emit_boundary_int_conv :: proc(
-	em: ^Js_Emitter,
-	ty_id: base.Type_Id,
-	is_in: bool,
-	bv: Bound_Val,
-	depth: u32,
-) -> bool {
-	mod := em.mod
-	if depth > 8 || !type_contains_int(mod, ty_id) {
-		return emit_bound_val(em, bv)
-	}
-	real_ty := unwrap_distinct_type(mod, ty_id)
-	td := mod.types_table[u32(real_ty)]
-	switch td.kind {
-	case .Int:
-		return js_str(em, "$inInt(" if is_in else "$outInt(") && emit_bound_val(em, bv) &&
-			js_byte(em, ')')
-	case .Option:
-		if !option_needs_box(mod, td.elem_type) {
-			return js_byte(em, '(') && emit_bound_val(em, bv) &&
-				js_str(em, " === undefined ? undefined : ") &&
-				emit_boundary_int_conv(em, td.elem_type, is_in, bv, depth + 1) && js_byte(em, ')')
-		}
-		return emit_bound_val(em, bv)
-	case .List:
-		return js_str(em, "(($a) => { const $o = new Array($a.length); ") &&
-			js_str(em, "for (let $i = 0; $i < $a.length; $i++) { const $e = $a[$i]; $o[$i] = ") &&
-			emit_boundary_int_conv(
-				em, td.elem_type, is_in, Bound_Val{kind = .Var_Name, var_name = "$e"}, depth + 1,
-			) &&
-			js_str(em, "; } return $o; })(") && emit_bound_val(em, bv) && js_byte(em, ')')
-	case .Record, .Tuple:
-		if td.fields_len > 0 {
-			return emit_boundary_rec_tuple_conv(em, td, is_in, bv, depth)
-		}
-		return emit_bound_val(em, bv)
-	case .Unit, .Never, .Bool, .Float, .String, .Bytes, .Variant, .Vector, .Map, .Ref, .Fn,
-		.Handler, .Error_Union, .Fiber, .Channel, .Semaphore, .Opaque_Extern, .Poly_Var:
-		return emit_bound_val(em, bv)
-	}
-	unreachable()
-}
-
 @(private = "package")
 emit_all_globals :: proc(em: ^Js_Emitter) -> bool {
 	mod := em.mod
@@ -4232,7 +4415,7 @@ emit_all_globals :: proc(em: ^Js_Emitter) -> bool {
 			exp_name := get_str_from_mod(mod, em.global_export_name[i])
 			bv := Bound_Val{kind = .Global_Ref, global_id = glb.id}
 			if !js_str(em, "export const ") || !js_str(em, exp_name) || !js_str(em, " = ") ||
-				!emit_boundary_int_conv(em, glb.type_id, false, bv, 0) || !js_str(em, ";\n") {
+				!emit_marshal_call_expr(em, glb.type_id, false, bv) || !js_str(em, ";\n") {
 				return false
 			}
 		}
@@ -4410,8 +4593,8 @@ emit_wrapper_call_args :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func, is_as: bo
 		has_arg = true
 		p_ty := mod.locals[fn.params_start + i].type_id
 		bv := Bound_Val{kind = .Param_Idx, param_idx = i}
-		if i < u32(fn.params_len) && type_contains_int(mod, p_ty) {
-			if !emit_boundary_int_conv(em, p_ty, true, bv, 0) {
+		if i < u32(fn.params_len) && em_type_needs_marshal(em, p_ty) {
+			if !emit_marshal_call_expr(em, p_ty, true, bv) {
 				return false
 			}
 		} else if !emit_bound_val(em, bv) {
@@ -4474,17 +4657,25 @@ emit_func_export_wrapper :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool
 emit_wrapper_return :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool {
 	rbv := Bound_Val{kind = .Var_Name, var_name = "$r"}
 	if fn.abi_mode == .Fail {
+		if em.has_fail_err_marshal {
+			return js_str(em, "  if ($r === $FAIL) { const $k = $err.k, $e = $err.v; ") &&
+				js_str(em, "$err.k = 0; $err.v = undefined; ") &&
+				js_str(em, "return { $ok: false, error: $mErr($k, $e) }; }\n") &&
+				js_str(em, "  return { $ok: true, value: ") &&
+				emit_marshal_call_expr(em, fn.ret_type, false, rbv) && js_str(em, " };\n}\n")
+		}
 		return js_str(em, "  if ($r === $FAIL) { const $e = $err.v; $err.k = 0; $err.v = undefined; ") &&
 			js_str(em, "return { $ok: false, error: $e }; }\n") &&
 			js_str(em, "  return { $ok: true, value: ") &&
-			emit_boundary_int_conv(em, fn.ret_type, false, rbv, 0) && js_str(em, " };\n}\n")
+			emit_marshal_call_expr(em, fn.ret_type, false, rbv) && js_str(em, " };\n}\n")
 	}
 	if fn.abi_mode == .Async_Fail {
+		err_expr := "$mErr($fiber.errK, $fiber.errV)" if em.has_fail_err_marshal else "$fiber.errV"
 		return js_str(em, "  if ($r === $FAIL) { if ($fiber.errK === $CANCEL) ") &&
 			js_str(em, "$defect(\"Panic\", \"cancelled\"); ") &&
-			js_str(em, "return { $ok: false, error: $fiber.errV }; }\n") &&
-			js_str(em, "  return { $ok: true, value: ") &&
-			emit_boundary_int_conv(em, fn.ret_type, false, rbv, 0) && js_str(em, " };\n}\n")
+			js_str(em, "return { $ok: false, error: ") && js_str(em, err_expr) &&
+			js_str(em, " }; }\n  return { $ok: true, value: ") &&
+			emit_marshal_call_expr(em, fn.ret_type, false, rbv) && js_str(em, " };\n}\n")
 	}
 	if fn.abi_mode == .Async || fn.abi_mode == .Async_Cps {
 		if !js_str(em, "  if ($r === $FAIL) $defect(\"Panic\", \"cancelled\");\n") {
@@ -4496,7 +4687,7 @@ emit_wrapper_return :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool {
 		return js_str(em, "}\n")
 	}
 	return js_str(em, "  return ") &&
-		emit_boundary_int_conv(em, fn.ret_type, false, rbv, 0) && js_str(em, ";\n}\n")
+		emit_marshal_call_expr(em, fn.ret_type, false, rbv) && js_str(em, ";\n}\n")
 }
 
 @(private = "package")

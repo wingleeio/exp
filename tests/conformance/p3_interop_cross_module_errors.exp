@@ -1,0 +1,78 @@
+-- feature: p2.err.constructor_subtraction
+-- check-c-backend: true
+-- expect-stdout: direct:charged:1200|declined:invalid_amount|low_funds:2500
+-- expect-stdout: staged:ok:2500|inner_declined:invalid_amount|outer_low:4000
+-- expect-stdout: refutable:exact_zero|other_low:500
+-- expect-stdout: fullqual:fq_declined:invalid_amount|fq_low:1000
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+import "lib/billing_errors"
+
+fn tryCharge(cents: Int) -> String
+    handle
+        charged = billing_errors.chargeCard(cents)
+        "charged:{charged}"
+    with
+        fn Fail.raise(billing_errors.CardDeclined(r)) "declined:{r}" end
+        fn Fail.raise(billing_errors.InsufficientFunds(n)) "low_funds:{n}" end
+    end
+end
+
+fn handleDeclinedOnly(cents: Int) -> String ! {Fail<billing_errors.BillingErr[InsufficientFunds]>}
+    handle
+        charged = billing_errors.chargeCard(cents)
+        "ok:{charged}"
+    with
+        fn Fail.raise(billing_errors.CardDeclined(r)) "inner_declined:{r}" end
+    end
+end
+
+fn stagedCharge(cents: Int) -> String
+    handle handleDeclinedOnly(cents) with
+        fn Fail.raise(billing_errors.InsufficientFunds(n)) "outer_low:{n}" end
+    end
+end
+
+fn refutableCrossModule(cents: Int) -> String
+    handle
+        handle
+            _ = billing_errors.chargeCard(cents)
+            "ok"
+        with
+            fn Fail.raise(billing_errors.CardDeclined("invalid_amount")) "exact_zero" end
+        end
+    with
+        fn Fail.raise(billing_errors.CardDeclined(r)) "other_declined:{r}" end
+        fn Fail.raise(billing_errors.InsufficientFunds(n)) "other_low:{n}" end
+    end
+end
+
+fn qualifiedThreeSeg(cents: Int) -> String
+    handle
+        charged = billing_errors.chargeCard(cents)
+        "fq_ok:{charged}"
+    with
+        fn Fail.raise(billing_errors.BillingErr.CardDeclined(r)) "fq_declined:{r}" end
+        fn Fail.raise(billing_errors.BillingErr.InsufficientFunds(n)) "fq_low:{n}" end
+    end
+end
+
+export fn main()
+    d1 = tryCharge(1200)
+    d2 = tryCharge(0)
+    d3 = tryCharge(7500)
+    print("direct:{d1}|{d2}|{d3}")
+
+    s1 = stagedCharge(2500)
+    s2 = stagedCharge(-50)
+    s3 = stagedCharge(9000)
+    print("staged:{s1}|{s2}|{s3}")
+
+    r1 = refutableCrossModule(0)
+    r2 = refutableCrossModule(5500)
+    print("refutable:{r1}|{r2}")
+
+    f1 = qualifiedThreeSeg(-1)
+    f2 = qualifiedThreeSeg(6000)
+    print("fullqual:{f1}|{f2}")
+end

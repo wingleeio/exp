@@ -550,8 +550,10 @@ build_js_target :: proc(
 	js_name := fmt_concat2(comp, stem, ".mjs")
 	map_name := fmt_concat2(comp, stem, ".mjs.map")
 	dts_name := fmt_concat2(comp, stem, ".d.ts")
+	dmts_name := fmt_concat2(comp, stem, ".d.mts")
 	if !parsed.no_cache && build_cache_is_hit(
-		sess, out_dir, stem, js_name, map_name, dts_name, parsed.file_path, parsed.virtual_clock,
+		sess, out_dir, stem, js_name, map_name, dts_name, dmts_name,
+		parsed.file_path, parsed.virtual_clock,
 	) {
 		hit_res := Compile_Result{
 			ok        = true,
@@ -582,7 +584,8 @@ build_js_target :: proc(
 	scratch := sess.lifetimes.pass_scratch
 	if !write_build_artifact(out_dir, js_name, res.js_bytes, scratch) ||
 		!write_build_artifact(out_dir, map_name, res.map_bytes, scratch) ||
-		!write_build_artifact(out_dir, dts_name, res.dts_bytes, scratch) {
+		!write_build_artifact(out_dir, dts_name, res.dts_bytes, scratch) ||
+		!write_build_artifact(out_dir, dmts_name, res.dts_bytes, scratch) {
 		_, _ = os.write_string(os.stderr, "error: failed to write build output file\n")
 		return res, false, 1
 	}
@@ -960,9 +963,10 @@ cmd_stats :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 	js_name := fmt_concat2(comp, stem, ".mjs")
 	map_name := fmt_concat2(comp, stem, ".mjs.map")
 	dts_name := fmt_concat2(comp, stem, ".d.ts")
+	dmts_name := fmt_concat2(comp, stem, ".d.mts")
 	res: Compile_Result
 	if parsed.incremental && build_cache_is_hit(
-		sess, out_dir, stem, js_name, map_name, dts_name, parsed.file_path, false,
+		sess, out_dir, stem, js_name, map_name, dts_name, dmts_name, parsed.file_path, false,
 	) {
 		res = Compile_Result{
 			ok        = true,

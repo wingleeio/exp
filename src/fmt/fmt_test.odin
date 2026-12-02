@@ -438,16 +438,43 @@ run_conformance_dir_fmt :: proc(
 	}
 }
 
+@(private = "file")
+join_conformance_dir :: proc(rel: string, alloc: mem.Allocator) -> string {
+	joined: string
+	err1: os.Error
+	if len(rel) > 0 {
+		parts := [6]string{#directory, "..", "..", "tests", "conformance", rel}
+		joined, err1 = os.join_path(parts[:], alloc)
+	} else {
+		parts := [5]string{#directory, "..", "..", "tests", "conformance"}
+		joined, err1 = os.join_path(parts[:], alloc)
+	}
+	assert(err1 == nil)
+	cleaned, err2 := os.clean_path(joined, alloc)
+	if err2 == nil {
+		delete(joined, alloc)
+		return cleaned
+	}
+	return joined
+}
+
 @(test)
 test_format_all_conformance_files_idempotent :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	d0 := join_conformance_dir("", alloc)
+	defer delete(d0, alloc)
+	d1 := join_conformance_dir("lib", alloc)
+	defer delete(d1, alloc)
+	d2 := join_conformance_dir("defects", alloc)
+	defer delete(d2, alloc)
+	d3 := join_conformance_dir("neg", alloc)
+	defer delete(d3, alloc)
 	valid_count := 0
 	invalid_count := 0
-	run_conformance_dir_fmt(t, "/home/user/exp/tests/conformance", &valid_count, &invalid_count)
-	run_conformance_dir_fmt(t, "/home/user/exp/tests/conformance/lib", &valid_count, &invalid_count)
-	run_conformance_dir_fmt(
-		t, "/home/user/exp/tests/conformance/defects", &valid_count, &invalid_count,
-	)
-	run_conformance_dir_fmt(t, "/home/user/exp/tests/conformance/neg", &valid_count, &invalid_count)
+	run_conformance_dir_fmt(t, d0, &valid_count, &invalid_count)
+	run_conformance_dir_fmt(t, d1, &valid_count, &invalid_count)
+	run_conformance_dir_fmt(t, d2, &valid_count, &invalid_count)
+	run_conformance_dir_fmt(t, d3, &valid_count, &invalid_count)
 	testing.expectf(t, valid_count >= 100, "expected >= 100 valid files, got %d", valid_count)
 	testing.expectf(t, invalid_count >= 5, "expected >= 5 invalid files, got %d", invalid_count)
 }

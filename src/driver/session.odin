@@ -131,6 +131,7 @@ Link_Mod_Maps :: struct {
 	float_base:   u32,
 	str_base:     u32,
 	func_start:   u32,
+	type_remap:   []base.Type_Id,
 	func_map:     []base.Func_Id,
 	global_map:   []core_ir.Global_Id,
 	local_map:    []core_ir.Local_Id,
@@ -696,11 +697,12 @@ remap_core_id :: proc(id: base.Core_Id, node_base: u32) -> base.Core_Id {
 }
 
 @(private = "file")
-remap_type_id :: proc(id: base.Type_Id, type_base: u32) -> base.Type_Id {
-	if id == base.INVALID_TYPE {
+remap_type_via :: proc(type_remap: []base.Type_Id, id: base.Type_Id) -> base.Type_Id {
+	idx := u32(id)
+	if idx == 0 || int(idx) >= len(type_remap) {
 		return base.INVALID_TYPE
 	}
-	return base.Type_Id(type_base + u32(id) - 1)
+	return type_remap[idx]
 }
 
 @(private = "file")
@@ -846,6 +848,146 @@ link_copy_pools :: proc(
 }
 
 @(private = "file")
+is_local_only_nominal_type :: proc(s: ^sema.Sema, name: base.Str_Id) -> bool {
+	if name == base.INVALID_STR || name == s.prelude.s_range {
+		return false
+	}
+	has_local := false
+	for i := u32(1); i < s.type_defs.count; i += 1 {
+		td := s.type_defs.items[i]
+		if td.name != name {
+			continue
+		}
+		if td.is_imported || td.is_builtin {
+			return false
+		}
+		has_local = true
+	}
+	return has_local
+}
+
+@(private = "file")
+record_field_names_match :: proc(
+	dst: ^core_ir.Core_Builder,
+	cand: core_ir.Core_Type_Desc,
+	src: ^core_ir.Core_Module,
+	td: core_ir.Core_Type_Desc,
+) -> bool {
+	if cand.fields_len != td.fields_len {
+		return false
+	}
+	for k := u32(0); k < u32(td.fields_len); k += 1 {
+		df := dst.fields_table.items[cand.fields_start + k]
+		sf := src.fields_table[td.fields_start + k]
+		if df.name != sf.name || df.occ_index != sf.occ_index {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+variant_ctors_match :: proc(
+	dst: ^core_ir.Core_Builder,
+	cand: core_ir.Core_Type_Desc,
+	src: ^core_ir.Core_Module,
+	td: core_ir.Core_Type_Desc,
+) -> bool {
+	if cand.ctors_len != td.ctors_len {
+		return false
+	}
+	for k := u32(0); k < u32(td.ctors_len); k += 1 {
+		dc := dst.ctors_table.items[cand.ctors_start + k]
+		sc := src.ctors_table[td.ctors_start + k]
+		if dc.name != sc.name || dc.tag != sc.tag ||
+			dc.fields_len != sc.fields_len || dc.has_named_fields != sc.has_named_fields {
+			return false
+		}
+		for f := u32(0); f < u32(sc.fields_len); f += 1 {
+			df := dst.fields_table.items[dc.fields_start + f]
+			sf := src.fields_table[sc.fields_start + f]
+			if df.name != sf.name {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+canonical_type_matches :: proc(
+	dst: ^core_ir.Core_Builder,
+	cand: core_ir.Core_Type_Desc,
+	src: ^core_ir.Core_Module,
+	td: core_ir.Core_Type_Desc,
+) -> bool {
+	if cand.kind != td.kind || cand.is_erased_distinct != td.is_erased_distinct ||
+		cand.is_affine != td.is_affine {
+		return false
+	}
+	if td.is_erased_distinct {
+		if cand.name != td.name {
+			return false
+		}
+		if td.kind == .Record {
+			return record_field_names_match(dst, cand, src, td)
+		}
+		if td.kind == .Variant {
+			return variant_ctors_match(dst, cand, src, td)
+		}
+		return true
+	}
+	switch td.kind {
+	case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Error_Union, .Semaphore:
+		return true
+	case .Variant:
+		return cand.name == td.name && variant_ctors_match(dst, cand, src, td)
+	case .Record:
+		return cand.name == td.name && record_field_names_match(dst, cand, src, td)
+	case .Opaque_Extern:
+		return cand.name == td.name && cand.is_host_handle == td.is_host_handle
+	case .Tuple, .Option, .List, .Vector, .Map, .Ref, .Fn, .Handler, .Fiber, .Channel, .Poly_Var:
+		return false
+	}
+	unreachable()
+}
+
+@(private = "file")
+find_canonical_type_in_dst :: proc(
+	dst: ^core_ir.Core_Builder,
+	prior_types: u32,
+	lm: ^Loaded_Module,
+	src: ^core_ir.Core_Module,
+	td: core_ir.Core_Type_Desc,
+) -> (base.Type_Id, bool) {
+	if prior_types <= 1 {
+		return base.INVALID_TYPE, false
+	}
+	need_name := td.is_erased_distinct
+	if !need_name {
+		switch td.kind {
+		case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Error_Union, .Semaphore:
+		case .Variant, .Record, .Opaque_Extern:
+			need_name = true
+		case .Tuple, .Option, .List, .Vector, .Map, .Ref, .Fn, .Handler, .Fiber, .Channel,
+			.Poly_Var:
+			return base.INVALID_TYPE, false
+		}
+	}
+	if need_name {
+		if td.name == base.INVALID_STR || is_local_only_nominal_type(&lm.sema_ctx, td.name) {
+			return base.INVALID_TYPE, false
+		}
+	}
+	for ci := u32(1); ci < prior_types; ci += 1 {
+		if canonical_type_matches(dst, dst.types_table.items[ci], src, td) {
+			return base.Type_Id(ci), true
+		}
+	}
+	return base.INVALID_TYPE, false
+}
+
+@(private = "file")
 link_copy_type_fields_and_ctors :: proc(
 	dst: ^core_ir.Core_Builder,
 	src: ^core_ir.Core_Module,
@@ -860,7 +1002,7 @@ link_copy_type_fields_and_ctors :: proc(
 		for f, i in src.fields_table {
 			f_copy[i] = core_ir.Core_Type_Field{
 				name      = f.name,
-				type_id   = remap_type_id(f.type_id, m.type_base),
+				type_id   = remap_type_via(m.type_remap, f.type_id),
 				occ_index = f.occ_index,
 			}
 		}
@@ -888,35 +1030,48 @@ link_copy_type_fields_and_ctors :: proc(
 @(private = "file")
 link_copy_types :: proc(
 	dst: ^core_ir.Core_Builder,
-	src: ^core_ir.Core_Module,
+	lm: ^Loaded_Module,
 	m: ^Link_Mod_Maps,
 	scratch: mem.Allocator,
 ) -> bool {
-	m.type_base = dst.types_table.count
+	src := &lm.core_mod
+	prior_types := dst.types_table.count
+	m.type_base = prior_types
 	m.fields_base = dst.fields_table.count
 	m.ctors_base = dst.ctors_table.count
+	next_dst_tid := prior_types
+	for i := u32(1); int(i) < len(src.types_table); i += 1 {
+		if canon, found := find_canonical_type_in_dst(
+			dst, prior_types, lm, src, src.types_table[i],
+		); found {
+			m.type_remap[i] = canon
+		} else {
+			m.type_remap[i] = base.Type_Id(next_dst_tid)
+			next_dst_tid += 1
+		}
+	}
 	if !link_copy_type_fields_and_ctors(dst, src, m, scratch) {
 		return false
 	}
-	for i := 1; i < len(src.types_table); i += 1 {
+	for i := u32(1); int(i) < len(src.types_table); i += 1 {
+		if u32(m.type_remap[i]) < prior_types {
+			continue
+		}
 		td := src.types_table[i]
-		td.elem_type = remap_type_id(td.elem_type, m.type_base)
-		td.value_type = remap_type_id(td.value_type, m.type_base)
-		td.fn_ret = remap_type_id(td.fn_ret, m.type_base)
-		td.underlying_type = remap_type_id(td.underlying_type, m.type_base)
-		if td.fields_len > 0 {
-			td.fields_start += m.fields_base
-		}
-		if td.ctors_len > 0 {
-			td.ctors_start += m.ctors_base
-		}
+		td.elem_type = remap_type_via(m.type_remap, td.elem_type)
+		td.value_type = remap_type_via(m.type_remap, td.value_type)
+		td.fn_ret = remap_type_via(m.type_remap, td.fn_ret)
+		td.underlying_type = remap_type_via(m.type_remap, td.underlying_type)
+		td.fields_start = (td.fields_start + m.fields_base) if td.fields_len > 0 else 0
+		td.ctors_start = (td.ctors_start + m.ctors_base) if td.ctors_len > 0 else 0
 		if td.fn_params_len > 0 {
 			ps, p_ok := alloc_zero_slice(scratch, base.Type_Id, u32(td.fn_params_len))
 			if !p_ok {
 				return false
 			}
 			for j := u32(0); j < u32(td.fn_params_len); j += 1 {
-				ps[j] = remap_type_id(base.Type_Id(src.extra[td.fn_params_start + j]), m.type_base)
+				raw_t := base.Type_Id(src.extra[td.fn_params_start + j])
+				ps[j] = remap_type_via(m.type_remap, raw_t)
 			}
 			n_start, n_len, add_ok := core_ir.add_type_id_list(dst, ps)
 			if !add_ok {
@@ -924,10 +1079,14 @@ link_copy_types :: proc(
 			}
 			td.fn_params_start = n_start
 			td.fn_params_len = n_len
+		} else {
+			td.fn_params_start = 0
 		}
-		if _, ok := core_ir.add_type(dst, td); !ok {
+		added_tid, ok := core_ir.add_type(dst, td)
+		if !ok {
 			return false
 		}
+		assert(added_tid == m.type_remap[i])
 	}
 	return true
 }
@@ -948,7 +1107,7 @@ link_copy_effects :: proc(
 		}
 		for k := u32(0); k < u32(ed.ops_len); k += 1 {
 			opd := src.effect_ops[ed.ops_start + k]
-			opd.ret_type = remap_type_id(opd.ret_type, m.type_base)
+			opd.ret_type = remap_type_via(m.type_remap, opd.ret_type)
 			if opd.params_len > 0 {
 				ps, p_ok := alloc_zero_slice(scratch, base.Type_Id, u32(opd.params_len))
 				if !p_ok {
@@ -956,7 +1115,7 @@ link_copy_effects :: proc(
 				}
 				for j := u32(0); j < u32(opd.params_len); j += 1 {
 					raw_t := base.Type_Id(src.extra[opd.params_start + j])
-					ps[j] = remap_type_id(raw_t, m.type_base)
+					ps[j] = remap_type_via(m.type_remap, raw_t)
 				}
 				ns, nl, add_ok := core_ir.add_type_id_list(dst, ps)
 				if !add_ok {
@@ -988,7 +1147,7 @@ link_copy_fn_locals :: proc(
 	l_end := fn.locals_start + u32(fn.locals_len)
 	for li := fn.params_start; li < p_end; li += 1 {
 		loc := src.locals[li]
-		loc.type_id = remap_type_id(loc.type_id, m.type_base)
+		loc.type_id = remap_type_via(m.type_remap, loc.type_id)
 		nl, ok := core_ir.add_func_param(dst, new_fn, loc)
 		if !ok {
 			return false
@@ -997,7 +1156,7 @@ link_copy_fn_locals :: proc(
 	}
 	for li := fn.cap_params_start; li < c_end; li += 1 {
 		loc := src.locals[li]
-		loc.type_id = remap_type_id(loc.type_id, m.type_base)
+		loc.type_id = remap_type_via(m.type_remap, loc.type_id)
 		nl, ok := core_ir.add_func_cap_param(dst, new_fn, loc)
 		if !ok {
 			return false
@@ -1006,7 +1165,7 @@ link_copy_fn_locals :: proc(
 	}
 	for li := c_end; li < l_end; li += 1 {
 		loc := src.locals[li]
-		loc.type_id = remap_type_id(loc.type_id, m.type_base)
+		loc.type_id = remap_type_via(m.type_remap, loc.type_id)
 		nl, ok := core_ir.add_func_local(dst, new_fn, loc)
 		if !ok {
 			return false
@@ -1035,15 +1194,15 @@ link_copy_externs :: proc(
 			return false
 		}
 		for j := u32(0); j < u32(ext.params_len); j += 1 {
-			ps[j] = remap_type_id(base.Type_Id(src.extra[ext.params_start + j]), m.type_base)
+			ps[j] = remap_type_via(m.type_remap, base.Type_Id(src.extra[ext.params_start + j]))
 		}
 		meta := ext.target_meta
 		if jm, is_js := meta.(core_ir.Js_Extern_Meta); is_js {
-			jm.throws_fail_ty = remap_type_id(jm.throws_fail_ty, m.type_base)
+			jm.throws_fail_ty = remap_type_via(m.type_remap, jm.throws_fail_ty)
 			meta = jm
 		}
 		ne, e_ok := core_ir.add_extern(
-			dst, ext.name, ps, remap_type_id(ext.ret_type, m.type_base),
+			dst, ext.name, ps, remap_type_via(m.type_remap, ext.ret_type),
 			ext.effect_flags, ext.abi_mode, meta, ext.span,
 		)
 		if !e_ok {
@@ -1096,7 +1255,7 @@ link_reserve_funcs_and_externs :: proc(
 			flags -= {.Is_Exported}
 		}
 		flags -= {.Is_Extern}
-		ret_ty := remap_type_id(fn.ret_type, m.type_base)
+		ret_ty := remap_type_via(m.type_remap, fn.ret_type)
 		nfn, r_ok := core_ir.reserve_func(
 			dst, fn.name, ret_ty, fn.effect_flags, fn.abi_mode, flags, fn.span,
 		)
@@ -1144,8 +1303,11 @@ link_copy_handlers_and_globals :: proc(
 		}
 	}
 	for i := u32(1); int(i) < len(src.types_table); i += 1 {
-		dst_tid := m.type_base + i - 1
-		td := &dst.types_table.items[dst_tid]
+		dst_tid := m.type_remap[i]
+		if u32(dst_tid) < m.type_base {
+			continue
+		}
+		td := &dst.types_table.items[u32(dst_tid)]
 		td.handler_effect_id = remap_effect_id(td.handler_effect_id, m.effect_base)
 		td.close_fn = remap_func_id(td.close_fn, m.func_map)
 	}
@@ -1164,7 +1326,7 @@ link_copy_handlers_and_globals :: proc(
 		if !is_root {
 			gflags -= {.Is_Exported}
 		}
-		gty := remap_type_id(glb.type_id, m.type_base)
+		gty := remap_type_via(m.type_remap, glb.type_id)
 		ginit := remap_core_id(glb.init, m.node_base)
 		ng, g_ok := core_ir.add_global(dst, glb.name, gty, ginit, gflags, glb.span)
 		if !g_ok {
@@ -1714,7 +1876,7 @@ remap_node_effects :: proc(
 		return nd, ok
 	case .Perform_Fail:
 		nd.a = u32(remap_core_id(base.Core_Id(d.a), m.node_base))
-		nd.b = u32(remap_type_id(base.Type_Id(d.b), m.type_base))
+		nd.b = u32(remap_type_via(m.type_remap, base.Type_Id(d.b)))
 		return nd, true
 	case .Resume_Cont:
 		nd.a = u32(remap_local_id(core_ir.Local_Id(d.a), m.local_map))
@@ -1776,7 +1938,7 @@ link_finish_fn_bodies_and_exports :: proc(
 		nex := ex
 		nex.func_id = remap_func_id(ex.func_id, m.func_map)
 		nex.global_id = remap_global_id(ex.global_id, m.global_map)
-		nex.type_id = remap_type_id(ex.type_id, m.type_base)
+		nex.type_id = remap_type_via(m.type_remap, ex.type_id)
 		if !core_ir.add_export(dst, nex) {
 			return false
 		}
@@ -1799,7 +1961,7 @@ link_copy_nodes_and_bodies :: proc(
 		flags := src.flags[i]
 		eff := src.eff_flags[i]
 		abi := src.abi_modes[i]
-		ty := remap_type_id(src.types[i], m.type_base)
+		ty := remap_type_via(m.type_remap, src.types[i])
 		nd: core_ir.Core_Node_Data
 		ok := false
 		switch op {
@@ -1860,13 +2022,16 @@ link_core_modules :: proc(
 	}
 	for ti := u32(0); int(ti) < len(topo); ti += 1 {
 		src := &mods[topo[ti]].core_mod
-		ok0, ok1, ok2, ok3, ok4: bool
+		ok0, ok1, ok2, ok3, ok4, ok5: bool
 		maps[ti].func_map, ok0 = alloc_zero_slice(scratch, base.Func_Id, u32(len(src.funcs)))
 		maps[ti].global_map, ok1 = alloc_zero_slice(scratch, core_ir.Global_Id, u32(len(src.globals)))
 		maps[ti].local_map, ok2 = alloc_zero_slice(scratch, core_ir.Local_Id, u32(len(src.locals)))
 		maps[ti].ext_map, ok3 = alloc_zero_slice(scratch, core_ir.Extern_Id, u32(len(src.externs)))
 		maps[ti].ext_to_fn, ok4 = alloc_zero_slice(scratch, base.Func_Id, u32(len(src.externs)))
-		if !(ok0 && ok1 && ok2 && ok3 && ok4) {
+		maps[ti].type_remap, ok5 = alloc_zero_slice(
+			scratch, base.Type_Id, u32(len(src.types_table)),
+		)
+		if !(ok0 && ok1 && ok2 && ok3 && ok4 && ok5) {
 			return 0, false
 		}
 	}
@@ -1876,7 +2041,7 @@ link_core_modules :: proc(
 		if !link_copy_pools(out_builder, &lm.core_mod, &maps[ti]) {
 			return 0, false
 		}
-		if !link_copy_types(out_builder, &lm.core_mod, &maps[ti], scratch) {
+		if !link_copy_types(out_builder, lm, &maps[ti], scratch) {
 			return 0, false
 		}
 		if !link_copy_effects(out_builder, &lm.core_mod, &maps[ti], scratch) {
@@ -2140,6 +2305,7 @@ verify_and_finish_builder :: proc(
 	b.counters = nil
 	mod := core_ir.builder_finish(b)
 	b.counters = saved_cnt
+	_ = core_ir.compute_may_touch_sync_fail(&mod, sess.lifetimes.pass_scratch)
 	_ = core_ir.compute_uniqueness_flags(&mod, sess.lifetimes.pass_scratch)
 	vres := core_ir.verify_module(&mod, sess.lifetimes.pass_scratch)
 	base.lifetimes_reset_scratch(&sess.lifetimes, false)

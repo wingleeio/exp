@@ -146,9 +146,17 @@ Js_Emitter :: struct {
 	cps_k_seq:             u32,
 	active_ctrl_prompt_t:  u32,
 	active_ctrl_body_k_t:  u32,
-	cps_break_k:           i32,
-	cps_cont_k:            i32,
-	err:                   Emit_Error_Kind,
+	cps_break_k:              i32,
+	cps_cont_k:               i32,
+	ty_needs_marshal:         []u8,
+	marshal_visit_bits:       []u64,
+	marshal_work_stack:       []base.Type_Id,
+	marshal_dir:              []u8,
+	fail_err_types:           []bool,
+	fail_err_needs_marshal:   []bool,
+	has_exported_fail_fn:     bool,
+	has_fail_err_marshal:     bool,
+	err:                      Emit_Error_Kind,
 }
 
 @(private = "package")
@@ -351,79 +359,6 @@ is_primitive_eq_type :: proc(mod: ^core_ir.Core_Module, ty_id: base.Type_Id) -> 
 		return false
 	}
 	unreachable()
-}
-
-@(private = "file")
-push_ty_work :: proc(stack: ^[64]base.Type_Id, top: ^u32, id: base.Type_Id) -> bool {
-	if id == base.INVALID_TYPE {
-		return true
-	}
-	if top^ >= 64 {
-		return false
-	}
-	stack[top^] = id
-	top^ += 1
-	return true
-}
-
-@(private = "package")
-type_contains_int :: proc(mod: ^core_ir.Core_Module, root: base.Type_Id) -> bool {
-	stack: [64]base.Type_Id
-	top: u32 = 0
-	if !push_ty_work(&stack, &top, root) {
-		return true
-	}
-	steps: u32 = 0
-	for top > 0 && steps < 256 {
-		steps += 1
-		top -= 1
-		cur := unwrap_distinct_type(mod, stack[top])
-		idx := u32(cur)
-		if idx == 0 || int(idx) >= len(mod.types_table) {
-			continue
-		}
-		td := mod.types_table[idx]
-		switch td.kind {
-		case .Int:
-			return true
-		case .Unit, .Never, .Bool, .Float, .String, .Bytes, .Semaphore, .Opaque_Extern,
-			.Poly_Var, .Handler, .Fn:
-		case .Option, .List, .Vector, .Ref, .Fiber, .Channel:
-			if !push_ty_work(&stack, &top, td.elem_type) {
-				return true
-			}
-		case .Map:
-			if !push_ty_work(&stack, &top, td.elem_type) ||
-				!push_ty_work(&stack, &top, td.value_type) {
-				return true
-			}
-		case .Record, .Tuple:
-			end, ok := base.checked_add_u32(td.fields_start, u32(td.fields_len))
-			if ok && int(end) <= len(mod.fields_table) {
-				for i := td.fields_start; i < end; i += 1 {
-					if !push_ty_work(&stack, &top, mod.fields_table[i].type_id) {
-						return true
-					}
-				}
-			}
-		case .Variant, .Error_Union:
-			c_end, c_ok := base.checked_add_u32(td.ctors_start, u32(td.ctors_len))
-			if c_ok && int(c_end) <= len(mod.ctors_table) {
-				for ci := td.ctors_start; ci < c_end; ci += 1 {
-					c := mod.ctors_table[ci]
-					f_end, f_ok := base.checked_add_u32(c.fields_start, u32(c.fields_len))
-					if f_ok && int(f_end) <= len(mod.fields_table) {
-						for fi := c.fields_start; fi < f_end; fi += 1 {
-							if !push_ty_work(&stack, &top, mod.fields_table[fi].type_id) {
-								return true
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	return steps >= 256
 }
 
 @(private = "package")
@@ -1155,16 +1090,48 @@ scan_mark_coll_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 }
 
 @(private = "file")
+record_fail_err_type :: proc(em: ^Js_Emitter, ty_id: base.Type_Id) {
+	idx := u32(ty_id)
+	if idx > 0 && int(idx) < len(em.fail_err_types) {
+		em.fail_err_types[idx] = true
+	}
+}
+
+@(private = "file")
+scan_mark_extern_usage :: proc(em: ^Js_Emitter, ext_idx: u32) {
+	mod := em.mod
+	if ext_idx == 0 || int(ext_idx) >= len(mod.externs) {
+		return
+	}
+	em.extern_used[ext_idx] = true
+	em.needs += {.Extern_Validate}
+	ext := mod.externs[ext_idx]
+	if meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta); is_js {
+		if meta.throws_fail_ty != base.INVALID_TYPE {
+			em.needs += {.Fail_Sync, .Extern_Throws}
+			record_fail_err_type(em, meta.throws_fail_ty)
+		}
+		if meta.is_async_bridge {
+			em.needs += {.Async_Rt}
+		}
+	}
+	if em_type_contains_boxed_option(em, ext.ret_type) {
+		em.needs += {.Option_Nested}
+	}
+	if em_type_contains_nonempty_record(em, ext.ret_type) {
+		em.needs += {.Extern_Rec_Validate}
+	}
+}
+
+@(private = "file")
 scan_mark_call_direct_needs :: proc(em: ^Js_Emitter, idx: u32, callee_idx: u32) {
 	mod := em.mod
 	if callee_idx == 0 || int(callee_idx) >= len(mod.funcs) {
 		return
 	}
 	callee := mod.funcs[callee_idx]
-	if .Is_Extern in callee.flags && callee.extern_idx > 0 &&
-		int(callee.extern_idx) < len(mod.externs) {
-		em.extern_used[callee.extern_idx] = true
-		em.needs += {.Extern_Validate}
+	if .Is_Extern in callee.flags {
+		scan_mark_extern_usage(em, u32(callee.extern_idx))
 	}
 	if .Is_Tail_Call in mod.flags[idx] && em.has_cur_fn {
 		if callee.id == em.cur_fn.id {
@@ -1256,20 +1223,15 @@ scan_mark_call_eff_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 	case .Call_Direct:
 		scan_mark_call_direct_needs(em, idx, d.b)
 	case .Call_Extern:
-		if d.b > 0 && int(d.b) < len(mod.externs) {
-			em.extern_used[d.b] = true
-			em.needs += {.Extern_Validate}
-			if meta, is_js := mod.externs[d.b].target_meta.(core_ir.Js_Extern_Meta); is_js {
-				if meta.throws_fail_ty != base.INVALID_TYPE {
-					em.needs += {.Fail_Sync}
-				}
-				if meta.is_async_bridge {
-					em.needs += {.Async_Rt}
-				}
-			}
-		}
+		scan_mark_extern_usage(em, d.b)
 	case .Perform_Fail:
 		em.needs += {.Fail_Sync}
+		record_fail_err_type(em, base.Type_Id(d.b))
+	case .Error_Wrap:
+		record_fail_err_type(em, base.Type_Id(d.b))
+		if d.a > 0 && int(d.a) < len(mod.types) {
+			record_fail_err_type(em, mod.types[d.a])
+		}
 	case .Handle_Scope:
 		scan_mark_handle_scope_needs(em, idx, d)
 	case .Perform_Control:
@@ -1297,7 +1259,7 @@ scan_mark_call_eff_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop, .Continue_Loop,
 		.Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally, .Drop_Affine, .Defect_Trap,
 		.Closure_New, .Call_Indirect, .Dict_Make, .Dict_Call, .Handler_New, .Perform_Service,
-		.Error_Wrap, .Error_Unwrap, .Error_Match_Tag, .Print_Val, .Assert_Cond, .Assert_Eq:
+		.Error_Unwrap, .Error_Match_Tag, .Print_Val, .Assert_Cond, .Assert_Eq:
 	}
 }
 
@@ -1352,7 +1314,7 @@ scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32
 		if .May_Touch_Sync_Fail in mod.flags[idx] {
 			em.needs += {.Fail_Sync}
 		}
-	case .Call_Direct, .Call_Extern, .Perform_Fail, .Handle_Scope, .Perform_Control,
+	case .Call_Direct, .Call_Extern, .Perform_Fail, .Error_Wrap, .Handle_Scope, .Perform_Control,
 		.Resume_Cont, .Async_Prim:
 		scan_mark_call_eff_needs(em, id)
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
@@ -1366,7 +1328,7 @@ scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32
 		.If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While, .Loop_Infinite,
 		.Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break,
 		.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Indirect, .Dict_Make, .Dict_Call,
-		.Handler_New, .Perform_Service, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
+		.Handler_New, .Perform_Service, .Error_Unwrap, .Error_Match_Tag,
 		.Print_Val, .Assert_Cond, .Assert_Eq:
 	}
 }
@@ -1387,8 +1349,25 @@ node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 	case .Call_Direct:
 		fn_idx := mod.data[idx].b
 		if fn_idx > 0 && int(fn_idx) < len(mod.funcs) {
-			abi := mod.funcs[fn_idx].abi_mode
+			callee := mod.funcs[fn_idx]
+			if .Is_Extern in callee.flags && em.cur_fn.abi_mode == .Async_Cps &&
+				callee.extern_idx > 0 && int(callee.extern_idx) < len(mod.externs) {
+				if meta, is_js := mod.externs[callee.extern_idx].target_meta.(core_ir.Js_Extern_Meta);
+					is_js && meta.is_async_bridge {
+					return true
+				}
+			}
+			abi := callee.abi_mode
 			return abi == .Cps || abi == .Async_Cps
+		}
+		return false
+	case .Call_Extern:
+		ext_idx := mod.data[idx].b
+		if em.cur_fn.abi_mode == .Async_Cps && ext_idx > 0 && int(ext_idx) < len(mod.externs) {
+			if meta, is_js := mod.externs[ext_idx].target_meta.(core_ir.Js_Extern_Meta);
+				is_js && meta.is_async_bridge {
+				return true
+			}
 		}
 		return false
 	case .Call_Indirect:
@@ -1407,7 +1386,7 @@ node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
 		.Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
 		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Labeled_Block, .Labeled_Break,
-		.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Extern, .Dict_Make, .Dict_Call,
+		.Drop_Affine, .Defect_Trap, .Closure_New, .Dict_Make, .Dict_Call,
 		.Handler_New, .Perform_Service, .Perform_Fail, .Error_Wrap, .Error_Unwrap,
 		.Error_Match_Tag, .Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
 		return false
@@ -1803,11 +1782,11 @@ func_needs_export_wrapper :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> boo
 	if fn.abi_mode != .Pure || fn.cap_params_len > 0 {
 		return true
 	}
-	if type_contains_int(em.mod, fn.ret_type) {
+	if em_type_needs_marshal(em, fn.ret_type) {
 		return true
 	}
 	for i := u32(0); i < u32(fn.params_len); i += 1 {
-		if type_contains_int(em.mod, em.mod.locals[fn.params_start + i].type_id) {
+		if em_type_needs_marshal(em, em.mod.locals[fn.params_start + i].type_id) {
 			return true
 		}
 	}
@@ -1831,10 +1810,14 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 					exp_name := get_str_from_mod(mod, ex.name)
 					em.fn_direct_ident[idx] = is_valid_js_ident(exp_name) &&
 						!is_js_reserved_word(exp_name)
-				}
-				if wrap && (type_contains_int(mod, fn.ret_type) ||
-					func_params_have_int(mod, fn)) {
-					em.needs += {.Int_Boundary}
+				} else {
+					if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail {
+						em.has_exported_fail_fn = true
+					}
+					seed_marshal_type(em, fn.ret_type, MARSHAL_OUT)
+					for i := u32(0); i < u32(fn.params_len); i += 1 {
+						seed_marshal_type(em, mod.locals[fn.params_start + i].type_id, MARSHAL_IN)
+					}
 				}
 			}
 		case .Global:
@@ -1843,9 +1826,9 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 				glb := mod.globals[idx]
 				em.global_is_exported[idx] = true
 				em.global_export_name[idx] = ex.name
-				if type_contains_int(mod, glb.type_id) {
+				if em_type_needs_marshal(em, glb.type_id) {
 					em.global_needs_wrapper[idx] = true
-					em.needs += {.Int_Boundary}
+					seed_marshal_type(em, glb.type_id, MARSHAL_OUT)
 				}
 			}
 		case .Type:
@@ -1874,16 +1857,6 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 			}
 		}
 	}
-}
-
-@(private = "file")
-func_params_have_int :: proc(mod: ^core_ir.Core_Module, fn: core_ir.Core_Func) -> bool {
-	for i := u32(0); i < u32(fn.params_len); i += 1 {
-		if type_contains_int(mod, mod.locals[fn.params_start + i].type_id) {
-			return true
-		}
-	}
-	return false
 }
 
 @(private = "file")
@@ -1919,7 +1892,7 @@ scan_module :: proc(em: ^Js_Emitter) -> bool {
 	}
 	em.has_cur_fn = false
 	em.cur_fn = {}
-	return true
+	return finalize_marshal_plan(em)
 }
 
 @(private = "file")
@@ -1937,7 +1910,8 @@ init_emitter :: proc(
 	glb_n, ok_g := base.int_to_u32(len(mod.globals))
 	loc_n, ok_l := base.int_to_u32(len(mod.locals))
 	ext_n, ok_e := base.int_to_u32(len(mod.externs))
-	if !ok_n || !ok_f || !ok_g || !ok_l || !ok_e {
+	ty_n, ok_t := base.int_to_u32(len(mod.types_table))
+	if !ok_n || !ok_f || !ok_g || !ok_l || !ok_e || !ok_t {
 		return false
 	}
 	src_name := opts.source_name
@@ -1963,7 +1937,8 @@ init_emitter :: proc(
 	if r_ok {
 		em.ranges = ranges
 	}
-	return alloc_emitter_tables(em, node_n, fn_n, glb_n, loc_n, ext_n)
+	return alloc_marshal_tables(em, ty_n) &&
+		alloc_emitter_tables(em, node_n, fn_n, glb_n, loc_n, ext_n)
 }
 
 @(private = "file")
@@ -2138,6 +2113,7 @@ destroy_emitter :: proc(em: ^Js_Emitter) {
 	free_scratch_slice(s, em.fail_stack)
 	free_scratch_slice(s, em.temp_pool)
 	free_scratch_slice(s, em.sort_buf)
+	destroy_marshal_tables(em)
 }
 
 @(private = "file")
@@ -2223,7 +2199,7 @@ emit_js_module_ex :: proc(
 	if !rt_ok {
 		return Emit_Result{ok = false, error = em.err}
 	}
-	if !emit_hoisted_module_consts(&em) || !emit_all_globals(&em) ||
+	if !emit_marshal_helpers(&em) || !emit_hoisted_module_consts(&em) || !emit_all_globals(&em) ||
 		!emit_all_funcs(&em) || !emit_tests_manifest(&em) {
 		err := em.err if em.err != .None else .Output_Capacity_Exceeded
 		return Emit_Result{ok = false, error = err}

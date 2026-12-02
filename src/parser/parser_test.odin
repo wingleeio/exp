@@ -589,13 +589,42 @@ run_conformance_dir :: proc(t: ^testing.T, dir: string, is_neg: bool) -> int {
 	return count
 }
 
+@(private = "file")
+join_conformance_dir :: proc(rel: string, alloc: mem.Allocator) -> string {
+	joined: string
+	err1: os.Error
+	if len(rel) > 0 {
+		parts := [6]string{#directory, "..", "..", "tests", "conformance", rel}
+		joined, err1 = os.join_path(parts[:], alloc)
+	} else {
+		parts := [5]string{#directory, "..", "..", "tests", "conformance"}
+		joined, err1 = os.join_path(parts[:], alloc)
+	}
+	assert(err1 == nil)
+	cleaned, err2 := os.clean_path(joined, alloc)
+	if err2 == nil {
+		delete(joined, alloc)
+		return cleaned
+	}
+	return joined
+}
+
 @(test)
 test_all_90_conformance_files :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	d0 := join_conformance_dir("", alloc)
+	defer delete(d0, alloc)
+	d1 := join_conformance_dir("lib", alloc)
+	defer delete(d1, alloc)
+	d2 := join_conformance_dir("defects", alloc)
+	defer delete(d2, alloc)
+	d3 := join_conformance_dir("neg", alloc)
+	defer delete(d3, alloc)
 	total := 0
-	total += run_conformance_dir(t, "/home/user/exp/tests/conformance", false)
-	total += run_conformance_dir(t, "/home/user/exp/tests/conformance/lib", false)
-	total += run_conformance_dir(t, "/home/user/exp/tests/conformance/defects", false)
-	total += run_conformance_dir(t, "/home/user/exp/tests/conformance/neg", true)
+	total += run_conformance_dir(t, d0, false)
+	total += run_conformance_dir(t, d1, false)
+	total += run_conformance_dir(t, d2, false)
+	total += run_conformance_dir(t, d3, true)
 	testing.expect(t, total >= 90)
 }
 

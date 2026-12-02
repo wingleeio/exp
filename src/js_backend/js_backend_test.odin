@@ -1025,3 +1025,255 @@ test_show_fmt_option_custom_and_list_get_opt :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(js, "$fmt(o, \">10\", 1)"))
 	testing.expect(t, strings.contains(js, "$listGetOpt(xs, 0)"))
 }
+
+@(private = "file")
+Marshal_Test_Types :: struct {
+	pt:         Prim_Types,
+	invoice_ty: base.Type_Id,
+	pay_ty:     base.Type_Id,
+	tree_ty:    base.Type_Id,
+	opt_opt_i:  base.Type_Id,
+	map_si:     base.Type_Id,
+	err_ty:     base.Type_Id,
+}
+
+@(private = "file")
+init_marshal_test_types :: proc(env: ^Test_Env, b: ^core_ir.Core_Builder) -> Marshal_Test_Types {
+	pt := init_prim_types(b)
+	inv_fs, inv_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "id"), type_id = pt.int_ty},
+		{name = intern_req(env, "note"), type_id = pt.str_ty},
+	})
+	inv_cs, inv_cl, _ := core_ir.add_type_ctors(b, []core_ir.Core_Ctor_Desc{{
+		name = intern_req(env, "Invoice"), tag = 0, fields_start = inv_fs, fields_len = inv_fl,
+		has_named_fields = true,
+	}})
+	inv_ty := must_id(core_ir.add_type(b, {
+		kind = .Variant, name = intern_req(env, "Invoice"), ctors_start = inv_cs, ctors_len = inv_cl,
+	}))
+	p0_fs, p0_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{{type_id = pt.int_ty}})
+	p1_fs, p1_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{type_id = pt.int_ty}, {type_id = pt.str_ty},
+	})
+	pay_cs, pay_cl, _ := core_ir.add_type_ctors(b, []core_ir.Core_Ctor_Desc{
+		{name = intern_req(env, "Cash"), tag = 0, fields_start = p0_fs, fields_len = p0_fl},
+		{name = intern_req(env, "Card"), tag = 1, fields_start = p1_fs, fields_len = p1_fl},
+		{name = intern_req(env, "Free"), tag = 2},
+	})
+	pay_ty := must_id(core_ir.add_type(b, {
+		kind = .Variant, name = intern_req(env, "Payment"), ctors_start = pay_cs, ctors_len = pay_cl,
+	}))
+	lf_fs, lf_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{{type_id = pt.int_ty}})
+	nd_fs, nd_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{type_id = pt.unit_ty}, {type_id = pt.unit_ty},
+	})
+	tr_cs, tr_cl, _ := core_ir.add_type_ctors(b, []core_ir.Core_Ctor_Desc{
+		{name = intern_req(env, "Leaf"), tag = 0, fields_start = lf_fs, fields_len = lf_fl},
+		{name = intern_req(env, "Node"), tag = 1, fields_start = nd_fs, fields_len = nd_fl},
+	})
+	tree_ty := must_id(core_ir.add_type(b, {
+		kind = .Variant, name = intern_req(env, "Tree"), ctors_start = tr_cs, ctors_len = tr_cl,
+	}))
+	b.fields_table.items[nd_fs].type_id = tree_ty
+	b.fields_table.items[nd_fs + 1].type_id = tree_ty
+	opt_i := must_id(core_ir.add_type(b, {kind = .Option, elem_type = pt.int_ty}))
+	opt_opt_i := must_id(core_ir.add_type(b, {kind = .Option, elem_type = opt_i}))
+	map_si := must_id(core_ir.add_type(b, {
+		kind = .Map, elem_type = pt.str_ty, value_type = pt.int_ty,
+	}))
+	e_fs, e_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{{type_id = pt.int_ty}})
+	e_cs, e_cl, _ := core_ir.add_type_ctors(b, []core_ir.Core_Ctor_Desc{
+		{name = intern_req(env, "BadCode"), tag = 0, fields_start = e_fs, fields_len = e_fl},
+	})
+	err_ty := must_id(core_ir.add_type(b, {
+		kind = .Variant, name = intern_req(env, "ApiErr"), ctors_start = e_cs, ctors_len = e_cl,
+	}))
+	return {pt, inv_ty, pay_ty, tree_ty, opt_opt_i, map_si, err_ty}
+}
+
+@(private = "file")
+add_echo_export :: proc(
+	env: ^Test_Env,
+	b: ^core_ir.Core_Builder,
+	name: string,
+	ty: base.Type_Id,
+) {
+	fn := must_id(core_ir.reserve_func(b, intern_req(env, name), ty, {}, .Pure))
+	core_ir.begin_func_locals(b, fn)
+	p := add_param_req(env, b, fn, "v", ty)
+	core_ir.set_func_body(b, fn, must_id(core_ir.emit_local_get(b, p, ty)))
+	assert(core_ir.add_export(b, {name = intern_req(env, name), kind = .Func, func_id = fn}))
+}
+
+@(private = "file")
+build_marshal_boundary_module :: proc(env: ^Test_Env, b: ^core_ir.Core_Builder) {
+	mt := init_marshal_test_types(env, b)
+	add_echo_export(env, b, "echoInvoice", mt.invoice_ty)
+	add_echo_export(env, b, "echoPayment", mt.pay_ty)
+	add_echo_export(env, b, "echoTree", mt.tree_ty)
+	add_echo_export(env, b, "echoNestedOpt", mt.opt_opt_i)
+	add_echo_export(env, b, "echoMap", mt.map_si)
+	fail_fn := must_id(core_ir.reserve_func(
+		b, intern_req(env, "failWithCode"), mt.pt.int_ty, {.Fail}, .Fail,
+	))
+	core_ir.begin_func_locals(b, fail_fn)
+	pn := add_param_req(env, b, fail_fn, "n", mt.pt.int_ty)
+	gn := must_id(core_ir.emit_local_get(b, pn, mt.pt.int_ty))
+	ev := must_id(core_ir.emit_variant_new(b, 0, []base.Core_Id{gn}, mt.err_ty))
+	raise_n := must_id(core_ir.emit_perform_fail(b, ev, mt.err_ty, mt.pt.never_ty))
+	core_ir.set_func_body(b, fail_fn, raise_n)
+	assert(core_ir.add_export(b, {
+		name = intern_req(env, "Invoice"), kind = .Type, type_id = mt.invoice_ty,
+	}))
+	assert(core_ir.add_export(b, {
+		name = intern_req(env, "Payment"), kind = .Type, type_id = mt.pay_ty,
+	}))
+	assert(core_ir.add_export(b, {
+		name = intern_req(env, "Tree"), kind = .Type, type_id = mt.tree_ty,
+	}))
+	assert(core_ir.add_export(b, {
+		name = intern_req(env, "ApiErr"), kind = .Type, type_id = mt.err_ty,
+	}))
+	assert(core_ir.add_export(b, {
+		name = intern_req(env, "failWithCode"), kind = .Func, func_id = fail_fn,
+	}))
+}
+
+@(test)
+test_marshal_variants_recursive_option_map_fail :: proc(t: ^testing.T) {
+	env: Test_Env
+	env_init(t, &env)
+	defer env_destroy(t, &env)
+	b: core_ir.Core_Builder
+	init_builder(t, &env, &b, "marshal_all")
+	defer core_ir.builder_destroy(&b)
+	build_marshal_boundary_module(&env, &b)
+	mod := core_ir.builder_finish(&b)
+	bufs: Emit_Out_Bufs
+	bufs_init(&env, &bufs)
+	defer bufs_destroy(&bufs)
+	res := verify_and_emit(t, &env, &mod, "", Emit_Options{emit_dts = true}, &bufs, false)
+	testing.expect(t, res.ok)
+	js := base.get_builder_string(&bufs.js_buf)
+	dts := base.get_builder_string(&bufs.dts_buf)
+	testing.expect(t, strings.contains(js, "export function echoInvoice($p0)"))
+	testing.expect(t, strings.contains(js, "id: $inInt(v.id), note: v.note"))
+	testing.expect(t, strings.contains(js, "id: $outInt(v.id), note: v.note"))
+	testing.expect(t, strings.contains(js, "case 2: return v;"))
+	testing.expect(t, strings.contains(js, "function $mO9(v)"))
+	testing.expect(t, strings.contains(js, "_0: $mO9(v._0), _1: $mO9(v._1)"))
+	testing.expect(t, strings.contains(js, "return new $Opt(v.d);"))
+	testing.expect(t, strings.contains(js, "$inMap(v, 0, $inInt)"))
+	testing.expect(t, strings.contains(js, "$outMap(v, 0, $outInt)"))
+	testing.expect(t, strings.contains(js, "function $mErr(k, v)"))
+	testing.expect(t, strings.contains(js, "error: $mErr($k, $e)"))
+	testing.expect(t, strings.contains(dts, "export type Invoice ="))
+	testing.expect(t, strings.contains(dts, "Map<string, bigint>"))
+	testing.expect(t, strings.contains(dts, "Result<bigint, unknown>"))
+}
+
+@(private = "file")
+build_extern_throws_and_dot_global_module :: proc(env: ^Test_Env, b: ^core_ir.Core_Builder) {
+	pt := init_prim_types(b)
+	fs_fs, fs_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{{type_id = pt.str_ty}})
+	fs_cs, fs_cl, _ := core_ir.add_type_ctors(b, []core_ir.Core_Ctor_Desc{
+		{name = intern_req(env, "FsFailed"), tag = 0, fields_start = fs_fs, fields_len = fs_fl},
+	})
+	fs_err_ty := must_id(core_ir.add_type(b, {
+		kind = .Variant, name = intern_req(env, "FsError"), ctors_start = fs_cs, ctors_len = fs_cl,
+	}))
+	st_fs, st_fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "size"), type_id = pt.int_ty},
+	})
+	stats_ty := must_id(core_ir.add_type(b, {
+		kind = .Record, name = intern_req(env, "JsStats"), fields_start = st_fs, fields_len = st_fl,
+	}))
+	stat_meta := core_ir.Js_Extern_Meta{
+		binding_kind    = .Module,
+		module_name     = intern_req(env, "node:fs/promises"),
+		foreign_name    = intern_req(env, "stat"),
+		is_async_bridge = true,
+		throws_fail_ty  = fs_err_ty,
+		throws_ctor_tag = -1,
+	}
+	stat_ext := must_id(core_ir.add_extern(
+		b, intern_req(env, "jsStat"), []base.Type_Id{pt.str_ty}, stats_ty,
+		{.Async, .Fail}, .Async_Fail, stat_meta,
+	))
+	json_meta := core_ir.Js_Extern_Meta{
+		binding_kind    = .Global,
+		foreign_name    = intern_req(env, "JSON.parse"),
+		throws_fail_ty  = fs_err_ty,
+		throws_ctor_tag = -1,
+	}
+	json_ext := must_id(core_ir.add_extern(
+		b, intern_req(env, "jsJsonParse"), []base.Type_Id{pt.str_ty}, stats_ty,
+		{.Fail}, .Fail, json_meta,
+	))
+	fn1 := must_id(core_ir.reserve_func(
+		b, intern_req(env, "statFile"), stats_ty, {.Async, .Fail}, .Async_Fail,
+	))
+	core_ir.begin_func_locals(b, fn1)
+	p1 := add_param_req(env, b, fn1, "path", pt.str_ty)
+	g1 := must_id(core_ir.emit_local_get(b, p1, pt.str_ty))
+	c1 := must_id(core_ir.emit_call_extern(
+		b, stat_ext, []base.Core_Id{g1}, stats_ty, {.Async, .Fail}, .Async_Fail,
+	))
+	core_ir.set_func_body(b, fn1, c1)
+
+	fn2 := must_id(core_ir.reserve_func(
+		b, intern_req(env, "parseStats"), stats_ty, {.Fail}, .Fail,
+	))
+	core_ir.begin_func_locals(b, fn2)
+	p2 := add_param_req(env, b, fn2, "raw", pt.str_ty)
+	g2 := must_id(core_ir.emit_local_get(b, p2, pt.str_ty))
+	c2 := must_id(core_ir.emit_call_extern(
+		b, json_ext, []base.Core_Id{g2}, stats_ty, {.Fail}, .Fail,
+	))
+	core_ir.set_func_body(b, fn2, c2)
+	assert(core_ir.add_export(b, {name = intern_req(env, "statFile"), kind = .Func, func_id = fn1}))
+	assert(core_ir.add_export(b, {name = intern_req(env, "parseStats"), kind = .Func, func_id = fn2}))
+}
+
+@(test)
+test_extern_throws_variant_and_dot_global :: proc(t: ^testing.T) {
+	env: Test_Env
+	env_init(t, &env)
+	defer env_destroy(t, &env)
+	b: core_ir.Core_Builder
+	init_builder(t, &env, &b, "ext_dot")
+	defer core_ir.builder_destroy(&b)
+	build_extern_throws_and_dot_global_module(&env, &b)
+	mod := core_ir.builder_finish(&b)
+	bufs: Emit_Out_Bufs
+	bufs_init(&env, &bufs)
+	defer bufs_destroy(&bufs)
+	res := verify_and_emit(t, &env, &mod, "", Emit_Options{emit_dts = true}, &bufs)
+	testing.expect(t, res.ok)
+	js := base.get_builder_string(&bufs.js_buf)
+	testing.expect(t, strings.contains(js, "globalThis.JSON.parse("))
+	testing.expect(t, !strings.contains(js, "globalThis[\"JSON.parse\"]"))
+	testing.expect(t, strings.contains(js, "{ $tag: 0, _0: $exM($ex) }"))
+	testing.expect(t, strings.contains(js, "$eR("))
+}
+
+@(test)
+test_dts_empty_exports_emits_module_marker :: proc(t: ^testing.T) {
+	env: Test_Env
+	env_init(t, &env)
+	defer env_destroy(t, &env)
+	b: core_ir.Core_Builder
+	init_builder(t, &env, &b, "empty_exp")
+	defer core_ir.builder_destroy(&b)
+	pt := init_prim_types(&b)
+	fn := must_id(core_ir.reserve_func(&b, intern_req(&env, "helper"), pt.int_ty, {}, .Pure))
+	core_ir.begin_func_locals(&b, fn)
+	core_ir.set_func_body(&b, fn, must_id(core_ir.emit_const_int(&b, pt.int_ty, 1)))
+	mod := core_ir.builder_finish(&b)
+	bufs: Emit_Out_Bufs
+	bufs_init(&env, &bufs)
+	defer bufs_destroy(&bufs)
+	res := verify_and_emit(t, &env, &mod, "", Emit_Options{emit_dts = true}, &bufs)
+	testing.expect(t, res.ok)
+	testing.expect_value(t, base.get_builder_string(&bufs.dts_buf), "export {};\n")
+}

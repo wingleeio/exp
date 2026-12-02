@@ -9,6 +9,7 @@ Runtime_Flag :: enum u8 {
 	Int64_Bit,
 	Int64_Inc,
 	Int_Boundary,
+	Map_Boundary,
 	Fail_Sync,
 	Abort_Sync,
 	Option_Unwrap,
@@ -30,11 +31,13 @@ Runtime_Flag :: enum u8 {
 	Cps_Ctrl_Rt,
 	Async_Cps_Rt,
 	Extern_Validate,
+	Extern_Rec_Validate,
+	Extern_Throws,
 	Tco_Mutual,
 	Generic_Iter,
 }
 
-Runtime_Needs :: bit_set[Runtime_Flag; u32]
+Runtime_Needs :: bit_set[Runtime_Flag; u64]
 
 @(private = "package")
 close_runtime_needs :: proc(raw: Runtime_Needs) -> Runtime_Needs {
@@ -54,6 +57,9 @@ close_runtime_needs :: proc(raw: Runtime_Needs) -> Runtime_Needs {
 	if .List_Hofs in n {
 		n += {.Eq_Deep, .Cmp_Deep}
 	}
+	if .Map_Boundary in n {
+		n += {.Map_Rt, .Defect}
+	}
 	if .Map_Rt in n {
 		n += {.Defect, .Cmp_Deep, .Option_Nested}
 	}
@@ -62,6 +68,9 @@ close_runtime_needs :: proc(raw: Runtime_Needs) -> Runtime_Needs {
 	}
 	if .Fmt_Spec in n {
 		n += {.Fmt_Show}
+	}
+	if .Extern_Rec_Validate in n {
+		n += {.Extern_Validate}
 	}
 	if .Int64_Arith in n || .Int64_Div in n || .Int_Boundary in n || .Extern_Validate in n {
 		n += {.Defect, .Int64_Norm}
@@ -448,7 +457,7 @@ rt_emit_map :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
 		return true
 	}
 	cnt^ += 11
-	return js_parts(em, []string{
+	if !js_parts(em, []string{
 		"const $mk=t=>t?.l?.h===t?.h?{...t.l,r:{...t,l:t.l.r}}:t,",
 		"$mp=t=>t?.r?.r&&t.h===t.r.r.h?{...t.r,h:t.r.h+1,l:{...t,r:t.r.l}}:t,",
 		"$mi=(t,k,v,c,a)=>{if(!t)return a.d=1,{k,v,h:1,l:0,r:0};const d=c(k,t.k);",
@@ -464,7 +473,19 @@ rt_emit_map :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
 		"$mM=(a,b)=>{for(const e of $mE(b))a=$mS(a,e._0,e._1);return a;},",
 		"$mD=(m,k)=>{let r=$mN(m.c);for(const e of $mE(m))",
 		"if(m.c(e._0,k))r=$mS(r,e._0,e._1);return r;};\n",
-	})
+	}) {
+		return false
+	}
+	if .Map_Boundary in n {
+		cnt^ += 2
+		return js_parts(em, []string{
+			"const $outMap=(m,kf,vf)=>{const r=new Map;for(const e of $mE(m))",
+			"r.set(kf?kf(e._0):e._0,vf?vf(e._1):e._1);return r;},",
+			"$inMap=(v,kf,vf)=>{if(!(v instanceof Map))$defect(\"Extern_Contract\",\"Map\");",
+			"let m=$mN();for(const[k,x]of v)m=$mS(m,kf?kf(k):k,vf?vf(x):x);return m;};\n",
+		})
+	}
+	return true
 }
 
 @(private = "file")
@@ -547,7 +568,7 @@ rt_emit_async_prims :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> boo
 }
 
 @(private = "file")
-rt_emit_cps_extern :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+rt_emit_cps :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
 	if .Cps_Rt in n {
 		cnt^ += 2
 		if !js_parts(em, []string{
@@ -581,6 +602,11 @@ rt_emit_cps_extern :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool
 			return false
 		}
 	}
+	return true
+}
+
+@(private = "file")
+rt_emit_extern :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
 	if .Extern_Validate in n {
 		cnt^ += 8
 		if !js_parts(em, []string{
@@ -590,6 +616,27 @@ rt_emit_cps_extern :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool
 			"$eO=v=>v&&typeof v==\"object\"?v:$ec(0),",
 			"$eI=v=>$N(v)&&Number.isSafeInteger(v)?v||0:typeof v==\"bigint\"&&$I(64,v)===v?$n64(v):$ec(0),",
 			"$eA=(v,e)=>Array.isArray(v)?v.map(e):$ec(0);\n",
+		}) {
+			return false
+		}
+	}
+	if .Extern_Rec_Validate in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"const $eR=(r,v,O=Object,p=O.getPrototypeOf(r))=>!p||p===O.prototype?v:",
+			"O.keys(v).every(k=>O.is(r[k],v[k]))?r:",
+			"O.create(p,O.assign(O.create(null),O.getOwnPropertyDescriptors(r),",
+			"O.getOwnPropertyDescriptors(v)));\n",
+		}) {
+			return false
+		}
+	}
+	if .Extern_Throws in n {
+		cnt^ += 2
+		if !js_parts(em, []string{
+			"const $exM=e=>e&&typeof e===\"object\"&&typeof e.message===\"string\"",
+			"?e.message:String(e),",
+			"$exC=e=>e&&typeof e===\"object\"&&typeof e.code===\"string\"?e.code:\"\";\n",
 		}) {
 			return false
 		}
@@ -616,7 +663,8 @@ emit_runtime_helpers :: proc(em: ^Js_Emitter) -> (u32, u32, bool) {
 	ok = ok && rt_emit_map(em, closed, &helper_count)
 	ok = ok && rt_emit_async_core(em, closed, &helper_count)
 	ok = ok && rt_emit_async_prims(em, closed, &helper_count)
-	ok = ok && rt_emit_cps_extern(em, closed, &helper_count)
+	ok = ok && rt_emit_cps(em, closed, &helper_count)
+	ok = ok && rt_emit_extern(em, closed, &helper_count)
 	if !ok {
 		return 0, 0, false
 	}

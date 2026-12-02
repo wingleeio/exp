@@ -1,0 +1,205 @@
+-- feature: p3.interop.dts_esm_contract
+-- expect-stdout: invoice:101:Acme:sub=3400:tax=280:disc=100:k=5:lc=1
+-- expect-stdout: free:102:Beta:sub=0:tax=0:disc=none
+-- expect-stdout: errors:qty:-2|neg:-500
+-- expect-stdout: helpers:tree=42:fee=105:opt=42,-1,-2:bps=825
+-- expect-stdout: async:7:AsyncCorp:sub=3350:tax=276
+-- assert-js: monomorphic_fields
+-- assert-js-contains: export
+
+export type Cents = distinct Int
+
+export type LineItem
+    qty: Int
+    unitPrice: Cents
+    sku: String
+end
+
+export type Invoice
+    Invoice(
+        id: Int,
+        customer: String,
+        subtotal: Cents,
+        tax: Int,
+        lines: List<LineItem>,
+        discount: Option<Int>,
+        meta: Map<String, Int>,
+    )
+end
+
+export type PricingPlan
+    Flat(cents: Int)
+    Tiered(base: Int, perUnit: Int)
+    Free
+end
+
+export type BillingError
+    InvalidQty(Int)
+    NegativeTotal(cents: Int)
+end
+
+export type NestedOpt = Option<Option<Int>>
+
+export type Tree
+    Leaf(Int)
+    Branch(Tree, Tree)
+end
+
+export defaultTaxBps: Int = 825
+
+export fn makeCents(n: Int) -> Cents
+    Cents(n)
+end
+
+export fn buildInvoice(
+    id: Int,
+    customer: String,
+    plan: PricingPlan,
+    lines: List<LineItem>,
+    meta: Map<String, Int>,
+) -> Invoice ! {Fail<BillingError>}
+    linesTotal = 0
+    totalUnits = 0
+    for item in lines do
+        if item.qty <= 0 then
+            fail(InvalidQty(item.qty))
+        end
+        linesTotal = linesTotal + item.qty * item.unitPrice.value()
+        totalUnits = totalUnits + item.qty
+    end
+
+    subtotalRaw = match plan with
+        Flat(cents) then linesTotal + cents
+        Tiered(base, perUnit) then linesTotal + base + perUnit * totalUnits
+        Free then 0
+    end
+
+    discount = meta.get("discount")
+    discAmt = match discount with
+        Some(d) then d
+        None then 0
+    end
+
+    netSubtotal = subtotalRaw - discAmt
+    if netSubtotal < 0 then
+        fail(NegativeTotal(cents: netSubtotal))
+    end
+
+    tax = netSubtotal * defaultTaxBps / 10000
+    outMeta = meta.set("lineCount", lines.len())
+    Invoice(
+        id: id,
+        customer: customer,
+        subtotal: Cents(netSubtotal),
+        tax: tax,
+        lines: lines,
+        discount: discount,
+        meta: outMeta,
+    )
+end
+
+export fn sumTree(t: Tree) -> Int
+    match t with
+        Leaf(n) then n
+        Branch(left, right) then sumTree(left) + sumTree(right)
+    end
+end
+
+export fn applyFee(x: Int, feeFn: (Int) -> Int) -> Int
+    feeFn(x)
+end
+
+export fn wrapNestedOpt(x: Option<Int>) -> Option<Option<Int>>
+    Some(x)
+end
+
+export fn unwrapNestedOpt(o: NestedOpt) -> Int
+    match o with
+        Some(Some(n)) then n
+        Some(None) then -1
+        None then -2
+    end
+end
+
+export fn computeInvoiceAsync(id: Int) -> Invoice ! {Async, Fail<BillingError>}
+    Async.yield()
+    if id <= 0 then
+        fail(InvalidQty(id))
+    end
+    lines: List<LineItem> = [{ qty: 3, unitPrice: Cents(1000), sku: "PRO" }]
+    meta = ["k": id]
+    buildInvoice(id, "AsyncCorp", Tiered(base: 200, perUnit: 50), lines, meta)
+end
+
+fn formatOpt(o: Option<Int>) -> String
+    match o with
+        Some(v) then "{v}"
+        None then "none"
+    end
+end
+
+export fn main()
+    lines: List<LineItem> = [{ qty: 2, unitPrice: makeCents(1500), sku: "WIDGET" }]
+
+    inv1Msg = handle
+        inv = buildInvoice(101, "Acme", Flat(cents: 500), lines, ["k": 5, "discount": 100])
+        kVal = match inv.meta.get("k") with
+            Some(v) then v
+            None then -1
+        end
+        lcVal = match inv.meta.get("lineCount") with
+            Some(v) then v
+            None then -1
+        end
+        "invoice:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}:disc={formatOpt(inv.discount)}:k={kVal}:lc={lcVal}"
+    with
+        fn Fail.raise(InvalidQty(q)) "err_qty:{q}" end
+        fn Fail.raise(NegativeTotal(c)) "err_neg:{c}" end
+    end
+    print(inv1Msg)
+
+    inv2Msg = handle
+        inv = buildInvoice(102, "Beta", Free, lines, ["k": 5])
+        "free:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}:disc={formatOpt(inv.discount)}"
+    with
+        fn Fail.raise(InvalidQty(q)) "err_qty:{q}" end
+        fn Fail.raise(NegativeTotal(c)) "err_neg:{c}" end
+    end
+    print(inv2Msg)
+
+    err1 = handle
+        badLines: List<LineItem> = [{ qty: -2, unitPrice: makeCents(100), sku: "BAD" }]
+        _ = buildInvoice(103, "BadQty", Flat(cents: 0), badLines, [:])
+        "unexpected_ok"
+    with
+        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
+        fn Fail.raise(NegativeTotal(c)) "neg:{c}" end
+    end
+
+    err2 = handle
+        emptyLines: List<LineItem> = []
+        _ = buildInvoice(104, "NegTot", Flat(cents: -500), emptyLines, [:])
+        "unexpected_ok"
+    with
+        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
+        fn Fail.raise(NegativeTotal(c)) "neg:{c}" end
+    end
+    print("errors:{err1}|{err2}")
+
+    tree = Branch(Leaf(10), Branch(Leaf(20), Leaf(12)))
+    tSum = sumTree(tree)
+    feeRes = applyFee(100, x => x + 5)
+    o1 = unwrapNestedOpt(wrapNestedOpt(Some(42)))
+    o2 = unwrapNestedOpt(wrapNestedOpt(None))
+    o3 = unwrapNestedOpt(None)
+    print("helpers:tree={tSum}:fee={feeRes}:opt={o1},{o2},{o3}:bps={defaultTaxBps}")
+
+    asyncMsg = handle
+        inv = computeInvoiceAsync(7)
+        "async:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}"
+    with
+        fn Fail.raise(InvalidQty(q)) "async_qty:{q}" end
+        fn Fail.raise(NegativeTotal(c)) "async_neg:{c}" end
+    end
+    print(asyncMsg)
+end

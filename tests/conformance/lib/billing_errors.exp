@@ -1,0 +1,18 @@
+-- feature: p2.err.constructor_subtraction
+-- entry: none
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+export type BillingErr
+    CardDeclined(String)
+    InsufficientFunds(Int)
+end
+
+export fn chargeCard(cents: Int) -> Int ! {Fail<BillingErr[CardDeclined | InsufficientFunds]>}
+    if cents <= 0 then
+        fail(CardDeclined("invalid_amount"))
+    end
+    if cents > 5000 then
+        fail(InsufficientFunds(cents - 5000))
+    end
+    cents
+end

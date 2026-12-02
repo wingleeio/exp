@@ -303,6 +303,7 @@ Fn_Def :: struct {
 	core_ext_id:        core_ir.Extern_Id,
 	ext_meta:           core_ir.Extern_Target_Meta,
 	throws_sema_ty:     base.Type_Id,
+	throws_ctor_tag:    i32,
 	sig_hash:           [16]u8,
 	tpl_hash:           [16]u8,
 	has_template:       bool,

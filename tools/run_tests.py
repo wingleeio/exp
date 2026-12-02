@@ -20,6 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
 BUILD_DIR = REPO_ROOT / "build"
 CONFORMANCE_DIR = REPO_ROOT / "tests" / "conformance"
+TS_BOUNDARY_DIR = REPO_ROOT / "tests" / "ts_boundary"
+TS_BOUNDARY_EXP = CONFORMANCE_DIR / "p3_interop_nodenext_ts_boundary.exp"
 TOOLS_DIR = REPO_ROOT / "tools"
 FEATURES_FILE = REPO_ROOT / "features.json"
 
@@ -262,11 +264,12 @@ def find_emitted_artifacts(out_dir: Path, stem: str) -> tuple[Path | None, Path 
             js_path = mjs_files[0]
 
     dts_path: Path | None = None
-    candidate_dts = out_dir / f"{stem}.d.ts"
-    if candidate_dts.is_file():
-        dts_path = candidate_dts
-    else:
-        dts_files = sorted(out_dir.glob("*.d.ts"))
+    for candidate_dts in (out_dir / f"{stem}.d.mts", out_dir / f"{stem}.d.ts"):
+        if candidate_dts.is_file():
+            dts_path = candidate_dts
+            break
+    if dts_path is None:
+        dts_files = sorted(out_dir.glob("*.d.mts")) + sorted(out_dir.glob("*.d.ts"))
         if dts_files:
             dts_path = dts_files[0]
 
@@ -525,6 +528,116 @@ def run_batched_tsc(dts_map: dict[Path, str]) -> tuple[bool, dict[str, list[str]
             errors_by_test.setdefault(tid, []).extend(unattributed)
 
     return False, errors_by_test, elapsed_ms, combined
+
+
+def should_run_ts_nodenext_boundary(
+    phase: int | None,
+    pattern: str | None,
+    skip_tsc: bool,
+) -> bool:
+    if skip_tsc:
+        return False
+    if phase is not None and phase != 3:
+        return False
+    consumer_ts = TS_BOUNDARY_DIR / "invoice_consumer.ts"
+    tsconfig = TS_BOUNDARY_DIR / "tsconfig.json"
+    if not (TS_BOUNDARY_EXP.is_file() and consumer_ts.is_file() and tsconfig.is_file()):
+        return False
+    if pattern:
+        haystack = (
+            "tests/ts_boundary/invoice_consumer.ts "
+            "p3.interop.dts_esm_contract "
+            "p3_interop_nodenext_ts_boundary"
+        )
+        if not re.search(pattern, haystack):
+            return False
+    return True
+
+
+def run_ts_nodenext_boundary(
+    compiler_bin: Path,
+    skip_bun: bool,
+) -> tuple[bool, float, list[str], str]:
+    t0 = time.perf_counter()
+    failures: list[str] = []
+    has_bun = not skip_bun and shutil.which("bun") is not None
+    mode_tag = "tsc + node + bun" if has_bun else "tsc + node"
+
+    if shutil.which("tsc") is None:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return False, elapsed_ms, ["tsc not found in PATH (use --skip-tsc to skip)"], mode_tag
+    if shutil.which("node") is None:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return False, elapsed_ms, ["node not found in PATH"], mode_tag
+
+    with tempfile.TemporaryDirectory(prefix="exp_ts_nodenext_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        (tmp_dir / "package.json").write_text('{"type": "module"}\n', encoding="utf-8")
+
+        build_proc = subprocess.run(
+            [str(compiler_bin), "build", str(TS_BOUNDARY_EXP), "--out-dir", str(tmp_dir)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if build_proc.returncode != 0:
+            failures.append(
+                f"build failed (rc={build_proc.returncode}): "
+                f"{(build_proc.stdout + build_proc.stderr).strip()}"
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return False, elapsed_ms, failures, mode_tag
+
+        stem = TS_BOUNDARY_EXP.stem
+        mjs_path = tmp_dir / f"{stem}.mjs"
+        dmts_path = tmp_dir / f"{stem}.d.mts"
+        if not mjs_path.is_file():
+            failures.append(f"build did not emit {mjs_path.name}")
+        if not dmts_path.is_file():
+            failures.append(
+                f"build did not emit {dmts_path.name} required for TypeScript NodeNext resolution"
+            )
+
+        shutil.copy2(TS_BOUNDARY_DIR / "invoice_consumer.ts", tmp_dir / "invoice_consumer.ts")
+        shutil.copy2(TS_BOUNDARY_DIR / "tsconfig.json", tmp_dir / "tsconfig.json")
+
+        tsc_proc = subprocess.run(
+            ["tsc", "-p", str(tmp_dir / "tsconfig.json"), "--noEmit", "false"],
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+        )
+        if tsc_proc.returncode != 0:
+            tsc_out = (tsc_proc.stdout + "\n" + tsc_proc.stderr).strip()
+            failures.append(f"tsc NodeNext --strict failed (rc={tsc_proc.returncode}):\n{tsc_out}")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return False, elapsed_ms, failures, mode_tag
+
+        compiled_js = tmp_dir / "invoice_consumer.js"
+        if not compiled_js.is_file():
+            failures.append("tsc succeeded but did not emit invoice_consumer.js")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return False, elapsed_ms, failures, mode_tag
+
+        runtimes = ["node", "bun"] if has_bun else ["node"]
+        for rt in runtimes:
+            exec_proc = subprocess.run(
+                [rt, str(compiled_js)],
+                cwd=tmp_dir,
+                capture_output=True,
+                text=True,
+            )
+            if exec_proc.returncode != 0:
+                rt_out = (exec_proc.stdout + "\n" + exec_proc.stderr).strip()
+                failures.append(f"[{rt}] consumer execution failed (rc={exec_proc.returncode}): {rt_out}")
+            elif "ts_nodenext_boundary:ok" not in exec_proc.stdout:
+                failures.append(
+                    f"[{rt}] consumer missing expected marker 'ts_nodenext_boundary:ok' "
+                    f"(stdout={exec_proc.stdout!r})"
+                )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return len(failures) == 0, elapsed_ms, failures, mode_tag
 
 
 def run_conformance_suite(
@@ -985,6 +1098,23 @@ def main(argv: list[str] | None = None) -> int:
         for log in conf_logs:
             print(log)
         if not conf_ok:
+            overall_ok = False
+
+    if compiler_bin is not None and should_run_ts_nodenext_boundary(
+        args.phase, args.filter, args.skip_tsc
+    ):
+        ts_ok, ts_ms, ts_errs, ts_mode = run_ts_nodenext_boundary(
+            compiler_bin, skip_bun=args.skip_bun
+        )
+        print(f"[ts-boundary] {'PASS' if ts_ok else 'FAIL'} NodeNext ({ts_mode}, {ts_ms:.1f} ms)")
+        for err in ts_errs:
+            print(f"  {err}")
+        conf_results["tests/ts_boundary/invoice_consumer.ts"] = {
+            "status": "pass" if ts_ok else "fail",
+            "features": ["p3.interop.dts_esm_contract"],
+            "failures": ts_errs,
+        }
+        if not ts_ok:
             overall_ok = False
 
     partial = args.phase is not None or args.filter is not None

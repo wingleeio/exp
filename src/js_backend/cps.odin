@@ -868,6 +868,65 @@ emit_cps_call_expr :: proc(
 }
 
 @(private = "file")
+emit_cps_extern_call :: proc(
+	em: ^Js_Emitter,
+	ext_id: core_ir.Extern_Id,
+	ts: []u32,
+	cont_id: i32,
+) -> bool {
+	ext := em.mod.externs[u32(ext_id)]
+	if meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta);
+		is_js && meta.is_async_bridge && em.cur_fn.abi_mode == .Async_Cps {
+		raw_t := next_temp(em)
+		has_throws := meta.throws_fail_ty != base.INVALID_TYPE
+		if !js_indent(em) || !js_str(em, "return { $t: 2, cf: $cf, p: (async () => {\n") {
+			return false
+		}
+		em.indent += 1
+		if !js_indent(em) || !js_str(em, "let ") || !js_temp_name(em, raw_t) || !js_str(em, ";\n") {
+			return false
+		}
+		if has_throws {
+			if !js_indent(em) || !js_str(em, "try {\n") {
+				return false
+			}
+			em.indent += 1
+		}
+		if !emit_extern_invoke(em, ext_id, meta, raw_t, ts) {
+			return false
+		}
+		if has_throws {
+			em.indent -= 1
+			if !js_indent(em) || !js_str(em, "} catch ($ex) {\n") {
+				return false
+			}
+			em.indent += 1
+			if !js_indent(em) || !js_str(em, "$fiber.errK = ") ||
+				!js_u64(em, u64(meta.throws_fail_ty)) || !js_str(em, "; $fiber.errV = ") ||
+				!emit_extern_throws_value(em, meta) || !js_str(em, "; return $FAIL;\n") {
+				return false
+			}
+			em.indent -= 1
+			if !js_indent(em) || !js_str(em, "}\n") {
+				return false
+			}
+		}
+		if !js_indent(em) || !js_str(em, "if ($cF($fiber)) return $FAIL;\n") || !js_indent(em) ||
+			!js_str(em, "return ") || !emit_extern_validate_val(em, ext.ret_type, raw_t, 0) ||
+			!js_str(em, ";\n") {
+			return false
+		}
+		em.indent -= 1
+		return js_indent(em) && js_str(em, "})(), k: ") && js_cps_k_name(em, cont_id) &&
+			js_str(em, " };\n")
+	}
+	rt := next_temp(em)
+	dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
+	return js_indent(em) && js_str(em, "let ") && js_temp_name(em, rt) && js_str(em, ";\n") &&
+		emit_extern_call_body(em, ext_id, ts, dest) && emit_cps_call_k_temp(em, cont_id, rt)
+}
+
+@(private = "file")
 emit_cps_finish_ctrl_call :: proc(
 	em: ^Js_Emitter,
 	id: base.Core_Id,
@@ -905,16 +964,15 @@ emit_cps_finish_ctrl_call :: proc(
 				em, ts, cont_id, false, false, callee.id, core_ir.INVALID_LOCAL, 0, 0,
 			)
 		}
+		if .Is_Extern in callee.flags {
+			return emit_cps_extern_call(em, core_ir.Extern_Id(callee.extern_idx), ts, cont_id)
+		}
 		rt := next_temp(em)
 		dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
 		if !js_indent(em) || !js_str(em, "let ") || !js_temp_name(em, rt) || !js_str(em, ";\n") {
 			return false
 		}
-		if .Is_Extern in callee.flags {
-			if !emit_extern_call_body(em, core_ir.Extern_Id(callee.extern_idx), ts, dest) {
-				return false
-			}
-		} else if !emit_call_with_abi(em, callee.id, false, 0, 0, callee.abi_mode, ts, dest) {
+		if !emit_call_with_abi(em, callee.id, false, 0, 0, callee.abi_mode, ts, dest) {
 			return false
 		}
 		return emit_cps_call_k_temp(em, cont_id, rt)
@@ -956,11 +1014,7 @@ emit_cps_finish_side_eff :: proc(
 			emit_cps_call_k_temp(em, cont_id, rt)
 	}
 	if op == .Call_Extern {
-		rt := next_temp(em)
-		dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
-		return js_indent(em) && js_str(em, "let ") && js_temp_name(em, rt) && js_str(em, ";\n") &&
-			emit_extern_call_body(em, core_ir.Extern_Id(d.b), ts, dest) &&
-			emit_cps_call_k_temp(em, cont_id, rt)
+		return emit_cps_extern_call(em, core_ir.Extern_Id(d.b), ts, cont_id)
 	}
 	if op == .Closure_New {
 		rt := next_temp(em)

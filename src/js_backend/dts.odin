@@ -126,6 +126,7 @@ dts_scan_type_step :: proc(
 dts_scan_type_needs :: proc(st: ^Dts_State, root: base.Type_Id, collect_poly: bool) {
 	mod := st.mod
 	stack: [MAX_DTS_DEPTH]base.Type_Id
+	visited: [64]u64
 	top: u32 = 0
 	dts_push_ty(&stack, &top, root)
 	steps: u32 = 0
@@ -135,6 +136,14 @@ dts_scan_type_needs :: proc(st: ^Dts_State, root: base.Type_Id, collect_poly: bo
 		idx := u32(stack[top])
 		if idx == 0 || int(idx) >= len(mod.types_table) {
 			continue
+		}
+		word := idx >> 6
+		if int(word) < len(visited) {
+			bit := u64(1) << (idx & 63)
+			if (visited[word] & bit) != 0 {
+				continue
+			}
+			visited[word] |= bit
 		}
 		td := mod.types_table[idx]
 		if td.is_erased_distinct && td.underlying_type != base.INVALID_TYPE {
@@ -176,7 +185,7 @@ dts_type_needs_parens_in_array :: proc(mod: ^core_ir.Core_Module, ty_id: base.Ty
 	}
 	td := mod.types_table[idx]
 	if td.is_erased_distinct {
-		return false
+		return true
 	}
 	return td.kind == .Option || td.kind == .Fn || td.kind == .Variant || td.kind == .Error_Union
 }
@@ -661,6 +670,28 @@ dts_emit_exported_func :: proc(st: ^Dts_State, ex: core_ir.Core_Export_Desc) -> 
 		base.push_string(out, ";\n")
 }
 
+@(private = "file")
+dts_scan_exports_needs :: proc(st: ^Dts_State) {
+	mod := st.mod
+	for ex in mod.exports {
+		switch ex.kind {
+		case .Type:
+			dts_scan_type_needs(st, ex.type_id, false)
+		case .Global:
+			dts_scan_type_needs(st, mod.globals[u32(ex.global_id)].type_id, false)
+		case .Func:
+			fn := mod.funcs[u32(ex.func_id)]
+			if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail {
+				st.needs += {.Result}
+			}
+			for i := u32(0); i < u32(fn.params_len) + u32(fn.cap_params_len); i += 1 {
+				dts_scan_type_needs(st, mod.locals[fn.params_start + i].type_id, false)
+			}
+			dts_scan_type_needs(st, fn.ret_type, false)
+		}
+	}
+}
+
 @(private = "package")
 emit_dts_module :: proc(
 	mod: ^core_ir.Core_Module,
@@ -687,23 +718,8 @@ emit_dts_module :: proc(
 			}
 		}
 	}
-	for ex in mod.exports {
-		switch ex.kind {
-		case .Type:
-			dts_scan_type_needs(&st, ex.type_id, false)
-		case .Global:
-			dts_scan_type_needs(&st, mod.globals[u32(ex.global_id)].type_id, false)
-		case .Func:
-			fn := mod.funcs[u32(ex.func_id)]
-			if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail {
-				st.needs += {.Result}
-			}
-			for i := u32(0); i < u32(fn.params_len) + u32(fn.cap_params_len); i += 1 {
-				dts_scan_type_needs(&st, mod.locals[fn.params_start + i].type_id, false)
-			}
-			dts_scan_type_needs(&st, fn.ret_type, false)
-		}
-	}
+	dts_scan_exports_needs(&st)
+	start_bytes := dts_out.len_bytes
 	if !dts_emit_prelude(&st) {
 		return false
 	}
@@ -729,6 +745,9 @@ emit_dts_module :: proc(
 				return false
 			}
 		}
+	}
+	if dts_out.len_bytes == start_bytes {
+		return base.push_string(dts_out, "export {};\n")
 	}
 	return true
 }

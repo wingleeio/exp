@@ -247,7 +247,16 @@ run_parity_file :: proc(
 	err := base.virtual_arena_init(&va, 4 * 1024 * 1024, true)
 	testing.expect(t, err == nil)
 	defer base.virtual_arena_destroy(&va)
-	raw, r_err := os.read_entire_file(rel_path, base.virtual_arena_allocator(&va))
+	alloc := base.virtual_arena_allocator(&va)
+	parts := [6]string{#directory, "..", "..", "tests", "conformance", rel_path}
+	joined, j_err := os.join_path(parts[:], alloc)
+	testing.expectf(t, j_err == nil, "failed to join path %s", rel_path)
+	if j_err != nil {
+		return
+	}
+	cleaned, c_err := os.clean_path(joined, alloc)
+	full_path := cleaned if c_err == nil else joined
+	raw, r_err := os.read_entire_file(full_path, alloc)
 	testing.expectf(t, r_err == nil, "failed to read %s", rel_path)
 	if r_err != nil {
 		return
@@ -317,62 +326,42 @@ end
 
 @(test)
 test_c_backend_int64_float_utf8_maps_records_parity :: proc(t: ^testing.T) {
-	run_parity_file(
-		t, "exp_c_test_zero_js",
-		"/home/user/exp/tests/conformance/p5_backend_zero_js_leakage.exp", 0,
-	)
+	run_parity_file(t, "exp_c_test_zero_js", "p5_backend_zero_js_leakage.exp", 0)
 }
 
 @(test)
 test_c_backend_interface_contract_tco_abilities_parity :: proc(t: ^testing.T) {
-	run_parity_file(
-		t, "exp_c_test_iface",
-		"/home/user/exp/tests/conformance/p5_backend_interface_contract.exp", 0,
-	)
+	run_parity_file(t, "exp_c_test_iface", "p5_backend_interface_contract.exp", 0)
 }
 
 @(test)
 test_c_backend_effects_fail_escape_lifo_parity :: proc(t: ^testing.T) {
-	run_parity_file(
-		t, "exp_c_test_effects",
-		"/home/user/exp/tests/conformance/p5_backend_effects_cleanup_lowering.exp", 0,
-	)
+	run_parity_file(t, "exp_c_test_effects", "p5_backend_effects_cleanup_lowering.exp", 0)
 }
 
 @(test)
 test_c_backend_differential_parity_full_app :: proc(t: ^testing.T) {
-	run_parity_file(
-		t, "exp_c_test_diff",
-		"/home/user/exp/tests/conformance/p5_backend_differential_parity.exp", 0,
-	)
+	run_parity_file(t, "exp_c_test_diff", "p5_backend_differential_parity.exp", 0)
 }
 
 @(test)
 test_c_backend_defects_and_unhandled_fail_exit_codes :: proc(t: ^testing.T) {
 	run_parity_file(
-		t, "exp_c_test_def_ovf",
-		"/home/user/exp/tests/conformance/defects/p5_defect_int_overflow_c.exp",
-		2, "DEFECT(int_overflow)",
+		t, "exp_c_test_def_ovf", "defects/p5_defect_int_overflow_c.exp", 2, "DEFECT(int_overflow)",
 	)
 	run_parity_file(
-		t, "exp_c_test_def_div0",
-		"/home/user/exp/tests/conformance/defects/p1_defect_int_div_zero.exp",
-		2, "DEFECT(div_by_zero)",
+		t, "exp_c_test_def_div0", "defects/p1_defect_int_div_zero.exp", 2, "DEFECT(div_by_zero)",
 	)
 	run_parity_file(
-		t, "exp_c_test_def_min1",
-		"/home/user/exp/tests/conformance/defects/p1_defect_int_div_min_neg1.exp",
-		2, "DEFECT(int_overflow)",
+		t, "exp_c_test_def_min1", "defects/p1_defect_int_div_min_neg1.exp", 2,
+		"DEFECT(int_overflow)",
 	)
 	run_parity_file(
-		t, "exp_c_test_def_oob",
-		"/home/user/exp/tests/conformance/defects/p1_defect_list_oob.exp",
-		2, "DEFECT(index_bounds)",
+		t, "exp_c_test_def_oob", "defects/p1_defect_list_oob.exp", 2, "DEFECT(index_bounds)",
 	)
 	run_parity_file(
-		t, "exp_c_test_def_mkey",
-		"/home/user/exp/tests/conformance/defects/p1_defect_map_missing_key.exp",
-		2, "DEFECT(missing_key)",
+		t, "exp_c_test_def_mkey", "defects/p1_defect_map_missing_key.exp", 2,
+		"DEFECT(missing_key)",
 	)
 	unhandled_fail_src := `type AppErr
     Boom(String)

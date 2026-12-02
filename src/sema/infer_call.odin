@@ -3,6 +3,18 @@ package sema
 import "exp:ast"
 import "exp:base"
 
+@(private = "file")
+resolve_expected_variant_td :: proc(s: ^Sema, expected: base.Type_Id) -> Type_Def_Id {
+	if expected == base.INVALID_TYPE {
+		return INVALID_TYPE_DEF
+	}
+	rexp := resolve_type_root(&s.tp, expected)
+	if rexp != base.INVALID_TYPE && s.tp.kinds.items[u32(rexp)] == .Variant {
+		return Type_Def_Id(s.tp.a.items[u32(rexp)])
+	}
+	return INVALID_TYPE_DEF
+}
+
 resolve_ctor_path :: proc(
 	s: ^Sema,
 	head: base.Node_Id,
@@ -19,6 +31,21 @@ resolve_ctor_path :: proc(
 			if td_id, ok := find_local_type_def(s, t_sym); ok {
 				if cid, cok := find_ctor_in_type(s, td_id, c_sym); cok {
 					return cid, true
+				}
+			}
+			if imp, iok := find_import_by_alias(s, t_sym); iok {
+				cid, cnt := find_imported_ctor(
+					s, imp.module_id, c_sym, resolve_expected_variant_td(s, expected),
+				)
+				if cnt == 1 {
+					return cid, true
+				}
+				if cnt > 1 {
+					emit_sema_error(
+						s, .E0032_Ambiguous_Constructor, span,
+						"ambiguous imported constructor; qualify as mod.Type.Ctor",
+					)
+					return INVALID_CTOR_DEF, false
 				}
 			}
 			emit_sema_error(s, .E0029_Unresolved_Name, span, "unresolved qualified constructor")
@@ -1114,6 +1141,19 @@ try_infer_qualified_or_static_call :: proc(
 				if td.kind == .Record {
 					return infer_named_record_ctor_call(s, call_node, td_id, args), true
 				}
+			}
+			cid, cnt := find_imported_ctor(
+				s, imp.module_id, m_sym, resolve_expected_variant_td(s, expected),
+			)
+			if cnt == 1 {
+				return infer_ctor_call(s, call_node, cid, args, expected), true
+			}
+			if cnt > 1 {
+				emit_sema_error(
+					s, .E0032_Ambiguous_Constructor, span,
+					"ambiguous imported constructor; qualify as mod.Type.Ctor",
+				)
+				return base.INVALID_TYPE, true
 			}
 			emit_sema_error(s, .E0029_Unresolved_Name, span, "unresolved imported function")
 			return base.INVALID_TYPE, true

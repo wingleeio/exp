@@ -161,6 +161,7 @@ Js_Extern_Meta :: struct {
 	module_name:     base.Str_Id,
 	foreign_name:    base.Str_Id,
 	throws_fail_ty:  base.Type_Id,
+	throws_ctor_tag: i32,
 }
 
 Wasm_Extern_Meta :: struct {

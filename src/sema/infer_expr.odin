@@ -725,6 +725,48 @@ parse_tuple_index :: proc(txt: string) -> (u32, bool) {
 }
 
 @(private = "file")
+try_infer_imported_member :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	obj: base.Node_Id,
+	asym: base.Str_Id,
+	fsym: base.Str_Id,
+	span: base.Byte_Span,
+) -> (base.Type_Id, bool) {
+	imp, found := find_import_by_alias(s, asym)
+	if !found {
+		return base.INVALID_TYPE, false
+	}
+	s.node_res[u32(obj)] = Node_Res{kind = .Import_Module, id = u32(imp.module_id)}
+	if bd, bok := find_imported_bind(s, imp.module_id, fsym); bok {
+		s.node_res[u32(node)] = Node_Res{kind = .Bind, id = u32(bd)}
+		return resolve_type_root(&s.tp, s.bind_defs.items[u32(bd)].type_id), true
+	}
+	if fn_id, fok := find_imported_fn(s, imp.module_id, fsym); fok {
+		s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
+		return instantiate_type(&s.uc, s.fn_defs.items[u32(fn_id)].fn_type, s.current_level), true
+	}
+	if td_id, tok := find_imported_type(s, imp.module_id, fsym); tok {
+		s.node_res[u32(node)] = Node_Res{kind = .Type_Ref, id = u32(td_id)}
+		return base.INVALID_TYPE, true
+	}
+	if cid, cnt := find_imported_ctor(s, imp.module_id, fsym); cnt == 1 {
+		s.node_res[u32(node)] = Node_Res{kind = .Ctor, id = u32(cid)}
+		td_id := s.ctor_defs.items[u32(cid)].owner_type
+		vty, _ := tp_new_nominal(&s.tp, .Variant, td_id, nil)
+		return vty, true
+	} else if cnt > 1 {
+		emit_sema_error(
+			s, .E0032_Ambiguous_Constructor, span,
+			"ambiguous imported constructor; qualify as mod.Type.Ctor",
+		)
+		return base.INVALID_TYPE, true
+	}
+	emit_sema_error(s, .E0029_Unresolved_Name, span, "unresolved imported symbol")
+	return base.INVALID_TYPE, true
+}
+
+@(private = "file")
 try_infer_static_field_access :: proc(
 	s: ^Sema,
 	node: base.Node_Id,
@@ -735,23 +777,10 @@ try_infer_static_field_access :: proc(
 	ok := ast.ast_get_kind(s.ast_mod, obj)
 	od := ast.ast_get_data(s.ast_mod, obj)
 	if ok == .Ident_Lower {
-		asym := map_ast_str(s, base.Str_Id(od.a))
-		if imp, found := find_import_by_alias(s, asym); found {
-			s.node_res[u32(obj)] = Node_Res{kind = .Import_Module, id = u32(imp.module_id)}
-			if bd, bok := find_imported_bind(s, imp.module_id, fsym); bok {
-				s.node_res[u32(node)] = Node_Res{kind = .Bind, id = u32(bd)}
-				return resolve_type_root(&s.tp, s.bind_defs.items[u32(bd)].type_id), true
-			}
-			if fn_id, fok := find_imported_fn(s, imp.module_id, fsym); fok {
-				s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
-				return instantiate_type(&s.uc, s.fn_defs.items[u32(fn_id)].fn_type, s.current_level), true
-			}
-			if td_id, tok := find_imported_type(s, imp.module_id, fsym); tok {
-				s.node_res[u32(node)] = Node_Res{kind = .Type_Ref, id = u32(td_id)}
-				return base.INVALID_TYPE, true
-			}
-			emit_sema_error(s, .E0029_Unresolved_Name, span, "unresolved imported symbol")
-			return base.INVALID_TYPE, true
+		if ty, handled := try_infer_imported_member(
+			s, node, obj, map_ast_str(s, base.Str_Id(od.a)), fsym, span,
+		); handled {
+			return ty, true
 		}
 	}
 	if ok == .Field_Access {

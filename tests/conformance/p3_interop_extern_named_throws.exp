@@ -1,0 +1,186 @@
+-- feature: p3.interop.extern_promise_throws
+-- skip-t0: true
+-- expect-stdout: manifest:a:ok:6:12|missing1:missing|b:ok:13:26|c:ok:7:14|missing2:missing|d:ok:10:20:bounded=true
+-- expect-stdout: multi:net=true|code=503
+-- expect-stdout: json:ok:v1:8|err=true
+-- assert-js-contains: node:fs/promises
+-- assert-js-contains: await
+
+export type FsError
+    MissingFile(String)
+end
+
+export type MultiErr
+    NetFail(String)
+    BadCode(Int)
+end
+
+export type ParseErr
+    BadJson(String)
+end
+
+export type StatRec
+    size: Int
+end
+
+type StatOpts
+    bigint: Bool
+end
+
+type RmOpts
+    force: Bool
+    recursive: Bool
+end
+
+type ManifestEntry
+    label: String
+    path: String
+end
+
+type ManifestMeta
+    count: Int
+    tag: String
+end
+
+#extern(js, module: "node:os", name: "tmpdir")
+fn osTmpdir() -> String
+end
+
+#extern(js, module: "node:path", name: "join")
+fn pathJoin(a: String, b: String) -> String
+end
+
+#extern(js, module: "node:fs/promises", name: "mkdtemp", async: true)
+fn fsMkdtemp(prefix: String) -> String ! {Async}
+end
+
+#extern(js, module: "node:fs/promises", name: "writeFile", async: true)
+fn fsWriteFile(path: String, data: String) -> Unit ! {Async}
+end
+
+#extern(js, module: "node:fs", name: "rmSync")
+fn fsRmSync(path: String, opts: RmOpts) -> Unit
+end
+
+#extern(js, module: "node:fs/promises", name: "readFile", async: true, throws: FsError)
+fn fsReadFile(path: String, encoding: String) -> String ! {Async, Fail<FsError>}
+end
+
+#extern(js, module: "node:fs/promises", name: "readFile", async: true, throws: MultiErr)
+fn fsReadFileMulti(path: String, encoding: String) -> String ! {Async, Fail<MultiErr>}
+end
+
+#extern(js, module: "node:fs/promises", name: "stat", async: true, throws: FsError)
+fn fsStatNum(path: String) -> StatRec ! {Async, Fail<FsError>}
+end
+
+#extern(js, module: "node:fs/promises", name: "stat", async: true, throws: FsError)
+fn fsStatBig(path: String, opts: StatOpts) -> StatRec ! {Async, Fail<FsError>}
+end
+
+#extern(js, global: "JSON.parse", throws: ParseErr)
+fn jsJsonParse(raw: String) -> ManifestMeta ! {Fail<ParseErr>}
+end
+
+fn readEntrySafe(
+    entry: ManifestEntry,
+    active: Ref<Int>,
+    peak: Ref<Int>,
+) -> String ! {Async}
+    cur = active.get() + 1
+    active.set(cur)
+    if cur > peak.get() then
+        peak.set(cur)
+    end
+    defer active.set(active.get() - 1)
+
+    handle
+        Async.yield()
+        text = fsReadFile(entry.path, "utf8")
+        stNum = fsStatNum(entry.path)
+        stBig = fsStatBig(entry.path, { bigint: true })
+        assertEq(stNum.size, stBig.size)
+        doubled = stNum.size + stBig.size
+        "{entry.label}:ok:{text.len()}:{doubled}"
+    with
+        fn Fail.raise(MissingFile(msg))
+            if msg.len() > 0 then
+                "{entry.label}:missing"
+            else
+                "{entry.label}:empty_msg"
+            end
+        end
+    end
+end
+
+fn loadWithMultiErr(path: String, triggerCode: Bool) -> String ! {Async, Fail<MultiErr>}
+    if triggerCode then
+        fail(BadCode(503))
+    end
+    fsReadFileMulti(path, "utf8")
+end
+
+fn checkMultiErr(path: String, triggerCode: Bool) -> String ! {Async}
+    handle
+        _ = loadWithMultiErr(path, triggerCode)
+        "unexpected_ok"
+    with
+        fn Fail.raise(NetFail(msg)) "net={msg.len() > 0}" end
+        fn Fail.raise(BadCode(code)) "code={code}" end
+    end
+end
+
+fn parseMetaSafe(raw: String) -> String
+    handle
+        meta = jsJsonParse(raw)
+        nextCount = meta.count + 1
+        "ok:{meta.tag}:{nextCount}"
+    with
+        fn Fail.raise(BadJson(msg)) "err={msg.len() > 0}" end
+    end
+end
+
+export fn main()
+    dir = fsMkdtemp(pathJoin(osTmpdir(), "exp-manifest-"))
+    defer fsRmSync(dir, { force: true, recursive: true })
+    pA = pathJoin(dir, "a.txt")
+    pB = pathJoin(dir, "b.txt")
+    pC = pathJoin(dir, "c.txt")
+    pD = pathJoin(dir, "d.txt")
+    pMiss1 = pathJoin(dir, "missing_1.txt")
+    pMiss2 = pathJoin(dir, "missing_2.txt")
+
+    fsWriteFile(pA, "alpha\n")
+    fsWriteFile(pB, "beta-payload\n")
+    fsWriteFile(pC, "gamma!\n")
+    fsWriteFile(pD, "delta-end\n")
+
+    entries: List<ManifestEntry> = [
+        { label: "a", path: pA },
+        { label: "missing1", path: pMiss1 },
+        { label: "b", path: pB },
+        { label: "c", path: pC },
+        { label: "missing2", path: pMiss2 },
+        { label: "d", path: pD },
+    ]
+
+    active = Ref.new(0)
+    peak = Ref.new(0)
+    manifestLines = Async.scope do
+        Async.parallel(entries, limit: 2) do |entry|
+            readEntrySafe(entry, active, peak)
+        end
+    end
+    bounded = peak.get() <= 2 and peak.get() >= 1 and active.get() == 0
+    joined = manifestLines.join("|")
+
+    mNet = checkMultiErr(pMiss1, false)
+    mCode = checkMultiErr(pA, true)
+
+    jOk = parseMetaSafe('''{"count": 7, "tag": "v1"}''')
+    jErr = parseMetaSafe('''{invalid_json''')
+
+    print("manifest:{joined}:bounded={bounded}")
+    print("multi:{mNet}|{mCode}")
+    print("json:{jOk}|{jErr}")
+end

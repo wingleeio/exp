@@ -6,18 +6,19 @@ import "exp:core_ir"
 
 @(private = "file")
 Js_Extern_Parse :: struct {
-	has_module:  bool,
-	has_name:    bool,
-	has_global:  bool,
-	has_method:  bool,
-	has_async:   bool,
-	has_throws:  bool,
-	is_async:    bool,
-	module_sym:  base.Str_Id,
-	name_sym:    base.Str_Id,
-	global_sym:  base.Str_Id,
-	method_sym:  base.Str_Id,
-	throws_ty:   base.Type_Id,
+	has_module:      bool,
+	has_name:        bool,
+	has_global:      bool,
+	has_method:      bool,
+	has_async:       bool,
+	has_throws:      bool,
+	is_async:        bool,
+	module_sym:      base.Str_Id,
+	name_sym:        base.Str_Id,
+	global_sym:      base.Str_Id,
+	method_sym:      base.Str_Id,
+	throws_ty:       base.Type_Id,
+	throws_ctor_tag: i32,
 }
 
 @(private = "file")
@@ -41,30 +42,116 @@ row_has_error_label :: proc(s: ^Sema, raw_row: base.Row_Id, lbl: base.Str_Id) ->
 }
 
 @(private = "file")
-resolve_extern_throws_type :: proc(s: ^Sema, val_node: base.Node_Id) -> (base.Type_Id, bool) {
+resolve_extern_throws_ctor :: proc(
+	s: ^Sema,
+	td_id: Type_Def_Id,
+	ctor_sym: base.Str_Id,
+	sp: base.Byte_Span,
+) -> (base.Type_Id, i32, bool) {
+	if cid, cok := find_ctor_in_type(s, td_id, ctor_sym); cok {
+		tag := i32(s.ctor_defs.items[u32(cid)].tag)
+		return instantiate_type_def(s, td_id, nil, sp), tag, true
+	}
+	return base.INVALID_TYPE, -1, false
+}
+
+@(private = "file")
+resolve_extern_throws_field :: proc(
+	s: ^Sema,
+	obj: base.Node_Id,
+	member_sym: base.Str_Id,
+	sp: base.Byte_Span,
+) -> (base.Type_Id, i32, bool) {
+	ok_k := ast.ast_get_kind(s.ast_mod, obj)
+	od := ast.ast_get_data(s.ast_mod, obj)
+	if ok_k == .Ident_Lower {
+		asym := map_ast_str(s, base.Str_Id(od.a))
+		if imp, ok := find_import_by_alias(s, asym); ok {
+			if td_id, tok := find_imported_type(s, imp.module_id, member_sym); tok {
+				return instantiate_type_def(s, td_id, nil, sp), -1, true
+			}
+		}
+		return base.INVALID_TYPE, -1, false
+	}
+	if ok_k == .Ident_Upper {
+		tsym := map_ast_str(s, base.Str_Id(od.a))
+		if td_id, ok := find_local_type_def(s, tsym); ok {
+			return resolve_extern_throws_ctor(s, td_id, member_sym, sp)
+		}
+		return base.INVALID_TYPE, -1, false
+	}
+	if ok_k == .Field_Access {
+		inner := base.Node_Id(od.a)
+		if ast.ast_get_kind(s.ast_mod, inner) == .Ident_Lower {
+			asym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, inner).a))
+			tsym := map_ast_str(s, base.Str_Id(od.b))
+			if imp, ok := find_import_by_alias(s, asym); ok {
+				if td_id, tok := find_imported_type(s, imp.module_id, tsym); tok {
+					return resolve_extern_throws_ctor(s, td_id, member_sym, sp)
+				}
+			}
+		}
+	}
+	return base.INVALID_TYPE, -1, false
+}
+
+@(private = "file")
+resolve_extern_throws_path :: proc(
+	s: ^Sema,
+	segs: []u32,
+	sp: base.Byte_Span,
+) -> (base.Type_Id, i32, bool) {
+	if len(segs) == 2 {
+		s0 := map_ast_str(s, base.Str_Id(segs[0]))
+		s1 := map_ast_str(s, base.Str_Id(segs[1]))
+		if imp, ok := find_import_by_alias(s, s0); ok {
+			if td_id, tok := find_imported_type(s, imp.module_id, s1); tok {
+				return instantiate_type_def(s, td_id, nil, sp), -1, true
+			}
+		}
+		if td_id, ok := find_local_type_def(s, s0); ok {
+			return resolve_extern_throws_ctor(s, td_id, s1, sp)
+		}
+		return base.INVALID_TYPE, -1, false
+	}
+	if len(segs) == 3 {
+		asym := map_ast_str(s, base.Str_Id(segs[0]))
+		tsym := map_ast_str(s, base.Str_Id(segs[1]))
+		csym := map_ast_str(s, base.Str_Id(segs[2]))
+		if imp, ok := find_import_by_alias(s, asym); ok {
+			if td_id, tok := find_imported_type(s, imp.module_id, tsym); tok {
+				return resolve_extern_throws_ctor(s, td_id, csym, sp)
+			}
+		}
+	}
+	return base.INVALID_TYPE, -1, false
+}
+
+@(private = "file")
+resolve_extern_throws_type :: proc(
+	s: ^Sema,
+	val_node: base.Node_Id,
+) -> (base.Type_Id, i32, bool) {
 	k := ast.ast_get_kind(s.ast_mod, val_node)
 	d := ast.ast_get_data(s.ast_mod, val_node)
 	sp := ast.ast_get_span(s.ast_mod, val_node)
 	if k == .Ident_Upper {
 		tsym := map_ast_str(s, base.Str_Id(d.a))
-		if td_id, ok := find_local_type_def(s, tsym); ok {
-			return instantiate_type_def(s, td_id, nil, sp), true
+		if tsym == s.prelude.s_string {
+			return TY_STRING, -1, true
 		}
-		return base.INVALID_TYPE, false
+		if td_id, ok := find_local_type_def(s, tsym); ok {
+			return instantiate_type_def(s, td_id, nil, sp), -1, true
+		}
+		return base.INVALID_TYPE, -1, false
 	}
 	if k == .Field_Access {
-		obj := base.Node_Id(d.a)
-		if ast.ast_get_kind(s.ast_mod, obj) == .Ident_Lower {
-			asym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, obj).a))
-			tsym := map_ast_str(s, base.Str_Id(d.b))
-			if imp, ok := find_import_by_alias(s, asym); ok {
-				if td_id, tok := find_imported_type(s, imp.module_id, tsym); tok {
-					return instantiate_type_def(s, td_id, nil, sp), true
-				}
-			}
-		}
+		return resolve_extern_throws_field(s, base.Node_Id(d.a), map_ast_str(s, base.Str_Id(d.b)), sp)
 	}
-	return base.INVALID_TYPE, false
+	if k == .Path_Expr {
+		return resolve_extern_throws_path(s, ast.ast_get_extra_slice(s.ast_mod, d.a, d.b), sp)
+	}
+	return base.INVALID_TYPE, -1, false
 }
 
 @(private = "file")
@@ -125,17 +212,38 @@ parse_js_extern_arg :: proc(
 		return true
 	}
 	if key == ps.s_throws {
-		ty, ok := resolve_extern_throws_type(s, val)
+		ty, ctor_tag, ok := resolve_extern_throws_type(s, val)
 		if p.has_throws || !ok {
 			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "invalid throws: error type")
 			return false
 		}
 		p.has_throws = true
 		p.throws_ty = ty
+		p.throws_ctor_tag = ctor_tag
 		return true
 	}
 	emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "unknown option in #extern(js, ...)")
 	return false
+}
+
+@(private = "file")
+build_js_extern_meta :: proc(p: Js_Extern_Parse) -> core_ir.Js_Extern_Meta {
+	meta := core_ir.Js_Extern_Meta{
+		is_async_bridge = p.is_async,
+		throws_ctor_tag = p.throws_ctor_tag,
+	}
+	if p.has_module {
+		meta.binding_kind = .Module
+		meta.module_name = p.module_sym
+		meta.foreign_name = p.name_sym
+	} else if p.has_global {
+		meta.binding_kind = .Global
+		meta.foreign_name = p.global_sym
+	} else {
+		meta.binding_kind = .Method
+		meta.foreign_name = p.method_sym
+	}
+	return meta
 }
 
 @(private = "file")
@@ -194,20 +302,9 @@ validate_js_extern_parsed :: proc(
 			return
 		}
 		fd.throws_sema_ty = p.throws_ty
+		fd.throws_ctor_tag = p.throws_ctor_tag
 	}
-	meta := core_ir.Js_Extern_Meta{is_async_bridge = p.is_async}
-	if p.has_module {
-		meta.binding_kind = .Module
-		meta.module_name = p.module_sym
-		meta.foreign_name = p.name_sym
-	} else if p.has_global {
-		meta.binding_kind = .Global
-		meta.foreign_name = p.global_sym
-	} else {
-		meta.binding_kind = .Method
-		meta.foreign_name = p.method_sym
-	}
-	fd.ext_meta = meta
+	fd.ext_meta = build_js_extern_meta(p)
 }
 
 validate_extern_fn_decl :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
@@ -258,7 +355,7 @@ validate_extern_fn_decl :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
 			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "unsupported #extern target")
 			return
 		}
-		parsed: Js_Extern_Parse
+		parsed := Js_Extern_Parse{throws_ctor_tag = -1}
 		for raw in aitems[2:] {
 			if !parse_js_extern_arg(s, base.Node_Id(raw), &parsed) {
 				return

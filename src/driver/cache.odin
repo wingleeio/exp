@@ -75,15 +75,17 @@ outputs_all_exist :: proc(
 	js_name: string,
 	map_name: string,
 	dts_name: string,
+	dmts_name: string,
 	alloc: mem.Allocator,
 ) -> bool {
 	p0, ok0 := join_out_file(out_dir, js_name, alloc)
 	p1, ok1 := join_out_file(out_dir, map_name, alloc)
 	p2, ok2 := join_out_file(out_dir, dts_name, alloc)
-	if !(ok0 && ok1 && ok2) {
+	p3, ok3 := join_out_file(out_dir, dmts_name, alloc)
+	if !(ok0 && ok1 && ok2 && ok3) {
 		return false
 	}
-	return os.is_file(p0) && os.is_file(p1) && os.is_file(p2)
+	return os.is_file(p0) && os.is_file(p1) && os.is_file(p2) && os.is_file(p3)
 }
 
 @(private = "file")
@@ -129,11 +131,12 @@ build_cache_is_hit :: proc(
 	js_name: string,
 	map_name: string,
 	dts_name: string,
+	dmts_name: string,
 	entry_path: string,
 	virtual_clock: bool,
 ) -> bool {
 	comp := sess.lifetimes.compilation
-	if !outputs_all_exist(out_dir, js_name, map_name, dts_name, comp) {
+	if !outputs_all_exist(out_dir, js_name, map_name, dts_name, dmts_name, comp) {
 		return false
 	}
 	cache_path, ok_cp := join_out_file(out_dir, BUILD_CACHE_FILE_NAME, comp)

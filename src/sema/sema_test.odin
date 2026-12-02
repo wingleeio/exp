@@ -411,8 +411,18 @@ parse_expected_diag_code :: proc(src: string) -> (base.Diag_Code, bool) {
 
 @(private = "file")
 read_conformance_file :: proc(t: ^testing.T, rel_path: string, alloc: mem.Allocator) -> string {
-	full_path := strings.concatenate({"/home/user/exp/tests/conformance/", rel_path}, alloc)
-	defer delete(full_path, alloc)
+	parts := [6]string{#directory, "..", "..", "tests", "conformance", rel_path}
+	joined, j_err := os.join_path(parts[:], alloc)
+	testing.expectf(t, j_err == nil, "failed to join %s", rel_path)
+	if j_err != nil {
+		return ""
+	}
+	defer delete(joined, alloc)
+	cleaned, c_err := os.clean_path(joined, alloc)
+	defer if c_err == nil {
+		delete(cleaned, alloc)
+	}
+	full_path := cleaned if c_err == nil else joined
 	bytes, err := os.read_entire_file(full_path, alloc)
 	testing.expectf(t, err == nil, "failed to read %s", rel_path)
 	return string(bytes)
