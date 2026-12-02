@@ -1121,7 +1121,8 @@ is_fix_block_opener :: proc(source: string, toks: []Fix_Tok, i: int) -> bool {
 	}
 	txt := tok_text(source, toks[i])
 	if txt == "if" || txt == "match" || txt == "do" || txt == "for" || txt == "while" ||
-	   txt == "loop" || txt == "fn" || txt == "effect" || txt == "handler" {
+	   txt == "loop" || txt == "fn" || txt == "effect" || txt == "handler" ||
+	   txt == "struct" || txt == "enum" || txt == "trait" {
 		return true
 	}
 	if txt == "handle" {
@@ -1343,6 +1344,136 @@ collect_legacy_handle_edits :: proc(
 	}
 }
 
+@(private = "file")
+skip_fix_type_params :: proc(source: string, toks: []Fix_Tok, start: int) -> int {
+	j := start
+	if j >= len(toks) || toks[j].line_start || tok_text(source, toks[j]) != "<" {
+		return j
+	}
+	depth := 1
+	j += 1
+	for j < len(toks) && depth > 0 && !toks[j].line_start {
+		t := tok_text(source, toks[j])
+		if t == "<" {
+			depth += 1
+		} else if t == ">" {
+			depth -= 1
+		}
+		j += 1
+	}
+	return j
+}
+
+@(private = "file")
+find_legacy_type_end :: proc(source: string, toks: []Fix_Tok, start: int) -> (int, bool) {
+	depth := 1
+	j := start
+	for j < len(toks) && depth > 0 {
+		if toks[j].kind == .Ident {
+			t := tok_text(source, toks[j])
+			if t == "end" {
+				depth -= 1
+				if depth == 0 {
+					return j, true
+				}
+			} else if t == "fn" && depth == 1 && toks[j].line_start {
+			} else if t == "if" && j > start && !toks[j].line_start &&
+			          toks[j - 1].kind == .Ident && tok_text(source, toks[j - 1]) == "else" {
+			} else if is_fix_block_opener(source, toks, j) {
+				depth += 1
+			}
+		}
+		j += 1
+	}
+	return -1, false
+}
+
+@(private = "file")
+try_rewrite_legacy_type_decl :: proc(
+	source: string,
+	toks: []Fix_Tok,
+	i: int,
+	edits: ^Edit_Buf,
+	links: ^Link_Buf,
+	diags: ^base.Diag_List,
+) -> int {
+	if i + 2 >= len(toks) || toks[i + 1].line_start || toks[i + 1].kind != .Ident {
+		return i + 1
+	}
+	name := tok_text(source, toks[i + 1])
+	if len(name) == 0 || name[0] < 'A' || name[0] > 'Z' {
+		return i + 1
+	}
+	after_hdr := skip_fix_type_params(source, toks, i + 2)
+	if after_hdr >= len(toks) || !toks[after_hdr].line_start {
+		return i + 1
+	}
+	end_i, end_ok := find_legacy_type_end(source, toks, after_hdr)
+	if !end_ok || after_hdr >= end_i || toks[after_hdr].kind != .Ident {
+		return i + 1
+	}
+	first := tok_text(source, toks[after_hdr])
+	kw_sp := base.make_byte_span(toks[i].start_bytes, toks[i].end_bytes)
+	if first == "fn" {
+		if !edit_overlaps_existing(edits.items[:edits.count], kw_sp) {
+			push_foreign_diag_edit(
+				edits, links, diags, base.Text_Edit{kw_sp, "trait"}, kw_sp,
+				"use 'trait' instead of 'type ... end' for traits",
+			)
+		}
+		return end_i + 1
+	}
+	if len(first) > 0 && first[0] >= 'A' && first[0] <= 'Z' {
+		if !edit_overlaps_existing(edits.items[:edits.count], kw_sp) {
+			push_foreign_diag_edit(
+				edits, links, diags, base.Text_Edit{kw_sp, "enum"}, kw_sp,
+				"use 'enum' instead of 'type ... end' for variants",
+			)
+		}
+		return end_i + 1
+	}
+	if after_hdr + 1 < end_i && toks[after_hdr + 1].kind == .Colon {
+		ins_pos := toks[after_hdr - 1].end_bytes
+		ins_sp := base.make_byte_span(ins_pos, ins_pos)
+		end_sp := base.make_byte_span(toks[end_i].start_bytes, toks[end_i].end_bytes)
+		if !edit_overlaps_existing(edits.items[:edits.count], ins_sp) &&
+		   !edit_overlaps_existing(edits.items[:edits.count], end_sp) {
+			push_foreign_diag_edit(
+				edits, links, diags, base.Text_Edit{ins_sp, " = {"}, ins_sp,
+				"use 'type Name = { ... }' instead of 'type ... end' for structural records",
+			)
+			_ = edit_buf_push(edits, base.Text_Edit{end_sp, "}"})
+		}
+		return end_i + 1
+	}
+	return i + 1
+}
+
+@(private = "file")
+collect_legacy_type_edits :: proc(
+	source: string,
+	toks: []Fix_Tok,
+	edits: ^Edit_Buf,
+	links: ^Link_Buf,
+	diags: ^base.Diag_List,
+) {
+	i := 0
+	for i < len(toks) {
+		if toks[i].kind != .Ident || tok_text(source, toks[i]) != "type" {
+			i += 1
+			continue
+		}
+		at_decl := toks[i].line_start ||
+			(i > 0 && toks[i - 1].line_start && toks[i - 1].kind == .Ident &&
+			tok_text(source, toks[i - 1]) == "export")
+		if !at_decl {
+			i += 1
+			continue
+		}
+		i = try_rewrite_legacy_type_decl(source, toks, i, edits, links, diags)
+	}
+}
+
 collect_foreign_idiom_edits :: proc(
 	source: string,
 	diags: ^base.Diag_List,
@@ -1368,6 +1499,7 @@ collect_foreign_idiom_edits :: proc(
 	}
 	scan_foreign_tokens_loop(source, toks, &edits, &links, diags)
 	collect_legacy_handle_edits(source, toks, &edits, &links, diags)
+	collect_legacy_type_edits(source, toks, &edits, &links, diags)
 	collect_unused_var_edits(source, toks, diags, initial_diag_count, &edits, &links)
 	if edits.count == 0 {
 		return nil

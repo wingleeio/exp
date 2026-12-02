@@ -4,7 +4,7 @@
 -- expect-stdout: retry_delay_timeout:none:clean=true:few_tries=true
 -- expect-stdout: retry_zero_clamp:ok:tries=1
 -- assert-js: try_finally, monomorphic_fields
-type NetErr
+enum NetErr
     Transient(String)
 end
 

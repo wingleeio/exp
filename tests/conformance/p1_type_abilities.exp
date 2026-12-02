@@ -6,16 +6,17 @@
 -- expect-stdout: 6,8,2,2,8,15,2,1,0,2,-4,-5
 -- assert-js: no_async_promise
 
-export type Printable
+export trait Printable
     fn format(self) -> String
 end
 
-export type Measurable
+export trait Measurable
     fn area(self) -> Float
 end
 
-export type Metric
-    Metric(name: String, value: Float)
+export struct Metric
+    name: String
+    value: Float
 end
 
 fn Metric.format(m: Metric) -> String
@@ -26,7 +27,7 @@ export fn renderAll(xs)
     xs.map(x => x.format()).join(", ")
 end
 
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
@@ -47,8 +48,9 @@ export fn totalMeasurable<a>(xs: List<a>) -> Float where a: Measurable
 end
 
 -- Nominal Show / Eq / Ord overrides
-export type Rank
-    Rank(priority: Int, tag: String)
+export struct Rank
+    priority: Int
+    tag: String
 end
 
 fn Rank.show(self: Rank) -> String
@@ -70,8 +72,9 @@ fn Rank.compare(self: Rank, other: Rank) -> Int
 end
 
 -- Split arithmetic abilities (Add, Sub, Mul, Div, Rem, Neg) on custom nominal type
-export type Vec2
-    Vec2(x: Int, y: Int)
+export struct Vec2
+    x: Int
+    y: Int
 end
 
 fn Vec2.add(self: Vec2, other: Vec2) -> Vec2

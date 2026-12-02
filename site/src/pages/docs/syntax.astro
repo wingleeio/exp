@@ -13,7 +13,7 @@ const headings = [
   { id: "operators", text: "Operator precedence & newline rule", depth: 2 as const },
 ];
 
-const mvsExample = `type User
+const mvsExample = `struct User
     name: String
     age: Int
 end
@@ -59,9 +59,12 @@ fn main()
 end`;
 
 const ebnfSummary = `module        ::= item*
-item          ::= importDecl | attr* 'export'? (fnDecl | typeDecl | effectDecl | handlerDecl | binding) | expr
+item          ::= importDecl | attr* 'export'? (fnDecl | typeDecl | structDecl | enumDecl | traitDecl | effectDecl | handlerDecl | binding) | expr
 fnDecl        ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
-typeDecl      ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
+typeDecl      ::= 'type' Upper typeParams? '=' ( 'distinct' type | '{' fieldDecl* ('|' ident)? '}' | type )
+structDecl    ::= 'struct' Upper typeParams? fieldDecl* 'end'
+enumDecl      ::= 'enum' Upper typeParams? ctorDecl* 'end'
+traitDecl     ::= 'trait' Upper typeParams? fnSig* 'end'
 effectDecl    ::= 'effect' Upper typeParams? opSig* 'end'
 handlerDecl   ::= 'handler' Upper ('(' params ')')? ':' type block? handlerMethod* 'end'
 handlerMethod ::= 'fn' (ident | 'value') '(' patterns? ')' ('with' ident)? ( '=>' expr | block 'end' )
@@ -77,23 +80,24 @@ lambda        ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' i
 
 <DocsLayout
   title="Syntax & Control Flow"
-  description="Minimal end-delimited blocks, 23 reserved keywords, mutable value semantics, second-class do blocks, use flattening, and native structured loops."
+  description="Minimal end-delimited blocks, 26 reserved keywords, mutable value semantics, second-class do blocks, use flattening, and native structured loops."
   section="Language"
   headings={headings}
 >
   <h2 id="lexical-rules">Lexical structure &amp; capitalization</h2>
   <p>
-    Exp has exactly <strong>23 reserved keywords</strong> (<code>fn do end if then else match with
-    type effect handler handle use for in while loop break continue return defer import export</code>)
-    plus 5 reserved literal/operator words (<code>true false and or not</code>). Keywords are legal
-    in record field positions (<code>x.end</code>, <code>{"{ type: 1 }"}</code>).
+    Exp has exactly <strong>26 reserved keywords</strong> (<code>fn do end if then else match with
+    type struct enum trait effect handler handle use for in while loop break continue return defer
+    import export</code>) plus 5 reserved literal/operator words (<code>true false and or not</code>).
+    Keywords are legal in record field positions (<code>x.end</code>, <code>x.struct</code>,
+    <code>{"{ type: 1 }"}</code>).
   </p>
   <ul>
     <li>
       <strong>Capitalization separates namespaces:</strong> leading <strong>uppercase</strong>
-      names belong to the type namespace (types, effects, constructors, handlers, abilities);
-      leading <strong>lowercase</strong> names belong to the value namespace (functions, locals,
-      modules, fields). Patterns therefore parse cleanly without symbol-table lookup:
+      names belong to the type namespace (types, structs, enums, traits, effects, constructors,
+      handlers); leading <strong>lowercase</strong> names belong to the value namespace (functions,
+      locals, modules, fields). Patterns therefore parse cleanly without symbol-table lookup:
       <code>Some(x)</code> is always a constructor pattern binding <code>x</code>.
     </li>
     <li>

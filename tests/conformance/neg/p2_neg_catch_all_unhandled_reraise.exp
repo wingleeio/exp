@@ -1,6 +1,6 @@
 -- feature: p2.err.catch_all_polymorphic
 -- expect-error: E0046
-type NetError
+enum NetError
     Timeout
 end
 

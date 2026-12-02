@@ -471,7 +471,7 @@ workspace_set_source :: proc(ws: ^Workspace, path: string, source: string) -> bo
 	if !ok_n || len(norm) == 0 {
 		return false
 	}
-	new_hash := xxhash.XXH3_64(transmute([]u8)source)
+	new_hash := xxhash.XXH3_64(transmute([]u8)source) if len(source) > 0 else u64(0)
 	if idx, found := find_workspace_module(ws, norm); found {
 		m := &ws.modules[idx]
 		if m.content_hash == new_hash && m.source == source {
@@ -1249,7 +1249,7 @@ populate_slab_exports_and_hashes :: proc(
 		}
 	}
 	slab.exports = entries
-	slab.export_sig_hash = xxhash.XXH3_64(base.get_bytes(&sig_bb))
+	slab.export_sig_hash = xxhash.XXH3_64(base.get_bytes(&sig_bb)) if sig_bb.len_bytes > 0 else 0
 	slab.export_tpl_hash = xxhash.XXH3_64(base.get_bytes(&tpl_bb)) if tpl_bb.len_bytes > 0 else 0
 	return true
 }

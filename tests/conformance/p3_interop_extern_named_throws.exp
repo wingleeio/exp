@@ -5,41 +5,41 @@
 -- expect-stdout: json:ok:v1:8|err=true
 -- assert-js-contains: node:fs/promises
 -- assert-js-contains: await
-export type FsError
+export enum FsError
     MissingFile(String)
 end
 
-export type MultiErr
+export enum MultiErr
     NetFail(String)
     BadCode(Int)
 end
 
-export type ParseErr
+export enum ParseErr
     BadJson(String)
 end
 
-export type StatRec
+export type StatRec = {
     size: Int
-end
+}
 
-type StatOpts
+type StatOpts = {
     bigint: Bool
-end
+}
 
-type RmOpts
+type RmOpts = {
     force: Bool
     recursive: Bool
-end
+}
 
-type ManifestEntry
+type ManifestEntry = {
     label: String
     path: String
-end
+}
 
-type ManifestMeta
+type ManifestMeta = {
     count: Int
     tag: String
-end
+}
 
 #extern(js, module: "node:os", name: "tmpdir")
 fn osTmpdir() -> String

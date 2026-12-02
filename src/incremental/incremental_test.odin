@@ -373,7 +373,7 @@ has_diff_match :: proc(
 diff_test_old_src :: proc() -> string {
 	return "export effect Users\n    get(id: Int) -> String\nend\n" +
 		"export effect Logger\n    info(msg: String) -> Unit\nend\n" +
-		"export type UserError\n    InvalidId(Int)\n    NotFound(Int)\n    Banned(String)\nend\n" +
+		"export enum UserError\n    InvalidId(Int)\n    NotFound(Int)\n    Banned(String)\nend\n" +
 		"export fn load(id: Int) -> String ! {Users, Fail<UserError[NotFound]>}\n" +
 		"    if id == 0 then fail(NotFound(id)) end\n    Users.get(id)\nend\n" +
 		"export fn check(id: Int) -> Int ! {Fail<UserError[InvalidId | NotFound]>}\n" +
@@ -387,7 +387,7 @@ diff_test_old_src :: proc() -> string {
 diff_test_new_src :: proc() -> string {
 	return "export effect Users\n    get(id: Int) -> String\nend\n" +
 		"export effect Logger\n    info(msg: String) -> Unit\nend\n" +
-		"export type UserError\n    InvalidId(Int)\n    NotFound(Int)\n    Banned(String)\nend\n" +
+		"export enum UserError\n    InvalidId(Int)\n    NotFound(Int)\n    Banned(String)\nend\n" +
 		"export fn load(id: Int) -> String ! {Logger, Fail<UserError[NotFound | Banned]>}\n" +
 		"    Logger.info(\"load\")\n    if id == 0 then fail(NotFound(id)) end\n" +
 		"    if id == 1 then fail(Banned(\"nope\")) end\n    \"ok\"\nend\n" +

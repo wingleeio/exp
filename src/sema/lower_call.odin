@@ -218,7 +218,7 @@ lower_call_expr :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 	case .Fn, .Method_Fn, .Ufcs_Fn:
 		return lower_direct_fn_call(lc, node, callee, args, res, res_ty, sp)
 	case .Ctor:
-		return lower_ctor_call(lc, Ctor_Def_Id(res.id), args, res_ty, sp)
+		return lower_ctor_call(lc, Ctor_Def_Id(res.id), res, args, res_ty, sp)
 	case .Option_Some:
 		val := lower_expr(lc, base.Node_Id(args[0])) if len(args) > 0 else emit_unit(lc, sp)
 		id, _ := core_ir.emit_node(
@@ -310,9 +310,23 @@ lower_direct_fn_call :: proc(
 }
 
 @(private = "file")
+emit_field_default_val :: proc(lc: ^Lower_Ctx, cf: Field_Def, sp: base.Byte_Span) -> base.Core_Id {
+	if cf.default_node != base.INVALID_NODE {
+		return lower_expr(lc, cf.default_node)
+	}
+	if cf.is_opt_auto {
+		ft := lower_type(lc, cf.type_id)
+		none_id, _ := core_ir.emit_node(lc.b, .Option_None, ft, {}, {}, {}, .Pure, sp)
+		return none_id
+	}
+	return emit_unit(lc, sp)
+}
+
+@(private = "file")
 lower_ctor_call :: proc(
 	lc: ^Lower_Ctx,
 	ctor_id: Ctor_Def_Id,
+	res: Node_Res,
 	args: []u32,
 	res_ty: base.Type_Id,
 	sp: base.Byte_Span,
@@ -322,33 +336,58 @@ lower_ctor_call :: proc(
 	cargs: Dyn_Buf(base.Core_Id)
 	buf_init(&cargs, u32(cd.fields_len))
 	defer buf_destroy(&cargs, lc.scratch)
-	has_named := false
-	for raw in args {
-		if ast.ast_get_kind(s.ast_mod, base.Node_Id(raw)) == .Named_Arg {
-			has_named = true
-			break
-		}
-	}
-	if has_named {
+	if (res.flags & NODE_FLAG_CTOR_RECORD_ARG) != 0 && len(args) == 1 {
+		rd := ast.ast_get_data(s.ast_mod, base.Node_Id(args[0]))
+		items := ast.ast_get_extra_slice(s.ast_mod, rd.a, rd.b)
 		for f := u32(0); f < u32(cd.fields_len); f += 1 {
 			cf := s.field_defs.items[cd.fields_start + f]
-			v := emit_unit(lc, sp)
-			for raw in args {
-				an := base.Node_Id(raw)
-				if ast.ast_get_kind(s.ast_mod, an) == .Named_Arg {
-					ad := ast.ast_get_data(s.ast_mod, an)
-					if map_ast_str(s, base.Str_Id(ad.a)) == cf.name {
-						v = lower_expr(lc, base.Node_Id(ad.b))
+			v := base.INVALID_CORE
+			for raw in items {
+				it := base.Node_Id(raw)
+				if ast.ast_get_kind(s.ast_mod, it) == .Record_Field {
+					fd := ast.ast_get_data(s.ast_mod, it)
+					if map_ast_str(s, base.Str_Id(fd.a)) == cf.name {
+						v = lower_expr(lc, base.Node_Id(fd.b))
 						break
 					}
 				}
 			}
+			if v == base.INVALID_CORE {
+				v = emit_field_default_val(lc, cf, sp)
+			}
 			_, _ = buf_push(&cargs, lc.scratch, v)
 		}
-	} else {
-		for raw in args {
-			_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
+		id, _ := core_ir.emit_variant_new(lc.b, u32(cd.tag), buf_slice(&cargs), res_ty, sp)
+		return id
+	}
+	pos_count := u32(0)
+	for raw in args {
+		if ast.ast_get_kind(s.ast_mod, base.Node_Id(raw)) == .Named_Arg {
+			break
 		}
+		pos_count += 1
+	}
+	for f := u32(0); f < u32(cd.fields_len); f += 1 {
+		cf := s.field_defs.items[cd.fields_start + f]
+		if f < pos_count {
+			_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(args[f])))
+			continue
+		}
+		v := base.INVALID_CORE
+		for raw in args[pos_count:] {
+			an := base.Node_Id(raw)
+			if ast.ast_get_kind(s.ast_mod, an) == .Named_Arg {
+				ad := ast.ast_get_data(s.ast_mod, an)
+				if map_ast_str(s, base.Str_Id(ad.a)) == cf.name {
+					v = lower_expr(lc, base.Node_Id(ad.b))
+					break
+				}
+			}
+		}
+		if v == base.INVALID_CORE {
+			v = emit_field_default_val(lc, cf, sp)
+		}
+		_, _ = buf_push(&cargs, lc.scratch, v)
 	}
 	id, _ := core_ir.emit_variant_new(lc.b, u32(cd.tag), buf_slice(&cargs), res_ty, sp)
 	return id
@@ -1421,47 +1460,203 @@ enqueue_prelude_fn_ref :: proc(
 }
 
 @(private = "file")
-emit_use_rhs_call :: proc(
+find_use_cb_type :: proc(s: ^Sema, use_node: base.Node_Id) -> base.Type_Id {
+	for entry in buf_slice(&s.use_cb_types) {
+		if entry.use_node == use_node {
+			return entry.cb_ty
+		}
+	}
+	return base.INVALID_TYPE
+}
+
+@(private = "file")
+unwrap_use_arg :: proc(s: ^Sema, raw: u32) -> base.Node_Id {
+	n := base.Node_Id(raw)
+	if ast.ast_get_kind(s.ast_mod, n) == .Named_Arg {
+		return base.Node_Id(ast.ast_get_data(s.ast_mod, n).b)
+	}
+	return n
+}
+
+@(private = "file")
+emit_use_async_static :: proc(
 	lc: ^Lower_Ctx,
-	rhs_node: base.Node_Id,
+	psk: Prelude_Static_Kind,
+	args: []u32,
 	clos: base.Core_Id,
 	res_ty: base.Type_Id,
 	sp: base.Byte_Span,
 ) -> base.Core_Id {
 	s := lc.s
+	switch psk {
+	case .Async_Scope:
+		a := [1]base.Core_Id{clos}
+		id, _ := core_ir.emit_async_prim(lc.b, .Scope, a[:], res_ty, .Async_Fail, sp)
+		return id
+	case .Async_Timeout:
+		dur := lower_expr(lc, unwrap_use_arg(s, args[0]))
+		a := [2]base.Core_Id{dur, clos}
+		id, _ := core_ir.emit_async_prim(lc.b, .Timeout, a[:], res_ty, .Async_Fail, sp)
+		return id
+	case .Async_Retry:
+		att := lower_expr(lc, unwrap_use_arg(s, args[0]))
+		if len(args) == 2 {
+			del := lower_expr(lc, unwrap_use_arg(s, args[1]))
+			a := [3]base.Core_Id{att, del, clos}
+			id, _ := core_ir.emit_async_prim(lc.b, .Retry, a[:], res_ty, .Async_Fail, sp)
+			return id
+		}
+		a := [2]base.Core_Id{att, clos}
+		id, _ := core_ir.emit_async_prim(lc.b, .Retry, a[:], res_ty, .Async_Fail, sp)
+		return id
+	case .Async_Parallel:
+		xs := lower_expr(lc, base.Node_Id(args[0]))
+		lim := lower_expr(lc, unwrap_use_arg(s, args[1]))
+		a := [3]base.Core_Id{xs, lim, clos}
+		id, _ := core_ir.emit_async_prim(lc.b, .Parallel, a[:], res_ty, .Async_Fail, sp)
+		return id
+	case .None, .Float_Pi, .Ref_New, .Vector_New, .Vector_From_List, .Bytes_New, .Map_From_List,
+		.String_From_Bytes, .Row_Map, .Row_Fold, .Channel_New, .Channel_Bounded, .Semaphore_New,
+		.Async_Spawn, .Async_All, .Async_Race, .Async_Sleep, .Async_Now, .Async_Yield:
+		return emit_unit(lc, sp)
+	}
+	return emit_unit(lc, sp)
+}
+
+@(private = "file")
+emit_use_prelude_method :: proc(
+	lc: ^Lower_Ctx,
+	callee: base.Node_Id,
+	pmk: Prelude_Method_Kind,
+	args: []u32,
+	clos: base.Core_Id,
+	cb_sema_ty: base.Type_Id,
+	res_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
+	recv_node := base.Node_Id(ast.ast_get_data(s.ast_mod, callee).a)
+	recv := lower_expr(lc, recv_node)
+	if pmk == .Sem_Hold {
+		a := [2]base.Core_Id{recv, clos}
+		id, _ := core_ir.emit_async_prim(lc.b, .Sem_Hold, a[:], res_ty, .Async_Fail, sp)
+		return id
+	}
+	if pmk == .Chan_Each {
+		elem_ty := lc.cty_poly
+		recv_sema := resolve_type_root(&s.tp, s.node_types[u32(recv_node)])
+		if recv_sema != base.INVALID_TYPE && s.tp.kinds.items[u32(recv_sema)] == .Channel {
+			elem_ty = lower_type(lc, base.Type_Id(s.tp.a.items[u32(recv_sema)]))
+		}
+		eloc, _ := core_ir.add_func_local(lc.b, lc.cur_core_fn, core_ir.Core_Local{
+			name = make_synth_sym(lc, "__ce"), type_id = elem_ty,
+		})
+		eg, _ := core_ir.emit_local_get(lc.b, eloc, elem_ty, sp)
+		cfl, cabi := fn_type_call_effects(lc, cb_sema_ty)
+		cfl += {.Async}
+		cabi = core_ir.compute_abi_mode(cfl)
+		ca := [1]base.Core_Id{eg}
+		body, _ := core_ir.emit_call_indirect(lc.b, clos, ca[:], nil, lc.cty_unit, {}, cfl, cabi, sp)
+		lp, _ := core_ir.emit_loop_for_each(lc.b, eloc, recv, body, lc.cty_unit, sp)
+		return lp
+	}
+	cargs: Dyn_Buf(base.Core_Id)
+	buf_init(&cargs, u32(len(args)) + 2)
+	defer buf_destroy(&cargs, lc.scratch)
+	_, _ = buf_push(&cargs, lc.scratch, recv)
+	for raw in args {
+		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
+	}
+	_, _ = buf_push(&cargs, lc.scratch, clos)
+	return lower_prelude_method_dispatch(lc, pmk, buf_slice(&cargs), res_ty, sp)
+}
+
+@(private = "file")
+emit_use_rhs_call :: proc(
+	lc: ^Lower_Ctx,
+	rhs_node: base.Node_Id,
+	clos: base.Core_Id,
+	cb_sema_ty: base.Type_Id,
+	res_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
+	callee := rhs_node
+	args: []u32 = nil
 	if ast.ast_get_kind(s.ast_mod, rhs_node) == .Call {
 		cd := ast.ast_get_data(s.ast_mod, rhs_node)
 		items := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
 		if len(items) > 0 {
-			callee := base.Node_Id(items[0])
-			cargs: Dyn_Buf(base.Core_Id)
-			buf_init(&cargs, u32(len(items)))
-			defer buf_destroy(&cargs, lc.scratch)
-			for raw in items[1:] {
-				_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
-			}
-			_, _ = buf_push(&cargs, lc.scratch, clos)
-			rres := s.node_res[u32(rhs_node)]
-			if rres.kind == .Fn {
-				dcaps: Dyn_Buf(base.Core_Id)
-				buf_init(&dcaps)
-				defer buf_destroy(&dcaps, lc.scratch)
-				build_call_dict_caps(lc, rhs_node, Fn_Def_Id(rres.id), &dcaps, sp)
-				build_call_eff_caps(lc, Fn_Def_Id(rres.id), &dcaps, sp)
-				return emit_call_sema_fn_at(
-					lc, rhs_node, Fn_Def_Id(rres.id), buf_slice(&cargs), res_ty, {}, sp,
-					buf_slice(&dcaps),
-				)
-			}
-			cc := lower_expr(lc, callee)
-			id, _ := core_ir.emit_call_indirect(lc.b, cc, buf_slice(&cargs), nil, res_ty, {}, {}, .Pure, sp)
-			return id
+			callee = base.Node_Id(items[0])
+			args = items[1:]
 		}
 	}
-	cc := lower_expr(lc, rhs_node)
-	ca := [1]base.Core_Id{clos}
-	id, _ := core_ir.emit_call_indirect(lc.b, cc, ca[:], nil, res_ty, {}, {}, .Pure, sp)
+	rres := s.node_res[u32(rhs_node)]
+	if rres.kind == .Prelude_Static {
+		return emit_use_async_static(lc, Prelude_Static_Kind(rres.id), args, clos, res_ty, sp)
+	}
+	if rres.kind == .Prelude_Method {
+		return emit_use_prelude_method(
+			lc, callee, Prelude_Method_Kind(rres.id), args, clos, cb_sema_ty, res_ty, sp,
+		)
+	}
+	cargs: Dyn_Buf(base.Core_Id)
+	buf_init(&cargs, u32(len(args)) + 2)
+	defer buf_destroy(&cargs, lc.scratch)
+	if (rres.kind == .Method_Fn || rres.kind == .Ufcs_Fn) &&
+	   ast.ast_get_kind(s.ast_mod, callee) == .Field_Access {
+		recv := base.Node_Id(ast.ast_get_data(s.ast_mod, callee).a)
+		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, recv))
+	}
+	for raw in args {
+		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
+	}
+	_, _ = buf_push(&cargs, lc.scratch, clos)
+	if rres.kind == .Fn || rres.kind == .Method_Fn || rres.kind == .Ufcs_Fn {
+		dcaps: Dyn_Buf(base.Core_Id)
+		buf_init(&dcaps)
+		defer buf_destroy(&dcaps, lc.scratch)
+		build_call_dict_caps(lc, rhs_node, Fn_Def_Id(rres.id), &dcaps, sp)
+		build_call_eff_caps(lc, Fn_Def_Id(rres.id), &dcaps, sp)
+		return emit_call_sema_fn_at(
+			lc, rhs_node, Fn_Def_Id(rres.id), buf_slice(&cargs), res_ty, {}, sp, buf_slice(&dcaps),
+		)
+	}
+	cc := lower_expr(lc, callee)
+	cfl, cabi := fn_type_call_effects(lc, s.node_types[u32(callee)])
+	id, _ := core_ir.emit_call_indirect(lc.b, cc, buf_slice(&cargs), nil, res_ty, {}, cfl, cabi, sp)
 	return id
+}
+
+@(private = "file")
+compute_use_cont_effects :: proc(
+	lc: ^Lower_Ctx,
+	use_node: base.Node_Id,
+	rhs_node: base.Node_Id,
+	cb_sema_ty: base.Type_Id,
+) -> (core_ir.Effect_Flags, core_ir.Abi_Mode) {
+	s := lc.s
+	ufl, _ := fn_type_call_effects(lc, cb_sema_ty)
+	rres := s.node_res[u32(rhs_node)]
+	if (rres.kind == .Prelude_Static && is_async_static_kind(Prelude_Static_Kind(rres.id))) ||
+	   (rres.kind == .Prelude_Method &&
+		   (is_async_method_kind(Prelude_Method_Kind(rres.id)) ||
+			   Prelude_Method_Kind(rres.id) == .Chan_Each)) ||
+	   .Async in lc.cur_fn_eff_flags {
+		ufl += {.Async}
+	}
+	for u in buf_slice(&s.closure_eff_uses) {
+		if u.closure_node == use_node {
+			if u.eff_def == s.eff_async_id {
+				ufl += {.Async}
+			} else if lc.eff_is_multi[u32(u.eff_def)] {
+				ufl += {.Multi_Shot}
+			} else if lc.eff_is_control[u32(u.eff_def)] {
+				ufl += {.One_Shot}
+			}
+		}
+	}
+	return ufl, core_ir.compute_abi_mode(ufl)
 }
 
 lower_use_stmt_rest :: proc(
@@ -1485,9 +1680,14 @@ lower_use_stmt_rest :: proc(
 		rhs_node = base.Node_Id(items[0])
 	}
 	res_ty := lower_type(lc, s.node_types[u32(use_node)])
-	ufl: core_ir.Effect_Flags = {.Async} if .Async in lc.cur_fn_eff_flags else {}
-	uabi := core_ir.compute_abi_mode(ufl)
-	cfn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__use_"), res_ty, ufl, uabi, {}, sp)
+	cb_sema_ty := resolve_type_root(&s.tp, find_use_cb_type(s, use_node))
+	cb_core_ty := lower_type(lc, cb_sema_ty) if cb_sema_ty != base.INVALID_TYPE else lc.cty_poly
+	cb_ret_ty := res_ty
+	if cb_sema_ty != base.INVALID_TYPE && s.tp.kinds.items[u32(cb_sema_ty)] == .Fn {
+		cb_ret_ty = lower_type(lc, get_fn_desc(&s.tp, cb_sema_ty).ret_type)
+	}
+	ufl, uabi := compute_use_cont_effects(lc, use_node, rhs_node, cb_sema_ty)
+	cfn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__use_"), cb_ret_ty, ufl, uabi, {}, sp)
 	caps_start := lc.pending_caps.count
 	cap_exprs: Dyn_Buf(base.Core_Id)
 	buf_init(&cap_exprs)
@@ -1517,8 +1717,8 @@ lower_use_stmt_rest :: proc(
 		dicts_start = dicts_start, dicts_len = dicts_len,
 		eff_caps_start = eff_start, eff_caps_len = eff_len,
 	})
-	clos := emit_closure_new_node(lc, cfn, .Second_Class, buf_slice(&cap_exprs), lc.cty_poly, sp)
-	return emit_use_rhs_call(lc, rhs_node, clos, res_ty, sp)
+	clos := emit_closure_new_node(lc, cfn, .Second_Class, buf_slice(&cap_exprs), cb_core_ty, sp)
+	return emit_use_rhs_call(lc, rhs_node, clos, cb_sema_ty, res_ty, sp)
 }
 
 lower_pending_ast_closure :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {

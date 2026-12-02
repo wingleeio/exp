@@ -267,7 +267,7 @@ run_parity_file :: proc(
 
 @(test)
 test_c_backend_trap_allocator_and_zero_leaks :: proc(t: ^testing.T) {
-	src := `type Err
+	src := `enum Err
     Bad(Int)
 end
 effect Counter
@@ -364,7 +364,7 @@ test_c_backend_defects_and_unhandled_fail_exit_codes :: proc(t: ^testing.T) {
 		t, "exp_c_test_def_mkey", "defects/p1_defect_map_missing_key.exp", 2,
 		"DEFECT(missing_key)",
 	)
-	unhandled_fail_src := `type AppErr
+	unhandled_fail_src := `enum AppErr
     Boom(String)
 end
 export fn main() -> Unit ! {Fail<AppErr[Boom]>}

@@ -1,11 +1,11 @@
 -- feature: p1.type.named_records_defaults
 -- expect-error: E0041
 
-type Settings
+type Settings = {
     theme: String
     fontSize: Int = 14
     note: Option<String>
-end
+}
 
 export fn badDefaults() -> Settings
     Settings({})

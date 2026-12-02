@@ -1,7 +1,7 @@
 -- feature: p3.async.scope_cancellation
 -- expect-error: E0047
 
-type TaskErr
+enum TaskErr
     TaskFailed
 end
 

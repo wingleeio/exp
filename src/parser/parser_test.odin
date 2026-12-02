@@ -123,25 +123,25 @@ end
 
 export type AliasPair<A, B> = (A, B)
 export type UserId = distinct Int
-
-export type Settings
+export type Settings = {
     theme: String
     fontSize: Int = 14
     end: Bool = false
     note: Option<String>
+}
+export struct Metric
+    name: String
+    value: Float = 0.0
 end
-
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
     InvalidId(Int)
     Empty
 end
-
-export type Measurable
+export trait Measurable
     fn area(self) -> Float
 end
-
 fn Shape.area(self: Shape) -> Float
     match self with
         Circle(r) then 3.14 * r * r
@@ -149,7 +149,6 @@ fn Shape.area(self: Shape) -> Float
         InvalidId(_) | Empty then 0.0
     end
 end
-
 fn colors.Palette.describe(self: colors.Palette) -> String
     "palette"
 end

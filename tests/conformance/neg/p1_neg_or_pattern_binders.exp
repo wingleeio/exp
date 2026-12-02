@@ -1,7 +1,7 @@
 -- feature: p1.ctrl.match_maranget
 -- expect-error: E0044
 
-type Either
+enum Either
     Left(Int)
     Right(Int)
 end

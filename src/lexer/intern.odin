@@ -14,35 +14,38 @@ SYM_KW_ELSE     :: base.Str_Id(6)
 SYM_KW_MATCH    :: base.Str_Id(7)
 SYM_KW_WITH     :: base.Str_Id(8)
 SYM_KW_TYPE     :: base.Str_Id(9)
-SYM_KW_EFFECT   :: base.Str_Id(10)
-SYM_KW_HANDLER  :: base.Str_Id(11)
-SYM_KW_HANDLE   :: base.Str_Id(12)
-SYM_KW_USE      :: base.Str_Id(13)
-SYM_KW_FOR      :: base.Str_Id(14)
-SYM_KW_IN       :: base.Str_Id(15)
-SYM_KW_WHILE    :: base.Str_Id(16)
-SYM_KW_LOOP     :: base.Str_Id(17)
-SYM_KW_BREAK    :: base.Str_Id(18)
-SYM_KW_CONTINUE :: base.Str_Id(19)
-SYM_KW_RETURN   :: base.Str_Id(20)
-SYM_KW_DEFER    :: base.Str_Id(21)
-SYM_KW_IMPORT   :: base.Str_Id(22)
-SYM_KW_EXPORT   :: base.Str_Id(23)
-SYM_KW_TRUE     :: base.Str_Id(24)
-SYM_KW_FALSE    :: base.Str_Id(25)
-SYM_KW_AND      :: base.Str_Id(26)
-SYM_KW_OR       :: base.Str_Id(27)
-SYM_KW_NOT      :: base.Str_Id(28)
-SYM_VALUE       :: base.Str_Id(29)
-SYM_DISTINCT    :: base.Str_Id(30)
-SYM_SELF        :: base.Str_Id(31)
-SYM_WHERE       :: base.Str_Id(32)
-SYM_WILDCARD    :: base.Str_Id(33)
-SYM_FAIL        :: base.Str_Id(34)
-SYM_FAIL_EFF    :: base.Str_Id(35)
-SYM_RAISE       :: base.Str_Id(36)
+SYM_KW_STRUCT   :: base.Str_Id(10)
+SYM_KW_ENUM     :: base.Str_Id(11)
+SYM_KW_TRAIT    :: base.Str_Id(12)
+SYM_KW_EFFECT   :: base.Str_Id(13)
+SYM_KW_HANDLER  :: base.Str_Id(14)
+SYM_KW_HANDLE   :: base.Str_Id(15)
+SYM_KW_USE      :: base.Str_Id(16)
+SYM_KW_FOR      :: base.Str_Id(17)
+SYM_KW_IN       :: base.Str_Id(18)
+SYM_KW_WHILE    :: base.Str_Id(19)
+SYM_KW_LOOP     :: base.Str_Id(20)
+SYM_KW_BREAK    :: base.Str_Id(21)
+SYM_KW_CONTINUE :: base.Str_Id(22)
+SYM_KW_RETURN   :: base.Str_Id(23)
+SYM_KW_DEFER    :: base.Str_Id(24)
+SYM_KW_IMPORT   :: base.Str_Id(25)
+SYM_KW_EXPORT   :: base.Str_Id(26)
+SYM_KW_TRUE     :: base.Str_Id(27)
+SYM_KW_FALSE    :: base.Str_Id(28)
+SYM_KW_AND      :: base.Str_Id(29)
+SYM_KW_OR       :: base.Str_Id(30)
+SYM_KW_NOT      :: base.Str_Id(31)
+SYM_VALUE       :: base.Str_Id(32)
+SYM_DISTINCT    :: base.Str_Id(33)
+SYM_SELF        :: base.Str_Id(34)
+SYM_WHERE       :: base.Str_Id(35)
+SYM_WILDCARD    :: base.Str_Id(36)
+SYM_FAIL        :: base.Str_Id(37)
+SYM_FAIL_EFF    :: base.Str_Id(38)
+SYM_RAISE       :: base.Str_Id(39)
 
-PERSISTENT_STR_COUNT :: u32(37)
+PERSISTENT_STR_COUNT :: u32(40)
 FIRST_LOCAL_STR_ID   :: base.Str_Id(PERSISTENT_STR_COUNT)
 
 @(rodata)
@@ -57,33 +60,36 @@ PERSISTENT_STRINGS := [PERSISTENT_STR_COUNT]string{
 	7  = "match",
 	8  = "with",
 	9  = "type",
-	10 = "effect",
-	11 = "handler",
-	12 = "handle",
-	13 = "use",
-	14 = "for",
-	15 = "in",
-	16 = "while",
-	17 = "loop",
-	18 = "break",
-	19 = "continue",
-	20 = "return",
-	21 = "defer",
-	22 = "import",
-	23 = "export",
-	24 = "true",
-	25 = "false",
-	26 = "and",
-	27 = "or",
-	28 = "not",
-	29 = "value",
-	30 = "distinct",
-	31 = "self",
-	32 = "where",
-	33 = "_",
-	34 = "fail",
-	35 = "Fail",
-	36 = "raise",
+	10 = "struct",
+	11 = "enum",
+	12 = "trait",
+	13 = "effect",
+	14 = "handler",
+	15 = "handle",
+	16 = "use",
+	17 = "for",
+	18 = "in",
+	19 = "while",
+	20 = "loop",
+	21 = "break",
+	22 = "continue",
+	23 = "return",
+	24 = "defer",
+	25 = "import",
+	26 = "export",
+	27 = "true",
+	28 = "false",
+	29 = "and",
+	30 = "or",
+	31 = "not",
+	32 = "value",
+	33 = "distinct",
+	34 = "self",
+	35 = "where",
+	36 = "_",
+	37 = "fail",
+	38 = "Fail",
+	39 = "raise",
 }
 
 Local_Intern_Entry :: struct {
@@ -166,6 +172,9 @@ lookup_keyword_len2_to_4 :: proc(text: string) -> (Token_Kind, base.Str_Id, bool
 	if text == "type" {
 		return .Kw_Type, SYM_KW_TYPE, true
 	}
+	if text == "enum" {
+		return .Kw_Enum, SYM_KW_ENUM, true
+	}
 	if text == "loop" {
 		return .Kw_Loop, SYM_KW_LOOP, true
 	}
@@ -193,9 +202,15 @@ lookup_keyword_len5_to_8 :: proc(text: string) -> (Token_Kind, base.Str_Id, bool
 		if text == "false" {
 			return .Kw_False, SYM_KW_FALSE, true
 		}
+		if text == "trait" {
+			return .Kw_Trait, SYM_KW_TRAIT, true
+		}
 		return .Invalid, base.INVALID_STR, false
 	}
 	if len(text) == 6 {
+		if text == "struct" {
+			return .Kw_Struct, SYM_KW_STRUCT, true
+		}
 		if text == "effect" {
 			return .Kw_Effect, SYM_KW_EFFECT, true
 		}

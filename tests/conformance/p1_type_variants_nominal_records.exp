@@ -5,27 +5,28 @@
 -- expect-stdout: int:5,str:ok,pair:7
 -- assert-js: zero_runtime_bytes, monomorphic_fields
 
-export type Direction
+export enum Direction
     North
     South
     East
     West
 end
 
-export type Alpha
+export enum Alpha
     Tag(Int)
 end
 
-export type Beta
+export enum Beta
     Tag(String)
 end
 
-export type Point
-    Point(x: Float, y: Float)
+export struct Point
+    x: Float
+    y: Float
 end
 
 -- > 4 payload constructors exercise uniform positional monomorphic shape policy
-export type TokenVal
+export enum TokenVal
     TInt(Int)
     TStr(String)
     TBool(Bool)

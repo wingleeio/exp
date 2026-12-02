@@ -3,7 +3,7 @@
 -- expect-stdout: balance:1000|missing:99
 -- expect-stdout: transfer:ok:750:audit=2
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-export type LedgerError
+export enum LedgerError
     AccountNotFound(Int)
     InsufficientFunds(Int)
 end

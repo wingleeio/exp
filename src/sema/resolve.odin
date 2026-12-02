@@ -506,6 +506,8 @@ collect_type_decl_header :: proc(s: ^Sema, node: base.Node_Id) {
 			td_kind = .Distinct
 		} else if bk == .Type_Record {
 			td_kind = .Record
+		} else if bk == .Type_Struct {
+			td_kind = .Struct
 		}
 	}
 	idx, ok := buf_push(&s.type_defs, s.comp_alloc, Type_Def{
@@ -683,8 +685,34 @@ populate_type_def_body :: proc(s: ^Sema, def_id: Type_Def_Id) {
 		populate_record_fields(s, def_id, bd, &env)
 		return
 	}
+	if bk == .Type_Struct {
+		populate_struct_fields(s, def_id, bd, &env)
+		return
+	}
 	if bk == .Type_Variant {
 		populate_variant_ctors(s, def_id, bd, &env)
+	}
+}
+
+@(private = "file")
+populate_struct_fields :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, env: ^Ty_Env) {
+	populate_record_fields(s, def_id, bd, env)
+	td := &s.type_defs.items[u32(def_id)]
+	c_start := s.ctor_defs.count
+	c_idx, ok := buf_push(&s.ctor_defs, s.comp_alloc, Ctor_Def{
+		owner_type       = def_id,
+		name             = td.name,
+		tag              = 0,
+		fields_start     = td.fields_start,
+		fields_len       = td.fields_len,
+		has_named_fields = true,
+		span             = td.span,
+	})
+	if ok {
+		s.ctor_defs.items[c_idx].id = Ctor_Def_Id(c_idx)
+		td.ctors_start = c_start
+		td.ctors_len = 1
+		td.is_single_ctor_rec = true
 	}
 }
 
@@ -900,7 +928,7 @@ check_method_static_and_abilities :: proc(s: ^Sema, fn_id: Fn_Def_Id, r_def: Typ
 		if !local_abil {
 			emit_sema_error(
 				s, .E0056_Ability_Orphan_Instance, fd.span,
-				"orphan implementation: neither type nor ability is defined in this module",
+				"orphan implementation: neither type nor trait is defined in this module",
 			)
 			return
 		}
@@ -910,7 +938,7 @@ check_method_static_and_abilities :: proc(s: ^Sema, fn_id: Fn_Def_Id, r_def: Typ
 			if prev.abil_def == abil_id && prev.type_def == r_def && prev.method == fd.name {
 				emit_sema_error(
 					s, .E0057_Ability_Overlapping_Instance, fd.span,
-					"overlapping ability implementation for type",
+					"overlapping trait implementation for type",
 				)
 				return
 			}
@@ -1048,12 +1076,12 @@ push_ast_children_for_scan :: proc(
 		}
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor,
-		.Break_Stmt, .Continue_Stmt, .Path_Expr, .Pat_Wildcard, .Pat_Ident, .Pat_Lit_Int,
-		.Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit, .Pat_Ctor, .Pat_Record,
-		.Pat_Record_Field, .Pat_Tuple, .Pat_List, .Pat_List_Rest, .Pat_Or, .Ty_Named, .Ty_Var,
-		.Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record, .Ty_Record_Field, .Ty_Effect_Row,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .Ident_Lower, .Ident_Upper, .Wildcard,
+		.Field_Accessor, .Break_Stmt, .Continue_Stmt, .Path_Expr, .Pat_Wildcard, .Pat_Ident,
+		.Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit, .Pat_Ctor,
+		.Pat_Record, .Pat_Record_Field, .Pat_Tuple, .Pat_List, .Pat_List_Rest, .Pat_Or, .Ty_Named,
+		.Ty_Var, .Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record, .Ty_Record_Field, .Ty_Effect_Row,
 		.Ty_Effect_Entry, .Ty_Fail_Set, .Ty_Error_Union, .Ty_Constraint, .Param, .Type_Param:
 	}
 }
@@ -1386,7 +1414,7 @@ propagate_transitive_affine :: proc(s: ^Sema) {
 			switch td.kind {
 			case .Alias, .Distinct:
 				aff = type_contains_affine_def(s, td.underlying_type)
-			case .Record:
+			case .Record, .Struct:
 				for f := u32(0); f < u32(td.fields_len); f += 1 {
 					if type_contains_affine_def(s, s.field_defs.items[td.fields_start + f].type_id) {
 						aff = true
@@ -1490,9 +1518,9 @@ resolve_module_decls :: proc(s: ^Sema) {
 		case .Binding_Decl:
 			collect_binding_decl_header(s, node, u32(idx))
 		case .Invalid, .Error, .Module, .Attr, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-			.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-			.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
-			.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign,
+			.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+			.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
+			.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign,
 			.Bind_Pattern, .Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit,
 			.Record_Field, .Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry,
 			.Range_Expr, .Block, .If_Expr, .Match_Expr, .Match_Arm, .For_Expr, .While_Expr,

@@ -6,18 +6,18 @@
 -- expect-stdout: raw_edge:lineA {raw} \n|lineB
 -- assert-js: no_async_promise, monomorphic_fields
 
-export type EdgeToken
+export enum EdgeToken
     Zero
     Single(Int)
     Pair(Int, Int)
 end
 
-export type KwFieldRec
+export type KwFieldRec = {
     end: Int
     in: Int
     match: Int
     type: String
-end
+}
 
 export fn inspectKwFields(r: KwFieldRec) -> String
     "{r.end}|{r.in}|{r.match}|{r.type}"

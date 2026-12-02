@@ -2,7 +2,7 @@
 -- expect-stdout: test_di:Ada:guest
 -- expect-stdout: test_vclock_timeout:none
 -- expect-stdout: test_vclock_deadline:a50,b120,c400
-export type UserLookupErr
+export enum UserLookupErr
     UserMissing(Int)
 end
 

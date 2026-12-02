@@ -305,26 +305,26 @@ const diPreset = HERO_TABS.find((p) => p.id === "compile-time-di")!;
       </div>
     </div>
 
-    {/* 5. Records, Defaults & Coherent Abilities */}
+    {/* 5. Records, Structs & Coherent Traits */}
     <div class="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
       <div class="lg:col-span-4 space-y-3">
         <span class="inline-flex rounded-md border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-pure)]">
-          05 · Structural Rows &amp; Abilities
+          05 · Structural Rows, Structs &amp; Traits
         </span>
         <h3 class="text-[20px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
-          Monomorphic records &amp; coherent abilities
+          Monomorphic records, structs &amp; traits
         </h3>
         <p class="text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
           Structural records sort fields canonically so V8 hidden classes stay monomorphic.
-          Named record types fill default values and <code class="font-mono text-[0.88em]">Option</code> fields
-          automatically, while single-parameter abilities provide zero-boilerplate polymorphism.
+          Named <code class="font-mono text-[0.88em]">type = {"{ ... }"}</code> aliases and nominal <code class="font-mono text-[0.88em]">struct</code> types fill defaults and <code class="font-mono text-[0.88em]">Option</code> fields
+          automatically, while single-parameter <code class="font-mono text-[0.88em]">trait</code>s provide zero-boilerplate polymorphism.
         </p>
         <a href="/docs/types" class="inline-block font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline">
-          Read Type System &amp; Abilities →
+          Read Type System &amp; Traits →
         </a>
       </div>
       <div class="lg:col-span-8">
-        <CodeShowcase code={recordsPreset.code} title="records_abilities.exp" compact={true} />
+        <CodeShowcase code={recordsPreset.code} title="records_traits.exp" compact={true} />
       </div>
     </div>
   </section>

@@ -1,11 +1,11 @@
 -- feature: p1.type.variants_nominal_records
 -- expect-error: E0032
 
-type Alpha
+enum Alpha
     Tag(Int)
 end
 
-type Beta
+enum Beta
     Tag(Int)
 end
 

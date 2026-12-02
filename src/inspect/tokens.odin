@@ -345,6 +345,17 @@ annotate_sema_fn_decls :: proc(tc: ^Token_Ctx) {
 }
 
 @(private = "file")
+type_decl_kw_kind :: proc(kind: sema.Type_Def_Kind) -> lexer.Token_Kind {
+	if kind == .Struct {
+		return .Kw_Struct
+	}
+	if kind == .Variant {
+		return .Kw_Enum
+	}
+	return .Kw_Type
+}
+
+@(private = "file")
 annotate_sema_type_and_abil_decls :: proc(tc: ^Token_Ctx) {
 	s := tc.s
 	for i := u32(1); i < s.type_defs.count; i += 1 {
@@ -352,17 +363,19 @@ annotate_sema_type_and_abil_decls :: proc(tc: ^Token_Ctx) {
 		if td.is_imported || td.is_builtin || td.ast_node == base.INVALID_NODE {
 			continue
 		}
-		kw_idx, ok := find_kind_in_span(tc.raw_toks, td.span, .Kw_Type)
+		kw_idx, ok := find_kind_in_span(tc.raw_toks, td.span, type_decl_kw_kind(td.kind))
 		if ok && int(kw_idx + 1) < len(tc.raw_toks) {
 			set_tok_annot(tc.annots, kw_idx + 1, .Type, intern_hover_type(tc.ht, td.id), 7)
 		}
-		for c := u32(0); c < u32(td.ctors_len); c += 1 {
-			cd := s.ctor_defs.items[td.ctors_start + c]
-			if ci, cok := find_tok_at_start(tc.raw_toks, cd.span.start_bytes); cok {
-				set_tok_annot(tc.annots, ci, .Ctor, intern_hover_ctor(tc.ht, cd.id), 7)
+		if td.kind == .Variant {
+			for c := u32(0); c < u32(td.ctors_len); c += 1 {
+				cd := s.ctor_defs.items[td.ctors_start + c]
+				if ci, cok := find_tok_at_start(tc.raw_toks, cd.span.start_bytes); cok {
+					set_tok_annot(tc.annots, ci, .Ctor, intern_hover_ctor(tc.ht, cd.id), 7)
+				}
 			}
 		}
-		if td.kind == .Record {
+		if td.kind == .Record || td.kind == .Struct {
 			data := ast.ast_get_data(tc.ast_mod, td.ast_node)
 			ex := ast.ast_get_extra_slice(tc.ast_mod, data.a, data.b)
 			if len(ex) >= 2 && base.Node_Id(ex[1]) != base.INVALID_NODE {
@@ -383,7 +396,7 @@ annotate_sema_type_and_abil_decls :: proc(tc: ^Token_Ctx) {
 		if ad.is_imported || ad.is_builtin || ad.ast_node == base.INVALID_NODE {
 			continue
 		}
-		if kw_idx, ok := find_kind_in_span(tc.raw_toks, ad.span, .Kw_Type); ok &&
+		if kw_idx, ok := find_kind_in_span(tc.raw_toks, ad.span, .Kw_Trait); ok &&
 		   int(kw_idx + 1) < len(tc.raw_toks) {
 			set_tok_annot(tc.annots, kw_idx + 1, .Type, intern_hover_abil(tc.ht, ad.id), 7)
 		}
@@ -947,23 +960,23 @@ annotate_single_ast_node :: proc(tc: ^Token_Ctx, nid: base.Node_Id) {
 		}
 	case .Invalid, .Error, .Module, .Import_Decl, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias, .Type_Ability,
-		.Type_Record, .Type_Variant, .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit,
-		.String_Interp, .Format_Part, .Wildcard, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
-		.Index_Access, .Record_Lit, .Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry,
-		.Range_Expr, .Block, .If_Expr, .Match_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr,
-		.Break_Stmt, .Continue_Stmt, .Return_Stmt, .Defer_Stmt, .Use_Bind, .Use_Expr, .Use_Handle,
-		.Lambda, .Do_Block, .Handle_Expr, .Path_Expr, .Typed_Expr, .Paren_Expr, .Pat_Wildcard,
-		.Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit, .Pat_Record,
-		.Pat_Tuple, .Pat_List, .Pat_List_Rest, .Pat_Or, .Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record,
-		.Ty_Effect_Row, .Ty_Error_Union:
+		.Type_Record, .Type_Struct, .Type_Variant, .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String,
+		.Lit_Unit, .String_Interp, .Format_Part, .Wildcard, .Unary_Op, .Binary_Op, .Assign,
+		.Bind_Pattern, .Index_Access, .Record_Lit, .Record_Spread, .Tuple_Lit, .List_Lit,
+		.Map_Lit, .Map_Entry, .Range_Expr, .Block, .If_Expr, .Match_Expr, .Match_Arm, .For_Expr,
+		.While_Expr, .Loop_Expr, .Break_Stmt, .Continue_Stmt, .Return_Stmt, .Defer_Stmt,
+		.Use_Bind, .Use_Expr, .Use_Handle, .Lambda, .Do_Block, .Handle_Expr, .Path_Expr,
+		.Typed_Expr, .Paren_Expr, .Pat_Wildcard, .Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool,
+		.Pat_Lit_String, .Pat_Unit, .Pat_Record, .Pat_Tuple, .Pat_List, .Pat_List_Rest, .Pat_Or,
+		.Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record, .Ty_Effect_Row, .Ty_Error_Union:
 	}
 }
 
 @(private = "file")
 default_token_kind :: proc(kind: lexer.Token_Kind) -> Tok_Kind {
 	switch kind {
-	case .Kw_Fn, .Kw_Do, .Kw_End, .Kw_With, .Kw_Type, .Kw_Effect, .Kw_Handler, .Kw_Use, .Kw_In,
-		.Kw_Import, .Kw_Export:
+	case .Kw_Fn, .Kw_Do, .Kw_End, .Kw_With, .Kw_Type, .Kw_Struct, .Kw_Enum, .Kw_Trait,
+		.Kw_Effect, .Kw_Handler, .Kw_Use, .Kw_In, .Kw_Import, .Kw_Export:
 		return .Kw
 	case .Kw_If, .Kw_Then, .Kw_Else, .Kw_Match, .Kw_Handle, .Kw_For, .Kw_While, .Kw_Loop,
 		.Kw_Break, .Kw_Continue, .Kw_Return, .Kw_Defer:

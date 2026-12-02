@@ -7,7 +7,7 @@
 -- expect-stdout: overwrite:close:db://1,close:db://2
 -- expect-stdout: pair:close:db://p2,close:db://p1
 -- assert-js: no_async_promise, no_new_error, try_finally
-type DbError
+enum DbError
     Disconnected
 end
 
@@ -15,8 +15,10 @@ effect Logger
     info(msg: String) -> Unit
 end
 
-type Connection
-    Connection(url: String, open: Ref<Bool>, events: Ref<List<String>>)
+struct Connection
+    url: String
+    open: Ref<Bool>
+    events: Ref<List<String>>
 end
 
 fn Connection.close(c: Connection)

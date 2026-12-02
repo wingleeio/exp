@@ -1,0 +1,6 @@
+-- feature: p1.type.variants_nominal_records
+-- expect-error: E0011
+
+type LegacyRecord
+    x: Int
+end

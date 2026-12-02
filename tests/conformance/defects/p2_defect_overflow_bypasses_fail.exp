@@ -3,8 +3,8 @@
 -- expect-stdout: close:ovf_guard
 -- expect-stdout: defer:ovf_defer
 -- expect-defect: true
-type OvfGuard
-    OvfGuard(tag: String)
+struct OvfGuard
+    tag: String
 end
 
 fn OvfGuard.close(g: OvfGuard)

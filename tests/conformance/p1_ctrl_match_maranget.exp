@@ -8,18 +8,18 @@
 -- expect-stdout: Ada:30:true
 -- assert-js: zero_runtime_bytes
 
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
 
-export type Color
+export enum Color
     Red
     Orange
     Blue
 end
 
-export type Either
+export enum Either
     Left(Int)
     Right(Int)
 end

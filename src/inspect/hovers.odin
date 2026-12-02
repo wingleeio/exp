@@ -184,25 +184,25 @@ BUILTIN_DOCS := [?]Builtin_Doc{
 		"First-class capability value implementing effect E."},
 	{"Error", "type", "type Error<e>", "Error<e>", "", "", "",
 		"Open error union type carrying expected errors."},
-	{"Show", "ability", "type Show = ability { fn show(self) -> String }", "Show", "", "", "",
-		"Ability for converting values to human-readable strings."},
-	{"Eq", "ability", "type Eq = ability { fn eq(self, other: Self) -> Bool }", "Eq", "", "", "",
-		"Ability for structural equality comparison (==, !=)."},
-	{"Ord", "ability", "type Ord = ability { fn compare(self, other: Self) -> Int }", "Ord", "",
-		"", "", "Ability for total ordering comparison (<, <=, >, >=)."},
-	{"Add", "ability", "type Add = ability { fn add(self, other: Self) -> Self }", "Add", "", "",
-		"", "Ability for the + addition operator."},
-	{"Sub", "ability", "type Sub = ability { fn sub(self, other: Self) -> Self }", "Sub", "", "",
-		"", "Ability for the - subtraction operator."},
-	{"Mul", "ability", "type Mul = ability { fn mul(self, other: Self) -> Self }", "Mul", "", "",
-		"", "Ability for the * multiplication operator."},
-	{"Div", "ability", "type Div = ability { fn div(self, other: Self) -> Self }", "Div", "", "",
-		"", "Ability for the / division operator."},
-	{"Rem", "ability", "type Rem = ability { fn rem(self, other: Self) -> Self }", "Rem", "", "",
-		"", "Ability for the % remainder operator."},
-	{"Neg", "ability", "type Neg = ability { fn neg(self) -> Self }", "Neg", "", "", "",
-		"Ability for the unary - negation operator."},
-	{"FiberStatus", "type", "type FiberStatus = Running | Completed | Cancelled | Failed",
+	{"Show", "trait", "trait Show { fn show(self) -> String }", "Show", "", "", "",
+		"Trait for converting values to human-readable strings."},
+	{"Eq", "trait", "trait Eq { fn eq(self, other: Self) -> Bool }", "Eq", "", "", "",
+		"Trait for structural equality comparison (==, !=)."},
+	{"Ord", "trait", "trait Ord { fn compare(self, other: Self) -> Int }", "Ord", "",
+		"", "", "Trait for total ordering comparison (<, <=, >, >=)."},
+	{"Add", "trait", "trait Add { fn add(self, other: Self) -> Self }", "Add", "", "",
+		"", "Trait for the + addition operator."},
+	{"Sub", "trait", "trait Sub { fn sub(self, other: Self) -> Self }", "Sub", "", "",
+		"", "Trait for the - subtraction operator."},
+	{"Mul", "trait", "trait Mul { fn mul(self, other: Self) -> Self }", "Mul", "", "",
+		"", "Trait for the * multiplication operator."},
+	{"Div", "trait", "trait Div { fn div(self, other: Self) -> Self }", "Div", "", "",
+		"", "Trait for the / division operator."},
+	{"Rem", "trait", "trait Rem { fn rem(self, other: Self) -> Self }", "Rem", "", "",
+		"", "Trait for the % remainder operator."},
+	{"Neg", "trait", "trait Neg { fn neg(self) -> Self }", "Neg", "", "", "",
+		"Trait for the unary - negation operator."},
+	{"FiberStatus", "enum", "enum FiberStatus { Running | Completed | Cancelled | Failed }",
 		"FiberStatus", "", "", "", "Lifecycle status of an Async fiber."},
 }
 
@@ -1013,13 +1013,44 @@ intern_hover_fn :: proc(ht: ^Hover_Table, fn_id: sema.Fn_Def_Id) -> i32 {
 }
 
 @(private = "file")
+format_ctor_summary :: proc(
+	s: ^sema.Sema,
+	cd: sema.Ctor_Def,
+	out: ^base.Byte_Builder,
+	scratch: mem.Allocator,
+) {
+	_ = base.push_string(out, sema.get_sym_text(s, cd.name))
+	if cd.fields_len > 0 {
+		_ = base.push_byte(out, '(')
+		for f := u32(0); f < u32(cd.fields_len); f += 1 {
+			if f > 0 {
+				_ = base.push_string(out, ", ")
+			}
+			cf := s.field_defs.items[cd.fields_start + f]
+			if cd.has_named_fields && cf.name != base.INVALID_STR {
+				_ = base.push_string(out, sema.get_sym_text(s, cf.name))
+				_ = base.push_string(out, ": ")
+			}
+			_ = format_rich_type(s, cf.type_id, out, scratch)
+		}
+		_ = base.push_byte(out, ')')
+	}
+}
+
+@(private = "file")
 format_type_def_sig :: proc(
 	s: ^sema.Sema,
 	td: sema.Type_Def,
 	out: ^base.Byte_Builder,
 	scratch: mem.Allocator,
 ) {
-	_ = base.push_string(out, "type ")
+	prefix := "type "
+	if td.kind == .Struct {
+		prefix = "struct "
+	} else if td.kind == .Variant {
+		prefix = "enum "
+	}
+	_ = base.push_string(out, prefix)
 	_ = base.push_string(out, sema.get_sym_text(s, td.name))
 	if td.tparams_len > 0 {
 		_ = base.push_byte(out, '<')
@@ -1038,8 +1069,8 @@ format_type_def_sig :: proc(
 	case .Distinct:
 		_ = base.push_string(out, " = distinct ")
 		_ = format_rich_type(s, td.underlying_type, out, scratch)
-	case .Record:
-		_ = base.push_string(out, " { ")
+	case .Record, .Struct:
+		_ = base.push_string(out, " = { " if td.kind == .Record else " { ")
 		for i := u32(0); i < u32(td.fields_len); i += 1 {
 			if i > 0 {
 				_ = base.push_string(out, ", ")
@@ -1051,14 +1082,14 @@ format_type_def_sig :: proc(
 		}
 		_ = base.push_string(out, " }")
 	case .Variant:
-		_ = base.push_string(out, " = ")
+		_ = base.push_string(out, " { ")
 		for i := u32(0); i < u32(td.ctors_len); i += 1 {
 			if i > 0 {
 				_ = base.push_string(out, " | ")
 			}
-			cd := s.ctor_defs.items[td.ctors_start + i]
-			_ = base.push_string(out, sema.get_sym_text(s, cd.name))
+			format_ctor_summary(s, s.ctor_defs.items[td.ctors_start + i], out, scratch)
 		}
+		_ = base.push_string(out, " }")
 	case .Opaque_Extern, .Invalid:
 	}
 }
@@ -1085,8 +1116,14 @@ intern_hover_type :: proc(ht: ^Hover_Table, td_id: sema.Type_Def_Id) -> i32 {
 	cap_str := "Affine" if td.is_affine else ""
 	doc_str := extract_doc_comment(ht, td.span)
 	def_line := offset_to_line_1based(ht.line_starts, td.span.start_bytes)
+	kind_str := "type"
+	if td.kind == .Struct {
+		kind_str = "struct"
+	} else if td.kind == .Variant {
+		kind_str = "enum"
+	}
 	return push_hover_entry(ht, key, Hover_Entry{
-		name = name_str, kind = "type", signature = sig_str, type_str = name_str,
+		name = name_str, kind = kind_str, signature = sig_str, type_str = name_str,
 		capability = cap_str, doc = doc_str, def_line = def_line,
 	})
 }
@@ -1350,12 +1387,30 @@ intern_hover_abil :: proc(ht: ^Hover_Table, abil_id: sema.Abil_Def_Id) -> i32 {
 	bb: base.Byte_Builder
 	base.builder_init(&bb, ht.scratch)
 	defer base.builder_destroy(&bb)
-	_ = base.push_string(&bb, "type ")
+	_ = base.push_string(&bb, "trait ")
 	_ = base.push_string(&bb, aname)
-	_ = base.push_string(&bb, " = ability")
+	if ad.methods_len > 0 {
+		_ = base.push_string(&bb, " { ")
+		for i := u32(0); i < u32(ad.methods_len); i += 1 {
+			if i > 0 {
+				_ = base.push_string(&bb, "; ")
+			}
+			md := s.abil_methods.items[ad.methods_start + i]
+			_ = base.push_string(&bb, "fn ")
+			_ = base.push_string(&bb, sema.get_sym_text(s, md.name))
+			_ = base.push_string(&bb, "(self")
+			for p := u32(1); p < u32(md.params_len); p += 1 {
+				_ = base.push_string(&bb, ", ")
+				_ = format_rich_type(s, s.abil_method_ps.items[md.params_start + p], &bb, ht.scratch)
+			}
+			_ = base.push_string(&bb, ") -> ")
+			_ = format_rich_type(s, md.ret_type, &bb, ht.scratch)
+		}
+		_ = base.push_string(&bb, " }")
+	}
 	sig_str := clone_str(ht.scratch, base.get_builder_string(&bb))
 	return push_hover_entry(ht, key, Hover_Entry{
-		name = aname, kind = "ability", signature = sig_str, type_str = aname,
+		name = aname, kind = "trait", signature = sig_str, type_str = aname,
 		doc = extract_doc_comment(ht, ad.span),
 		def_line = offset_to_line_1based(ht.line_starts, ad.span.start_bytes),
 	})
@@ -1438,7 +1493,14 @@ intern_hover_type_field :: proc(
 		return -1
 	}
 	td := ht.s.type_defs.items[u32(td_id)]
-	if field_idx >= u32(td.fields_len) {
+	f_start := td.fields_start
+	f_len := u32(td.fields_len)
+	if f_len == 0 && td.is_single_ctor_rec && td.ctors_len == 1 {
+		cd := ht.s.ctor_defs.items[td.ctors_start]
+		f_start = cd.fields_start
+		f_len = u32(cd.fields_len)
+	}
+	if field_idx >= f_len {
 		return -1
 	}
 	key := Hover_Key{kind = .Type_Field, a = u32(td_id), b = field_idx}
@@ -1446,7 +1508,7 @@ intern_hover_type_field :: proc(
 		return existing
 	}
 	s := ht.s
-	fd := s.field_defs.items[td.fields_start + field_idx]
+	fd := s.field_defs.items[f_start + field_idx]
 	fname := sema.get_sym_text(s, fd.name)
 	tname := sema.get_sym_text(s, td.name)
 	bb: base.Byte_Builder

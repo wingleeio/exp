@@ -288,7 +288,7 @@ instantiate_type_def :: proc(
 	case .Distinct:
 		t, _ := tp_new_nominal(&s.tp, .Distinct, def_id, args)
 		return t
-	case .Variant:
+	case .Variant, .Struct:
 		t, _ := tp_new_nominal(&s.tp, .Variant, def_id, args)
 		return t
 	case .Opaque_Extern:
@@ -444,8 +444,17 @@ lower_ty_record :: proc(
 		fn_node := base.Node_Id(items[i])
 		fd := ast.ast_get_data(s.ast_mod, fn_node)
 		label := map_ast_str(s, base.Str_Id(fd.a))
-		fty := lower_type_node(s, base.Node_Id(fd.b), env, depth + 1)
-		re := make_row_entry(s.interner, label, fty)
+		ty_node := base.Node_Id(fd.b)
+		fl := Row_Entry_Flags{}
+		if ast.ast_get_kind(s.ast_mod, fn_node) == .Field_Decl {
+			pair := ast.ast_get_extra_slice(s.ast_mod, fd.b, fd.b + 2)
+			ty_node = base.Node_Id(pair[0])
+			if base.Node_Id(pair[1]) != base.INVALID_NODE {
+				fl += {.Has_Default}
+			}
+		}
+		fty := lower_type_node(s, ty_node, env, depth + 1)
+		re := make_row_entry(s.interner, label, fty, 0, LIN_OPEN, fl)
 		_, _ = buf_push(&entries, s.scratch_alloc, re)
 	}
 	row, _ := tp_new_row(&s.tp, .Record, buf_slice(&entries), tail_row)
@@ -682,8 +691,8 @@ lower_type_node :: proc(
 		return t
 	case .Error, .Invalid, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block,

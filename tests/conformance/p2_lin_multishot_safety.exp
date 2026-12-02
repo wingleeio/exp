@@ -4,8 +4,9 @@
 -- expect-stdout: multishot_disjoint:11,12,21,22:opens=6:closes=6
 -- expect-stdout: linear_ann:20:closes=1
 -- assert-js: no_async_promise, try_finally
-type Token
-    Token(id: Int, closes: Ref<Int>)
+struct Token
+    id: Int
+    closes: Ref<Int>
 end
 
 fn Token.close(t: Token)

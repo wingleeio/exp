@@ -232,6 +232,46 @@ infer_stmt_slice :: proc(s: ^Sema, stmts: []u32, expected: base.Type_Id) -> base
 	return last_ty
 }
 
+infer_use_body_as_cb :: proc(
+	s: ^Sema,
+	use_node: base.Node_Id,
+	pat_slice: []u32,
+	rest: []u32,
+	known_params: []base.Type_Id,
+	exp_body_ret: base.Type_Id,
+) -> (base.Type_Id, base.Type_Id, Esc_Node_Id, base.Row_Id, base.Row_Id) {
+	param_tys: Dyn_Buf(base.Type_Id)
+	buf_init(&param_tys, 32)
+	defer buf_destroy(&param_tys, s.scratch_alloc)
+	esc := new_esc_node(s, .Second_Class)
+	s.node_esc[u32(use_node)] = esc
+	cb_eff, _ := tp_new_row_var(&s.tp, .Effect, s.current_level)
+	cb_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
+	saved_eff, saved_err := s.current_eff_row, s.current_err_row
+	s.current_eff_row, s.current_err_row = cb_eff, cb_err
+	push_scope_frame(s, Scope_Frame{is_do_block = true, closure_node = use_node, esc_node = esc})
+	for raw_p, idx in pat_slice {
+		pt := base.INVALID_TYPE
+		if idx < len(known_params) && known_params[idx] != base.INVALID_TYPE {
+			pt = resolve_type_root(&s.tp, known_params[idx])
+		} else {
+			pt, _ = tp_new_var(&s.tp, s.current_level)
+		}
+		_, _ = buf_push(&param_tys, s.scratch_alloc, pt)
+		infer_pattern(s, base.Node_Id(raw_p), pt, false)
+	}
+	ret_ty := exp_body_ret
+	if ret_ty == base.INVALID_TYPE {
+		ret_ty, _ = tp_new_var(&s.tp, s.current_level)
+	}
+	body_ty := infer_stmt_slice(s, rest, ret_ty)
+	pop_scope_frame(s, true)
+	s.current_eff_row, s.current_err_row = saved_eff, saved_err
+	cb_ty, _ := tp_new_fn(&s.tp, buf_slice(&param_tys), body_ty, cb_eff, cb_err)
+	_, _ = buf_push(&s.use_cb_types, s.comp_alloc, Use_Cb_Type{use_node = use_node, cb_ty = cb_ty})
+	return cb_ty, resolve_type_root(&s.tp, body_ty), esc, cb_eff, cb_err
+}
+
 @(private = "file")
 infer_use_stmt :: proc(
 	s: ^Sema,
@@ -255,55 +295,13 @@ infer_use_stmt :: proc(
 		rhs_node = base.Node_Id(items[0])
 		pat_slice = items[1:]
 	}
-	param_tys: Dyn_Buf(base.Type_Id)
-	buf_init(&param_tys, 32)
-	defer buf_destroy(&param_tys, s.scratch_alloc)
-	esc := new_esc_node(s, .Second_Class)
-	s.node_esc[u32(use_node)] = esc
-	push_scope_frame(s, Scope_Frame{is_do_block = true, closure_node = use_node, esc_node = esc})
-	for raw_p in pat_slice {
-		pt, _ := tp_new_var(&s.tp, s.current_level)
-		_, _ = buf_push(&param_tys, s.scratch_alloc, pt)
-		infer_pattern(s, base.Node_Id(raw_p), pt, false)
-	}
-	ret_ty := expected
-	if ret_ty == base.INVALID_TYPE {
-		ret_ty, _ = tp_new_var(&s.tp, s.current_level)
-	}
-	body_ty := infer_stmt_slice(s, rest, ret_ty)
-	pop_scope_frame(s, true)
-	cb_ty, _ := tp_new_fn(&s.tp, buf_slice(&param_tys), body_ty, s.current_eff_row, s.current_err_row)
-	res_ty := infer_use_rhs_call(s, rhs_node, cb_ty, esc, span)
+	res_ty := infer_use_target(s, use_node, rhs_node, pat_slice, rest, expected, span)
 	if expected != base.INVALID_TYPE {
 		u := unify_types(&s.uc, res_ty, expected)
 		emit_unify_diag(s, u, span)
 	}
 	s.node_types[u32(use_node)] = res_ty
 	return res_ty
-}
-
-@(private = "file")
-infer_use_rhs_call :: proc(
-	s: ^Sema,
-	rhs: base.Node_Id,
-	cb_ty: base.Type_Id,
-	cb_esc: Esc_Node_Id,
-	span: base.Byte_Span,
-) -> base.Type_Id {
-	if ast.ast_get_kind(s.ast_mod, rhs) == .Call {
-		d := ast.ast_get_data(s.ast_mod, rhs)
-		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
-		if len(items) > 0 {
-			return infer_call_with_extra_cb(s, rhs, base.Node_Id(items[0]), items[1:], cb_ty, cb_esc)
-		}
-	}
-	callee_ty := infer_expr(s, rhs, base.INVALID_TYPE)
-	ret, _ := tp_new_var(&s.tp, s.current_level)
-	p := [1]base.Type_Id{cb_ty}
-	want, _ := tp_new_fn(&s.tp, p[:], ret, s.current_eff_row, s.current_err_row)
-	u := unify_types(&s.uc, callee_ty, want)
-	emit_unify_diag(s, u, span)
-	return resolve_type_root(&s.tp, ret)
 }
 
 infer_stmt :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> base.Type_Id {
@@ -346,8 +344,8 @@ infer_stmt :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> base
 		return infer_defer_stmt(s, node)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access,
 		.Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field, .Record_Spread, .Tuple_Lit,
 		.List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block, .If_Expr, .Match_Expr, .Match_Arm,
@@ -696,8 +694,8 @@ infer_pattern :: proc(
 		infer_pat_or(s, pat, expected, allow_refinement)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block,
@@ -843,12 +841,70 @@ infer_pat_ctor :: proc(
 		return
 	}
 	s.node_res[u32(pat)] = Node_Res{kind = .Ctor, id = u32(ctor_id)}
-	infer_pat_ctor_fields(s, ctor_id, args, expected, allow_refinement, span)
+	infer_pat_ctor_fields(s, pat, ctor_id, args, expected, allow_refinement, span)
+}
+
+@(private = "file")
+is_ctor_pat_record_arg :: proc(s: ^Sema, cd: Ctor_Def, args: []u32) -> bool {
+	if !cd.has_named_fields || len(args) != 1 {
+		return false
+	}
+	rp := base.Node_Id(args[0])
+	if ast.ast_get_kind(s.ast_mod, rp) != .Pat_Record {
+		return false
+	}
+	if cd.fields_len != 1 {
+		return true
+	}
+	f0 := s.field_defs.items[cd.fields_start]
+	rd := ast.ast_get_data(s.ast_mod, rp)
+	for raw in ast.ast_get_extra_slice(s.ast_mod, rd.a, rd.b) {
+		it := base.Node_Id(raw)
+		if ast.ast_get_kind(s.ast_mod, it) == .Pat_Record_Field &&
+		   map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, it).a)) == f0.name {
+			return true
+		}
+	}
+	rf0 := resolve_type_root(&s.tp, f0.type_id)
+	return rf0 == base.INVALID_TYPE || s.tp.kinds.items[u32(rf0)] != .Record
+}
+
+@(private = "file")
+infer_pat_ctor_named_list :: proc(
+	s: ^Sema,
+	cd: Ctor_Def,
+	field_pats: []u32,
+	targs: []base.Type_Id,
+	allow_refinement: bool,
+	span: base.Byte_Span,
+) {
+	for raw in field_pats {
+		an := base.Node_Id(raw)
+		if ast.ast_get_kind(s.ast_mod, an) != .Pat_Record_Field {
+			continue
+		}
+		fd := ast.ast_get_data(s.ast_mod, an)
+		fname := map_ast_str(s, base.Str_Id(fd.a))
+		matched := false
+		for f := u32(0); f < u32(cd.fields_len); f += 1 {
+			cf := s.field_defs.items[cd.fields_start + f]
+			if cf.name == fname {
+				ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
+				infer_pattern(s, base.Node_Id(fd.b), resolve_type_root(&s.tp, ft), allow_refinement)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			emit_sema_error(s, .E0041_Missing_Record_Field, span, "unknown constructor field")
+		}
+	}
 }
 
 @(private = "file")
 infer_pat_ctor_fields :: proc(
 	s: ^Sema,
+	pat: base.Node_Id,
 	ctor_id: Ctor_Def_Id,
 	args: []u32,
 	expected: base.Type_Id,
@@ -866,6 +922,27 @@ infer_pat_ctor_fields :: proc(
 	}
 	vty, _ := tp_new_nominal(&s.tp, .Variant, cd.owner_type, buf_slice(&targs))
 	emit_unify_diag(s, unify_types(&s.uc, vty, expected), span)
+	if is_ctor_pat_record_arg(s, cd, args) {
+		rp := base.Node_Id(args[0])
+		rd := ast.ast_get_data(s.ast_mod, rp)
+		s.node_types[u32(rp)] = vty
+		s.node_res[u32(pat)].flags |= NODE_FLAG_CTOR_PAT_RECORD
+		infer_pat_ctor_named_list(
+			s, cd, ast.ast_get_extra_slice(s.ast_mod, rd.a, rd.b), buf_slice(&targs), allow_refinement, span,
+		)
+		return
+	}
+	all_named := len(args) > 0
+	for raw in args {
+		if ast.ast_get_kind(s.ast_mod, base.Node_Id(raw)) != .Pat_Record_Field {
+			all_named = false
+			break
+		}
+	}
+	if all_named {
+		infer_pat_ctor_named_list(s, cd, args, buf_slice(&targs), allow_refinement, span)
+		return
+	}
 	if len(args) != int(cd.fields_len) {
 		emit_sema_error(s, .E0040_Arity_Mismatch, span, "constructor pattern arity mismatch")
 		return
@@ -873,24 +950,8 @@ infer_pat_ctor_fields :: proc(
 	for raw, idx in args {
 		an := base.Node_Id(raw)
 		if ast.ast_get_kind(s.ast_mod, an) == .Pat_Record_Field {
-			fd := ast.ast_get_data(s.ast_mod, an)
-			fname := map_ast_str(s, base.Str_Id(fd.a))
-			matched := false
-			for f := u32(0); f < u32(cd.fields_len); f += 1 {
-				cf := s.field_defs.items[cd.fields_start + f]
-				if cf.name == fname {
-					ft := cf.type_id
-					if targs.count > 0 {
-						ft = subst_gen_args(s, ft, buf_slice(&targs))
-					}
-					infer_pattern(s, base.Node_Id(fd.b), resolve_type_root(&s.tp, ft), allow_refinement)
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				emit_sema_error(s, .E0041_Missing_Record_Field, span, "unknown constructor field")
-			}
+			one := [1]u32{raw}
+			infer_pat_ctor_named_list(s, cd, one[:], buf_slice(&targs), allow_refinement, span)
 		} else {
 			ft := s.field_defs.items[cd.fields_start + u32(idx)].type_id
 			if targs.count > 0 {

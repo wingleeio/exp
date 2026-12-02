@@ -77,8 +77,8 @@ infer_expr_inner :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 		return infer_stmt(s, node, expected)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Format_Part, .Wildcard,
-		.Assign, .Bind_Pattern, .Named_Arg, .Record_Field, .Record_Spread, .Map_Entry,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Format_Part,
+		.Wildcard, .Assign, .Bind_Pattern, .Named_Arg, .Record_Field, .Record_Spread, .Map_Entry,
 		.Match_Arm, .For_Expr, .While_Expr, .Loop_Expr, .Defer_Stmt, .Use_Bind, .Use_Expr,
 		.Use_Handle, .Handler_Clause, .Value_Clause, .Path_Expr, .Typed_Expr, .Pat_Wildcard,
 		.Pat_Ident, .Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit,
@@ -586,6 +586,7 @@ infer_single_ctor_spread :: proc(
 	base_ty: base.Type_Id,
 ) -> base.Type_Id {
 	cd := s.ctor_defs.items[td.ctors_start]
+	targs := get_nominal_args(&s.tp, base_ty)
 	for raw in items {
 		it := base.Node_Id(raw)
 		if ast.ast_get_kind(s.ast_mod, it) != .Record_Field {
@@ -598,9 +599,10 @@ infer_single_ctor_spread :: proc(
 		for f := u32(0); f < u32(cd.fields_len); f += 1 {
 			cf := s.field_defs.items[cd.fields_start + f]
 			if cf.name == fname {
-				vty := infer_expr(s, val, cf.type_id)
+				ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
+				vty := infer_expr(s, val, ft)
 				sp := ast.ast_get_span(s.ast_mod, val)
-				emit_unify_diag(s, unify_types(&s.uc, vty, cf.type_id), sp)
+				emit_unify_diag(s, unify_types(&s.uc, vty, ft), sp)
 				found = true
 				break
 			}
@@ -903,13 +905,15 @@ infer_nominal_field_or_bound_method :: proc(
 ) -> base.Type_Id {
 	td_id := Type_Def_Id(s.tp.a.items[u32(obj_ty)])
 	td := s.type_defs.items[u32(td_id)]
-	if td.kind == .Variant && td.is_single_ctor_rec {
+	if (td.kind == .Variant || td.kind == .Struct) && td.is_single_ctor_rec {
 		cd := s.ctor_defs.items[td.ctors_start]
+		targs := get_nominal_args(&s.tp, obj_ty)
 		for f := u32(0); f < u32(cd.fields_len); f += 1 {
 			cf := s.field_defs.items[cd.fields_start + f]
 			if cf.name == fsym {
 				s.node_res[u32(node)] = Node_Res{kind = .Nominal_Field, id = u32(td_id), aux = f}
-				return resolve_type_root(&s.tp, cf.type_id)
+				ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
+				return resolve_type_root(&s.tp, ft)
 			}
 		}
 	}

@@ -11,7 +11,7 @@ const headings = [
   { id: "b5-breakdown", text: "Verified B5 benchmark breakdown", depth: 2 as const },
 ];
 
-const expSide = `type UserError
+const expSide = `enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)

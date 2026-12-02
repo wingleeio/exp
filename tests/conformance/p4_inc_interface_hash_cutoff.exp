@@ -3,13 +3,14 @@
 -- expect-stdout: cutoff_err:ok:10|range:0
 -- expect-stdout: cutoff_affine:closed:session-1
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-export type RangeError
+export enum RangeError
     BelowMin(Int)
     AboveMax(Int)
 end
 
-export type SessionHandle
-    SessionHandle(id: String, log: Ref<List<String>>)
+export struct SessionHandle
+    id: String
+    log: Ref<List<String>>
 end
 
 export fn SessionHandle.close(h: SessionHandle)

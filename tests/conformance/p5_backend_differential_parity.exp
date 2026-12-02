@@ -10,23 +10,23 @@
 -- assert-js: no_async_promise, no_new_error, try_finally, monomorphic_fields
 export type Cents = distinct Int
 
-export type DiscountPolicy
+export type DiscountPolicy = {
     ratePct: Int = 10
     capCents: Int = 5000
     label: Option<String>
-end
+}
 
-export type LineItem
+export enum LineItem
     Physical(sku: String, unitCents: Int, qty: Int, weightKg: Float)
     Digital(sku: String, unitCents: Int, seats: Int)
 end
 
-export type Billable
+export trait Billable
     fn lineCents(self) -> Int
 end
 
-export type Money
-    Money(amount: Int)
+export struct Money
+    amount: Int
 end
 
 fn LineItem.lineCents(self: LineItem) -> Int
@@ -78,13 +78,13 @@ fn Money.neg(self: Money) -> Money
     Money(amount: -self.amount)
 end
 
-type OrderErr
+enum OrderErr
     UnknownSku(String)
     InvalidQty(Int)
     OverLimit(Int)
 end
 
-type RateErr
+enum RateErr
     Throttled
 end
 
@@ -122,8 +122,9 @@ handler LiveBilling: Billing
     end
 end
 
-type Session
-    Session(id: String, log: Ref<List<String>>)
+struct Session
+    id: String
+    log: Ref<List<String>>
 end
 
 fn Session.close(s: Session)

@@ -12,7 +12,7 @@ const headings = [
   { id: "project-workflow", text: "Day-to-day CLI workflow", depth: 2 as const },
 ];
 
-const helloExp = `export type Shape
+const helloExp = `export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
@@ -156,7 +156,7 @@ exp diff old_api.exp new_api.exp`;
       </tr>
       <tr>
         <td><code>exp fix --write &lt;file&gt;</code></td>
-        <td>Apply semantics-preserving machine edits (JS/TS/Effect-TS foreign idioms and legacy <code>fn ... end</code> inline handler clause migration).</td>
+        <td>Apply semantics-preserving machine edits (JS/TS/Effect-TS foreign idioms, legacy <code>fn ... end</code> inline handler clauses, and legacy <code>type ... end</code> declarations).</td>
       </tr>
       <tr>
         <td><code>exp lsp</code> / <code>exp mcp</code></td>

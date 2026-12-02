@@ -1,7 +1,7 @@
 -- feature: p1.ctrl.match_maranget
 -- expect-error: E0043
 
-type Color
+enum Color
     Red
     Green
     Blue

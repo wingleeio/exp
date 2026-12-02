@@ -5,12 +5,12 @@
 -- expect-stdout: retry_pure:99:tries=1
 -- expect-stdout: to_opt:10|none
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-type UserError
+enum UserError
     NotFound(Int)
     Banned(String)
 end
 
-type DbError
+enum DbError
     Timeout
 end
 

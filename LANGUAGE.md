@@ -6,11 +6,12 @@ Exp is a statically typed, effect-inferred application language using `.exp` sou
 
 ## 1. Lexical structure
 
-### Keywords (23, reserved)
+### Keywords (26, reserved)
 
 ```
-fn  do  end  if  then  else  match  with  type  effect  handler  handle  use
-for  in  while  loop  break  continue  return  defer  import  export
+fn  do  end  if  then  else  match  with  type  struct  enum  trait
+effect  handler  handle  use  for  in  while  loop  break  continue
+return  defer  import  export
 ```
 
 ### Literal and operator words (reserved)
@@ -29,11 +30,11 @@ Meaningful only in position, otherwise ordinary identifiers: `value` (handler re
 
 ### Identifiers and lexical capitalization
 
-- A leading **uppercase** letter marks the *type namespace*: types, effects, constructors, handlers and abilities.
+- A leading **uppercase** letter marks the *type namespace*: types, structs, enums, traits, effects, constructors, and handlers.
 - A leading **lowercase** letter marks the *value namespace*: functions, locals, modules and fields.
 - Patterns parse without symbol lookup: `Some(x)` is always a constructor pattern binding `x`, and `x` is always a binder.
 - Exception: top-level functions may be capitalized (for component or constructor-style APIs such as `fn ProfileCard()`), since functions never appear in patterns.
-- Keywords are allowed in record field positions (`x.end`, `x.in`, `{ type: 1 }`, `.match`), where they cannot be confused with syntax. In pattern shorthands, bind explicitly (`{ end: e }`).
+- Keywords are allowed in record field positions (`x.end`, `x.in`, `x.struct`, `x.enum`, `x.trait`, `{ type: 1, struct: 2 }`, `.match`), where they cannot be confused with syntax. In pattern shorthands, bind explicitly (`{ end: e }`).
 
 ### Comments and shebang
 
@@ -174,7 +175,7 @@ Every function-typed parameter is inferred as either:
 `x.f(a)` resolves in order:
 1. Record field `f` of `x` (if callable)
 2. Method `fn T.f(self, ...)` on `x`'s nominal type `T`
-3. Ability method `f` for `x`'s type
+3. Trait method `f` for `x`'s type
 4. Function `f` in lexical scope (uniform call syntax)
 
 `fn T.f(x, ...)` is a method when its first parameter is the receiver (`self` or `T`); otherwise it is a static function called as `T.f(...)`. `x.f` without parentheses (when `f` is not a field) forms a bound method reference.
@@ -226,7 +227,9 @@ end
 
 ## 5. Types
 
-Exp uses Hindley–Milner type inference with level-based generalization, extended with scoped-label row polymorphism, restrictable variant sets, single-parameter abilities, escape modes, linearity qualifiers and Rose-style row mapping.
+Exp uses Hindley–Milner type inference with level-based generalization, extended with scoped-label row polymorphism, restrictable variant sets, single-parameter traits, escape modes, linearity qualifiers and Rose-style row mapping.
+
+Type declarations are split into four single-purpose forms (`type` always uses `=`; block declarations always end with `end`):
 
 ### Primitives
 
@@ -236,32 +239,36 @@ Exp uses Hindley–Milner type inference with level-based generalization, extend
 
 Structural with row polymorphism (`{ name: a | r }`). Canonical field ordering ensures equal row types share identical layout and monomorphic object shapes across modules and backends.
 
-Named record types are structural aliases that may declare default values (`Option<T>` fields default to `None` automatically):
+Named structural record aliases use `type Name = { ... }` (single-line or multi-line with optional commas across newlines) and may declare default values (`Option<T>` fields default to `None` automatically):
 
 ```exp
-type Settings
+type Settings = {
     theme: String
     fontSize: Int = 14
     note: Option<String>
-end
+}
 ```
 
 `Settings({ theme: "dark" })`, `Settings(theme: "dark")`, or `{ theme: "dark" }` where a `Settings` is expected fills defaults automatically.
 
-### Variants and nominal records
+### Structs and enums
+
+`struct` declares a **nominal record** with field defaults (`= expr` and automatic `Option<T>` = `None`), methods (`fn T.method(self)`), trait implementations, and optional affine cleanup (`fn T.close(self)`). `enum` declares a **nominal sum type** (variants only):
 
 ```exp
-type Shape
+struct Point
+    x: Float
+    y: Float = 0.0
+end
+
+enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
-
-type Point
-    Point(x: Float, y: Float)
-end
 ```
 
-Constructors belong to their type (`Type.Ctor`). A bare constructor name resolves by uniqueness, then expected type, then current file; otherwise it is ambiguous and qualified as `Type.Ctor`. A single-constructor variant with named fields (`Point`) acts as a nominal record supporting `p.x`, `{ ...p, x: 9.0 }` and `p.x = 9.0` while retaining nominal identity for ability instances.
+- Structs construct positionally (`Point(1.0, 2.0)`), by named field (`Point(x: 1.0, y: 2.0)`), or from a record argument (`Point({ x: 1.0, y: 2.0 })`), support `p.x`, `{ ...p, x: 9.0 }`, `p.x = 9.0`, and destructure via `Point(x, y)`, `Point(x: px)`, or `Point({ x })`, while preserving strict nominal identity.
+- Enum constructors belong to their type (`Type.Ctor`). A bare constructor name resolves by uniqueness, then expected type, then current file; otherwise it is ambiguous and qualified as `Type.Ctor`.
 
 ### Tuples, lists, vectors and maps
 
@@ -280,17 +287,17 @@ type UserId = distinct Int
 
 Zero-cost nominal wrapper erased at runtime. Constructed with `UserId(5)`, unwrapped with `id.value()` or pattern matching `UserId(n)`. Distinct numeric types keep their base arithmetic without implicit conversion.
 
-### Abilities
+### Traits
 
-A `type` body containing only method signatures declares a single-parameter, coherent ability (orphan rule applies, no overlap, no higher kinds):
+`trait` declares a single-parameter, globally coherent typeclass (orphan rule applies, no overlap, no higher kinds):
 
 ```exp
-type Measurable
+trait Measurable
     fn area(self) -> Float
 end
 ```
 
-`Show`, `Eq` and `Ord` are derived structurally for all data types; nominal variants may override them via pure `fn T.show`, `fn T.eq` and `fn T.compare`. Arithmetic operators (`+ - * / %` and unary `-`) map to split abilities (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`).
+`Show`, `Eq` and `Ord` are derived structurally for all data types; nominal `struct` and `enum` types may override them via pure `fn T.show`, `fn T.eq` and `fn T.compare`. Arithmetic operators (`+ - * / %` and unary `-`) map to split traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`).
 
 ---
 
@@ -436,10 +443,10 @@ Functions never carry `async`/`await` syntax. Calling a suspending operation sim
 import geo = "lib/geometry"
 import "lib/colors"               -- binds `colors` from the final path segment
 
-export type Bounds
+export type Bounds = {
     width: Float
     height: Float
-end
+}
 
 export fn area(shape)
     geo.area(shape)
@@ -447,7 +454,7 @@ end
 ```
 
 - `import` and `export` are static compile-time module directives, enabling O(top-level) module-graph extraction for incremental builds and exact `.d.ts` emission.
-- `export` marks top-level `fn`, `type`, `effect`, `handler` and constant bindings as part of a module's public interface.
+- `export` marks top-level `fn`, `type`, `struct`, `enum`, `trait`, `effect`, `handler` and constant bindings as part of a module's public interface.
 - Top-level bindings are pure (empty effect row); module import performs no side effects and there is no ambient mutable global state.
 - Exported functions, values, types, effects and handlers are accessed through the import alias (`geo.area`, `net.Error`, `net.Error.Timeout`).
 - Program declarations shadow prelude declarations cleanly so prelude additions never break user code.
@@ -478,12 +485,14 @@ end
 
 ```ebnf
 module       ::= item*
-item         ::= importDecl | attr* 'export'? (fnDecl | typeDecl | effectDecl | handlerDecl | binding) | expr
+item         ::= importDecl | attr* 'export'? (fnDecl | typeDecl | structDecl | enumDecl | traitDecl | effectDecl | handlerDecl | binding) | expr
 importDecl   ::= 'import' (ident '=')? stringLit
 attr         ::= '#' ident ('(' args ')')?
 fnDecl       ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
-typeDecl     ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
-typeBody     ::= ( ctorDecl | fieldDecl | fnSig )*
+typeDecl     ::= 'type' Upper typeParams? '=' ( 'distinct' type | '{' fieldDecl* ('|' ident)? '}' | type )
+structDecl   ::= 'struct' Upper typeParams? fieldDecl* 'end'
+enumDecl     ::= 'enum' Upper typeParams? ctorDecl* 'end'
+traitDecl    ::= 'trait' Upper typeParams? fnSig* 'end'
 fieldDecl    ::= ident ':' type ('=' expr)?
 binding      ::= (Upper '.')? ident (':' type)? '=' expr
 effectDecl   ::= 'effect' Upper typeParams? opSig* 'end'

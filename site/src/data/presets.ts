@@ -14,7 +14,7 @@ export const HERO_TABS: PlaygroundPreset[] = [
     category: "Tier 0 · 0 B runtime",
     tagline: "Variants, guards, and native loops compile to plain ES2022+ JS with zero runtime imports.",
     tierLabel: "Tier 0",
-    code: `export type Shape
+    code: `export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
@@ -47,13 +47,13 @@ end`,
     category: "Tier 3 · Constructor subtraction",
     tagline: "Fail<E[...]> tracks exact raised constructors and subtracts handled cases automatically.",
     tierLabel: "Tier 3",
-    code: `type UserError
+    code: `enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)
 end
 
-type DbError
+enum DbError
     Timeout
     Disconnected
 end
@@ -97,12 +97,12 @@ end`,
     category: "Tier 1 · Static wiring",
     tagline: "handle ... with solves the dependency graph at compile time — zero runtime Context maps.",
     tierLabel: "Tier 1",
-    code: `type User
+    code: `type User = {
     id: Int
     name: String
-end
+}
 
-type LookupError
+enum LookupError
     NotFound(Int)
 end
 
@@ -167,7 +167,7 @@ end`,
     category: "Tier 4 · Structured concurrency",
     tagline: "No async/await keywords. Virtual clock tests run instantaneously with fail-fast cancellation.",
     tierLabel: "Tier 4",
-    code: `type FetchErr
+    code: `enum FetchErr
     Transient
 end
 
@@ -213,12 +213,13 @@ export const PLAYGROUND_PRESETS: PlaygroundPreset[] = [
     category: "Tier 3 · Deterministic cleanup",
     tagline: "Types with fn T.close(self) and defer unwind in strict LIFO order on every exit path.",
     tierLabel: "Tier 3",
-    code: `type DbError
+    code: `enum DbError
     EmptyRow
 end
 
-type Connection
-    Connection(url: String, open: Ref<Bool>)
+struct Connection
+    url: String
+    open: Ref<Bool>
 end
 
 fn Connection.close(c)
@@ -287,22 +288,23 @@ end`,
   },
   {
     id: "records-abilities",
-    label: "Records, Defaults & Abilities",
-    category: "Tier 0 · Structural rows + coherent abilities",
-    tagline: "Structural records with defaults, Option auto-None, and zero-boilerplate coherent abilities.",
+    label: "Records, Structs & Traits",
+    category: "Tier 0 · Structural rows, structs & traits",
+    tagline: "Structural records with defaults, nominal structs, Option auto-None, and coherent traits.",
     tierLabel: "Tier 0",
-    code: `type RequestOptions
+    code: `type RequestOptions = {
     timeoutMs: Int = 5000
     retries: Int = 2
     bearerToken: Option<String>
-end
+}
 
-type Printable
+trait Printable
     fn format(self) -> String
 end
 
-type Metric
-    Metric(name: String, value: Float)
+struct Metric
+    name: String
+    value: Float
 end
 
 fn Metric.format(m)

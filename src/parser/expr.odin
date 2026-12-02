@@ -74,12 +74,12 @@ get_infix_info :: proc(kind: lexer.Token_Kind) -> Infix_Info {
 	case .Star_Percent:
 		return Infix_Info{op = .Mul_Wrap, l_bp = 26, r_bp = 27, continues_nl = true, valid = true}
 	case .Eof, .Invalid, .Kw_Fn, .Kw_Do, .Kw_End, .Kw_If, .Kw_Then, .Kw_Else, .Kw_Match, .Kw_With,
-		.Kw_Type, .Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use, .Kw_For, .Kw_In, .Kw_While,
-		.Kw_Loop, .Kw_Break, .Kw_Continue, .Kw_Return, .Kw_Defer, .Kw_Import, .Kw_Export, .Kw_True,
-		.Kw_False, .Kw_Not, .Ident_Lower, .Ident_Upper, .Wildcard, .Int_Lit, .Float_Lit,
-		.String_Lit, .Raw_String_Lit, .String_Start, .String_Mid, .String_End, .Fmt_Spec, .LParen,
-		.RParen, .LBracket, .RBracket, .LBrace, .RBrace, .Comma, .Colon, .Dot, .Dot_Dot_Dot,
-		.Arrow, .Fat_Arrow, .Eq, .Bang, .Hash, .Tilde, .Sup_One:
+		.Kw_Type, .Kw_Struct, .Kw_Enum, .Kw_Trait, .Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use,
+		.Kw_For, .Kw_In, .Kw_While, .Kw_Loop, .Kw_Break, .Kw_Continue, .Kw_Return, .Kw_Defer,
+		.Kw_Import, .Kw_Export, .Kw_True, .Kw_False, .Kw_Not, .Ident_Lower, .Ident_Upper,
+		.Wildcard, .Int_Lit, .Float_Lit, .String_Lit, .Raw_String_Lit, .String_Start, .String_Mid,
+		.String_End, .Fmt_Spec, .LParen, .RParen, .LBracket, .RBracket, .LBrace, .RBrace, .Comma,
+		.Colon, .Dot, .Dot_Dot_Dot, .Arrow, .Fat_Arrow, .Eq, .Bang, .Hash, .Tilde, .Sup_One:
 		return Infix_Info{}
 	}
 	unreachable()

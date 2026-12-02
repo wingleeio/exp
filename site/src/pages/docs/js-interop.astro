@@ -11,15 +11,15 @@ const headings = [
   { id: "monomorphic-abi", text: "Engine-friendly runtime representation", depth: 2 as const },
 ];
 
-const externExample = `type FetchError
+const externExample = `enum FetchError
     NetworkFailure(String)
     BadStatus(Int)
 end
 
-type JsResponse
+type JsResponse = {
     status: Int
     ok: Bool
-end
+}
 
 #extern(js, global: "fetch", async: true, throws: FetchError)
 fn jsFetch(url: String) -> JsResponse ! {Async, Fail<FetchError>}
@@ -35,7 +35,7 @@ export fn getText(url: String) -> String ! {Async, Fail<FetchError>}
     jsResponseText(res)
 end`;
 
-const nodeFsExample = `export type FsError
+const nodeFsExample = `export enum FsError
     MissingFile(String)
 end
 

@@ -1,0 +1,145 @@
+-- feature: p3.async.scope_cancellation
+-- expect-stdout: scope=42
+-- expect-stdout: retry=ok:3
+-- expect-stdout: retry_delay=ok:2
+-- expect-stdout: timeout=some:9|none
+-- expect-stdout: parallel=2,4,6
+-- expect-stdout: sem=2
+-- expect-stdout: list=2,4,6|sum=12
+-- expect-stdout: composed=ok:10|timeout
+
+enum Transient
+    Flaky(Int)
+end
+
+fn runScope() -> Int ! {Async}
+    use Async.scope
+    a = Async.spawn do
+        10
+    end
+    b = Async.spawn do
+        32
+    end
+    a.join() + b.join()
+end
+
+fn runRetry() -> String ! {Async, Fail<Transient>}
+    attempts = Ref.new(0)
+    use Async.retry(attempts: 3)
+    n = attempts.get() + 1
+    attempts.set(n)
+    if n < 3 then
+        fail(Flaky(n))
+    end
+    "ok:{n}"
+end
+
+fn runRetryDelay() -> String ! {Async, Fail<Transient>}
+    attempts = Ref.new(0)
+    use Async.retry(3, 1.ms())
+    n = attempts.get() + 1
+    attempts.set(n)
+    if n < 2 then
+        fail(Flaky(n))
+    end
+    "ok:{n}"
+end
+
+fn runTimeoutFast() -> Option<Int> ! {Async}
+    use Async.timeout(50.ms())
+    9
+end
+
+fn runTimeoutSlow() -> Option<Int> ! {Async}
+    use Async.timeout(5.ms())
+    Async.sleep(40.ms())
+    9
+end
+
+fn runParallel() -> List<Int> ! {Async}
+    use x = Async.parallel([1, 2, 3], limit: 2)
+    x * 2
+end
+
+fn runSem() -> Int ! {Async}
+    gate = Semaphore.new(1)
+    hits = Ref.new(0)
+    use Async.scope
+    t1 = Async.spawn do
+        use gate.hold
+        hits.set(hits.get() + 1)
+    end
+    t2 = Async.spawn do
+        use gate.hold
+        hits.set(hits.get() + 1)
+    end
+    t1.join()
+    t2.join()
+    hits.get()
+end
+
+fn mapUse(xs: List<Int>) -> List<Int>
+    use x = xs.map
+    x * 2
+end
+
+fn foldUse(xs: List<Int>) -> Int
+    use acc, x = xs.fold(0)
+    acc + x
+end
+
+fn runListUse() -> (List<Int>, Int)
+    doubled = mapUse([1, 2, 3])
+    total = foldUse(doubled)
+    (doubled, total)
+end
+
+fn runTimeoutLate() -> Option<String> ! {Async}
+    use Async.timeout(5.ms())
+    Async.sleep(40.ms())
+    "late"
+end
+
+fn runComposed() -> String ! {Async}
+    res = Async.all([
+        do
+            handle
+                use Async.retry(attempts: 2)
+                "ok:10"
+            with
+                fail(_) => "err"
+            end
+        end,
+        do
+            match runTimeoutLate() with
+                Some(v) then v
+                None then "timeout"
+            end
+        end,
+    ])
+    res.join("|")
+end
+
+export fn main() ! {Async}
+    print("scope={runScope()}")
+    r1 = handle runRetry() with fail(Flaky(n)) => "fail:{n}"
+    print("retry={r1}")
+    r2 = handle runRetryDelay() with fail(Flaky(n)) => "fail:{n}"
+    print("retry_delay={r2}")
+    t_fast = match runTimeoutFast() with
+        Some(v) then "some:{v}"
+        None then "none"
+    end
+    t_slow = match runTimeoutSlow() with
+        Some(v) then "some:{v}"
+        None then "none"
+    end
+    print("timeout={t_fast}|{t_slow}")
+    par = runParallel().map(n => "{n}").join(",")
+    print("parallel={par}")
+    print("sem={runSem()}")
+    (xs, total) = runListUse()
+    xs_s = xs.map(n => "{n}").join(",")
+    print("list={xs_s}|sum={total}")
+    print("composed={runComposed()}")
+end

@@ -4,7 +4,7 @@
 -- expect-stdout: nested_expr:16
 -- assert-js: no_async_promise, monomorphic_fields
 
-export type WideMetrics
+export type WideMetrics = {
     f00: Int
     f01: Int
     f02: Int
@@ -29,9 +29,9 @@ export type WideMetrics
     f21: Int
     f22: Int
     f23: Int
-end
+}
 
-export type Opcode
+export enum Opcode
     Op00
     Op01
     Op02

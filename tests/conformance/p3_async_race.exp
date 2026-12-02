@@ -2,7 +2,7 @@
 -- expect-stdout: race_win:fast_win:loser_cancelled
 -- expect-stdout: race_fail:kapow:slow_cancelled
 -- assert-js: try_finally, monomorphic_fields
-type RaceError
+enum RaceError
     FastFail(String)
 end
 

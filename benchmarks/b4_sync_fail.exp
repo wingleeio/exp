@@ -4,7 +4,7 @@
 -- Workload: 100,000 synchronous Fail<E> iterations exercising multi-layer
 -- constructor subtraction (ZeroVal | InvalidVal caught in recoverSoft,
 -- OverflowVal propagated and caught in bench).
-type StepError
+enum StepError
     ZeroVal
     InvalidVal(Float)
     OverflowVal(Float)

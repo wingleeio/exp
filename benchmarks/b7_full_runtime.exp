@@ -1,7 +1,7 @@
 -- B7: Full JS Runtime Footprint Benchmark
 -- Budget (EXP_STYLE.md §2): <= 8 KB minified, <= 3 KB gzipped when every feature
 -- (supervision, cancellation, resource scopes, multi-shot continuations) is used.
-type RuntimeErr
+enum RuntimeErr
     Transient(Int)
     Fatal(String)
 end
@@ -18,8 +18,9 @@ effect Choose
     pick() -> Bool
 end
 
-type Lease
-    Lease(tag: String, closed: Ref<Int>)
+struct Lease
+    tag: String
+    closed: Ref<Int>
 end
 
 fn Lease.close(l: Lease)

@@ -8,30 +8,36 @@
 -- assert-js-contains: export
 export type Cents = distinct Int
 
-export type LineItem
+export type LineItem = {
     qty: Int
     unitPrice: Cents
     sku: String
+}
+
+export struct Invoice
+    id: Int
+    customer: String
+    subtotal: Cents
+    tax: Int
+    lines: List<LineItem>
+    discount: Option<Int>
+    meta: Map<String, Int>
 end
 
-export type Invoice
-    Invoice(id: Int, customer: String, subtotal: Cents, tax: Int, lines: List<LineItem>, discount: Option<Int>, meta: Map<String, Int>)
-end
-
-export type PricingPlan
+export enum PricingPlan
     Flat(cents: Int)
     Tiered(base: Int, perUnit: Int)
     Free
 end
 
-export type BillingError
+export enum BillingError
     InvalidQty(Int)
     NegativeTotal(cents: Int)
 end
 
 export type NestedOpt = Option<Option<Int>>
 
-export type Tree
+export enum Tree
     Leaf(Int)
     Branch(Tree, Tree)
 end

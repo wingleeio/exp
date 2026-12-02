@@ -2,7 +2,7 @@
 -- expect-stdout: sum:3560
 -- expect-stdout: counts:ok=70,dz=10,neg=10,big=10
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields, native_loop
-type CalcError
+enum CalcError
     DivZero
     Negative(Int)
     TooLarge(Int)

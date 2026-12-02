@@ -4,36 +4,37 @@
 -- expect-stdout: parity_err:recovered_not_found:99
 -- expect-stdout: parity_parallel:20,40,60,80
 -- assert-js: monomorphic_fields
-export type User
+export type User = {
     id: Int
     name: String
-end
+}
 
-export type Post
+export type Post = {
     id: Int
     title: String
-end
+}
 
-export type Alert
+export type Alert = {
     text: String
-end
+}
 
-export type UserError
+export enum UserError
     InvalidId(Int)
     NotFound(Int)
     RateLimited
 end
 
-export type PostError
+export enum PostError
     PostTransient
 end
 
-export type AlertError
+export enum AlertError
     AlertDown
 end
 
-export type DbSession
-    DbSession(id: String, log: Ref<List<String>>)
+export struct DbSession
+    id: String
+    log: Ref<List<String>>
 end
 
 export fn DbSession.close(s: DbSession)

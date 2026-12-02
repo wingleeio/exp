@@ -6,8 +6,9 @@
 -- expect-stdout: 1.0,9.0
 -- assert-js: zero_runtime_bytes, monomorphic_fields, native_loop
 
-export type Point
-    Point(x: Float, y: Float)
+export struct Point
+    x: Float
+    y: Float
 end
 
 export fn bumpAge(age: Int) -> (Int, Int)

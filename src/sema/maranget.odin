@@ -73,6 +73,44 @@ expand_or_into_matrix :: proc(
 }
 
 @(private = "file")
+extract_ctor_fields_subpats :: proc(
+	s: ^Sema,
+	cd: Ctor_Def,
+	res: Node_Res,
+	items: []u32,
+	arity: u32,
+	field_types: []base.Type_Id,
+	out: ^Dyn_Buf(Pat_Col),
+) -> bool {
+	if (res.flags & NODE_FLAG_CTOR_PAT_RECORD) != 0 && len(items) >= 2 {
+		rd := ast.ast_get_data(s.ast_mod, base.Node_Id(items[1]))
+		rec_items := ast.ast_get_extra_slice(s.ast_mod, rd.a, rd.b)
+		for i := u32(0); i < arity; i += 1 {
+			sub := find_named_pat_sub(s, rec_items, s.field_defs.items[cd.fields_start + i].name)
+			_, _ = buf_push(out, s.scratch_alloc, Pat_Col{pat = sub, ty = field_types[i]})
+		}
+		return true
+	}
+	has_named := len(items) > 1 &&
+		ast.ast_get_kind(s.ast_mod, base.Node_Id(items[1])) == .Pat_Record_Field
+	for i := u32(0); i < arity; i += 1 {
+		sub := base.INVALID_NODE
+		if has_named {
+			sub = find_named_pat_sub(s, items[1:], s.field_defs.items[cd.fields_start + i].name)
+		} else if int(1 + i) < len(items) {
+			cand := base.Node_Id(items[1 + i])
+			if ast.ast_get_kind(s.ast_mod, cand) == .Pat_Record_Field {
+				sub = find_named_pat_sub(s, items[1:], s.field_defs.items[cd.fields_start + i].name)
+			} else {
+				sub = cand
+			}
+		}
+		_, _ = buf_push(out, s.scratch_alloc, Pat_Col{pat = sub, ty = field_types[i]})
+	}
+	return true
+}
+
+@(private = "file")
 extract_ctor_subpats :: proc(
 	s: ^Sema,
 	pat: base.Node_Id,
@@ -87,25 +125,17 @@ extract_ctor_subpats :: proc(
 		}
 		return true
 	}
-	k := ast.ast_get_kind(s.ast_mod, pat)
-	if k != .Pat_Ctor {
+	if ast.ast_get_kind(s.ast_mod, pat) != .Pat_Ctor {
 		return false
 	}
 	res := s.node_res[u32(pat)]
 	if res.kind == .Option_None {
 		return expected_tag == 0
 	}
-	if res.kind == .Option_Some {
-		if expected_tag != 1 {
+	if res.kind == .Option_Some || res.kind == .Distinct_Ctor {
+		if res.kind == .Option_Some && expected_tag != 1 {
 			return false
 		}
-		d := ast.ast_get_data(s.ast_mod, pat)
-		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
-		sub := base.Node_Id(items[1]) if len(items) > 1 else base.INVALID_NODE
-		_, _ = buf_push(out, s.scratch_alloc, Pat_Col{pat = sub, ty = field_types[0]})
-		return true
-	}
-	if res.kind == .Distinct_Ctor {
 		d := ast.ast_get_data(s.ast_mod, pat)
 		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
 		sub := base.Node_Id(items[1]) if len(items) > 1 else base.INVALID_NODE
@@ -121,19 +151,7 @@ extract_ctor_subpats :: proc(
 	}
 	d := ast.ast_get_data(s.ast_mod, pat)
 	items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
-	for i := u32(0); i < arity; i += 1 {
-		sub := base.INVALID_NODE
-		if int(1 + i) < len(items) {
-			cand := base.Node_Id(items[1 + i])
-			if ast.ast_get_kind(s.ast_mod, cand) == .Pat_Record_Field {
-				sub = find_named_pat_sub(s, items[1:], s.field_defs.items[cd.fields_start + i].name)
-			} else {
-				sub = cand
-			}
-		}
-		_, _ = buf_push(out, s.scratch_alloc, Pat_Col{pat = sub, ty = field_types[i]})
-	}
-	return true
+	return extract_ctor_fields_subpats(s, cd, res, items, arity, field_types, out)
 }
 
 @(private = "file")

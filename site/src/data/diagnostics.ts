@@ -1,7 +1,7 @@
 export interface DiagnosticDoc {
   code: string;
   name: string;
-  category: "Lexical" | "Syntax" | "Limits" | "Resolution" | "Type" | "Effect & Linearity" | "Abilities & Proofs";
+  category: "Lexical" | "Syntax" | "Limits" | "Resolution" | "Type" | "Effect & Linearity" | "Traits & Proofs";
   summary: string;
 }
 
@@ -35,7 +35,7 @@ export const DIAGNOSTIC_CATALOG: DiagnosticDoc[] = [
   { code: "E0027", name: "MaxUnificationStepsExceeded", category: "Limits", summary: "Type/row unification exceeded deterministic step budget." },
   { code: "E0028", name: "MaxCapacityExceeded", category: "Limits", summary: "Internal compiler arena or table capacity limit reached." },
   { code: "E0029", name: "UnresolvedName", category: "Resolution", summary: "Value, function, or module identifier not found in lexical scope." },
-  { code: "E0030", name: "UnresolvedType", category: "Resolution", summary: "Type or ability name is not in scope." },
+  { code: "E0030", name: "UnresolvedType", category: "Resolution", summary: "Type or trait name is not in scope." },
   { code: "E0031", name: "UnresolvedEffect", category: "Resolution", summary: "Effect name is not declared or imported." },
   { code: "E0032", name: "AmbiguousConstructor", category: "Resolution", summary: "Bare constructor matches multiple variant types; qualify as Type.Ctor." },
   { code: "E0033", name: "DuplicateDefinition", category: "Resolution", summary: "Symbol is already declared in the same scope." },
@@ -60,10 +60,10 @@ export const DIAGNOSTIC_CATALOG: DiagnosticDoc[] = [
   { code: "E0052", name: "ReturnInLambdaOrBlock", category: "Effect & Linearity", summary: "'return' is disallowed inside lambdas and 'do' blocks; use 'escape' for non-local exit." },
   { code: "E0053", name: "BreakOrContinueOutsideLoop", category: "Effect & Linearity", summary: "'break' or 'continue' used outside an enclosing loop or across a closure boundary." },
   { code: "E0054", name: "AsyncInDefer", category: "Effect & Linearity", summary: "Deferred cleanup cannot suspend with Async." },
-  { code: "E0055", name: "InvalidExternDeclaration", category: "Abilities & Proofs", summary: "Malformed #extern target contract or mismatched async/throws effect row." },
-  { code: "E0056", name: "AbilityOrphanInstance", category: "Abilities & Proofs", summary: "Ability method must be defined in the module defining either the ability or the type." },
-  { code: "E0057", name: "AbilityOverlappingInstance", category: "Abilities & Proofs", summary: "Conflicting coherent ability implementation for the same nominal type." },
-  { code: "E0058", name: "MissingAbilityInstance", category: "Abilities & Proofs", summary: "Type does not satisfy the required ability constraint (e.g., Show, Eq, Ord)." },
-  { code: "E0059", name: "TailCallProofFailed", category: "Abilities & Proofs", summary: "#tail function contains a non-tail call (or active defer/affine close breaks tail position)." },
-  { code: "E0060", name: "InlineBlocksProofFailed", category: "Abilities & Proofs", summary: "#inline_blocks function contains a combinator call that could allocate a closure." },
+  { code: "E0055", name: "InvalidExternDeclaration", category: "Traits & Proofs", summary: "Malformed #extern target contract or mismatched async/throws effect row." },
+  { code: "E0056", name: "TraitOrphanInstance", category: "Traits & Proofs", summary: "Trait method must be defined in the module defining either the trait or the type." },
+  { code: "E0057", name: "TraitOverlappingInstance", category: "Traits & Proofs", summary: "Conflicting coherent trait implementation for the same nominal type." },
+  { code: "E0058", name: "MissingTraitInstance", category: "Traits & Proofs", summary: "Type does not satisfy the required trait constraint (e.g., Show, Eq, Ord)." },
+  { code: "E0059", name: "TailCallProofFailed", category: "Traits & Proofs", summary: "#tail function contains a non-tail call (or active defer/affine close breaks tail position)." },
+  { code: "E0060", name: "InlineBlocksProofFailed", category: "Traits & Proofs", summary: "#inline_blocks function contains a combinator call that could allocate a closure." },
 ];

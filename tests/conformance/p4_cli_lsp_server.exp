@@ -3,12 +3,13 @@
 -- expect-stdout: lsp_ability:wallet(Ada)=150
 -- expect-stdout: lsp_hover:42
 -- assert-js: no_async_promise, monomorphic_fields
-export type Summarizable
+export trait Summarizable
     fn summarize(self) -> String
 end
 
-export type Wallet
-    Wallet(owner: String, cents: Int)
+export struct Wallet
+    owner: String
+    cents: Int
 end
 
 --- Deposits a positive delta into a wallet using value semantics.

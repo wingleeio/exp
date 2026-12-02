@@ -3,12 +3,13 @@
 -- expect-stdout: cancel:cancelled:defer:manual
 -- expect-stdout: failfast:boom:fail:a,defer:b,close:b
 -- assert-js: try_finally, monomorphic_fields
-type JobError
+enum JobError
     JobFailed(String)
 end
 
-type Lease
-    Lease(name: String, log: Ref<List<String>>)
+struct Lease
+    name: String
+    log: Ref<List<String>>
 end
 
 fn Lease.close(l: Lease)

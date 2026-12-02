@@ -1,6 +1,6 @@
 -- feature: p2.eff.declarations_bidirectional, p2.eff.unhandled_rejected
 -- expect-error: E0046
-type UserError
+enum UserError
     NotFound(Int)
 end
 

@@ -449,7 +449,7 @@ append_type_def_sig :: proc(s: ^Sema, td: Type_Def, out: ^base.Byte_Builder) {
 	if td.kind == .Alias || td.kind == .Distinct {
 		_ = base.push_byte(out, '=')
 		_ = format_type_canonical(s, td.underlying_type, out)
-	} else if td.kind == .Record {
+	} else if td.kind == .Record || td.kind == .Struct {
 		_ = base.push_byte(out, '{')
 		for f := u32(0); f < u32(td.fields_len); f += 1 {
 			fd := s.field_defs.items[td.fields_start + f]

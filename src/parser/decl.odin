@@ -324,42 +324,98 @@ parse_field_decl :: proc(p: ^Parser) -> base.Node_Id {
 }
 
 @(private = "file")
-parse_type_body :: proc(p: ^Parser, body_start: u32) -> base.Node_Id {
+emit_type_decl_node :: proc(
+	p: ^Parser,
+	start: u32,
+	flags: ast.Node_Flags,
+	name_sym: base.Str_Id,
+	body_node: base.Node_Id,
+	attr_mark: u32,
+	attr_count: u32,
+	tp_count: u32,
+) -> base.Node_Id {
+	hdr := [4]u32{u32(name_sym), u32(body_node), attr_count, tp_count}
+	hdr_rng, ok1 := emit_extra_slice(p, hdr[:])
+	tail_rng, ok2 := emit_extra_slice(p, scratch_list_slice(&p.scratch, attr_mark))
+	scratch_list_pop(&p.scratch, attr_mark)
+	if !ok1 || !ok2 {
+		return base.INVALID_NODE
+	}
+	assert(hdr_rng.end == tail_rng.start)
+	sp := make_span(start, p.last_end_bytes)
+	return emit_node(p, .Type_Decl, flags, ast.Ast_Data{a = hdr_rng.start, b = tail_rng.end}, sp)
+}
+
+@(private = "file")
+parse_record_alias_rhs :: proc(p: ^Parser, eq_start: u32) -> base.Node_Id {
+	_ = next_tok(p)
+	p.in_delim_depth += 1
+	defer p.in_delim_depth -= 1
 	mark := scratch_list_mark(&p.scratch)
-	has_ctor := false
-	has_field := false
-	has_fn := false
-	for !(at(p, .Kw_End) && peek_tok(p, 1).kind != .Colon) && !at(p, .Eof) && !p.depth_exceeded {
+	_ = scratch_push(p, u32(base.INVALID_NODE))
+	for !at(p, .RBrace) && !at(p, .Pipe) && !at(p, .Eof) && !p.depth_exceeded {
 		p0 := peek_tok(p, 0)
-		p1 := peek_tok(p, 1)
-		if p0.kind == .Ident_Upper {
-			has_ctor = true
-			_ = scratch_push(p, u32(parse_ctor_decl(p)))
-		} else if p0.kind == .Kw_Fn && p1.kind != .Colon {
-			has_fn = true
-			_ = scratch_push(p, u32(parse_fn_sig_item(p, true)))
-		} else if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
-			has_field = true
-			_ = scratch_push(p, u32(parse_field_decl(p)))
-		} else {
-			emit_error(p, .E0011_Unexpected_Token, cur_span(p), "unexpected token in type body")
-			_ = next_tok(p)
+		if !lexer.is_field_name_token(p0.kind) {
+			emit_error(p, .E0015_Expected_Identifier, cur_span(p), "expected record field name")
+			break
+		}
+		_ = scratch_push(p, u32(parse_field_decl(p)))
+		if !eat(p, .Comma) && !tok_has_newline(peek_tok(p, 0)) {
+			break
 		}
 	}
-	_, _ = expect_end(p)
-	body_kind := ast.Ast_Kind.Type_Variant
-	if has_fn && !has_ctor && !has_field {
-		body_kind = .Type_Ability
-	} else if has_field && !has_ctor {
-		body_kind = .Type_Record
+	tail := base.INVALID_NODE
+	if eat(p, .Pipe) {
+		tail_tok, tail_ok := expect_tok(
+			p, .Ident_Lower, .E0015_Expected_Identifier, "expected row variable after '|'",
+		)
+		if tail_ok {
+			tail = emit_node(
+				p,
+				.Ty_Var,
+				{},
+				ast.Ast_Data{a = u32(lexer.get_token_str_id(tail_tok))},
+				tok_span(p, tail_tok),
+			)
+			p.scratch.data[mark] = u32(tail)
+		}
 	}
-	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+	_, _ = expect_close_delim(p, .RBrace)
+	if tail != base.INVALID_NODE {
+		rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+		scratch_list_pop(&p.scratch, mark)
+		if !ok {
+			return base.INVALID_NODE
+		}
+		sp := make_span(eq_start, p.last_end_bytes)
+		rec := emit_node(p, .Ty_Record, {}, ast.Ast_Data{a = rng.start, b = rng.end}, sp)
+		return emit_node(p, .Type_Alias, {}, ast.Ast_Data{a = u32(rec)}, sp)
+	}
+	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark + 1))
 	scratch_list_pop(&p.scratch, mark)
 	if !ok {
 		return base.INVALID_NODE
 	}
-	sp := make_span(body_start, p.last_end_bytes)
-	return emit_node(p, body_kind, {}, ast.Ast_Data{a = rng.start, b = rng.end}, sp)
+	sp := make_span(eq_start, p.last_end_bytes)
+	return emit_node(p, .Type_Record, {}, ast.Ast_Data{a = rng.start, b = rng.end}, sp)
+}
+
+@(private = "file")
+recover_legacy_type_block :: proc(p: ^Parser) {
+	for !(at(p, .Kw_End) && peek_tok(p, 1).kind != .Colon) && !at(p, .Eof) && !p.depth_exceeded {
+		p0 := peek_tok(p, 0)
+		p1 := peek_tok(p, 1)
+		if p0.kind == .Ident_Upper {
+			_ = parse_ctor_decl(p)
+		} else if p0.kind == .Kw_Fn && p1.kind != .Colon {
+			_ = parse_fn_sig_item(p, true)
+		} else if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
+			_ = parse_field_decl(p)
+		} else {
+			break
+		}
+	}
+	_ = eat(p, .Kw_End)
 }
 
 @(private = "file")
@@ -389,6 +445,8 @@ parse_type_decl :: proc(
 				ast.Ast_Data{a = u32(ty)},
 				make_span(eq_start, p.last_end_bytes),
 			)
+		} else if at(p, .LBrace) {
+			body_node = parse_record_alias_rhs(p, eq_start)
 		} else {
 			ty := parse_type(p)
 			body_node = emit_node(
@@ -396,18 +454,156 @@ parse_type_decl :: proc(
 			)
 		}
 	} else {
-		body_node = parse_type_body(p, cur_span(p).start_bytes)
+		emit_error(
+			p,
+			.E0011_Unexpected_Token,
+			cur_span(p),
+			"expected '=' in 'type'; use 'struct', 'enum', or 'trait' for block declarations",
+		)
+		err_sp := cur_span(p)
+		recover_legacy_type_block(p)
+		body_node = emit_error_node(p, err_sp)
 	}
-	hdr := [4]u32{u32(name_sym), u32(body_node), attr_count, tp_count}
-	hdr_rng, ok1 := emit_extra_slice(p, hdr[:])
-	tail_rng, ok2 := emit_extra_slice(p, scratch_list_slice(&p.scratch, attr_mark))
-	scratch_list_pop(&p.scratch, attr_mark)
-	if !ok1 || !ok2 {
-		return base.INVALID_NODE
+	return emit_type_decl_node(p, start, flags, name_sym, body_node, attr_mark, attr_count, tp_count)
+}
+
+@(private = "file")
+parse_struct_decl :: proc(
+	p: ^Parser,
+	start: u32,
+	flags: ast.Node_Flags,
+	attr_mark: u32,
+	attr_count: u32,
+) -> base.Node_Id {
+	_ = next_tok(p)
+	name_tok, name_ok := expect_tok(
+		p, .Ident_Upper, .E0015_Expected_Identifier, "expected capitalized struct name",
+	)
+	name_sym := lexer.get_token_str_id(name_tok) if name_ok else base.INVALID_STR
+	tp_count := parse_type_params(p)
+	body_start := cur_span(p).start_bytes
+	mark := scratch_list_mark(&p.scratch)
+	for !(at(p, .Kw_End) && peek_tok(p, 1).kind != .Colon) && !at(p, .Eof) && !p.depth_exceeded {
+		p0 := peek_tok(p, 0)
+		p1 := peek_tok(p, 1)
+		if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
+			_ = scratch_push(p, u32(parse_field_decl(p)))
+		} else if p0.kind == .Ident_Upper {
+			emit_error(
+				p, .E0011_Unexpected_Token, cur_span(p),
+				"variant constructors are not allowed in 'struct'; use 'enum'",
+			)
+			_ = parse_ctor_decl(p)
+		} else if p0.kind == .Kw_Fn && p1.kind != .Colon {
+			emit_error(
+				p, .E0011_Unexpected_Token, cur_span(p),
+				"methods are not allowed inside 'struct'; declare 'fn Type.method(...)' outside",
+			)
+			_ = parse_fn_sig_item(p, true)
+		} else {
+			emit_error(p, .E0011_Unexpected_Token, cur_span(p), "expected field in struct body")
+			_ = next_tok(p)
+		}
 	}
-	assert(hdr_rng.end == tail_rng.start)
-	sp := make_span(start, p.last_end_bytes)
-	return emit_node(p, .Type_Decl, flags, ast.Ast_Data{a = hdr_rng.start, b = tail_rng.end}, sp)
+	_, _ = expect_end(p)
+	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+	scratch_list_pop(&p.scratch, mark)
+	body_node := base.INVALID_NODE
+	if ok {
+		body_node = emit_node(
+			p, .Type_Struct, {}, ast.Ast_Data{a = rng.start, b = rng.end},
+			make_span(body_start, p.last_end_bytes),
+		)
+	}
+	return emit_type_decl_node(p, start, flags, name_sym, body_node, attr_mark, attr_count, tp_count)
+}
+
+@(private = "file")
+parse_enum_decl :: proc(
+	p: ^Parser,
+	start: u32,
+	flags: ast.Node_Flags,
+	attr_mark: u32,
+	attr_count: u32,
+) -> base.Node_Id {
+	_ = next_tok(p)
+	name_tok, name_ok := expect_tok(
+		p, .Ident_Upper, .E0015_Expected_Identifier, "expected capitalized enum name",
+	)
+	name_sym := lexer.get_token_str_id(name_tok) if name_ok else base.INVALID_STR
+	tp_count := parse_type_params(p)
+	body_start := cur_span(p).start_bytes
+	mark := scratch_list_mark(&p.scratch)
+	for !at(p, .Kw_End) && !at(p, .Eof) && !p.depth_exceeded {
+		p0 := peek_tok(p, 0)
+		p1 := peek_tok(p, 1)
+		if p0.kind == .Ident_Upper {
+			_ = scratch_push(p, u32(parse_ctor_decl(p)))
+		} else if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
+			emit_error(
+				p, .E0011_Unexpected_Token, cur_span(p),
+				"fields are not allowed in 'enum'; use 'struct' for nominal records",
+			)
+			_ = parse_field_decl(p)
+		} else if p0.kind == .Kw_Fn {
+			emit_error(
+				p, .E0011_Unexpected_Token, cur_span(p),
+				"methods are not allowed inside 'enum'; declare 'fn Type.method(...)' outside",
+			)
+			_ = parse_fn_sig_item(p, true)
+		} else {
+			emit_error(p, .E0011_Unexpected_Token, cur_span(p), "expected variant ctor in enum body")
+			_ = next_tok(p)
+		}
+	}
+	_, _ = expect_end(p)
+	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+	scratch_list_pop(&p.scratch, mark)
+	body_node := base.INVALID_NODE
+	if ok {
+		body_node = emit_node(
+			p, .Type_Variant, {}, ast.Ast_Data{a = rng.start, b = rng.end},
+			make_span(body_start, p.last_end_bytes),
+		)
+	}
+	return emit_type_decl_node(p, start, flags, name_sym, body_node, attr_mark, attr_count, tp_count)
+}
+
+@(private = "file")
+parse_trait_decl :: proc(
+	p: ^Parser,
+	start: u32,
+	flags: ast.Node_Flags,
+	attr_mark: u32,
+	attr_count: u32,
+) -> base.Node_Id {
+	_ = next_tok(p)
+	name_tok, name_ok := expect_tok(
+		p, .Ident_Upper, .E0015_Expected_Identifier, "expected capitalized trait name",
+	)
+	name_sym := lexer.get_token_str_id(name_tok) if name_ok else base.INVALID_STR
+	tp_count := parse_type_params(p)
+	body_start := cur_span(p).start_bytes
+	mark := scratch_list_mark(&p.scratch)
+	for !at(p, .Kw_End) && !at(p, .Eof) && !p.depth_exceeded {
+		if at(p, .Kw_Fn) {
+			_ = scratch_push(p, u32(parse_fn_sig_item(p, true)))
+		} else {
+			emit_error(p, .E0011_Unexpected_Token, cur_span(p), "expected 'fn' signature in trait")
+			_ = next_tok(p)
+		}
+	}
+	_, _ = expect_end(p)
+	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+	scratch_list_pop(&p.scratch, mark)
+	body_node := base.INVALID_NODE
+	if ok {
+		body_node = emit_node(
+			p, .Type_Ability, {}, ast.Ast_Data{a = rng.start, b = rng.end},
+			make_span(body_start, p.last_end_bytes),
+		)
+	}
+	return emit_type_decl_node(p, start, flags, name_sym, body_node, attr_mark, attr_count, tp_count)
 }
 
 @(private = "file")
@@ -598,6 +794,15 @@ parse_module_item :: proc(p: ^Parser) -> base.Node_Id {
 	}
 	if at(p, .Kw_Type) {
 		return parse_type_decl(p, start, flags, attr_mark, attr_count)
+	}
+	if at(p, .Kw_Struct) {
+		return parse_struct_decl(p, start, flags, attr_mark, attr_count)
+	}
+	if at(p, .Kw_Enum) {
+		return parse_enum_decl(p, start, flags, attr_mark, attr_count)
+	}
+	if at(p, .Kw_Trait) {
+		return parse_trait_decl(p, start, flags, attr_mark, attr_count)
 	}
 	if at(p, .Kw_Effect) {
 		return parse_effect_decl(p, start, flags, attr_mark, attr_count)

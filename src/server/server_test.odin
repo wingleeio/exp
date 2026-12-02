@@ -380,6 +380,63 @@ test_lsp_b12_200_edits_memory_stability :: proc(t: ^testing.T) {
 	testing.expect(t, post.total_committed_bytes * 100 <= baseline.total_committed_bytes * 125)
 }
 
+@(test)
+test_lsp_hover_struct_and_nominal_fields :: proc(t: ^testing.T) {
+	env: Srv_Test_Env
+	srv_test_env_init(&env)
+	defer srv_test_env_check_leaks(t, &env)
+	p_alloc := base.counting_allocator(&env.persistent_ca)
+	w_alloc := base.counting_allocator(&env.workspace_ca)
+	o_alloc := base.counting_allocator(&env.out_ca)
+	srv: Lsp_Server
+	testing.expect(t, lsp_server_init(&srv, p_alloc, w_alloc))
+	defer lsp_server_destroy(&srv)
+	out: Rpc_Message_List
+	rpc_message_list_init(&out, o_alloc)
+	defer rpc_message_list_destroy(&out)
+	msg_bb, p_bb: base.Byte_Builder
+	base.builder_init(&msg_bb, o_alloc)
+	base.builder_init(&p_bb, o_alloc)
+	defer base.builder_destroy(&msg_bb)
+	defer base.builder_destroy(&p_bb)
+
+	src := "struct Metric\n" +
+		"    name: String\n" +
+		"    value: Float\n" +
+		"end\n" +
+		"trait Printable\n" +
+		"    fn format(self) -> String\n" +
+		"end\n" +
+		"fn Metric.format(m: Metric) -> String\n" +
+		"    \"{m.name}={m.value:.2}\"\n" +
+		"end\n"
+	uri := "file:///tmp/metric_hover.exp"
+	do_p := build_did_open_params(&p_bb, uri, src)
+	m_do := build_json_rpc_msg(&msg_bb, "textDocument/didOpen", do_p)
+	testing.expect(t, run_lsp_send(&srv, &env, m_do, &out))
+
+	h_metric := build_pos_params(&p_bb, uri, 0, 8)
+	m_hm := build_json_rpc_msg(&msg_bb, "textDocument/hover", h_metric, 1)
+	testing.expect(t, run_lsp_send(&srv, &env, m_hm, &out))
+	want_m := "struct Metric { name: String, value: Float }"
+	testing.expect(t, out.count == 1 && strings.contains(out.items[0], want_m))
+
+	h_name := build_pos_params(&p_bb, uri, 8, 9)
+	m_hn := build_json_rpc_msg(&msg_bb, "textDocument/hover", h_name, 2)
+	testing.expect(t, run_lsp_send(&srv, &env, m_hn, &out))
+	testing.expect(t, out.count == 1 && strings.contains(out.items[0], "Metric.name : String"))
+
+	h_val := build_pos_params(&p_bb, uri, 8, 18)
+	m_hv := build_json_rpc_msg(&msg_bb, "textDocument/hover", h_val, 3)
+	testing.expect(t, run_lsp_send(&srv, &env, m_hv, &out))
+	testing.expect(t, out.count == 1 && strings.contains(out.items[0], "Metric.value : Float"))
+
+	h_trait := build_pos_params(&p_bb, uri, 4, 8)
+	m_ht := build_json_rpc_msg(&msg_bb, "textDocument/hover", h_trait, 4)
+	testing.expect(t, run_lsp_send(&srv, &env, m_ht, &out))
+	testing.expect(t, out.count == 1 && strings.contains(out.items[0], "trait Printable"))
+}
+
 @(private = "file")
 run_mcp_send :: proc(
 	srv: ^Mcp_Server,

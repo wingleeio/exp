@@ -6,26 +6,27 @@ import Callout from "../../components/Callout.astro";
 const headings = [
   { id: "primitives", text: "Primitives & exact 64-bit Int", depth: 2 as const },
   { id: "records", text: "Structural records, rows & defaults", depth: 2 as const },
-  { id: "variants-distinct", text: "Variants, nominal records & distinct types", depth: 2 as const },
-  { id: "abilities", text: "Coherent single-parameter abilities", depth: 2 as const },
+  { id: "structs-enums-distinct", text: "Structs, enums & distinct types", depth: 2 as const },
+  { id: "traits", text: "Coherent single-parameter traits", depth: 2 as const },
   { id: "row-mapping", text: "Row-generic programming (Row.map / Row.fold)", depth: 2 as const },
   { id: "method-resolution", text: "Four-step method resolution", depth: 2 as const },
 ];
 
 const typesDemo = `type UserId = distinct Int
 
-type RequestOptions
+type RequestOptions = {
     timeoutMs: Int = 5000
     retries: Int = 2
     bearerToken: Option<String>
-end
+}
 
-type Printable
+trait Printable
     fn format(self) -> String
 end
 
-type Metric
-    Metric(name: String, value: Float)
+struct Metric
+    name: String
+    value: Float
 end
 
 fn Metric.format(m)
@@ -62,8 +63,8 @@ end`;
 ---
 
 <DocsLayout
-  title="Type System & Abilities"
-  description="Hindley–Milner inference with level-based generalization, scoped-label structural rows, variants, zero-cost distinct wrappers, coherent abilities, and Rose-style Row.map."
+  title="Type System & Traits"
+  description="Hindley–Milner inference with level-based generalization, scoped-label structural rows, structs, enums, zero-cost distinct wrappers, coherent traits, and Rose-style Row.map."
   section="Language"
   headings={headings}
 >
@@ -88,24 +89,29 @@ end`;
     backends, guaranteeing identical monomorphic hidden classes in V8 and JSC.
   </p>
   <p>
-    Named record types act as structural aliases that may declare default values. Any
+    Named structural record aliases use <code>type Name = {"{ ... }"}</code> (single-line or
+    multi-line with optional commas across newlines) and may declare default values. Any
     <code>Option&lt;T&gt;</code> field defaults to <code>None</code> automatically, and when a
     function's last parameter is a declared record type, it behaves naturally as named arguments.
   </p>
 
-  <h2 id="variants-distinct">Variants, nominal records &amp; <code>distinct</code> types</h2>
+  <h2 id="structs-enums-distinct"><code>struct</code>, <code>enum</code> &amp; <code>distinct</code> types</h2>
   <ul>
     <li>
-      <strong>Algebraic variants:</strong> constructors belong to their declaring type
+      <strong>Nominal <code>struct</code> records:</strong> <code>struct Metric ... end</code>
+      declares a nominal record supporting field defaults (<code>= expr</code> and automatic
+      <code>Option&lt;T&gt;</code> = <code>None</code>), positional/named/record construction,
+      field access (<code>m.name</code>), spread updates (<code>{"{ ...m, value: 2.0 }"}</code>),
+      field reassignment (<code>m.value = 2.0</code>), methods (<code>fn Metric.format</code>),
+      affine cleanup (<code>fn T.close</code>), and trait implementations while keeping strict
+      nominal identity.
+    </li>
+    <li>
+      <strong>Algebraic <code>enum</code> variants:</strong> <code>enum Shape ... end</code>
+      declares a nominal sum type whose constructors belong to their declaring type
       (<code>Shape.Circle</code>). Bare constructor names resolve by uniqueness, expected type,
       then current file; ambiguous bare names produce <code>E0032</code>. On JS, variants lower
       to compact integer tags (<code>$tag: 0, 1, ...</code>) with consistent object shapes.
-    </li>
-    <li>
-      <strong>Nominal records:</strong> a single-constructor variant with named fields (like
-      <code>Point(x: Float, y: Float)</code>) supports field access (<code>p.x</code>), spread
-      updates (<code>{"{ ...p, x: 9.0 }"}</code>), and field reassignment (<code>p.x = 9.0</code>)
-      while keeping nominal identity for abilities.
     </li>
     <li>
       <strong><code>distinct</code> types:</strong> <code>type UserId = distinct Int</code> creates
@@ -115,15 +121,15 @@ end`;
     </li>
   </ul>
 
-  <h2 id="abilities">Coherent single-parameter abilities</h2>
+  <h2 id="traits">Coherent single-parameter traits</h2>
   <p>
-    A <code>type</code> body containing only method signatures declares a single-parameter,
-    globally coherent ability (orphan rule <code>E0056</code>, no overlap <code>E0057</code>, no
-    higher-kinded complexity). <code>Show</code>, <code>Eq</code>, and <code>Ord</code> are
-    derived structurally for all data types and can be overridden on nominal variants.
+    <code>trait Name ... end</code> declares a single-parameter, globally coherent typeclass
+    (orphan rule <code>E0056</code>, no overlap <code>E0057</code>, no higher-kinded complexity).
+    <code>Show</code>, <code>Eq</code>, and <code>Ord</code> are derived structurally for all data
+    types and can be overridden on nominal <code>struct</code> and <code>enum</code> types.
   </p>
 
-  <CodeShowcase code={typesDemo} title="types_abilities.exp" />
+  <CodeShowcase code={typesDemo} title="types_traits.exp" />
 
   <h2 id="row-mapping">Row-generic programming (<code>Row.map</code> / <code>Row.fold</code>)</h2>
   <p>
@@ -143,7 +149,7 @@ end`;
   <ol>
     <li>Callable record field <code>f</code> on <code>x</code>.</li>
     <li>Method <code>fn T.f(self, ...)</code> declared on <code>x</code>'s nominal type <code>T</code>.</li>
-    <li>Ability method <code>f</code> implemented for <code>x</code>'s type.</li>
+    <li>Trait method <code>f</code> implemented for <code>x</code>'s type.</li>
     <li>Function <code>f</code> in lexical scope (uniform call syntax).</li>
   </ol>
 

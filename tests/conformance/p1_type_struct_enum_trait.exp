@@ -1,0 +1,139 @@
+-- feature: p1.type.variants_nominal_records
+-- expect-stdout: id=7
+-- expect-stdout: opts1=5000:3:none
+-- expect-stdout: opts2=100:2:some:tok
+-- expect-stdout: opts3=5000:4:none
+-- expect-stdout: p99_ms=1.62|p50_ms=0.00|p95_ms=1.25|p90_ms=0.90
+-- expect-stdout: mutated=2.00|spread=3.50|orig=2.00
+-- expect-stdout: pats=p99_ms:1.62|p99_ms:1.62|p99_ms|p99_ms:1.62
+-- expect-stdout: box=42|box2=99
+-- expect-stdout: rendered=p99_ms=1.62,p95_ms=1.25
+-- expect-stdout: shape=12.00|0.00
+-- expect-stdout: closed=h1
+-- expect-stdout: kw=1:2:3
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export type UserId = distinct Int
+
+export type Point = { x: Int, y: Int }
+
+export type RequestOptions = {
+    timeoutMs: Int = 5000
+    retries: Int = 2
+    bearerToken: Option<String>
+}
+
+export struct Metric
+    name: String
+    value: Float = 0.0
+    tag: Option<String>
+end
+
+export struct Box<a>
+    item: a
+end
+
+export enum Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+    UnitDot
+end
+
+export trait Printable
+    fn render(self) -> String
+end
+
+fn Metric.format(self: Metric) -> String
+    "{self.name}={self.value:.2}"
+end
+
+fn Metric.render(self: Metric) -> String
+    self.format()
+end
+
+fn renderAll<a>(xs: List<a>) -> String where a: Printable
+    xs.map(x => x.render()).join(",")
+end
+
+struct Handle
+    name: String
+    log: Ref<List<String>>
+end
+
+fn Handle.close(h: Handle)
+    h.log.set(h.log.get() ++ [h.name])
+end
+
+fn describeOpts(o: RequestOptions) -> String
+    tok = match o.bearerToken with
+        Some(t) then "some:{t}"
+        None then "none"
+    end
+    "{o.timeoutMs}:{o.retries}:{tok}"
+end
+
+fn area(s: Shape) -> Float
+    match s with
+        Circle(r) then 3.14 * r * r
+        Rect(w, h) then w * h
+        UnitDot then 0.0
+    end
+end
+
+fn useHandle(log: Ref<List<String>>) -> Int
+    _h = Handle("h1", log)
+    1
+end
+
+export fn main()
+    uid = UserId(7)
+    p: Point = { x: 1, y: 2 }
+    print("id={uid.value() + p.x - p.x}")
+
+    o1: RequestOptions = { retries: 3 }
+    o2 = RequestOptions(timeoutMs: 100, bearerToken: Some("tok"))
+    o3 = RequestOptions({ retries: 4 })
+    print("opts1={describeOpts(o1)}")
+    print("opts2={describeOpts(o2)}")
+    print("opts3={describeOpts(o3)}")
+
+    m1 = Metric("p99_ms", 1.62, Some("api"))
+    m2 = Metric("p50_ms")
+    m3 = Metric(name: "p95_ms", value: 1.25)
+    m4 = Metric({ name: "p90_ms", value: 0.9 })
+    print("{m1.format()}|{m2.format()}|{m3.format()}|{m4.format()}")
+
+    mut_m = Metric("p99_ms", 1.62)
+    mut_m.value = 2.0
+    m_spread = { ...mut_m, value: 3.5 }
+    print("mutated={mut_m.value:.2}|spread={m_spread.value:.2}|orig={mut_m.value:.2}")
+
+    p1 = match m1 with
+        Metric(n, v, _) then "{n}:{v:.2}"
+    end
+    p2 = match m1 with
+        Metric(name: n, value: v) then "{n}:{v:.2}"
+    end
+    p3 = match m1 with
+        Metric(name: n) then n
+    end
+    p4 = match m1 with
+        Metric({ name, value }) then "{name}:{value:.2}"
+    end
+    print("pats={p1}|{p2}|{p3}|{p4}")
+
+    b1 = Box(42)
+    b2 = { ...b1, item: 99 }
+    print("box={b1.item}|box2={b2.item}")
+
+    print("rendered={renderAll([m1, m3])}")
+    print("shape={area(Rect(3.0, 4.0)):.2}|{area(UnitDot):.2}")
+
+    log = Ref.new([])
+    _ = useHandle(log)
+    closed = log.get().join(",")
+    print("closed={closed}")
+
+    kw = { struct: 1, enum: 2, trait: 3 }
+    print("kw={kw.struct}:{kw.enum}:{kw.trait}")
+end

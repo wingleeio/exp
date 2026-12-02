@@ -10,37 +10,37 @@
 -- ---------------------------------------------------------------------------
 -- Domain types & typed errors
 -- ---------------------------------------------------------------------------
-export type User
+export type User = {
     id: Int
     name: String
     email: String
-end
+}
 
-export type Post
+export type Post = {
     id: Int
     title: String
-end
+}
 
-export type Alert
+export type Alert = {
     text: String
-end
+}
 
-type UserError
+enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)
 end
 
-type DbError
+enum DbError
     Timeout
     Disconnected
 end
 
-type PostError
+enum PostError
     PostTransient
 end
 
-type AlertError
+enum AlertError
     AlertUnavailable
 end
 
@@ -195,8 +195,10 @@ fn pushTrace(trace: Ref<Int>, code: Int)
     trace.set((trace.get() * 31 + code) % 1000003)
 end
 
-type Connection
-    Connection(url: String, open: Ref<Bool>, trace: Ref<Int>)
+struct Connection
+    url: String
+    open: Ref<Bool>
+    trace: Ref<Int>
 end
 
 fn Connection.close(c: Connection)

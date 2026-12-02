@@ -5,7 +5,7 @@
 -- expect-stdout: 18.0
 -- assert-js: zero_runtime_bytes, native_loop, no_async_promise, no_new_error, monomorphic_fields
 
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end

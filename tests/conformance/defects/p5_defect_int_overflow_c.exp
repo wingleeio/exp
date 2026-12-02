@@ -5,8 +5,8 @@
 -- expect-stdout: close:tx_guard
 -- expect-stdout: defer:inner_cleanup
 -- expect-stdout: defer:outer_cleanup
-type TxGuard
-    TxGuard(label: String)
+struct TxGuard
+    label: String
 end
 
 fn TxGuard.close(g: TxGuard)

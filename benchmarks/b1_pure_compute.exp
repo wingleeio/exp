@@ -4,7 +4,7 @@
 --   2. Iterative Fibonacci / numerical loop (20,000 calls over n = 30..45)
 --   3. Monomorphic record transformation loop (100,000 physics steps)
 
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end

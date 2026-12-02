@@ -319,7 +319,8 @@ ast_nodes_equal :: proc(
 		return true
 	case .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl, .Handler_Decl, .Binding_Decl,
 		.Field_Decl, .Ctor_Decl, .Fn_Sig, .Handler_Clause, .Module, .Block, .String_Interp,
-		.Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit, .Type_Ability, .Type_Record, .Type_Variant,
+		.Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit, .Type_Ability, .Type_Record, .Type_Struct,
+		.Type_Variant,
 		.Pat_Record, .Pat_Tuple, .Pat_List, .Ty_Tuple, .Ty_Error_Union, .Use_Handle, .Match_Expr,
 		.Call, .Lambda, .Do_Block, .Handle_Expr, .Use_Bind, .Pat_Ctor, .Ty_Named, .Ty_Fail_Set,
 		.Ty_Record, .Ty_Effect_Row, .Ty_Fn:
@@ -933,4 +934,45 @@ test_fix_valid_exp_no_false_positives_and_failure_injection :: proc(t: ^testing.
 		testing.expect_value(t, c_out.live_bytes, u64(0))
 		testing.expect_value(t, c_scr.live_bytes, u64(0))
 	}
+}
+
+@(test)
+test_format_and_fix_struct_enum_trait_and_record_alias :: proc(t: ^testing.T) {
+	canon := "type Point = { x: Int, y: Int }\n\n" +
+		"type RequestOptions = {\n" +
+		"    timeoutMs: Int = 5000\n" +
+		"    retries: Int = 2\n" +
+		"    bearerToken: Option<String>\n" +
+		"}\n\n" +
+		"struct Metric\n" +
+		"    name: String\n" +
+		"    value: Float = 0.0\n" +
+		"end\n\n" +
+		"enum Shape\n" +
+		"    Circle(radius: Float)\n" +
+		"    Rect(w: Float, h: Float)\n" +
+		"end\n\n" +
+		"trait Printable\n" +
+		"    fn format(self) -> String\n" +
+		"end\n"
+	expect_format_eq(t, canon, canon)
+
+	legacy := "type Opts\n    timeoutMs: Int = 5000\n    retries: Int = 2\nend\n" +
+		"type Color\n    Red\n    Blue\nend\n" +
+		"type Showable\n    fn render(self) -> String\nend\n"
+	h: Fmt_Test_Harness
+	harness_init(&h)
+	defer harness_destroy(t, &h)
+	fixed, changed, ok := fix_source(legacy, nil, h.out_alloc, h.scratch_alloc)
+	defer if len(fixed) > 0 {
+		delete(fixed, h.out_alloc)
+	}
+	testing.expect(t, ok && changed)
+	testing.expect(t, strings.contains(fixed, "type Opts = {"))
+	testing.expect(t, strings.contains(fixed, "enum Color"))
+	testing.expect(t, strings.contains(fixed, "trait Showable"))
+	re: Parsed_Ast
+	parsed_ast_init(&re, fixed, h.scratch_alloc)
+	defer parsed_ast_destroy(&re)
+	testing.expect(t, re.ok)
 }

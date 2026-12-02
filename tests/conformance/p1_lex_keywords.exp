@@ -1,22 +1,25 @@
 -- feature: p1.lex.keywords
 -- expect-stdout: true
 -- expect-stdout: 60
--- expect-stdout: 1:fin:true:42
+-- expect-stdout: 1:fin:true:42:10:20:30
 -- expect-stdout: 42
 -- expect-stdout: 7
 -- assert-js: zero_runtime_bytes, monomorphic_fields
 
-export type KwRecord
+export type KwRecord = {
     type: Int
     end: String
     in: Bool
     match: Int
-end
+    struct: Int
+    enum: Int
+    trait: Int
+}
 
 export type TagId = distinct Int
 
-export type Counter
-    Counter(count: Int)
+export struct Counter
+    count: Int
 end
 
 fn Counter.inc(self: Counter) -> Counter
@@ -24,8 +27,8 @@ fn Counter.inc(self: Counter) -> Counter
 end
 
 export fn inspectKw(r: KwRecord) -> String
-    { type: t, end: e, in: inside, match: m } = r
-    "{t}:{e}:{inside}:{m}"
+    { type: t, end: e, in: inside, match: m, struct: s, enum: en, trait: tr } = r
+    "{t}:{e}:{inside}:{m}:{s}:{en}:{tr}"
 end
 
 export fn readMatchField(r: KwRecord) -> Int
@@ -44,7 +47,7 @@ export fn main()
     print("{value + distinct + self}")
 
     -- Reserved keywords in record field positions
-    rec: KwRecord = { type: 1, end: "fin", in: true, match: 42 }
+    rec: KwRecord = { type: 1, end: "fin", in: true, match: 42, struct: 10, enum: 20, trait: 30 }
     print(inspectKw(rec))
     print("{readMatchField(rec)}")
 

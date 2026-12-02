@@ -6,13 +6,14 @@
 -- expect-stdout: fail:caught:boom|inner_defer_ok,close:r1,d1
 -- expect-stdout: escape:escaped|d2,close:r1,d1
 -- assert-js: no_async_promise, no_new_error, try_finally
-type CleanupErr
+enum CleanupErr
     Boom
     InnerErr
 end
 
-type Handle
-    Handle(name: String, log: Ref<List<String>>)
+struct Handle
+    name: String
+    log: Ref<List<String>>
 end
 
 fn Handle.close(h: Handle)

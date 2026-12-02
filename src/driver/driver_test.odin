@@ -640,7 +640,7 @@ test_build_emits_dmts_and_cache_validates_dmts :: proc(t: ^testing.T) {
 	src_path := "/tmp/exp_driver_test_dmts/invoice.exp"
 	out_dir := "/tmp/exp_driver_test_dmts/dist"
 	testing.expect(t, os.write_entire_file(src_path, transmute([]u8)string(
-		"export type Invoice\n    id: Int\n    total: Int\nend\n" +
+		"export type Invoice = {\n    id: Int\n    total: Int\n}\n" +
 		"export fn makeInvoice(id: Int, total: Int) -> Invoice\n" +
 		"    { id: id, total: total }\nend\n",
 	)) == nil)
@@ -763,7 +763,7 @@ test_cross_module_fail_named_handler_t0_and_js :: proc(t: ^testing.T) {
 	defer _ = os.remove_all(tmp_dir)
 	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
 
-	err_src := `export type BillingError
+	err_src := `export enum BillingError
     Declined(String)
     Timeout
 end

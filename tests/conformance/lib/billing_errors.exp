@@ -2,7 +2,7 @@
 -- entry: none
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
 
-export type BillingErr
+export enum BillingErr
     CardDeclined(String)
     InsufficientFunds(Int)
 end

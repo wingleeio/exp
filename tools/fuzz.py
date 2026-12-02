@@ -330,7 +330,7 @@ def _adv_pathological_match(rng: random.Random, _corpus: list[tuple[str, bytes]]
             f"end\n"
         ).encode("utf-8")
     return (
-        "type T\n    A(Int)\n    B(Int, Int)\nend\n"
+        "enum T\n    A(Int)\n    B(Int, Int)\nend\n"
         "fn f(t: T) -> Int\n"
         "    match t with\n"
         "        A(x) | B(x, y) if x if y then x\n"
@@ -461,7 +461,7 @@ def _adv_messy_valid_fmt(rng: random.Random, corpus: list[tuple[str, bytes]]) ->
     a = rng.randint(1, 50)
     b = rng.randint(1, 50)
     return (
-        f"export type Box\nBox(x:Int,y:Int)\nend\n\n\n"
+        f"export struct Box\nx:Int\ny:Int\nend\n\n\n"
         f"export fn calc(u:Int,v:Int)->Int\n"
         f"  b=Box(u+{a},v*{b})\n"
         f"  if b.x>b.y then b.x-b.y else b.y+b.x end\n"
@@ -1222,7 +1222,7 @@ end"""
         list_lit = ", ".join(samples)
 
         self.decls.append(
-            f"""type {ty_name}
+            f"""enum {ty_name}
 {ctor_block}
 end
 
@@ -1393,7 +1393,7 @@ end"""
         bonus = self.rng.randint(10, 50)
 
         self.decls.append(
-            f"""type {err_ty}
+            f"""enum {err_ty}
     {e0}(Int)
     {e1}(Int)
     {e2}(String)
@@ -1432,15 +1432,16 @@ end"""
         break_i = self.rng.randint(1, 3)
 
         self.decls.append(
-            f"""type {res_ty}
-    {res_ty}(tag: String, log: Ref<List<String>>)
+            f"""struct {res_ty}
+    tag: String
+    log: Ref<List<String>>
 end
 
 fn {res_ty}.close(r: {res_ty})
     r.log.set(r.log.get() ++ ["close:{{r.tag}}"])
 end
 
-type {err_ty}
+enum {err_ty}
     {err_ctor}
 end
 
@@ -1585,7 +1586,7 @@ end"""
         fail_times = self.rng.randint(1, 2)
 
         self.decls.append(
-            f"""type {err_ty}
+            f"""enum {err_ty}
     {err_ctor}
 end
 

@@ -179,14 +179,15 @@ end
 @(test)
 test_rows_defaults_distinct_and_nominal :: proc(t: ^testing.T) {
 	src := `type UserId = distinct Int
-type Point
-    Point(x: Float, y: Float)
+struct Point
+    x: Float
+    y: Float
 end
-type Settings
+type Settings = {
     theme: String = "light"
     retries: Int = 3
     tag: Option<String>
-end
+}
 fn getX(r) r.x end
 fn desc(url: String, opts: Settings) -> String
     "{url}:{opts.theme}:{opts.retries}"
@@ -216,11 +217,11 @@ end
 
 @(test)
 test_abilities_maranget_escape_and_attrs :: proc(t: ^testing.T) {
-	src := `type Printable
+	src := `trait Printable
     fn format(self) -> String
 end
-type Metric
-    Metric(v: Int)
+struct Metric
+    v: Int
 end
 fn Metric.format(m: Metric) -> String "{m.v}" end
 fn renderAll(xs) xs.map(x => x.format()).join(",") end
@@ -250,7 +251,7 @@ end
 		t, "#inline_blocks\nfn bad(xs: List<Int>, f: (Int) -> Int)\n    xs.map(f)\nend\n",
 		.E0060_Inline_Blocks_Proof_Failed, "inline_fail",
 	)
-	maranget_src := `type C
+	maranget_src := `enum C
     R
     G
     B
@@ -293,7 +294,7 @@ verify_sig_roundtrip :: proc(t: ^testing.T, s: ^Sema, fn_id: Fn_Def_Id) {
 
 @(test)
 test_sig_roundtrip_and_early_cutoff :: proc(t: ^testing.T) {
-	v1 := `type Printable
+	v1 := `trait Printable
     fn format(self) -> String
 end
 export fn add(a: Int, b: Int) -> Int
@@ -303,7 +304,7 @@ export fn renderAll(xs)
     xs.map(x => x.format()).join(", ")
 end
 `
-	v2_body_edit := `type Printable
+	v2_body_edit := `trait Printable
     fn format(self) -> String
 end
 export fn add(a: Int, b: Int) -> Int
@@ -314,7 +315,7 @@ export fn renderAll(xs)
     xs.map(x => x.format()).join(" | ")
 end
 `
-	v3_sig_edit := `type Printable
+	v3_sig_edit := `trait Printable
     fn format(self) -> String
 end
 export fn add(a: Float, b: Float) -> Float
@@ -590,11 +591,11 @@ test_conformance_phase1_all_90_files :: proc(t: ^testing.T) {
 
 @(test)
 test_lowering_fmt_spec_and_sorted_records :: proc(t: ^testing.T) {
-	src := `export type Opts
+	src := `export type Opts = {
     timeoutMs: Int = 5000
     retries: Int = 2
     bearerToken: Option<String>
-end
+}
 export fn main()
     p = 19.5
     n = 255
@@ -650,11 +651,11 @@ end
 
 @(test)
 test_lowering_dict_passing_list_rest_abs_safe_get :: proc(t: ^testing.T) {
-	src := `export type Showable
+	src := `export trait Showable
     fn render(self) -> String
 end
-export type Box
-    Box(v: Int)
+export struct Box
+    v: Int
 end
 fn Box.render(self: Box) -> String "{self.v}" end
 export fn inner<a>(x: a) -> String where a: Showable

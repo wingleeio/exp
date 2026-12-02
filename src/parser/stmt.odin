@@ -19,15 +19,15 @@ is_expr_terminator :: proc(kind: lexer.Token_Kind) -> bool {
 	switch kind {
 	case .Eof, .Kw_End, .Kw_Else, .Kw_Then, .Kw_With, .RParen, .RBracket, .RBrace, .Comma:
 		return true
-	case .Invalid, .Kw_Fn, .Kw_Do, .Kw_If, .Kw_Match, .Kw_Type, .Kw_Effect, .Kw_Handler,
-		.Kw_Handle, .Kw_Use, .Kw_For, .Kw_In, .Kw_While, .Kw_Loop, .Kw_Break, .Kw_Continue,
-		.Kw_Return, .Kw_Defer, .Kw_Import, .Kw_Export, .Kw_True, .Kw_False, .Kw_And, .Kw_Or,
-		.Kw_Not, .Ident_Lower, .Ident_Upper, .Wildcard, .Int_Lit, .Float_Lit, .String_Lit,
-		.Raw_String_Lit, .String_Start, .String_Mid, .String_End, .Fmt_Spec, .LParen, .LBracket,
-		.LBrace, .Colon, .Dot, .Dot_Dot, .Dot_Dot_Eq, .Dot_Dot_Dot, .Arrow, .Fat_Arrow, .Eq,
-		.Eq_Eq, .Bang_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq, .Bang, .Hash, .Plus, .Minus, .Star, .Slash,
-		.Percent, .Plus_Percent, .Minus_Percent, .Star_Percent, .Plus_Plus, .Pipe, .Caret, .Amp,
-		.Tilde, .Shl, .Shr, .Ushr, .Sup_One:
+	case .Invalid, .Kw_Fn, .Kw_Do, .Kw_If, .Kw_Match, .Kw_Type, .Kw_Struct, .Kw_Enum, .Kw_Trait,
+		.Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use, .Kw_For, .Kw_In, .Kw_While, .Kw_Loop,
+		.Kw_Break, .Kw_Continue, .Kw_Return, .Kw_Defer, .Kw_Import, .Kw_Export, .Kw_True,
+		.Kw_False, .Kw_And, .Kw_Or, .Kw_Not, .Ident_Lower, .Ident_Upper, .Wildcard, .Int_Lit,
+		.Float_Lit, .String_Lit, .Raw_String_Lit, .String_Start, .String_Mid, .String_End,
+		.Fmt_Spec, .LParen, .LBracket, .LBrace, .Colon, .Dot, .Dot_Dot, .Dot_Dot_Eq,
+		.Dot_Dot_Dot, .Arrow, .Fat_Arrow, .Eq, .Eq_Eq, .Bang_Eq, .Lt, .Lt_Eq, .Gt, .Gt_Eq, .Bang,
+		.Hash, .Plus, .Minus, .Star, .Slash, .Percent, .Plus_Percent, .Minus_Percent,
+		.Star_Percent, .Plus_Plus, .Pipe, .Caret, .Amp, .Tilde, .Shl, .Shr, .Ushr, .Sup_One:
 		return false
 	}
 	unreachable()

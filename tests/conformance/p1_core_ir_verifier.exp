@@ -7,18 +7,18 @@
 
 export type Id = distinct Int
 
-export type Entry
+export type Entry = {
     id: Id
     weight: Int = 10
     note: Option<String>
-end
+}
 
-export type Tree
+export enum Tree
     Leaf(Int)
     Node(Tree, Tree)
 end
 
-export type Summable
+export trait Summable
     fn sumVal(self) -> Int
 end
 

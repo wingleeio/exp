@@ -3,16 +3,16 @@
 -- expect-stdout: validated:user=Ada:role=admin
 -- expect-stdout: fallback:bad_input:empty_name
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-export type ValidationError
+export enum ValidationError
     EmptyName
     NegativeId(Int)
 end
 
-export type AccountRecord
+export type AccountRecord = {
     id: Int
     name: String
     role: String = "member"
-end
+}
 
 export fn validateAccount(
     id: Int,

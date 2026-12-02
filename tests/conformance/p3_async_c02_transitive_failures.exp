@@ -3,7 +3,7 @@
 -- expect-stdout: depth4_fail:caught:depth4:defers=3
 -- expect-stdout: drain_fail:caught:during_drain
 -- assert-js: try_finally, monomorphic_fields
-type DeepErr
+enum DeepErr
     DeepBoom(String)
 end
 

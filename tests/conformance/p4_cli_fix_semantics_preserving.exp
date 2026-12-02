@@ -4,7 +4,7 @@
 -- expect-stdout: fix_err:recovered:0
 -- expect-stdout: fix_async:10,20
 -- assert-js: monomorphic_fields
-export type LookupError
+export enum LookupError
     MissingKey(Int)
 end
 

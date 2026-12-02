@@ -12,17 +12,17 @@
 -- expect-stdout: lifo_fail:caught:boom|inner_defer_ok,close:r1,d1
 -- expect-stdout: lifo_escape:escaped|d2,close:r1,d1
 -- assert-js: no_async_promise, no_new_error, try_finally
-type AcctErr
+enum AcctErr
     InvalidAmt(Int)
     NotFound(Int)
     Frozen(String)
 end
 
-type GatewayErr
+enum GatewayErr
     Unavailable
 end
 
-type CleanupErr
+enum CleanupErr
     Boom
     InnerErr
 end
@@ -176,8 +176,9 @@ fn nestedEscapeDefer() -> String
 end
 
 -- Affine resource + defer strict LIFO cleanup across all 6 exit paths
-type Handle
-    Handle(name: String, log: Ref<List<String>>)
+struct Handle
+    name: String
+    log: Ref<List<String>>
 end
 
 fn Handle.close(h: Handle)

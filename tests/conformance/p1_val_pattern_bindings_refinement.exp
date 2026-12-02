@@ -11,8 +11,9 @@
 
 export type UserId = distinct Int
 
-export type Point
-    Point(x: Float, y: Float)
+export struct Point
+    x: Float
+    y: Float
 end
 
 export fn stats(xs: List<Int>) -> (Int, Int)

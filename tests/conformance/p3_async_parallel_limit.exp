@@ -2,7 +2,7 @@
 -- expect-stdout: parallel_ok:10,20,30,40,50,60:bounded=true
 -- expect-stdout: parallel_fail:bad:2
 -- assert-js: try_finally, monomorphic_fields
-type BatchErr
+enum BatchErr
     BadItem(Int)
 end
 

@@ -7,13 +7,13 @@
 
 export type TokenId = distinct Int
 
-export type Priority
+export enum Priority
     Low
     Medium
     High
 end
 
-export type Payload
+export enum Payload
     P0(Int)
     P1(Int)
     P2(Int)

@@ -6,18 +6,18 @@
 export type AliasPair = (Int, String)
 export type Score = distinct Int
 
-export type Config
+export type Config = {
     host: String = "localhost"
     port: Int = 8080
     tag: Option<String>
-end
+}
 
-export type Node
+export enum Node
     Leaf(Int)
     Branch(left: Node, right: Node)
 end
 
-export type Labelled
+export trait Labelled
     fn label(self) -> String
 end
 

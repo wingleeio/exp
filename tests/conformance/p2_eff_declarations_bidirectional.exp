@@ -6,13 +6,13 @@
 -- expect-stdout: db:timeout
 -- expect-stdout: kv:10,25,none
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-export type UserError
+export enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)
 end
 
-export type DbError
+export enum DbError
     Timeout
     Disconnected
 end

@@ -8,17 +8,17 @@
 -- expect-stdout: url3:5000:2:tok
 -- assert-js: monomorphic_fields
 
-export type RequestOptions
+export type RequestOptions = {
     timeoutMs: Int = 5000
     retries: Int = 2
     bearerToken: Option<String>
-end
+}
 
-export type Settings
+export type Settings = {
     theme: String
     fontSize: Int = 14
     note: Option<String>
-end
+}
 
 export fn defaultRequest() -> RequestOptions
     { retries: 3 }

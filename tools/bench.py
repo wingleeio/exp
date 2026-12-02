@@ -732,8 +732,9 @@ def generate_synthetic_corpus(target_file: Path, target_loc: int = 10_000) -> in
 
     num_funcs = max(1, (target_loc - 4) // 12)
     lines: list[str] = [
-        "export type Metric",
-        "    Metric(id: Int, weight: Float)",
+        "export struct Metric",
+        "    id: Int",
+        "    weight: Float",
         "end",
         "",
     ]

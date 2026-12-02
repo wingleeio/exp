@@ -1,7 +1,7 @@
 -- feature: p3.interop.extern_promise_throws
 -- expect-error: E0055
 
-type DecodeError
+enum DecodeError
     BadUri(String)
 end
 

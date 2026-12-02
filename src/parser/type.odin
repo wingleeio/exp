@@ -233,33 +233,57 @@ parse_type_named :: proc(p: ^Parser) -> base.Node_Id {
 }
 
 @(private = "file")
+parse_ty_record_field :: proc(p: ^Parser) -> (base.Node_Id, bool) {
+	field_tok := peek_tok(p, 0)
+	if !lexer.is_field_name_token(field_tok.kind) {
+		emit_error(p, .E0015_Expected_Identifier, cur_span(p), "expected record field name")
+		return base.INVALID_NODE, false
+	}
+	_ = next_tok(p)
+	if _, ok := expect_tok(
+		p, .Colon, .E0011_Unexpected_Token, "expected ':' after record field name",
+	); !ok {
+		return base.INVALID_NODE, false
+	}
+	ft := parse_type(p)
+	if !tok_has_newline(peek_tok(p, 0)) && eat(p, .Eq) {
+		def_expr := parse_expr_rvalue(p)
+		pair_idx, pok := emit_extra_pair(p, u32(ft), u32(def_expr))
+		if !pok {
+			return base.INVALID_NODE, false
+		}
+		return emit_node(
+			p,
+			.Field_Decl,
+			{},
+			ast.Ast_Data{a = u32(lexer.get_token_str_id(field_tok)), b = pair_idx},
+			make_span(field_tok.start_bytes, p.last_end_bytes),
+		), true
+	}
+	return emit_node(
+		p,
+		.Ty_Record_Field,
+		{},
+		ast.Ast_Data{a = u32(lexer.get_token_str_id(field_tok)), b = u32(ft)},
+		make_span(field_tok.start_bytes, p.last_end_bytes),
+	), true
+}
+
+@(private = "file")
 parse_type_record :: proc(p: ^Parser) -> base.Node_Id {
 	lbrace := next_tok(p)
 	start := lbrace.start_bytes
+	p.in_delim_depth += 1
+	defer p.in_delim_depth -= 1
 	mark := scratch_list_mark(&p.scratch)
 	_ = scratch_push(p, u32(base.INVALID_NODE))
 	for !at(p, .RBrace) && !at(p, .Pipe) && !at(p, .Eof) && !p.depth_exceeded {
-		field_tok := peek_tok(p, 0)
-		if !lexer.is_field_name_token(field_tok.kind) {
-			emit_error(p, .E0015_Expected_Identifier, cur_span(p), "expected record field name")
+		f_node, ok := parse_ty_record_field(p)
+		if !ok {
 			break
 		}
-		_ = next_tok(p)
-		if _, ok := expect_tok(
-			p, .Colon, .E0011_Unexpected_Token, "expected ':' after record field name",
-		); !ok {
-			break
-		}
-		ft := parse_type(p)
-		f_node := emit_node(
-			p,
-			.Ty_Record_Field,
-			{},
-			ast.Ast_Data{a = u32(lexer.get_token_str_id(field_tok)), b = u32(ft)},
-			make_span(field_tok.start_bytes, p.last_end_bytes),
-		)
 		_ = scratch_push(p, u32(f_node))
-		if !eat(p, .Comma) {
+		if !eat(p, .Comma) && !tok_has_newline(peek_tok(p, 0)) {
 			break
 		}
 	}

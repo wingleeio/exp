@@ -418,7 +418,8 @@ get_end_kw_offset :: proc(f: ^Formatter, span: base.Byte_Span) -> u32 {
 	return span.end_bytes
 }
 
-is_multiline_top_decl :: proc(mod: ^ast.Ast_Module, id: base.Node_Id) -> bool {
+is_multiline_top_decl :: proc(f: ^Formatter, id: base.Node_Id) -> bool {
+	mod := f.ast_mod
 	kind := ast.ast_get_kind(mod, id)
 	if kind == .Fn_Decl || kind == .Effect_Decl || kind == .Handler_Decl {
 		return true
@@ -427,8 +428,14 @@ is_multiline_top_decl :: proc(mod: ^ast.Ast_Module, id: base.Node_Id) -> bool {
 		d := ast.ast_get_data(mod, id)
 		items := ast.ast_get_extra_slice(mod, d.a, d.b)
 		if len(items) >= 2 {
-			bk := ast.ast_get_kind(mod, base.Node_Id(items[1]))
-			return bk == .Type_Record || bk == .Type_Variant || bk == .Type_Ability
+			body := base.Node_Id(items[1])
+			bk := ast.ast_get_kind(mod, body)
+			if bk == .Type_Struct || bk == .Type_Variant || bk == .Type_Ability {
+				return true
+			}
+			if bk == .Type_Record {
+				return get_flat_width(f, body) == FLAT_MULTILINE
+			}
 		}
 	}
 	return false
@@ -454,10 +461,10 @@ compute_node_flat_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 	kind := ast.ast_get_kind(f.ast_mod, id)
 	switch kind {
 	case .Invalid, .Error, .Module, .Fn_Decl, .Effect_Decl, .Handler_Decl, .Type_Ability,
-		.Type_Record, .Type_Variant:
+		.Type_Struct, .Type_Variant:
 		return FLAT_MULTILINE
 	case .Import_Decl, .Attr, .Type_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig,
-		.Type_Alias, .Type_Distinct, .Param, .Type_Param:
+		.Type_Alias, .Type_Distinct, .Type_Record, .Param, .Type_Param:
 		return compute_decl_flat_width(f, id, kind)
 	case .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
 		.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op,
@@ -507,6 +514,9 @@ compute_decl_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_K
 		}
 		return w
 	}
+	if kind == .Type_Record {
+		return compute_type_record_flat_width(f, id)
+	}
 	if kind == .Attr {
 		items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
 		if len(items) == 0 {
@@ -528,6 +538,34 @@ compute_decl_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_K
 }
 
 @(private = "file")
+compute_type_record_flat_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
+	d := ast.ast_get_data(f.ast_mod, id)
+	members := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
+	if len(members) == 0 {
+		return 2
+	}
+	if len(members) > 3 {
+		return FLAT_MULTILINE
+	}
+	w: u32 = 4
+	for raw_m, i in members {
+		m := base.Node_Id(raw_m)
+		if i > 0 {
+			w = add_width(w, 2)
+		}
+		if len(members) >= 2 && ast.ast_get_kind(f.ast_mod, m) == .Field_Decl {
+			md := ast.ast_get_data(f.ast_mod, m)
+			pair := ast.ast_get_extra_slice(f.ast_mod, md.b, md.b + 2)
+			if base.Node_Id(pair[1]) != base.INVALID_NODE {
+				return FLAT_MULTILINE
+			}
+		}
+		w = add_width(w, get_flat_width(f, m))
+	}
+	return w
+}
+
+@(private = "file")
 format_module :: proc(f: ^Formatter, root: base.Node_Id) {
 	d := ast.ast_get_data(f.ast_mod, root)
 	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
@@ -545,7 +583,7 @@ format_module :: proc(f: ^Formatter, root: base.Node_Id) {
 		item := base.Node_Id(raw_id)
 		sp := ast.ast_get_span(f.ast_mod, item)
 		cur_kind := ast.ast_get_kind(f.ast_mod, item)
-		cur_multiline := is_multiline_top_decl(f.ast_mod, item)
+		cur_multiline := is_multiline_top_decl(f, item)
 		need_blank := false
 		if idx > 0 {
 			if prev_multiline || cur_multiline {
@@ -944,7 +982,6 @@ format_fn_sig :: proc(f: ^Formatter, id: base.Node_Id, with_fn_kw: bool) {
 	format_where_constraints(f, constraints)
 }
 
-@(private = "file")
 format_field_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 	d := ast.ast_get_data(f.ast_mod, id)
 	pair := ast.ast_get_extra_slice(f.ast_mod, d.b, d.b + 2)
@@ -986,36 +1023,56 @@ format_ctor_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 }
 
 @(private = "file")
-format_type_decl :: proc(f: ^Formatter, id: base.Node_Id) {
-	flags := ast.ast_get_flags(f.ast_mod, id)
-	d := ast.ast_get_data(f.ast_mod, id)
-	raw := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
-	name_sym := base.Str_Id(raw[0])
-	body := base.Node_Id(raw[1])
-	attr_count := raw[2]
-	tp_count := raw[3]
-	attrs := raw[4 : 4 + attr_count]
-	tps := raw[4 + attr_count : 4 + attr_count + tp_count]
-	format_attrs(f, attrs)
-	emit_indent(f)
-	if .Exported in flags {
-		emit_str(f, "export ")
-	}
-	emit_str(f, "type ")
-	emit_sym(f, name_sym)
-	format_type_params(f, tps)
-	bk := ast.ast_get_kind(f.ast_mod, body)
+format_type_record_body :: proc(f: ^Formatter, body: base.Node_Id) {
 	bd := ast.ast_get_data(f.ast_mod, body)
-	if bk == .Type_Alias {
-		emit_str(f, " = ")
-		format_type(f, base.Node_Id(bd.a))
+	members := ast.ast_get_extra_slice(f.ast_mod, bd.a, bd.b)
+	if len(members) == 0 {
+		emit_str(f, " = {}")
 		return
 	}
-	if bk == .Type_Distinct {
-		emit_str(f, " = distinct ")
-		format_type(f, base.Node_Id(bd.a))
+	if fits_on_line(f, body, 3) {
+		emit_str(f, " = { ")
+		for raw_m, i in members {
+			if i > 0 {
+				emit_str(f, ", ")
+			}
+			format_field_decl(f, base.Node_Id(raw_m))
+		}
+		emit_str(f, " }")
 		return
 	}
+	bsp := ast.ast_get_span(f.ast_mod, body)
+	emit_str(f, " = {")
+	emit_trailing_comment(f, bsp.start_bytes)
+	emit_newline(f)
+	f.indent += 1
+	for raw_m, i in members {
+		m := base.Node_Id(raw_m)
+		msp := ast.ast_get_span(f.ast_mod, m)
+		want_blank := emit_comments_before(f, msp.start_bytes, i > 0, false)
+		if want_blank {
+			emit_newline(f)
+		}
+		emit_indent(f)
+		format_field_decl(f, m)
+		emit_trailing_comment(f, msp.end_bytes)
+		emit_newline(f)
+	}
+	close_brace := max(bsp.start_bytes, bsp.end_bytes - 1)
+	_ = emit_comments_before(f, close_brace, len(members) > 0, false)
+	f.indent -= 1
+	emit_indent(f)
+	emit_byte(f, '}')
+}
+
+@(private = "file")
+format_type_block_body :: proc(
+	f: ^Formatter,
+	id: base.Node_Id,
+	body: base.Node_Id,
+	attrs: []u32,
+) {
+	bd := ast.ast_get_data(f.ast_mod, body)
 	emit_trailing_comment(f, find_line_anchor_after_attrs(f, id, attrs))
 	emit_newline(f)
 	f.indent += 1
@@ -1044,6 +1101,52 @@ format_type_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 	f.indent -= 1
 	emit_indent(f)
 	emit_str(f, "end")
+}
+
+@(private = "file")
+format_type_decl :: proc(f: ^Formatter, id: base.Node_Id) {
+	flags := ast.ast_get_flags(f.ast_mod, id)
+	d := ast.ast_get_data(f.ast_mod, id)
+	raw := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
+	name_sym := base.Str_Id(raw[0])
+	body := base.Node_Id(raw[1])
+	attr_count := raw[2]
+	tp_count := raw[3]
+	attrs := raw[4 : 4 + attr_count]
+	tps := raw[4 + attr_count : 4 + attr_count + tp_count]
+	bk := ast.ast_get_kind(f.ast_mod, body)
+	bd := ast.ast_get_data(f.ast_mod, body)
+	format_attrs(f, attrs)
+	emit_indent(f)
+	if .Exported in flags {
+		emit_str(f, "export ")
+	}
+	if bk == .Type_Struct {
+		emit_str(f, "struct ")
+	} else if bk == .Type_Variant {
+		emit_str(f, "enum ")
+	} else if bk == .Type_Ability {
+		emit_str(f, "trait ")
+	} else {
+		emit_str(f, "type ")
+	}
+	emit_sym(f, name_sym)
+	format_type_params(f, tps)
+	if bk == .Type_Alias {
+		emit_str(f, " = ")
+		format_type(f, base.Node_Id(bd.a))
+		return
+	}
+	if bk == .Type_Distinct {
+		emit_str(f, " = distinct ")
+		format_type(f, base.Node_Id(bd.a))
+		return
+	}
+	if bk == .Type_Record {
+		format_type_record_body(f, body)
+		return
+	}
+	format_type_block_body(f, id, body, attrs)
 }
 
 @(private = "file")

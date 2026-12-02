@@ -1,7 +1,7 @@
 -- feature: p3.async.scope_cancellation
 -- expect-error: E0046
 
-type WorkerErr
+enum WorkerErr
     Crashed
 end
 

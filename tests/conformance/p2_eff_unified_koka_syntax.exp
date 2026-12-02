@@ -1,14 +1,14 @@
 -- feature: p2.eff.service_handlers, p2.err.constructor_subtraction, p2.ctrl.multishot_resume
 -- expect: single_fail=none|single_eff=ok|single_val=42|comma=42:99|multi_or=guest|multi_guard=retry:client:banned:spam|explicit_fail=caught|stmt_disambig=nested:20|use_eff=2|use_fail=fallback|use_block=cached:1|named_arrow=11:30|eff_guard=big:small|fallthrough_ca=other|choose=[11, 12, 21, 22]|val_pat=15
 
-type ProfileErr
+enum ProfileErr
     InvalidId(Int)
     NotFound(Int)
     Banned(String)
     Http(Int)
 end
 
-type InnerErr
+enum InnerErr
     Boom(Int)
 end
 

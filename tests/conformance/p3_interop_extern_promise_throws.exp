@@ -6,17 +6,17 @@
 -- expect-stdout: async_throws:caught_fs_err
 -- assert-js-contains: node:fs/promises
 -- assert-js-contains: await
-export type DecodeError
+export enum DecodeError
     DecodeFailed(String)
 end
 
-export type FsError
+export enum FsError
     FsFailed(String)
 end
 
-export type JsStats
+export type JsStats = {
     size: Int
-end
+}
 
 #extern(js, global: "decodeURIComponent", throws: DecodeError)
 fn jsDecodeUriSafe(s: String) -> String ! {Fail<DecodeError>}

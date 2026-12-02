@@ -4,13 +4,13 @@
 -- expect-stdout: propagated:Ada:cached Ada
 -- expect-stdout: order:([ok])|[(ok)]
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-type User
+type User = {
     id: Int
     name: String
     email: String
-end
+}
 
-type UserError
+enum UserError
     NotFound(Int)
 end
 

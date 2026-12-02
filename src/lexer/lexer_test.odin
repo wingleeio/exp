@@ -78,19 +78,22 @@ test_token_layout_and_names :: proc(t: ^testing.T) {
 	testing.expect(t, !is_keyword_token(.Eof))
 	testing.expect(t, is_field_name_token(.Ident_Lower))
 	testing.expect(t, is_field_name_token(.Kw_Type))
+	testing.expect(t, is_field_name_token(.Kw_Struct))
+	testing.expect(t, is_field_name_token(.Kw_Enum))
+	testing.expect(t, is_field_name_token(.Kw_Trait))
 	testing.expect(t, is_field_name_token(.Kw_End))
 	testing.expect(t, !is_field_name_token(.Ident_Upper))
 }
 
 @(test)
 test_all_keywords_and_identifiers :: proc(t: ^testing.T) {
-	src := "fn do end if then else match with type effect handler handle use " +
+	src := "fn do end if then else match with type struct enum trait effect handler handle use " +
 		"for in while loop break continue return defer import export " +
 		"true false and or not " +
 		"value distinct self where _ _tmp fooBar FooBar"
 	expected := [?]Token_Kind{
 		.Kw_Fn, .Kw_Do, .Kw_End, .Kw_If, .Kw_Then, .Kw_Else, .Kw_Match, .Kw_With,
-		.Kw_Type, .Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use,
+		.Kw_Type, .Kw_Struct, .Kw_Enum, .Kw_Trait, .Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use,
 		.Kw_For, .Kw_In, .Kw_While, .Kw_Loop, .Kw_Break, .Kw_Continue,
 		.Kw_Return, .Kw_Defer, .Kw_Import, .Kw_Export,
 		.Kw_True, .Kw_False, .Kw_And, .Kw_Or, .Kw_Not,
@@ -105,15 +108,15 @@ test_all_keywords_and_identifiers :: proc(t: ^testing.T) {
 		testing.expect_value(t, tok.kind, want)
 		id := get_token_str_id(tok)
 		testing.expect_value(t, get_interned_slice(&h.interner, id), lexer_get_token_text(&h.lx, tok))
-		if idx == 28 {
+		if idx == 31 {
 			testing.expect_value(t, id, SYM_VALUE)
-		} else if idx == 29 {
-			testing.expect_value(t, id, SYM_DISTINCT)
-		} else if idx == 30 {
-			testing.expect_value(t, id, SYM_SELF)
-		} else if idx == 31 {
-			testing.expect_value(t, id, SYM_WHERE)
 		} else if idx == 32 {
+			testing.expect_value(t, id, SYM_DISTINCT)
+		} else if idx == 33 {
+			testing.expect_value(t, id, SYM_SELF)
+		} else if idx == 34 {
+			testing.expect_value(t, id, SYM_WHERE)
+		} else if idx == 35 {
 			testing.expect_value(t, id, SYM_WILDCARD)
 		}
 	}

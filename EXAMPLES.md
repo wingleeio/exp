@@ -9,7 +9,7 @@ Idiomatic `.exp` examples covering the surface language, exact type and error in
 Pure `.exp` functions have an empty effect row and compile to plain ES2022+ JavaScript with zero runtime imports.
 
 ```exp
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
@@ -59,13 +59,13 @@ export function totalArea(shapes) {
 Errors are typed effects (`Fail<E>`). Signatures track the exact constructors that can be raised, and handling a constructor removes it from the remaining error row.
 
 ```exp
-type UserError
+enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)
 end
 
-type DbError
+enum DbError
     Timeout
     Disconnected
 end
@@ -99,11 +99,11 @@ Every `UserError` constructor is handled, so `Fail<UserError[...]>` disappears c
 Handlers declare their own needs implicitly by performing other effects. `handle ... with` wires the entire dependency graph at compile time — the equivalent of Effect-TS `Context` and `Layer` with no runtime service map.
 
 ```exp
-type User
+type User = {
     id: Int
     name: String
     email: String
-end
+}
 
 effect Cache
     get(key: String) -> Option<User>
@@ -172,8 +172,9 @@ end
 `defer` and affine resources (any type with `fn T.close(self)`) run deterministically in LIFO order on every exit path, while `use` flattens nested handlers and callback scopes without `yield*` generator wrappers.
 
 ```exp
-type Connection
-    Connection(url: String, open: Ref<Bool>)
+struct Connection
+    url: String
+    open: Ref<Bool>
 end
 
 fn Connection.close(c)
@@ -261,21 +262,22 @@ If an affine resource (like `Connection`) were live across `Choose.pick()`, `pai
 
 ---
 
-## 7. Records with defaults, abilities and pattern matching
+## 7. Records with defaults, structs, traits and pattern matching
 
 ```exp
-type RequestOptions
+type RequestOptions = {
     timeoutMs: Int = 5000
     retries: Int = 2
     bearerToken: Option<String>
-end
+}
 
-type Printable
+trait Printable
     fn format(self) -> String
 end
 
-type Metric
-    Metric(name: String, value: Float)
+struct Metric
+    name: String
+    value: Float
 end
 
 fn Metric.format(m)
@@ -297,15 +299,15 @@ end
 ## 8. Typed JavaScript interop (`#extern`)
 
 ```exp
-type FetchError
+enum FetchError
     NetworkFailure(String)
     BadStatus(Int)
 end
 
-type JsResponse
+type JsResponse = {
     status: Int
     ok: Bool
-end
+}
 
 #extern(js, global: "fetch", async: true, throws: FetchError)
 fn jsFetch(url: String) -> JsResponse ! {Async, Fail<FetchError>}

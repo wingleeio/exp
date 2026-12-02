@@ -6,7 +6,7 @@
 -- expect-stdout: nested_escape:inner_defer|outer_val
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
 
-type Tree
+enum Tree
     Leaf(Int)
     Branch(Tree, Tree)
 end

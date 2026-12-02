@@ -9,10 +9,10 @@
 import geo = "lib/geometry"
 import "lib/colors"
 
-export type Bounds
+export type Bounds = {
     width: Float
     height: Float
-end
+}
 
 export fn area(shape: geo.Shape) -> Float
     geo.area(shape)

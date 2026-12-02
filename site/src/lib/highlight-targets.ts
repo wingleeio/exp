@@ -18,6 +18,9 @@ const EXP_KEYWORDS = new Set([
   "match",
   "with",
   "type",
+  "struct",
+  "enum",
+  "trait",
   "effect",
   "handler",
   "handle",
@@ -364,18 +367,18 @@ export function analyzeExpFallback(
         doc: docText || `Tail-resumptive service handler implementing ${target.trim()}.`,
         def_line: lineNo,
       });
-    } else if ((m = /^(?:export\s+)?type\s+([A-Z][A-Za-z0-9_]*)(?:\s*=\s*(.+))?/.exec(trimmed))) {
-      const [, name, rhs] = m;
+    } else if ((m = /^(?:export\s+)?(type|struct|enum|trait)\s+([A-Z][A-Za-z0-9_]*)(?:\s*=\s*(.+))?/.exec(trimmed))) {
+      const [, kw, name, rhs] = m;
       declaredTypes.add(name);
       registerHover({
         name,
-        kind: "type",
-        signature: rhs ? `type ${name} = ${rhs.trim()}` : `type ${name}`,
+        kind: kw,
+        signature: rhs ? `${kw} ${name} = ${rhs.trim()}` : `${kw} ${name}`,
         type: rhs ? rhs.trim() : name,
         effects: [],
         errors: [],
         capability: "Type",
-        doc: docText || `Nominal or structural Exp type ${name}.`,
+        doc: docText || `Exp ${kw} ${name}.`,
         def_line: lineNo,
       });
     } else if ((m = /^(?:export\s+)?fn\s+([A-Za-z_][A-Za-z0-9_.]*)\s*\(([^)]*)\)(?:\s*->\s*([^!]+?))?(?:\s*!\s*(\{[^}]+\}))?\s*$/.exec(trimmed))) {
@@ -440,7 +443,7 @@ export function analyzeExpFallback(
       effects: [],
       errors: [],
       capability: "Pure",
-      doc: "Writes formatted output to stdout using the Show ability.",
+      doc: "Writes formatted output to stdout using the Show trait.",
       def_line: 0,
     },
     {
@@ -478,8 +481,8 @@ export function analyzeExpFallback(
     },
     {
       name: "Option",
-      kind: "type",
-      signature: "type Option<T> = Some(T) | None",
+      kind: "enum",
+      signature: "enum Option<T> { Some(T) | None }",
       type: "Option<T>",
       effects: [],
       errors: [],

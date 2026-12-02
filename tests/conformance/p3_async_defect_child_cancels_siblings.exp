@@ -4,8 +4,8 @@
 -- expect-stdout: sibling_defer
 -- assert-js: try_finally, monomorphic_fields
 
-type SiblingLease
-    SiblingLease(name: String)
+struct SiblingLease
+    name: String
 end
 
 fn SiblingLease.close(l: SiblingLease)

@@ -5,12 +5,12 @@
 -- assert-js: no_async_promise, monomorphic_fields
 export type TagId = distinct Int
 
-export type FmtConfig
+export type FmtConfig = {
     version: String = "v2"
     verbose: Bool = false
-end
+}
 
-export type Figure
+export enum Figure
     Circle(radius: Float)
     Rect(w: Int, h: Int)
 end

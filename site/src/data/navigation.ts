@@ -42,9 +42,9 @@ export const DOCS_SIDEBAR: NavGroup[] = [
         description: "Minimal end-delimited blocks, mutable value semantics, loops, use flattening, and formatting.",
       },
       {
-        title: "Type System & Abilities",
+        title: "Type System & Traits",
         href: "/docs/types",
-        description: "Hindley–Milner inference, structural records, variants, distinct types, abilities, and Row.map.",
+        description: "Hindley–Milner inference, structural records, structs, enums, distinct types, traits, and Row.map.",
       },
     ],
   },

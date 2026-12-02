@@ -7,7 +7,7 @@
 --
 
 --- A documented point value.
-export type Vec1
+export enum Vec1
     Vec1(x: Int) -- inline trailing comment
 end
 

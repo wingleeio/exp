@@ -433,10 +433,10 @@ ast_kind_verify_shape :: proc(kind: Ast_Kind) -> Node_Verify_Shape {
 		.Pat_Or, .Value_Clause:
 		return .Child_AB
 	case .Module, .Block, .String_Interp, .Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit,
-		.Type_Ability, .Type_Record, .Type_Variant, .Pat_Record, .Pat_Tuple, .Pat_List, .Ty_Tuple,
-		.Ty_Error_Union, .Use_Handle, .Match_Expr, .Call, .Lambda, .Do_Block, .Handle_Expr,
-		.Use_Bind, .Pat_Ctor, .Ty_Named, .Ty_Fail_Set, .Ty_Record, .Ty_Effect_Row, .Ty_Fn,
-		.Binding_Decl:
+		.Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Pat_Record, .Pat_Tuple,
+		.Pat_List, .Ty_Tuple, .Ty_Error_Union, .Use_Handle, .Match_Expr, .Call, .Lambda,
+		.Do_Block, .Handle_Expr, .Use_Bind, .Pat_Ctor, .Ty_Named, .Ty_Fail_Set, .Ty_Record,
+		.Ty_Effect_Row, .Ty_Fn, .Binding_Decl:
 		return .Extra_Nodes
 	case .Path_Expr:
 		return .Extra_Syms

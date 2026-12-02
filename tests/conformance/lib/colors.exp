@@ -2,7 +2,7 @@
 -- entry: none
 -- assert-js: zero_runtime_bytes, monomorphic_fields
 
-export type Palette
+export enum Palette
     Coral
     Teal
     Slate

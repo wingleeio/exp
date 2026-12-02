@@ -5,7 +5,7 @@
 -- expect-stdout: ctrl:36,ada,true
 -- assert-js: no_async_promise
 
-export type Account
+export enum Account
     Guest
     Member(name: String, score: Int)
 end

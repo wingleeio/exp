@@ -8,11 +8,11 @@
 import geo = "lib/geometry"
 import "lib/colors"
 
-export type SwatchCard
+export type SwatchCard = {
     label: String
     hex: String
     shape: geo.Shape
-end
+}
 
 export fn makeSwatch(label: String, palette: colors.Palette, w: Float, h: Float) -> SwatchCard
     {

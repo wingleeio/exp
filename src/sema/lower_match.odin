@@ -193,8 +193,8 @@ lower_irrefutable_pat_bind :: proc(
 		lower_irrefutable_pat_bind(lc, base.Node_Id(d.a), val_core, out_stmts)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block,
@@ -284,7 +284,12 @@ lower_pat_ctor_binds :: proc(
 	cd := s.ctor_defs.items[res.id]
 	vty := lc.b.types[u32(val_core)]
 	tmp := reuse_or_make_temp_local(lc, vty, val_core, sp, out_stmts)
-	for raw, idx in items[1:] {
+	bind_items := items[1:]
+	if (res.flags & NODE_FLAG_CTOR_PAT_RECORD) != 0 {
+		rd := ast.ast_get_data(s.ast_mod, base.Node_Id(items[1]))
+		bind_items = ast.ast_get_extra_slice(s.ast_mod, rd.a, rd.b)
+	}
+	for raw, idx in bind_items {
 		arg := base.Node_Id(raw)
 		if ast.ast_get_kind(s.ast_mod, arg) == .Pat_Record_Field {
 			fd := ast.ast_get_data(s.ast_mod, arg)
@@ -454,8 +459,8 @@ build_pat_cond :: proc(
 		return build_pat_record_cond(lc, pat, val_loc, val_ty, sp)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block,
@@ -528,7 +533,12 @@ build_pat_ctor_cond :: proc(
 	)
 	tc, _ := core_ir.emit_const_int(lc.b, lc.cty_int, i64(cd.tag), sp)
 	cond, _ := core_ir.emit_binary(lc.b, .Eq_Prim, tag_v, tc, lc.cty_bool, sp)
-	for raw, idx in items[1:] {
+	check_items := items[1:]
+	if (res.flags & NODE_FLAG_CTOR_PAT_RECORD) != 0 && len(items) >= 2 {
+		rd := ast.ast_get_data(s.ast_mod, base.Node_Id(items[1]))
+		check_items = ast.ast_get_extra_slice(s.ast_mod, rd.a, rd.b)
+	}
+	for raw, idx in check_items {
 		arg := base.Node_Id(raw)
 		sub, fidx := arg, u32(idx)
 		if ast.ast_get_kind(s.ast_mod, arg) == .Pat_Record_Field {
@@ -1181,8 +1191,8 @@ reset_pat_locals :: proc(lc: ^Lower_Ctx, pat: base.Node_Id) {
 		reset_pat_locals(lc, base.Node_Id(d.a))
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block,

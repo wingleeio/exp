@@ -240,8 +240,8 @@ scan_param_sinks_walk :: proc(
 		scan_param_sinks_compound(s, node, k, in_tail, changed, depth)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access,
 		.Index_Access, .Named_Arg, .Record_Field, .Record_Spread, .Map_Lit, .Map_Entry,
 		.Range_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr, .Break_Stmt, .Continue_Stmt,
@@ -893,8 +893,8 @@ affine_walk_expr :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, de
 		affine_walk_loop_or_lit(ctx, node, k, depth)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Upper,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Upper,
 		.Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access, .Index_Access,
 		.Named_Arg, .Record_Field, .Record_Spread, .Map_Lit, .Map_Entry, .Range_Expr,
 		.Match_Arm, .Break_Stmt, .Continue_Stmt, .Defer_Stmt, .Use_Bind, .Use_Expr, .Use_Handle,

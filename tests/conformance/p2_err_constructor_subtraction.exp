@@ -3,13 +3,13 @@
 -- expect-stdout: staged:ok|id|nf|ban|to|disc
 -- expect-stdout: forward:zero_id|neg_id:-5
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-type UserError
+enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)
 end
 
-type DbError
+enum DbError
     Timeout
     Disconnected
 end

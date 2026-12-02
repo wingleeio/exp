@@ -956,8 +956,8 @@ format_type_def_canon :: proc(
 	case .Distinct:
 		_ = base.push_string(out, " = distinct ")
 		_ = canon_fmt_type(&f, td.underlying_type, 0)
-	case .Record:
-		_ = base.push_string(out, " { ")
+	case .Record, .Struct:
+		_ = base.push_string(out, " struct { " if td.kind == .Struct else " { ")
 		for fi := u32(0); fi < u32(td.fields_len); fi += 1 {
 			if fi > 0 {
 				_ = base.push_string(out, ", ")
@@ -1061,7 +1061,7 @@ extract_exported_type_and_bind_snaps :: proc(
 			return false
 		}
 		tpl_h: u64 = 0
-		if td.kind == .Record {
+		if td.kind == .Record || td.kind == .Struct {
 			for fi := u32(0); fi < u32(td.fields_len); fi += 1 {
 				fld := s.field_defs.items[td.fields_start + fi]
 				if fld.has_default && fld.default_node != base.INVALID_NODE {

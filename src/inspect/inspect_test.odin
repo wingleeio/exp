@@ -121,7 +121,7 @@ test_inspect_pure_shape_zero_runtime :: proc(t: ^testing.T) {
 	env: Inspect_Test_Env
 	env_init(t, &env)
 	defer env_destroy(t, &env)
-	src := `type Shape
+	src := `enum Shape
     Circle(Float)
     Rect(Float, Float)
 end
@@ -208,8 +208,8 @@ test_inspect_effects_and_fail_subtraction_hovers :: proc(t: ^testing.T) {
 	env: Inspect_Test_Env
 	env_init(t, &env)
 	defer env_destroy(t, &env)
-	src := "type UserError\n    InvalidId(Int)\n    NotFound(Int)\n    Banned(String)\nend\n" +
-		"type DbError\n    Timeout\n    Disconnected\nend\n" +
+	src := "enum UserError\n    InvalidId(Int)\n    NotFound(Int)\n    Banned(String)\nend\n" +
+		"enum DbError\n    Timeout\n    Disconnected\nend\n" +
 		"effect Users\n" +
 		"    find(id: Int) -> String ! {Fail<UserError[NotFound | Banned]>, Fail<DbError>}\n" +
 		"end\n" +
@@ -372,4 +372,88 @@ test_format_and_fix_source_json_zero_leaks :: proc(t: ^testing.T) {
 	fixed := xobj["fixed"].(json.String)
 	testing.expect(t, strings.contains(fixed, "x = 1"))
 	testing.expect(t, strings.contains(fixed, "print(x)"))
+}
+
+@(private = "file")
+find_token_hover_at :: proc(
+	tokens: json.Array,
+	hovers: json.Array,
+	src: string,
+	offset: int,
+) -> (json.Object, bool) {
+	for tv in tokens {
+		arr := tv.(json.Array)
+		st := int(arr[0].(json.Integer))
+		en := int(arr[1].(json.Integer))
+		hid := int(arr[3].(json.Integer))
+		if offset >= st && offset < en && hid >= 0 && hid < len(hovers) {
+			return hovers[hid].(json.Object), true
+		}
+	}
+	return nil, false
+}
+
+@(test)
+test_inspect_struct_enum_trait_and_nominal_field_hovers :: proc(t: ^testing.T) {
+	env: Inspect_Test_Env
+	env_init(t, &env)
+	defer env_destroy(t, &env)
+	src := `type Opts = { retries: Int = 2 }
+struct Metric
+    name: String
+    value: Float
+end
+enum Status
+    Ok
+    Err(String)
+end
+trait Printable
+    fn format(self) -> String
+end
+fn Metric.format(m: Metric) -> String
+    "{m.name}={m.value:.2}"
+end
+fn main()
+    m = Metric("p99_ms", 1.62)
+    print(m.format())
+end
+`
+	raw := run_inspect_trapped(t, &env, src, Inspect_Options{})
+	val, err := json.parse(transmute([]u8)raw, parse_integers = true)
+	testing.expect(t, err == .None)
+	defer json.destroy_value(val)
+	root := val.(json.Object)
+	testing.expect_value(t, root["ok"].(json.Boolean), true)
+	toks := root["tokens"].(json.Array)
+	hovers := root["hovers"].(json.Array)
+	verify_tokens_bounds(t, toks, len(src), len(hovers))
+
+	m_h, ok_m := find_hover_by_name(hovers, "Metric")
+	testing.expect(t, ok_m)
+	testing.expect_value(t, m_h["kind"].(json.String), "struct")
+	testing.expect_value(
+		t, m_h["signature"].(json.String), "struct Metric { name: String, value: Float }",
+	)
+
+	st_h, ok_st := find_hover_by_name(hovers, "Status")
+	testing.expect(t, ok_st)
+	testing.expect_value(t, st_h["kind"].(json.String), "enum")
+	testing.expect(t, strings.contains(st_h["signature"].(json.String), "enum Status"))
+
+	tr_h, ok_tr := find_hover_by_name(hovers, "Printable")
+	testing.expect(t, ok_tr)
+	testing.expect_value(t, tr_h["kind"].(json.String), "trait")
+	testing.expect(t, strings.contains(tr_h["signature"].(json.String), "trait Printable"))
+
+	op_h, ok_op := find_hover_by_name(hovers, "Opts")
+	testing.expect(t, ok_op)
+	testing.expect_value(t, op_h["signature"].(json.String), "type Opts = { retries: Int }")
+
+	name_off := strings.index(src, "m.name") + 2
+	val_off := strings.index(src, "m.value") + 2
+	nf_h, ok_nf := find_token_hover_at(toks, hovers, src, name_off)
+	vf_h, ok_vf := find_token_hover_at(toks, hovers, src, val_off)
+	testing.expect(t, ok_nf && ok_vf)
+	testing.expect_value(t, nf_h["signature"].(json.String), "Metric.name : String")
+	testing.expect_value(t, vf_h["signature"].(json.String), "Metric.value : Float")
 }

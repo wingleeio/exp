@@ -7,18 +7,18 @@ export type UserId = distinct Int
 export type Price = distinct Float
 export type Coord = (Float, Float)
 
-export type Status
+export enum Status
     Pending
     Active
     Done
 end
 
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
 end
 
-export type WideVariant
+export enum WideVariant
     W0(Int)
     W1(Float)
     W2(String)
@@ -26,15 +26,16 @@ export type WideVariant
     W4(Int, Int)
 end
 
-export type Point
-    Point(x: Float, y: Float)
+export struct Point
+    x: Float
+    y: Float
 end
 
-export type Prefs
+export type Prefs = {
     theme: String
     fontSize: Int = 14
     nickname: Option<String>
-end
+}
 
 export defaultVersion: Int = 2
 

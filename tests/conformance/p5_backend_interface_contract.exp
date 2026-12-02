@@ -12,24 +12,25 @@
 
 export type Score = distinct Int
 
-export type ItemConfig
+export type ItemConfig = {
     label: String
     weight: Int = 10
     note: Option<String>
-end
+}
 
-export type Shape
+export enum Shape
     Circle(radius: Float)
     Rect(w: Float, h: Float)
     EmptyShape
 end
 
-export type Measurable
+export trait Measurable
     fn area(self) -> Float
 end
 
-export type Vec2
-    Vec2(x: Int, y: Int)
+export struct Vec2
+    x: Int
+    y: Int
 end
 
 fn Shape.area(self: Shape) -> Float

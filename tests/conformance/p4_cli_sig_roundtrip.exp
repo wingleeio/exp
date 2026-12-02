@@ -5,7 +5,7 @@
 -- expect-stdout: sig_err:ok:10|sub:neg|outer:zero
 -- expect-stdout: sig_async:99
 -- assert-js: monomorphic_fields
-export type SigError
+export enum SigError
     NegValue(Int)
     ZeroValue
 end

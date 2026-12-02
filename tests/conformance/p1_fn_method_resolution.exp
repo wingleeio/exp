@@ -7,16 +7,17 @@
 -- expect-stdout: 18
 -- assert-js: zero_runtime_bytes
 
-export type Describable
+export trait Describable
     fn describe(self) -> String
 end
 
-export type Widget
-    Widget(name: String, code: Int)
+export struct Widget
+    name: String
+    code: Int
 end
 
-export type Item
-    Item(id: Int)
+export struct Item
+    id: Int
 end
 
 -- Step 2: Nominal method on Widget

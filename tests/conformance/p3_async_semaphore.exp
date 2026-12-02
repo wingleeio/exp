@@ -3,7 +3,7 @@
 -- expect-stdout: sem_fail:caught:reacquired
 -- expect-stdout: sem_cancel:after_cancel
 -- assert-js: try_finally, monomorphic_fields
-type SemErr
+enum SemErr
     SemBoom
 end
 

@@ -407,7 +407,8 @@ expect_close_delim :: proc(p: ^Parser, kind: lexer.Token_Kind) -> (lexer.Stream_
 
 is_top_level_sync :: proc(kind: lexer.Token_Kind) -> bool {
 	switch kind {
-	case .Eof, .Kw_Import, .Kw_Export, .Kw_Fn, .Kw_Type, .Kw_Effect, .Kw_Handler, .Hash:
+	case .Eof, .Kw_Import, .Kw_Export, .Kw_Fn, .Kw_Type, .Kw_Struct, .Kw_Enum, .Kw_Trait,
+		.Kw_Effect, .Kw_Handler, .Hash:
 		return true
 	case .Invalid, .Kw_Do, .Kw_End, .Kw_If, .Kw_Then, .Kw_Else, .Kw_Match, .Kw_With, .Kw_Handle,
 		.Kw_Use, .Kw_For, .Kw_In, .Kw_While, .Kw_Loop, .Kw_Break, .Kw_Continue, .Kw_Return,

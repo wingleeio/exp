@@ -7,7 +7,7 @@
 -- expect-stdout: diff_cont:62:pre,pre,post,post|11:10,12:10,21:20,22:20
 -- expect-stdout: diff_async:10,20,30|left=4,right=ok
 -- assert-js: monomorphic_fields
-export type ExprTag
+export enum ExprTag
     TagA(Int)
     TagB(Int)
     TagPair(Int, Int)
@@ -15,13 +15,14 @@ export type ExprTag
     TagNamed(String, Int)
 end
 
-export type DiffErr
+export enum DiffErr
     BadArg(Int)
     Forbidden
 end
 
-export type TrackedRes
-    TrackedRes(id: String, log: Ref<List<String>>)
+export struct TrackedRes
+    id: String
+    log: Ref<List<String>>
 end
 
 export fn TrackedRes.close(r: TrackedRes)

@@ -392,7 +392,7 @@ reserve_nominal_types :: proc(lc: ^Lower_Ctx) {
 	for i := u32(1); i < s.type_defs.count; i += 1 {
 		td := s.type_defs.items[i]
 		switch td.kind {
-		case .Variant:
+		case .Variant, .Struct:
 			tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
 				kind = .Variant, name = td.name, is_affine = td.is_affine,
 			})
@@ -414,7 +414,7 @@ reserve_nominal_types :: proc(lc: ^Lower_Ctx) {
 			lc.type_def_to_core[i] = lower_type(lc, td.underlying_type)
 		} else if td.kind == .Record {
 			populate_core_record_type_def(lc, i, td)
-		} else if td.kind == .Variant {
+		} else if td.kind == .Variant || td.kind == .Struct {
 			populate_core_variant_type_def(lc, i, td)
 		}
 	}
@@ -593,9 +593,10 @@ try_lower_simple_const :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> (base.Core
 		return id, true
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .String_Interp, .Format_Part,
-		.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign,
-		.Bind_Pattern, .Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .String_Interp,
+		.Format_Part, .Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op,
+		.Binary_Op, .Assign, .Bind_Pattern, .Field_Access, .Index_Access, .Call, .Named_Arg,
+		.Record_Lit, .Record_Field,
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block,
 		.If_Expr, .Match_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr, .Break_Stmt,
 		.Continue_Stmt, .Return_Stmt, .Defer_Stmt, .Use_Bind, .Use_Expr, .Use_Handle, .Lambda,

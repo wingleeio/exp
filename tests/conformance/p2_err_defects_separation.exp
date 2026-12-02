@@ -4,12 +4,12 @@
 -- expect-stdout: close:guard
 -- expect-stdout: defer:outer
 -- expect-defect: unrecoverable defect
-type AppError
+enum AppError
     BadInput(String)
 end
 
-type Guard
-    Guard(tag: String)
+struct Guard
+    tag: String
 end
 
 fn Guard.close(g: Guard)

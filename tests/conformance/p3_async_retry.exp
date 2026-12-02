@@ -4,11 +4,11 @@
 -- expect-stdout: retry_union:expired:tok|transient:io
 -- expect-stdout: retry_first:99:tries=1
 -- assert-js: monomorphic_fields
-type NetErr
+enum NetErr
     Transient(String)
 end
 
-type AuthErr
+enum AuthErr
     Expired(String)
 end
 

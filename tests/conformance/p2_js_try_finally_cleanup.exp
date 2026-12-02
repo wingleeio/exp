@@ -3,12 +3,13 @@
 -- expect-stdout: fail:open:f2,close:f2,defer:done
 -- assert-js: no_async_promise, no_new_error, try_finally
 -- assert-js-not-contains: FinalizationRegistry
-type IoErr
+enum IoErr
     WriteFailed
 end
 
-type FileHandle
-    FileHandle(name: String, log: Ref<List<String>>)
+struct FileHandle
+    name: String
+    log: Ref<List<String>>
 end
 
 fn FileHandle.close(f: FileHandle)

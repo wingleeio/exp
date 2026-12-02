@@ -9,12 +9,13 @@
 -- expect-stdout: neg_sem_clamped:none
 -- expect-stdout: parallel_zero_limit:2,4,6
 -- assert-js: try_finally, monomorphic_fields
-type RaceErr
+enum RaceErr
     LoserFail(String)
 end
 
-type Guard
-    Guard(name: String, log: Ref<List<String>>)
+struct Guard
+    name: String
+    log: Ref<List<String>>
 end
 
 fn Guard.close(g: Guard)

@@ -4,8 +4,8 @@
 -- expect-stdout: child_defer
 -- assert-js: try_finally, monomorphic_fields
 
-type ChildLease
-    ChildLease(name: String)
+struct ChildLease
+    name: String
 end
 
 fn ChildLease.close(l: ChildLease)

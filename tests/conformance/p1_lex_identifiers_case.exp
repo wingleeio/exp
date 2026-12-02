@@ -5,11 +5,11 @@
 -- expect-stdout: item:99
 -- assert-js: zero_runtime_bytes
 
-export type Box
-    Box(value: Int)
+export struct Box
+    value: Int
 end
 
-export type MaybeInt
+export enum MaybeInt
     Empty
     Full(Int)
 end

@@ -1,6 +1,6 @@
 -- feature: p2.err.constructor_subtraction, p2.err.restrictable_fail
 -- expect-error: E0046
-type UserError
+enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)

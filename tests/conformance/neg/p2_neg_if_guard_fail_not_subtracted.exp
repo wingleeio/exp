@@ -1,7 +1,7 @@
 -- feature: p2.err.constructor_subtraction
 -- expect-error: E0046
 
-type UserError
+enum UserError
     InvalidId(Int)
 end
 

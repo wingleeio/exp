@@ -5,22 +5,23 @@
 -- assert-js-contains: export
 export type AccountId = distinct Int
 
-export type Outcome<a, e>
+export enum Outcome<a, e>
     Ok(a)
     Err(e)
 end
 
-export type AuditEntry
-    AuditEntry(actor: String, seq: Int)
+export struct AuditEntry
+    actor: String
+    seq: Int
 end
 
-export type ClientConfig
+export type ClientConfig = {
     host: String = "api.exp"
     retries: Int = 2
     token: Option<String>
-end
+}
 
-export type ParseError
+export enum ParseError
     NonPositive(Int)
 end
 

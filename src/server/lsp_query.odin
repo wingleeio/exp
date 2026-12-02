@@ -42,9 +42,9 @@ Completion_Item :: struct {
 
 @(rodata)
 EXP_KEYWORDS := [?]string{
-	"fn", "export", "type", "effect", "handler", "import", "if", "then", "else",
-	"match", "with", "for", "in", "while", "loop", "do", "end", "return", "break",
-	"continue", "defer", "use", "handle", "where", "distinct", "and", "or", "not",
+	"fn", "export", "type", "struct", "enum", "trait", "effect", "handler", "import", "if",
+	"then", "else", "match", "with", "for", "in", "while", "loop", "do", "end", "return",
+	"break", "continue", "defer", "use", "handle", "where", "distinct", "and", "or", "not",
 	"true", "false", "test",
 }
 
@@ -184,7 +184,7 @@ find_tightest_node :: proc(q: ^Lsp_Query_Ctx, offset_bytes: u32) -> base.Node_Id
 	for i := u32(1); i < node_count; i += 1 {
 		nid := base.Node_Id(i)
 		k := ast.ast_get_kind(&q.ast_mod, nid)
-		if k == .Invalid || k == .Module || k == .Block {
+		if k == .Invalid || k == .Module || k == .Block || k == .Format_Part || k == .String_Interp {
 			continue
 		}
 		sp := ast.ast_get_span(&q.ast_mod, nid)
@@ -238,7 +238,13 @@ format_type_def_summary :: proc(
 		return false
 	}
 	td := s.type_defs.items[u32(tid)]
-	ok := base.push_string(out, "type ") && base.push_string(out, sema.get_sym_text(s, td.name))
+	prefix := "type "
+	if td.kind == .Struct {
+		prefix = "struct "
+	} else if td.kind == .Variant {
+		prefix = "enum "
+	}
+	ok := base.push_string(out, prefix) && base.push_string(out, sema.get_sym_text(s, td.name))
 	switch td.kind {
 	case .Alias:
 		ok = ok && base.push_string(out, " = ") &&
@@ -246,8 +252,8 @@ format_type_def_summary :: proc(
 	case .Distinct:
 		ok = ok && base.push_string(out, " = distinct ") &&
 			sema.format_type_canonical(s, td.underlying_type, out)
-	case .Record:
-		ok = ok && base.push_string(out, " { ")
+	case .Record, .Struct:
+		ok = ok && base.push_string(out, " = { " if td.kind == .Record else " { ")
 		for i := u32(0); i < u32(td.fields_len); i += 1 {
 			if i > 0 {
 				ok = ok && base.push_string(out, ", ")
@@ -258,7 +264,7 @@ format_type_def_summary :: proc(
 		}
 		ok = ok && base.push_string(out, " }")
 	case .Variant:
-		ok = ok && base.push_string(out, " = ")
+		ok = ok && base.push_string(out, " { ")
 		for i := u32(0); i < u32(td.ctors_len); i += 1 {
 			if i > 0 {
 				ok = ok && base.push_string(out, " | ")
@@ -266,6 +272,7 @@ format_type_def_summary :: proc(
 			c := s.ctor_defs.items[td.ctors_start + i]
 			ok = ok && base.push_string(out, sema.get_sym_text(s, c.name))
 		}
+		ok = ok && base.push_string(out, " }")
 	case .Opaque_Extern, .Invalid:
 	}
 	return ok
@@ -318,6 +325,30 @@ format_handler_summary :: proc(
 }
 
 @(private = "file")
+format_nominal_field_hover :: proc(
+	s: ^sema.Sema,
+	res: sema.Node_Res,
+	out: ^base.Byte_Builder,
+) -> bool {
+	if res.id == 0 || res.id >= s.type_defs.count {
+		return false
+	}
+	td := s.type_defs.items[res.id]
+	f_start, f_len := td.fields_start, u32(td.fields_len)
+	if f_len == 0 && td.is_single_ctor_rec && td.ctors_len == 1 {
+		cd := s.ctor_defs.items[td.ctors_start]
+		f_start, f_len = cd.fields_start, u32(cd.fields_len)
+	}
+	if res.aux >= f_len {
+		return false
+	}
+	f := s.field_defs.items[f_start + res.aux]
+	return base.push_string(out, sema.get_sym_text(s, td.name)) && base.push_byte(out, '.') &&
+		base.push_string(out, sema.get_sym_text(s, f.name)) &&
+		base.push_string(out, " : ") && sema.format_type_canonical(s, f.type_id, out)
+}
+
+@(private = "file")
 format_node_res_hover :: proc(
 	s: ^sema.Sema,
 	res: sema.Node_Res,
@@ -347,6 +378,9 @@ format_node_res_hover :: proc(
 		}
 		cd := s.ctor_defs.items[res.id]
 		owner := s.type_defs.items[u32(cd.owner_type)]
+		if owner.kind == .Struct {
+			return format_type_def_summary(s, cd.owner_type, out)
+		}
 		return base.push_string(out, sema.get_sym_text(s, owner.name)) && base.push_byte(out, '.') &&
 			base.push_string(out, sema.get_sym_text(s, cd.name))
 	case .Type_Ref, .Distinct_Ctor, .Named_Record_Ctor:
@@ -360,7 +394,9 @@ format_node_res_hover :: proc(
 			return false
 		}
 		ad := s.abil_defs.items[res.id]
-		return base.push_string(out, "ability ") && base.push_string(out, sema.get_sym_text(s, ad.name))
+		return base.push_string(out, "trait ") && base.push_string(out, sema.get_sym_text(s, ad.name))
+	case .Nominal_Field:
+		return format_nominal_field_hover(s, res, out)
 	case .Option_Some:
 		return base.push_string(out, "Some : (a) -> Option<a>")
 	case .Option_None:
@@ -371,8 +407,7 @@ format_node_res_hover :: proc(
 		}
 		return base.push_string(out, "import \"") &&
 			base.push_string(out, s.imports.items[res.id].path) && base.push_byte(out, '"')
-	case .None, .Prelude_Fn, .Prelude_Static, .Prelude_Method, .Record_Field, .Tuple_Field,
-		.Nominal_Field:
+	case .None, .Prelude_Fn, .Prelude_Static, .Prelude_Method, .Record_Field, .Tuple_Field:
 		if node_ty != base.INVALID_TYPE {
 			return sema.format_type_canonical(s, node_ty, out)
 		}
@@ -417,6 +452,12 @@ format_decl_by_word :: proc(
 		td := s.type_defs.items[i]
 		if !td.is_builtin && sema.get_sym_text(s, td.name) == word {
 			return format_type_def_summary(s, td.id, out)
+		}
+	}
+	for i := u32(1); i < s.abil_defs.count; i += 1 {
+		ad := s.abil_defs.items[i]
+		if !ad.is_builtin && sema.get_sym_text(s, ad.name) == word {
+			return base.push_string(out, "trait ") && base.push_string(out, word)
 		}
 	}
 	for i := u32(1); i < s.eff_defs.count; i += 1 {

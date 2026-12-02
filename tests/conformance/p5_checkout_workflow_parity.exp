@@ -8,25 +8,31 @@
 -- assert-js: no_async_promise, no_new_error, try_finally, monomorphic_fields
 type Cents = distinct Int
 
-type CartItem
+type CartItem = {
     sku: String
     qty: Int
     unitCents: Int
+}
+
+struct Receipt
+    orderId: String
+    subtotal: Cents
+    discount: Cents
+    total: Cents
+    authCode: String
 end
 
-type Receipt
-    Receipt(orderId: String, subtotal: Cents, discount: Cents, total: Cents, authCode: String)
-end
-
-type CheckoutError
+enum CheckoutError
     EmptyCart
     InvalidQty(sku: String, qty: Int)
     OutOfStock(sku: String, requested: Int, available: Int)
     PaymentDeclined(reason: String)
 end
 
-type Reservation
-    Reservation(sku: String, qty: Int, log: Ref<List<String>>)
+struct Reservation
+    sku: String
+    qty: Int
+    log: Ref<List<String>>
 end
 
 fn Reservation.close(r: Reservation)

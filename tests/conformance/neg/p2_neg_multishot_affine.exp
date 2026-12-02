@@ -1,7 +1,7 @@
 -- feature: p2.lin.multishot_safety
 -- expect-error: E0049
-type Connection
-    Connection(url: String)
+struct Connection
+    url: String
 end
 
 fn Connection.close(c: Connection)

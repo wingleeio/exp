@@ -1,7 +1,7 @@
 -- feature: p2.err.defects_separation
 -- expect-error: E0046
 
-type AppError
+enum AppError
     Invalid
 end
 

@@ -1,0 +1,20 @@
+-- feature: p1.type.variants_nominal_records
+-- expect-error: E0038
+
+struct PointA
+    x: Int
+    y: Int
+end
+
+struct PointB
+    x: Int
+    y: Int
+end
+
+fn takeA(p: PointA) -> Int
+    p.x + p.y
+end
+
+export fn badNominal() -> Int
+    takeA(PointB(1, 2))
+end

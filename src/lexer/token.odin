@@ -15,6 +15,9 @@ Token_Kind :: enum u8 {
 	Kw_Match,
 	Kw_With,
 	Kw_Type,
+	Kw_Struct,
+	Kw_Enum,
+	Kw_Trait,
 	Kw_Effect,
 	Kw_Handler,
 	Kw_Handle,
@@ -192,6 +195,9 @@ TOKEN_KIND_NAMES := [Token_Kind]string{
 	.Kw_Match       = "match",
 	.Kw_With        = "with",
 	.Kw_Type        = "type",
+	.Kw_Struct      = "struct",
+	.Kw_Enum        = "enum",
+	.Kw_Trait       = "trait",
 	.Kw_Effect      = "effect",
 	.Kw_Handler     = "handler",
 	.Kw_Handle      = "handle",
@@ -277,9 +283,9 @@ get_token_kind_name :: proc(kind: Token_Kind) -> string {
 	case .Eof, .Invalid:
 		return TOKEN_KIND_NAMES[kind]
 	case .Kw_Fn, .Kw_Do, .Kw_End, .Kw_If, .Kw_Then, .Kw_Else, .Kw_Match, .Kw_With, .Kw_Type,
-		.Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use, .Kw_For, .Kw_In, .Kw_While, .Kw_Loop,
-		.Kw_Break, .Kw_Continue, .Kw_Return, .Kw_Defer, .Kw_Import, .Kw_Export, .Kw_True,
-		.Kw_False, .Kw_And, .Kw_Or, .Kw_Not:
+		.Kw_Struct, .Kw_Enum, .Kw_Trait, .Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use, .Kw_For,
+		.Kw_In, .Kw_While, .Kw_Loop, .Kw_Break, .Kw_Continue, .Kw_Return, .Kw_Defer, .Kw_Import,
+		.Kw_Export, .Kw_True, .Kw_False, .Kw_And, .Kw_Or, .Kw_Not:
 		return TOKEN_KIND_NAMES[kind]
 	case .Ident_Lower, .Ident_Upper, .Wildcard:
 		return TOKEN_KIND_NAMES[kind]

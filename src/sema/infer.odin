@@ -148,7 +148,7 @@ check_all_ability_tasks :: proc(s: ^Sema) {
 		if !type_satisfies_ability(s, task.ty, task.abil, 0) {
 			emit_sema_error(
 				s, .E0058_Missing_Ability_Instance, task.span,
-				"type does not satisfy required ability constraint",
+				"type does not satisfy required trait constraint",
 			)
 		}
 	}
@@ -158,7 +158,7 @@ check_all_ability_tasks :: proc(s: ^Sema) {
 check_default_field_exprs :: proc(s: ^Sema) {
 	for i := u32(1); i < s.type_defs.count; i += 1 {
 		td := s.type_defs.items[i]
-		if td.is_imported || td.kind != .Record {
+		if td.is_imported || (td.kind != .Record && td.kind != .Struct) {
 			continue
 		}
 		for f := u32(0); f < u32(td.fields_len); f += 1 {
@@ -719,8 +719,8 @@ check_tail_calls_walk :: proc(
 		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.b), false, depth + 1)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
-		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Field_Access, .Index_Access, .Named_Arg,
 		.Record_Lit, .Record_Field, .Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry,
 		.Range_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr, .Break_Stmt, .Continue_Stmt,

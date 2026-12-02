@@ -176,7 +176,7 @@
       "id": "p1.fn.method_resolution",
       "phase": 1,
       "area": "functions",
-      "title": "Four-step method resolution (record field, nominal method, ability method, lexical UCS), static T.f, and bound method references",
+      "title": "Four-step method resolution (record field, nominal method, trait method, lexical UCS), static T.f, and bound method references",
       "spec_ref": "LANGUAGE.md §3",
       "required_checks": [
         "differential_t0_js",
@@ -347,7 +347,7 @@
       "id": "p1.lex.keywords",
       "phase": 1,
       "area": "lexical",
-      "title": "Reserved keywords (23), literal/operator words, contextual words, and keywords in record field positions",
+      "title": "Reserved keywords (26), literal/operator words, contextual words, and keywords in record field positions",
       "spec_ref": "LANGUAGE.md §1",
       "required_checks": [
         "differential_t0_js",
@@ -457,7 +457,7 @@
       "id": "p1.type.abilities",
       "phase": 1,
       "area": "types",
-      "title": "Single-parameter coherent abilities (orphan/no-overlap rules), structural Show/Eq/Ord derivation + overrides, split arithmetic abilities",
+      "title": "Single-parameter coherent traits (orphan/no-overlap rules), structural Show/Eq/Ord derivation + overrides, split arithmetic traits",
       "spec_ref": "LANGUAGE.md §5",
       "required_checks": [
         "differential_t0_js",
@@ -575,7 +575,7 @@
       "id": "p1.type.variants_nominal_records",
       "phase": 1,
       "area": "types",
-      "title": "Variant sum types, scoped constructor resolution (Type.Ctor vs bare unique/expected/local), and single-constructor nominal records",
+      "title": "Nominal struct records, enum sum types, and scoped constructor resolution (Type.Ctor vs bare unique/expected/local)",
       "spec_ref": "LANGUAGE.md §5",
       "required_checks": [
         "differential_t0_js",
@@ -584,7 +584,8 @@
         "emitted_js"
       ],
       "tests": [
-        "tests/conformance/p1_type_variants_nominal_records.exp"
+        "tests/conformance/p1_type_variants_nominal_records.exp",
+        "tests/conformance/p1_type_struct_enum_trait.exp"
       ],
       "status": "passing"
     },

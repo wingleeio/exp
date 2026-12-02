@@ -11,6 +11,7 @@ Type_Def_Kind :: enum u8 {
 	Alias,
 	Distinct,
 	Record,
+	Struct,
 	Variant,
 	Opaque_Extern,
 }
@@ -412,6 +413,8 @@ NODE_FLAG_AFFINE_OVERWRITE :: u16(1 << 6)
 NODE_FLAG_HANDLER_METHOD   :: u16(1 << 7)
 NODE_FLAG_ESCAPE_CALL      :: u16(1 << 8)
 NODE_FLAG_RESUME_CALL      :: u16(1 << 9)
+NODE_FLAG_CTOR_PAT_RECORD  :: u16(1 << 10)
+NODE_FLAG_CTOR_RECORD_ARG  :: u16(1 << 11)
 
 Esc_Edge :: struct {
 	src:  Esc_Node_Id,
@@ -500,6 +503,11 @@ Call_Inst_Eff :: struct {
 	call_node: base.Node_Id,
 	eff_row:   base.Row_Id,
 	err_row:   base.Row_Id,
+}
+
+Use_Cb_Type :: struct {
+	use_node: base.Node_Id,
+	cb_ty:    base.Type_Id,
 }
 
 Test_Call_Desc :: struct {
@@ -660,6 +668,7 @@ Sema :: struct {
 	affine_moves:        Dyn_Buf(Affine_Move_Site),
 	root_spawn_checks:   Dyn_Buf(Root_Spawn_Check),
 	call_inst_effs:      Dyn_Buf(Call_Inst_Eff),
+	use_cb_types:        Dyn_Buf(Use_Cb_Type),
 	ty_fiber_status_def: Type_Def_Id,
 	ty_fiber_status:     base.Type_Id,
 	eff_fail_id:         Eff_Def_Id,
@@ -751,6 +760,7 @@ init_phase2_tables :: proc(s: ^Sema) -> bool {
 	buf_init(&s.affine_moves)
 	buf_init(&s.root_spawn_checks)
 	buf_init(&s.call_inst_effs)
+	buf_init(&s.use_cb_types)
 	c := s.comp_alloc
 	_, ok_hp := buf_push(&s.handle_plans, c, Handle_Plan{})
 	return ok_hp
@@ -772,6 +782,7 @@ destroy_phase2_tables :: proc(s: ^Sema, c: mem.Allocator) {
 	buf_destroy(&s.affine_moves, c)
 	buf_destroy(&s.root_spawn_checks, c)
 	buf_destroy(&s.call_inst_effs, c)
+	buf_destroy(&s.use_cb_types, c)
 }
 
 @(private = "file")

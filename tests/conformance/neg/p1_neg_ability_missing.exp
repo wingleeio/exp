@@ -1,12 +1,12 @@
 -- feature: p1.type.abilities
 -- expect-error: E0058
 
-type Printable
+trait Printable
     fn format(self) -> String
 end
 
-type Plain
-    Plain(v: Int)
+struct Plain
+    v: Int
 end
 
 fn renderOne<a>(x: a) -> String where a: Printable
