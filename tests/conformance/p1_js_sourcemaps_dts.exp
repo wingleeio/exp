@@ -1,0 +1,95 @@
+-- feature: p1.js.sourcemaps_dts
+-- expect-stdout: ok:42:3.50:true
+-- expect-stdout: rec:dark:14:2
+-- assert-js: monomorphic_fields, no_async_promise
+
+export type UserId = distinct Int
+export type Price = distinct Float
+export type Coord = (Float, Float)
+
+export type Status
+    Pending
+    Active
+    Done
+end
+
+export type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+end
+
+export type WideVariant
+    W0(Int)
+    W1(Float)
+    W2(String)
+    W3(Bool)
+    W4(Int, Int)
+end
+
+export type Point
+    Point(x: Float, y: Float)
+end
+
+export type Prefs
+    theme: String
+    fontSize: Int = 14
+    nickname: Option<String>
+end
+
+export defaultVersion: Int = 2
+
+export fn identity<a>(x: a) -> a
+    x
+end
+
+export fn summarize(
+    id: UserId,
+    price: Price,
+    active: Bool,
+    raw: Bytes,
+    nested: Option<Option<Int>>,
+) -> String
+    _ = raw
+    _ = nested
+    "ok:{id.value()}:{price.value():.2}:{active}"
+end
+
+export fn makePoint(c: Coord) -> Point
+    Point(x: c.0, y: c.1)
+end
+
+export fn statusIsActive(s: Status) -> Bool
+    match s with
+        Active then true
+        Pending | Done then false
+    end
+end
+
+export fn areaOf(s: Shape) -> Float
+    match s with
+        Circle(r) then Float.pi * r * r
+        Rect(w, h) then w * h
+    end
+end
+
+export fn wideTag(w: WideVariant) -> Int
+    match w with
+        W0(n) then n
+        W1(_) then 1
+        W2(_) then 2
+        W3(_) then 3
+        W4(a, b) then a + b
+    end
+end
+
+export fn main()
+    msg = summarize(UserId(42), Price(3.5), statusIsActive(Active), Bytes.new([1, 2]), Some(Some(9)))
+    print(msg)
+
+    p: Prefs = { theme: "dark" }
+    pt = makePoint((1.0, 2.0))
+    assertEq(identity(pt.x), 1.0)
+    assert(areaOf(Rect(w: 2.0, h: 3.0)) == 6.0)
+    assertEq(wideTag(W4(1, 2)), 3)
+    print("rec:{p.theme}:{p.fontSize}:{defaultVersion}")
+end

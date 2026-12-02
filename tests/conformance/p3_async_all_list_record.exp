@@ -1,0 +1,132 @@
+-- feature: p3.async.all_list_record
+-- expect-stdout: list:10,20,30
+-- expect-stdout: dash:Ada:2:1:welcome
+-- expect-stdout: dash_err:user_nf:99
+-- assert-js: monomorphic_fields
+
+export type User
+    id: Int
+    name: String
+end
+
+export type Post
+    id: Int
+    title: String
+end
+
+export type Alert
+    text: String
+end
+
+export type UserError
+    UserNotFound(Int)
+end
+
+export type PostError
+    PostTransient
+end
+
+export type AlertError
+    AlertUnavailable
+end
+
+export effect Users
+    find(id: Int) -> User ! {Async, Fail<UserError>}
+end
+
+export effect Posts
+    byUser(id: Int) -> List<Post> ! {Async, Fail<PostError>}
+end
+
+export effect Alerts
+    unread(id: Int) -> List<Alert> ! {Async, Fail<AlertError>}
+end
+
+export fn fetchDashboard(userId: Int)
+    Async.scope do
+        Async.all({
+            user: => Users.find(userId),
+            posts: => Async.retry(attempts: 3) do Posts.byUser(userId) end,
+            notifications: => Async.timeout(500.ms(), => Alerts.unread(userId)),
+        })
+    end
+end
+
+handler LiveUsers: Users
+    fn find(id)
+        Async.yield()
+        if id == 1 then
+            { id: 1, name: "Ada" }
+        else
+            fail(UserNotFound(id))
+        end
+    end
+end
+
+handler FlakyPosts: Posts
+    tries = Ref.new(0)
+    fn byUser(id)
+        _ = id
+        Async.yield()
+        n = tries.get() + 1
+        tries.set(n)
+        if n == 1 then
+            fail(PostTransient)
+        end
+        [{ id: 1, title: "p1" }, { id: 2, title: "p2" }]
+    end
+end
+
+handler LiveAlerts: Alerts
+    fn unread(id)
+        _ = id
+        Async.yield()
+        [{ text: "welcome" }]
+    end
+end
+
+fn yieldN(val: Int, count: Int) -> Int ! {Async}
+    for _ in 0..count do
+        Async.yield()
+    end
+    val
+end
+
+export fn main()
+    xs = Async.all([
+        => yieldN(10, 2),
+        => yieldN(20, 0),
+        => yieldN(30, 1),
+    ])
+    print("list:{xs[0]},{xs[1]},{xs[2]}")
+
+    dashOut = handle
+        d = fetchDashboard(1)
+        alertInfo = match d.notifications with
+            Some(alerts) then "{alerts.len()}:{alerts[0].text}"
+            None then "0:none"
+        end
+        "dash:{d.user.name}:{d.posts.len()}:{alertInfo}"
+    with
+        LiveUsers
+        FlakyPosts
+        LiveAlerts
+        fn Fail.raise(UserNotFound(id)) "err:u:{id}" end
+        fn Fail.raise(PostTransient) "err:p" end
+        fn Fail.raise(AlertUnavailable) "err:a" end
+    end
+    print(dashOut)
+
+    errOut = handle
+        _ = fetchDashboard(99)
+        "unexpected"
+    with
+        LiveUsers
+        FlakyPosts
+        LiveAlerts
+        fn Fail.raise(UserNotFound(id)) "user_nf:{id}" end
+        fn Fail.raise(PostTransient) "post_err" end
+        fn Fail.raise(AlertUnavailable) "alert_err" end
+    end
+    print("dash_err:{errOut}")
+end

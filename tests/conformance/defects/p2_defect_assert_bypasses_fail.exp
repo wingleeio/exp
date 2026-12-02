@@ -1,0 +1,17 @@
+-- feature: p2.err.defects_separation, p2.lin.defer_lifo_cleanup
+-- expect-stdout: before_assert
+-- expect-stdout: defer:assert_cleanup
+-- expect-defect: true
+
+export fn main()
+    _ = handle
+        defer print("defer:assert_cleanup")
+        print("before_assert")
+        assert(1 == 2)
+    with
+        fn Fail.raise(_)
+            print("BUG_CAUGHT_ASSERT")
+            ()
+        end
+    end
+end

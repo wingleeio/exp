@@ -1,0 +1,86 @@
+-- feature: p2.eff.escape_effect
+-- expect-stdout: nested_loop:3,4
+-- expect-stdout: normal:none
+-- expect-stdout: callback:-7
+-- expect-stdout: recursive:42:visited=3
+-- expect-stdout: nested_escape:inner_defer|outer_val
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+type Tree
+    Leaf(Int)
+    Branch(Tree, Tree)
+end
+
+fn findProduct(target: Int) -> String
+    escape do |exit|
+        for r in 1..=5 do
+            for c in 1..=5 do
+                if r * c == target then
+                    exit("{r},{c}")
+                end
+            end
+        end
+        "none"
+    end
+end
+
+fn firstNegative(xs: List<Int>) -> Int
+    escape do |exit|
+        xs.each do |x|
+            if x < 0 then
+                exit(x)
+            end
+        end
+        0
+    end
+end
+
+fn searchTree(t: Tree, target: Int, visited: Ref<Int>, onFound)
+    match t with
+        Leaf(v) then
+            visited.set(visited.get() + 1)
+            if v == target then
+                onFound(v)
+            end
+        Branch(left, right) then
+            searchTree(left, target, visited, onFound)
+            searchTree(right, target, visited, onFound)
+    end
+end
+
+fn findInTree(t: Tree, target: Int) -> String
+    visited = Ref.new(0)
+    found = escape do |exit|
+        searchTree(t, target, visited, v => exit(v))
+        -1
+    end
+    "{found}:visited={visited.get()}"
+end
+
+fn nestedEscapeTrace() -> String
+    trace = Ref.new([])
+    res = escape do |exitOuter|
+        _ = escape do |exitInner|
+            defer trace.set(trace.get() ++ ["inner_defer"])
+            if false then
+                exitInner("never")
+            end
+            exitOuter("outer_val")
+        end
+        "unreachable"
+    end
+    "{trace.get()[0]}|{res}"
+end
+
+export fn main()
+    print("nested_loop:{findProduct(12)}")
+    print("normal:{findProduct(99)}")
+    print("callback:{firstNegative([4, 9, -7, -2])}")
+
+    tree = Branch(
+        Branch(Leaf(1), Leaf(2)),
+        Branch(Leaf(42), Leaf(99)),
+    )
+    print("recursive:{findInTree(tree, 42)}")
+    print("nested_escape:{nestedEscapeTrace()}")
+end

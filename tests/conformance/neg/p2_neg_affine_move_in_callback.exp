@@ -1,0 +1,17 @@
+-- feature: p2.lin.affine_resources
+-- expect-error: E0050
+
+type Connection
+    Connection(url: String)
+end
+
+fn Connection.close(c: Connection)
+    _ = c.url
+end
+
+export fn badMoveInCallback(xs: List<Int>)
+    conn = Connection(url: "db://local")
+    xs.each do |_|
+        Connection.close(conn)
+    end
+end

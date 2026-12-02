@@ -1,0 +1,79 @@
+-- feature: p4.cli.fmt_canonical
+-- expect-stdout: fmt_tail:55
+-- expect-stdout: fmt_match:square=16|rect=6|circle=3.14
+-- expect-stdout: fmt_svc:Ada:v2:done
+-- assert-js: no_async_promise, monomorphic_fields
+
+export type TagId = distinct Int
+
+export type FmtConfig
+    version: String = "v2"
+    verbose: Bool = false
+end
+
+export type Figure
+    Circle(radius: Float)
+    Rect(w: Int, h: Int)
+end
+
+export effect Greeting
+    hello(name: String) -> String
+end
+
+export handler PlainGreeting: Greeting
+    prefix = "Ada"
+    fn hello(name)
+        "{prefix}:{name}"
+    end
+end
+
+--- Tail-recursive accumulator verifying attribute + canonical formatting.
+#tail
+export fn sumTo(n: Int, acc: Int) -> Int
+    if n <= 0 then
+        acc
+    else
+        sumTo(n - 1, acc + n)
+    end
+end
+
+export fn describeFigure(fig: Figure) -> String
+    match fig with
+        Rect(w, h) if w == h then "square={w * h}"
+        Rect(w, h) then "rect={w * h}"
+        Circle(r) then "circle={3.14 * r * r:.2}"
+    end
+end
+
+export fn runService(cfg: FmtConfig) -> String ! {Greeting}
+    log = Ref.new("")
+    defer log.set("done")
+    msg = Greeting.hello(cfg.version)
+    "{msg}:{log.get()}"
+end
+
+export fn main()
+    print("fmt_tail:{sumTo(10, 0)}")
+
+    f1 = describeFigure(Rect(w: 4, h: 4))
+    f2 = describeFigure(Rect(w: 2, h: 3))
+    f3 = describeFigure(Circle(radius: 1.0))
+    print("fmt_match:{f1}|{f2}|{f3}")
+
+    cfg: FmtConfig = {}
+    id = TagId(1)
+    _ = id.value()
+    raw = handle
+        log = Ref.new("")
+        res = do_tag(cfg, log)
+        "{res}:{log.get()}"
+    with
+        PlainGreeting
+    end
+    print("fmt_svc:{raw}")
+end
+
+fn do_tag(cfg: FmtConfig, log: Ref<String>) -> String ! {Greeting}
+    defer log.set("done")
+    Greeting.hello(cfg.version)
+end

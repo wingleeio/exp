@@ -1,0 +1,68 @@
+-- feature: p4.inc.interface_hash_cutoff
+-- expect-stdout: cutoff_pure:125
+-- expect-stdout: cutoff_err:ok:10|range:0
+-- expect-stdout: cutoff_affine:closed:session-1
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+export type RangeError
+    BelowMin(Int)
+    AboveMax(Int)
+end
+
+export type SessionHandle
+    SessionHandle(id: String, log: Ref<List<String>>)
+end
+
+export fn SessionHandle.close(h: SessionHandle)
+    h.log.set(h.log.get() ++ ["closed:{h.id}"])
+end
+
+fn privateScale(x: Int) -> Int
+    step1 = x * 5
+    step2 = step1 + 25
+    step2
+end
+
+--- Public signature stays stable across body-only edits to privateScale.
+export fn computeScore(x: Int) -> Int
+    privateScale(x)
+end
+
+export fn clampChecked(x: Int) -> Int ! {Fail<RangeError[BelowMin | AboveMax]>}
+    if x < 1 then
+        fail(BelowMin(x))
+    end
+    if x > 100 then
+        fail(AboveMax(x))
+    end
+    x
+end
+
+export fn withSession(id: String, log: Ref<List<String>>) -> String
+    h = SessionHandle(id: id, log: log)
+    h.id
+end
+
+export fn main()
+    print("cutoff_pure:{computeScore(20)}")
+
+    v1 = handle
+        n = clampChecked(10)
+        "ok:{n}"
+    with
+        fn Fail.raise(BelowMin(n)) "range:{n}" end
+        fn Fail.raise(AboveMax(n)) "range:{n}" end
+    end
+    v2 = handle
+        n = clampChecked(0)
+        "ok:{n}"
+    with
+        fn Fail.raise(BelowMin(n)) "range:{n}" end
+        fn Fail.raise(AboveMax(n)) "range:{n}" end
+    end
+    print("cutoff_err:{v1}|{v2}")
+
+    log = Ref.new([])
+    _ = withSession("session-1", log)
+    print("cutoff_affine:{log.get()[0]}")
+end

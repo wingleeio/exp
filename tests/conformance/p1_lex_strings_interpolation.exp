@@ -1,0 +1,51 @@
+-- feature: p1.lex.strings_interpolation
+-- expect-stdout: esc:true,true,true,true
+-- expect-stdout: lit:a\b"c{d}e$f
+-- expect-stdout: uni:A,λ,😀
+-- expect-stdout: fmt:19.50|000000ff|       exp|hi    |42|"hi"
+-- expect-stdout: braces:{},a{3}b,c{2,5}d,{"k":1}
+-- expect-stdout: rawIndent:true
+-- expect-stdout: raw-line-1 \n {notInterp}
+-- expect-stdout: raw-line-2
+-- assert-js: no_async_promise
+
+export fn formatReceipt(item: String, price: Float, code: Int) -> String
+    "{item:>10}:{price:.2}:{code:08x}"
+end
+
+export fn main()
+    -- Escape sequences: \n \t \r \0 \\ \" \{ \} \$ \u{...}
+    escNl = "\n" == "\u{A}"
+    escTab = "\t" == "\u{9}"
+    escCr = "\r" == "\u{D}"
+    escNul = "\0" == "\u{0}" and "\0" != ""
+    print("esc:{escNl},{escTab},{escCr},{escNul}")
+
+    print("lit:a\\b\"c\{d\}e\$f")
+    print("uni:\u{41},\u{03BB},\u{1F600}")
+
+    -- Interpolation and compile-time format specs
+    price = 19.5
+    n = 255
+    s = "exp"
+    short = "hi"
+    v = 42
+    print("fmt:{price:.2}|{n:08x}|{s:>10}|{short:<6}|{v:?}|{short:?}")
+
+    -- Literal brace heuristics: {}, {3}, {2,5}, {\"k\":1}
+    print("braces:{},a{3}b,c{2,5}d,{\"k\":1}")
+
+    -- Dedented raw strings preserve relative indentation, backslashes, and braces
+    indented = '''
+        line1 \n {notInterp}
+          line2
+        '''
+    expectedIndented = "line1 \\n \{notInterp\}\n  line2"
+    print("rawIndent:{indented == expectedIndented}")
+
+    raw = '''
+        raw-line-1 \n {notInterp}
+        raw-line-2
+        '''
+    print(raw)
+end

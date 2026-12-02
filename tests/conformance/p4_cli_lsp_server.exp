@@ -1,0 +1,51 @@
+-- feature: p4.cli.lsp_server
+-- expect-stdout: lsp_wallet:Ada:150
+-- expect-stdout: lsp_ability:wallet(Ada)=150
+-- expect-stdout: lsp_hover:42
+-- assert-js: no_async_promise, monomorphic_fields
+
+export type Summarizable
+    fn summarize(self) -> String
+end
+
+export type Wallet
+    Wallet(owner: String, cents: Int)
+end
+
+--- Deposits a positive delta into a wallet using value semantics.
+export fn Wallet.deposit(self, delta: Int) -> Wallet
+    { ...self, cents: self.cents + delta }
+end
+
+export fn Wallet.summarize(self) -> String
+    "wallet({self.owner})={self.cents}"
+end
+
+export effect Telemetry
+    metric(name: String, val: Int) -> Int
+end
+
+export handler EchoTelemetry: Telemetry
+    fn metric(_name, val)
+        val
+    end
+end
+
+--- Inferred generic helper exercising hover & go-to-definition targets.
+export fn inspectItem(item)
+    item.summarize()
+end
+
+export fn emitMetric(val: Int) -> Int ! {Telemetry}
+    Telemetry.metric("latency_us", val)
+end
+
+export fn main()
+    w0 = Wallet(owner: "Ada", cents: 100)
+    w1 = w0.deposit(50)
+    print("lsp_wallet:{w1.owner}:{w1.cents}")
+    print("lsp_ability:{inspectItem(w1)}")
+
+    m = handle emitMetric(42) with EchoTelemetry end
+    print("lsp_hover:{m}")
+end

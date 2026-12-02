@@ -1,0 +1,30 @@
+-- feature: p1.lex.attributes
+-- expect-stdout: 5050
+-- expect-stdout: 24
+-- assert-js: zero_runtime_bytes, no_closure_alloc, native_loop
+
+#tail
+export fn sumTail(n: Int, acc: Int) -> Int
+    if n <= 0 then
+        acc
+    else
+        sumTail(n - 1, acc + n)
+    end
+end
+
+#inline_blocks
+export fn processNumbers(xs: List<Int>) -> Int
+    evens = xs.filter(x => x % 2 == 0)
+    tripled = evens.map(x => x * 3)
+    total = tripled.fold(0, (acc, x) => acc + x)
+    bonus = 0
+    evens.each do |x|
+        bonus = bonus + x
+    end
+    total + bonus
+end
+
+export fn main()
+    print("{sumTail(100, 0)}")
+    print("{processNumbers([1, 2, 3, 4, 5])}")
+end

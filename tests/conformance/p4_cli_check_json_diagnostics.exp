@@ -1,0 +1,52 @@
+-- feature: p4.cli.check_json_diagnostics
+-- expect-stdout: unicode:λ=42|😀=ok
+-- expect-stdout: validated:user=Ada:role=admin
+-- expect-stdout: fallback:bad_input:empty_name
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+export type ValidationError
+    EmptyName
+    NegativeId(Int)
+end
+
+export type AccountRecord
+    id: Int
+    name: String
+    role: String = "member"
+end
+
+export fn validateAccount(id: Int, name: String, role: String) -> AccountRecord ! {Fail<ValidationError[EmptyName | NegativeId]>}
+    if id <= 0 then
+        fail(NegativeId(id))
+    end
+    if name == "" then
+        fail(EmptyName)
+    end
+    { id: id, name: name, role: role }
+end
+
+export fn formatUnicodeTag(label: String, value: Int) -> String
+    "{label}={value}"
+end
+
+export fn main()
+    -- Multibyte UTF-8 strings (2-byte Greek, 4-byte emoji) exercise byte vs UTF-16 span tracking
+    t1 = formatUnicodeTag("λ", 42)
+    t2 = "😀=ok"
+    print("unicode:{t1}|{t2}")
+
+    okAcc = handle validateAccount(7, "Ada", "admin") with
+        fn Fail.raise(EmptyName) { id: 0, name: "none", role: "guest" } end
+        fn Fail.raise(NegativeId(_)) { id: 0, name: "neg", role: "guest" } end
+    end
+    print("validated:user={okAcc.name}:role={okAcc.role}")
+
+    errTag = handle
+        _ = validateAccount(1, "", "member")
+        "ok"
+    with
+        fn Fail.raise(EmptyName) "bad_input:empty_name" end
+        fn Fail.raise(NegativeId(n)) "bad_input:neg:{n}" end
+    end
+    print("fallback:{errTag}")
+end

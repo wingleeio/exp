@@ -1,0 +1,11 @@
+-- feature: p1.fn.proper_tail_calls, p1.lex.attributes
+-- expect-error: E0059
+
+#tail
+export fn badFact(n: Int) -> Int
+    if n <= 1 then
+        1
+    else
+        n * badFact(n - 1)
+    end
+end

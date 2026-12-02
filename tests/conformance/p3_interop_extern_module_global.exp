@@ -1,0 +1,59 @@
+-- feature: p3.interop.extern_module_global
+-- skip-t0: true
+-- expect-stdout: path:a/b/c:c
+-- expect-stdout: uri:hello%20exp:hello exp
+-- expect-stdout: method:EXP_LANG:true
+-- assert-js: no_async_promise, monomorphic_fields
+-- assert-js-contains: node:path
+
+#extern(js, module: "node:path", name: "join")
+fn pathJoin(a: String, b: String) -> String
+end
+
+#extern(js, module: "node:path", name: "basename")
+fn pathBasename(p: String) -> String
+end
+
+#extern(js, global: "encodeURIComponent")
+fn jsEncodeUri(s: String) -> String
+end
+
+#extern(js, global: "decodeURIComponent")
+fn jsDecodeUri(s: String) -> String
+end
+
+#extern(js, method: "toUpperCase")
+fn jsToUpper(s: String) -> String
+end
+
+#extern(js, method: "startsWith")
+fn jsStartsWith(s: String, prefix: String) -> Bool
+end
+
+export fn buildPath(dir: String, leaf: String) -> String
+    pathJoin(dir, leaf)
+end
+
+export fn roundTripUri(raw: String) -> (String, String)
+    enc = jsEncodeUri(raw)
+    dec = jsDecodeUri(enc)
+    (enc, dec)
+end
+
+export fn formatTag(raw: String) -> (String, Bool)
+    up = jsToUpper(raw)
+    hasPrefix = jsStartsWith(up, "EXP")
+    (up, hasPrefix)
+end
+
+export fn main()
+    full = buildPath("a/b", "c")
+    base = pathBasename(full)
+    print("path:{full}:{base}")
+
+    (enc, dec) = roundTripUri("hello exp")
+    print("uri:{enc}:{dec}")
+
+    (up, ok) = formatTag("exp_lang")
+    print("method:{up}:{ok}")
+end

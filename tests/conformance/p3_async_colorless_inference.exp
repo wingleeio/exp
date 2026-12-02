@@ -1,0 +1,56 @@
+-- feature: p3.async.colorless_inference
+-- expect-stdout: colorless:sync=7:async=25
+-- expect-stdout: loops:for=8:while=6:loop=3
+-- assert-js: native_loop, monomorphic_fields
+
+fn applyTwice(x, f)
+    f(f(x))
+end
+
+fn stepAsync(n: Int) -> Int ! {Async}
+    Async.yield()
+    n + 10
+end
+
+fn asyncForSum() -> Int ! {Async}
+    sum = 0
+    for i in 0..10 do
+        Async.yield()
+        if i == 2 then continue end
+        if i == 5 then break end
+        sum = sum + i
+    end
+    sum
+end
+
+fn asyncWhileSum() -> Int ! {Async}
+    i = 0
+    acc = 0
+    while i < 4 do
+        Async.yield()
+        acc = acc + i
+        i = i + 1
+    end
+    acc
+end
+
+fn asyncLoopCount() -> Int ! {Async}
+    k = 0
+    loop do
+        Async.yield()
+        k = k + 1
+        if k == 3 then break end
+    end
+    k
+end
+
+export fn main()
+    syncRes = applyTwice(5, n => n + 1)
+    asyncRes = applyTwice(5, n => stepAsync(n))
+    print("colorless:sync={syncRes}:async={asyncRes}")
+
+    fSum = asyncForSum()
+    wSum = asyncWhileSum()
+    lCount = asyncLoopCount()
+    print("loops:for={fSum}:while={wSum}:loop={lCount}")
+end

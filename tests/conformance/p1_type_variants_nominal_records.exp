@@ -1,0 +1,81 @@
+-- feature: p1.type.variants_nominal_records
+-- expect-stdout: N,E
+-- expect-stdout: 10,hi
+-- expect-stdout: 1.0,2.0,9.0,2.0,85.0
+-- expect-stdout: int:5,str:ok,pair:7
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export type Direction
+    North
+    South
+    East
+    West
+end
+
+export type Alpha
+    Tag(Int)
+end
+
+export type Beta
+    Tag(String)
+end
+
+export type Point
+    Point(x: Float, y: Float)
+end
+
+-- > 4 payload constructors exercise uniform positional monomorphic shape policy
+export type TokenVal
+    TInt(Int)
+    TStr(String)
+    TBool(Bool)
+    TPair(Int, Int)
+    TFloat(Float)
+end
+
+fn Point.distSq(self: Point) -> Float
+    self.x * self.x + self.y * self.y
+end
+
+export fn dirCode(d: Direction) -> String
+    match d with
+        North then "N"
+        South then "S"
+        East then "E"
+        West then "W"
+    end
+end
+
+export fn renderToken(t: TokenVal) -> String
+    match t with
+        TInt(n) then "int:{n}"
+        TStr(s) then "str:{s}"
+        TBool(b) then "bool:{b}"
+        TPair(a, b) then "pair:{a + b}"
+        TFloat(f) then "float:{f:.1}"
+    end
+end
+
+export fn main()
+    print("{dirCode(North)},{dirCode(East)}")
+
+    -- Scoped constructor qualification Type.Ctor resolves colliding names
+    a = Alpha.Tag(10)
+    b = Beta.Tag("hi")
+    aVal = match a with Alpha.Tag(n) then n end
+    bVal = match b with Beta.Tag(s) then s end
+    print("{aVal},{bVal}")
+
+    -- Single-constructor nominal record: field read, spread, field assign, method
+    p1 = Point(x: 1.0, y: 2.0)
+    p2 = { ...p1, x: 9.0 }
+    p3 = p1
+    p3.x = 9.0
+    assertEq(p2.x, p3.x)
+    print("{p1.x:.1},{p1.y:.1},{p3.x:.1},{p3.y:.1},{p3.distSq():.1}")
+
+    s1 = renderToken(TInt(5))
+    s2 = renderToken(TStr("ok"))
+    s3 = renderToken(TPair(3, 4))
+    print("{s1},{s2},{s3}")
+end

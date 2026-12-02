@@ -1,0 +1,63 @@
+-- feature: p1.lex.int_float_literals
+-- expect-stdout: 1000000
+-- expect-stdout: 255,4294901760,165,493
+-- expect-stdout: -9223372036854775808,9223372036854775807
+-- expect-stdout: 9223372036854775807,-9223372036854775808,-1
+-- expect-stdout: 9007199254740991,9007199254740992,9007199254740993
+-- expect-stdout: 1.50,0.0020,true
+-- expect-stdout: 5,5
+-- expect-stdout: 2.5,6.5,50
+-- assert-js: no_async_promise
+
+export fn sumFloatPoly() -> Float
+    total = 0
+    total = total + 2.5
+    total
+end
+
+export fn sumMixedList() -> Float
+    mix = [1, 2.5, 3]
+    mix[0] + mix[1] + mix[2]
+end
+
+export fn main()
+    million = 1_000_000
+    print("{million}")
+
+    h1 = 0xff
+    h2 = 0xffff_0000
+    b1 = 0b1010_0101
+    o1 = 0o755
+    print("{h1},{h2},{b1},{o1}")
+
+    minI64 = -9223372036854775808
+    maxI64 = 9223372036854775807
+    print("{minI64},{maxI64}")
+
+    hexMax = 0x7fff_ffff_ffff_ffff
+    hexMin = 0x8000_0000_0000_0000
+    hexNeg1 = 0xffff_ffff_ffff_ffff
+    print("{hexMax},{hexMin},{hexNeg1}")
+
+    maxSafe = 9007199254740991
+    aboveSafe = 9007199254740992
+    aboveSafePlus = aboveSafe + 1
+    print("{maxSafe},{aboveSafe},{aboveSafePlus}")
+
+    f1 = 1.5
+    f2 = 2.0e-3
+    avogadro = 6e23
+    bigOk = avogadro > 5.0e23
+    print("{f1:.2},{f2:.4},{bigOk}")
+
+    -- 5.abs() parses as method call on Int, not float 5.
+    a1 = 5.abs()
+    a2 = (-5).abs()
+    print("{a1},{a2}")
+
+    -- Integer literal polymorphism and default to Int
+    poly = sumFloatPoly()
+    mixed = sumMixedList()
+    unconstrained = 42
+    print("{poly},{mixed},{unconstrained + 8}")
+end

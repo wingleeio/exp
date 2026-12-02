@@ -1,0 +1,12 @@
+#!/usr/bin/env exp
+-- Byte-0 shebang test for p1.lex.comments_shebang
+
+export fn shebangDouble(n: Int) -> Int
+    n * 2
+end
+
+export fn main()
+    res = shebangDouble(21)
+    assertEq(res, 42)
+    print("{res}")
+end

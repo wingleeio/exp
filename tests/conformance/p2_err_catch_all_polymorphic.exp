@@ -1,0 +1,118 @@
+-- feature: p2.err.catch_all_polymorphic
+-- expect-stdout: retry_ok:42:tries=3
+-- expect-stdout: retry_fail:nf:7:tries=2
+-- expect-stdout: retry_multi:banned:x|timeout
+-- expect-stdout: retry_pure:99:tries=1
+-- expect-stdout: to_opt:10|none
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+type UserError
+    NotFound(Int)
+    Banned(String)
+end
+
+type DbError
+    Timeout
+end
+
+fn retrySync(maxAttempts: Int, attempts: Ref<Int>, f)
+    attempt = 1
+    loop do
+        attempts.set(attempt)
+        res = handle
+            Some(f())
+        with
+            fn Fail.raise(err)
+                if attempt >= maxAttempts then
+                    fail(err)
+                end
+                None
+            end
+        end
+        match res with
+            Some(v) then return v
+            None then attempt = attempt + 1
+        end
+    end
+    f()
+end
+
+fn toOption(f)
+    handle
+        Some(f())
+    with
+        fn Fail.raise(_) None end
+    end
+end
+
+fn flakyNotFound(counter: Ref<Int>) -> Int ! {Fail<UserError[NotFound]>}
+    n = counter.get() + 1
+    counter.set(n)
+    if n < 3 then fail(NotFound(7)) end
+    42
+end
+
+fn multiFail(kind: Int) -> Int ! {Fail<UserError[Banned]>, Fail<DbError[Timeout]>}
+    if kind == 1 then
+        fail(Banned("x"))
+    else
+        fail(Timeout)
+    end
+end
+
+fn failInt() -> Int ! {Fail<DbError[Timeout]>}
+    fail(Timeout)
+end
+
+export fn main()
+    c1 = Ref.new(0)
+    t1 = Ref.new(0)
+    v1 = handle
+        retrySync(3, t1, => flakyNotFound(c1))
+    with
+        fn Fail.raise(NotFound(_)) -1 end
+    end
+    print("retry_ok:{v1}:tries={t1.get()}")
+
+    c2 = Ref.new(0)
+    t2 = Ref.new(0)
+    r2 = handle
+        n = retrySync(2, t2, => flakyNotFound(c2))
+        "ok:{n}"
+    with
+        fn Fail.raise(NotFound(id)) "nf:{id}" end
+    end
+    print("retry_fail:{r2}:tries={t2.get()}")
+
+    t3 = Ref.new(0)
+    m1 = handle
+        _ = retrySync(2, t3, => multiFail(1))
+        "ok"
+    with
+        fn Fail.raise(Banned(s)) "banned:{s}" end
+        fn Fail.raise(Timeout) "timeout" end
+    end
+    t4 = Ref.new(0)
+    m2 = handle
+        _ = retrySync(2, t4, => multiFail(2))
+        "ok"
+    with
+        fn Fail.raise(Banned(s)) "banned:{s}" end
+        fn Fail.raise(Timeout) "timeout" end
+    end
+    print("retry_multi:{m1}|{m2}")
+
+    t5 = Ref.new(0)
+    p = retrySync(3, t5, => 99)
+    print("retry_pure:{p}:tries={t5.get()}")
+
+    o1 = match toOption(=> 10) with
+        Some(v) then "{v}"
+        None then "none"
+    end
+    o2 = match toOption(=> failInt()) with
+        Some(v) then "{v}"
+        None then "none"
+    end
+    print("to_opt:{o1}|{o2}")
+end

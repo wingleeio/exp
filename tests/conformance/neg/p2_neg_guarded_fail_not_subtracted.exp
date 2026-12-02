@@ -1,0 +1,19 @@
+-- feature: p2.err.constructor_subtraction
+-- expect-error: E0046
+
+type UserError
+    InvalidId(Int)
+end
+
+fn checkId(id: Int) -> Int ! {Fail<UserError[InvalidId]>}
+    if id <= 0 then fail(InvalidId(id)) end
+    id
+end
+
+-- Refutable payload pattern InvalidId(0) does not subtract InvalidId from Fail<UserError[InvalidId]>
+export fn main()
+    n = handle checkId(-1) with
+        fn Fail.raise(InvalidId(0)) 0 end
+    end
+    print("{n}")
+end

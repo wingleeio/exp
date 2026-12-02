@@ -1,0 +1,47 @@
+-- feature: p1.fn.proper_tail_calls
+-- expect-stdout: 200010000
+-- expect-stdout: true,false,true
+-- expect-stdout: 55
+-- assert-js: zero_runtime_bytes
+
+#tail
+export fn sumDown(n: Int, acc: Int) -> Int
+    if n <= 0 then
+        acc
+    else
+        sumDown(n - 1, acc + n)
+    end
+end
+
+#tail
+export fn isEven(n: Int) -> Bool
+    if n == 0 then
+        true
+    else
+        isOdd(n - 1)
+    end
+end
+
+#tail
+export fn isOdd(n: Int) -> Bool
+    if n == 0 then
+        false
+    else
+        isEven(n - 1)
+    end
+end
+
+#tail
+export fn fibTail(n: Int, a: Int, b: Int) -> Int
+    match n with
+        0 then a
+        _ then fibTail(n - 1, b, a + b)
+    end
+end
+
+export fn main()
+    -- 20,000 deep tail calls exceed default JS stack unless TCO is performed
+    print("{sumDown(20_000, 0)}")
+    print("{isEven(20_000)},{isEven(20_001)},{isOdd(20_001)}")
+    print("{fibTail(10, 0, 1)}")
+end

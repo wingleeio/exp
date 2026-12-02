@@ -1,0 +1,65 @@
+-- feature: p3.async.primitives
+-- expect-stdout: clock:true
+-- expect-stdout: yield:21
+-- expect-stdout: status:running|completed|cancelled|cleanup_ok
+-- assert-js: try_finally, monomorphic_fields
+
+fn statusName(st: FiberStatus) -> String
+    match st with
+        Running then "running"
+        Completed then "completed"
+        Cancelled then "cancelled"
+        Failed then "failed"
+    end
+end
+
+export fn main()
+    t0 = Async.now()
+    Async.sleep(10.ms())
+    t1 = Async.now()
+    print("clock:{t1 >= t0}")
+
+    ySum = Async.scope do
+        f1 = Async.spawn do
+            Async.yield()
+            10
+        end
+        f2 = Async.spawn do
+            Async.yield()
+            Async.yield()
+            11
+        end
+        f1.join() + f2.join()
+    end
+    print("yield:{ySum}")
+
+    cleaned = Ref.new("no")
+    ready = Channel.new()
+    gate = Channel.new()
+    stSummary = Async.scope do
+        fWork = Async.spawn do
+            ready.send(true)
+            _ = gate.receive()
+            7
+        end
+        _ = ready.receive()
+        stRun = statusName(fWork.status())
+        gate.send(true)
+        _ = fWork.join()
+        stDone = statusName(fWork.status())
+
+        ready2 = Channel.new()
+        fCancel = Async.spawn do
+            defer cleaned.set("cleanup_ok")
+            ready2.send(true)
+            Async.sleep(500.ms())
+            0
+        end
+        _ = ready2.receive()
+        fCancel.cancel()
+        Async.yield()
+        stCancel = statusName(fCancel.status())
+        "{stRun}|{stDone}|{stCancel}"
+    end
+    print("status:{stSummary}|{cleaned.get()}")
+end

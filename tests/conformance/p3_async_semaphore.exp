@@ -1,0 +1,69 @@
+-- feature: p3.async.semaphore
+-- expect-stdout: sem_bound:6:bounded=true
+-- expect-stdout: sem_fail:caught:reacquired
+-- expect-stdout: sem_cancel:after_cancel
+-- assert-js: try_finally, monomorphic_fields
+
+type SemErr
+    SemBoom
+end
+
+export fn main()
+    gate = Semaphore.new(2)
+    active = Ref.new(0)
+    peak = Ref.new(0)
+    done = Ref.new(0)
+
+    Async.scope do
+        for _ in 0..6 do
+            _ = Async.spawn do
+                gate.hold do
+                    cur = active.get() + 1
+                    active.set(cur)
+                    if cur > peak.get() then
+                        peak.set(cur)
+                    end
+                    defer active.set(active.get() - 1)
+                    Async.yield()
+                    Async.yield()
+                    done.set(done.get() + 1)
+                end
+            end
+        end
+    end
+    bounded = peak.get() <= 2 and peak.get() >= 1
+    print("sem_bound:{done.get()}:bounded={bounded}")
+
+    gate1 = Semaphore.new(1)
+    first = handle
+        gate1.hold do
+            Async.yield()
+            if true then fail(SemBoom) end
+            "never"
+        end
+    with
+        fn Fail.raise(SemBoom) "caught" end
+    end
+    second = gate1.hold do
+        "reacquired"
+    end
+    print("sem_fail:{first}:{second}")
+
+    gate2 = Semaphore.new(1)
+    ready = Channel.new()
+    afterCancel = Async.scope do
+        fib = Async.spawn do
+            gate2.hold do
+                ready.send(true)
+                Async.sleep(500.ms())
+                "never"
+            end
+        end
+        _ = ready.receive()
+        fib.cancel()
+        gate2.hold do
+            "after_cancel"
+        end
+    end
+    print("sem_cancel:{afterCancel}")
+end

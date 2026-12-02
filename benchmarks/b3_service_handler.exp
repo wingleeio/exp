@@ -1,0 +1,36 @@
+-- B3: Statically Known Service Handler Benchmark
+-- Budget (EXP_STYLE.md §2): <= 1.05x wall time vs direct JS function calls,
+-- 0 per-call heap allocations.
+-- Workload: Tight loop performing 100,000 statically known, dependency-wired
+-- tail-resumptive service handler operations (StepCalc -> ScaleCfg).
+
+effect ScaleCfg
+    factor() -> Float
+    bias() -> Float
+end
+
+effect StepCalc
+    step(acc: Float, x: Float) -> Float
+end
+
+handler FixedScale: ScaleCfg
+    fn factor() 1.000125 end
+    fn bias() 0.03125 end
+end
+
+handler LinearStep: StepCalc
+    fn step(acc, x)
+        acc * 0.9999 + x * ScaleCfg.factor() - ScaleCfg.bias()
+    end
+end
+
+export fn bench() -> Float
+    use handle LinearStep, FixedScale
+    acc = 1.0
+    x = 0.5
+    for _ in 0..100000 do
+        acc = StepCalc.step(acc, x)
+        x = x + 0.001
+    end
+    acc
+end

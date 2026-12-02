@@ -1,0 +1,226 @@
+-- feature: p4.verify.differential_fuzzer
+-- expect-stdout: diff_int64:9007199254740993|-9223372036854775808|4611686018427387904|9223372036854775807
+-- expect-stdout: diff_prim:3.25|000000ff|true,false:1
+-- expect-stdout: diff_adt:hi:24,eq:5,empty,tag:ok=3
+-- expect-stdout: diff_coll:99,10|42,2|a=1,c=3,d=9
+-- expect-stdout: diff_eff:27|sub:15|esc:2x3|close:r1,d1
+-- expect-stdout: diff_cont:62:pre,pre,post,post|11:10,12:10,21:20,22:20
+-- expect-stdout: diff_async:10,20,30|left=4,right=ok
+-- assert-js: monomorphic_fields
+
+export type ExprTag
+    TagA(Int)
+    TagB(Int)
+    TagPair(Int, Int)
+    TagEmpty
+    TagNamed(String, Int)
+end
+
+export type DiffErr
+    BadArg(Int)
+    Forbidden
+end
+
+export type TrackedRes
+    TrackedRes(id: String, log: Ref<List<String>>)
+end
+
+export fn TrackedRes.close(r: TrackedRes)
+    r.log.set(r.log.get() ++ ["close:{r.id}"])
+end
+
+export effect CalcSvc
+    scale(x: Int) -> Int
+end
+
+export effect BiasSvc
+    offset() -> Int
+end
+
+export handler ConstBias: BiasSvc
+    fn offset() 7 end
+end
+
+export handler BiasedCalc: CalcSvc
+    fn scale(x) x * 2 + BiasSvc.offset() end
+end
+
+effect StepAsk
+    get() -> Int
+end
+
+effect BranchChoose
+    pick() -> Bool
+end
+
+fn bumpCounter(c: Ref<Int>, ret: Bool) -> Bool
+    c.set(c.get() + 1)
+    ret
+end
+
+export fn evalExprTag(t: ExprTag) -> String
+    match t with
+        TagA(v) | TagB(v) if v > 10 then "hi:{v * 2}"
+        TagA(v) | TagB(v) then "lo:{v}"
+        TagPair(a, b) if a == b then "eq:{a}"
+        TagPair(a, b) then "pair:{a + b}"
+        TagEmpty then "empty"
+        TagNamed(s, n) then "tag:{s}={n}"
+    end
+end
+
+fn raiseDiff(code: Int) -> String ! {Fail<DiffErr[BadArg | Forbidden]>}
+    if code == 1 then fail(BadArg(15)) end
+    if code == 2 then fail(Forbidden) end
+    "ok"
+end
+
+fn stripBadArg(code: Int) -> String ! {Fail<DiffErr[Forbidden]>}
+    handle raiseDiff(code) with
+        fn Fail.raise(BadArg(n)) "sub:{n}" end
+    end
+end
+
+fn deferAndRes(log: Ref<List<String>>) -> Unit
+    defer log.set(log.get() ++ ["d1"])
+    r = TrackedRes(id: "r1", log: log)
+    _ = r.id
+    ()
+end
+
+export fn runPrimitives() -> String
+    big = 9007199254740991 + 2
+    wrap = 9223372036854775807 +% 1
+    shl = 1 << 62
+    lshr = (-1) >>> 1
+    "diff_int64:{big}|{wrap}|{shl}|{lshr}"
+end
+
+export fn runFloatBool() -> String
+    flt = 6.5 / 2.0
+    hv = 255
+    hits = Ref.new(0)
+    b1 = true and bumpCounter(hits, true)
+    b2 = false and bumpCounter(hits, true)
+    "diff_prim:{flt:.2}|{hv:08x}|{b1},{b2}:{hits.get()}"
+end
+
+export fn runCollections() -> String
+    rec = { b: 10, a: 20 }
+    recAlias = rec
+    rec.b = 99
+    xs = [1, 2, 3]
+    xsAlias = xs
+    xs[1] = 42
+    m = ["c": 3, "a": 1, "b": 2].set("d", 9).delete("b")
+    mParts = []
+    for (k, v) in m do
+        mParts = mParts ++ ["{k}={v}"]
+    end
+    mj = mParts.join(",")
+    "diff_coll:{rec.b},{recAlias.b}|{xs[1]},{xsAlias[1]}|{mj}"
+end
+
+export fn runEffects() -> String
+    sv = handle CalcSvc.scale(10) with BiasedCalc, ConstBias end
+    fe = handle stripBadArg(1) with
+        fn Fail.raise(Forbidden) "forb" end
+    end
+    esc = escape do |exit|
+        for r in 1..=4 do
+            for c in 1..=4 do
+                if r * c == 6 and r == 2 then
+                    exit("esc:{r}x{c}")
+                end
+            end
+        end
+        "none"
+    end
+    clog = Ref.new([])
+    deferAndRes(clog)
+    cj = clog.get().join(",")
+    "diff_eff:{sv}|{fe}|{esc}|{cj}"
+end
+
+export fn runContinuations() -> String
+    olog = Ref.new([])
+    osv = handle
+        a = StepAsk.get()
+        b = StepAsk.get()
+        a + b
+    with
+        fn value(v) v * 10 end
+        fn StepAsk.get() with resume
+            olog.set(olog.get() ++ ["pre"])
+            r = resume(3)
+            olog.set(olog.get() ++ ["post"])
+            r + 1
+        end
+    end
+    ms = handle
+        st = { s: 0 }
+        arr = [0]
+        if BranchChoose.pick() then
+            st.s = 10
+            arr[0] = 10
+        else
+            st.s = 20
+            arr[0] = 20
+        end
+        if BranchChoose.pick() then
+            st.s = st.s + 1
+        else
+            st.s = st.s + 2
+        end
+        "{st.s}:{arr[0]}"
+    with
+        fn value(v) [v] end
+        fn BranchChoose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+    oj = olog.get().join(",")
+    mj = ms.join(",")
+    "diff_cont:{osv}:{oj}|{mj}"
+end
+
+export fn runAsyncScope() -> String ! {Async}
+    alist = Async.scope do
+        Async.all([
+            =>
+                Async.yield()
+                10
+            ,
+            => 20,
+            =>
+                Async.yield()
+                30
+            ,
+        ])
+    end
+    arec = Async.scope do
+        Async.all({
+            left: =>
+                Async.yield()
+                4
+            ,
+            right: =>
+                Async.yield()
+                "ok"
+            ,
+        })
+    end
+    "diff_async:{alist[0]},{alist[1]},{alist[2]}|left={arec.left},right={arec.right}"
+end
+
+export fn main()
+    print(runPrimitives())
+    print(runFloatBool())
+    tags = [TagA(12), TagPair(5, 5), TagEmpty, TagNamed("ok", 3)]
+    adtOut = tags.map(t => evalExprTag(t)).join(",")
+    print("diff_adt:{adtOut}")
+    print(runCollections())
+    print(runEffects())
+    print(runContinuations())
+    print(runAsyncScope())
+end

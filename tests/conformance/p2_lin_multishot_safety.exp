@@ -1,0 +1,99 @@
+-- feature: p2.lin.multishot_safety
+-- expect-stdout: oneshot_affine:15:closes=1
+-- expect-stdout: zeroshot_affine:aborted:closes=1
+-- expect-stdout: multishot_disjoint:11,12,21,22:opens=6:closes=6
+-- expect-stdout: linear_ann:20:closes=1
+-- assert-js: no_async_promise, try_finally
+
+type Token
+    Token(id: Int, closes: Ref<Int>)
+end
+
+fn Token.close(t: Token)
+    t.closes.set(t.closes.get() + 1)
+end
+
+effect Step
+    next() -> Int
+end
+
+effect Choose
+    pick() -> Bool
+end
+
+fn oneShotWithAffine(closes: Ref<Int>) -> Int
+    handle
+        tok = Token(1, closes)
+        v = Step.next()
+        tok.id + v
+    with
+        fn Step.next() with resume
+            resume(14)
+        end
+    end
+end
+
+fn zeroShotWithAffine(closes: Ref<Int>) -> String
+    handle
+        tok = Token(2, closes)
+        _ = Step.next()
+        "tok:{tok.id}"
+    with
+        fn Step.next() with resume
+            _ = resume
+            "aborted"
+        end
+    end
+end
+
+fn scopedTokenSum(opens: Ref<Int>, closes: Ref<Int>, bonus: Int) -> Int
+    opens.set(opens.get() + 1)
+    tok = Token(bonus, closes)
+    tok.id
+end
+
+fn multiShotDisjoint(opens: Ref<Int>, closes: Ref<Int>) -> List<Int>
+    handle
+        -- Each Token is strictly closed before/after Choose.pick(), never live across pick()
+        a = if Choose.pick() then scopedTokenSum(opens, closes, 10) else scopedTokenSum(opens, closes, 20) end
+        b = if Choose.pick() then scopedTokenSum(opens, closes, 1) else scopedTokenSum(opens, closes, 2) end
+        a + b
+    with
+        fn value(x) [x] end
+        fn Choose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+end
+
+fn runLinearStep(f: () -> Int ! {Step¹}) -> Int ! {Step¹}
+    f()
+end
+
+export fn main()
+    c1 = Ref.new(0)
+    r1 = oneShotWithAffine(c1)
+    print("oneshot_affine:{r1}:closes={c1.get()}")
+
+    c2 = Ref.new(0)
+    r2 = zeroShotWithAffine(c2)
+    print("zeroshot_affine:{r2}:closes={c2.get()}")
+
+    o3 = Ref.new(0)
+    c3 = Ref.new(0)
+    r3 = multiShotDisjoint(o3, c3)
+    print("multishot_disjoint:{r3[0]},{r3[1]},{r3[2]},{r3[3]}:opens={o3.get()}:closes={c3.get()}")
+
+    c4 = Ref.new(0)
+    r4 = handle
+        runLinearStep do
+            tok = Token(5, c4)
+            Step.next() + tok.id
+        end
+    with
+        fn Step.next() with resume
+            resume(15)
+        end
+    end
+    print("linear_ann:{r4}:closes={c4.get()}")
+end

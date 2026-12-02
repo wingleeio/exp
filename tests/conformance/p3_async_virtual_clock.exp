@@ -1,0 +1,47 @@
+-- feature: p3.async.virtual_clock
+-- expect-stdout: vclock_timeout_none:ok
+-- expect-stdout: vclock_timeout_some:7
+-- expect-stdout: vclock_order:t100,t250,t1000
+
+test("timeout returns None on virtual clock") do
+    result = Async.timeout(100.ms(), =>
+        Async.sleep(500.ms())
+        42
+    )
+    assertEq(result, None)
+    print("vclock_timeout_none:ok")
+end
+
+test("large virtual sleep finishes instantaneously before deadline") do
+    result = Async.timeout(10_000.ms(), =>
+        Async.sleep(5_000.ms())
+        7
+    )
+    assertEq(result, Some(7))
+    v = match result with
+        Some(n) then n
+        None then 0
+    end
+    print("vclock_timeout_some:{v}")
+end
+
+test("virtual clock fires timers in exact deadline order") do
+    log = Ref.new([])
+    Async.scope do
+        _ = Async.spawn do
+            Async.sleep(1_000.ms())
+            log.set(log.get() ++ ["t1000"])
+        end
+        _ = Async.spawn do
+            Async.sleep(100.ms())
+            log.set(log.get() ++ ["t100"])
+        end
+        _ = Async.spawn do
+            Async.sleep(250.ms())
+            log.set(log.get() ++ ["t250"])
+        end
+    end
+    order = log.get().join(",")
+    assertEq(order, "t100,t250,t1000")
+    print("vclock_order:{order}")
+end

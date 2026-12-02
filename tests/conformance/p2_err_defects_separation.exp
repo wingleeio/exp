@@ -1,0 +1,42 @@
+-- feature: p2.err.defects_separation
+-- expect-stdout: fail_caught:bad_input
+-- expect-stdout: before_panic
+-- expect-stdout: close:guard
+-- expect-stdout: defer:outer
+-- expect-defect: unrecoverable defect
+
+type AppError
+    BadInput(String)
+end
+
+type Guard
+    Guard(tag: String)
+end
+
+fn Guard.close(g: Guard)
+    print("close:{g.tag}")
+end
+
+fn raiseExpected() -> String ! {Fail<AppError>}
+    fail(BadInput("bad_input"))
+end
+
+export fn main()
+    msg = handle raiseExpected() with
+        fn Fail.raise(BadInput(s)) s end
+    end
+    print("fail_caught:{msg}")
+
+    _ = handle
+        defer print("defer:outer")
+        g = Guard(tag: "guard")
+        _ = g.tag
+        print("before_panic")
+        panic("unrecoverable defect")
+    with
+        fn Fail.raise(_)
+            print("BUG_FAIL_HANDLER_CAUGHT_DEFECT")
+            ()
+        end
+    end
+end

@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "pinned_runtimes": {
+    "node": "v24.22.1",
+    "bun": "1.3.14"
+  },
+  "runs": 10,
+  "regression_threshold_pct": 3.0,
+  "budgets": {
+    "B1": {
+      "id": "B1",
+      "category": "js_runtime",
+      "metric": "Pure .exp compute vs hand-written JS",
+      "unit": "x",
+      "direction": "lower_is_better",
+      "floor": 1.0,
+      "budget": 1.05,
+      "engines": ["node", "bun"],
+      "rationale": "Tier 0 pure lowering emits idiomatic ES2022+ JS with zero wrappers; execution floor equals hand-written JS (1.00x)."
+    },
+    "B2": {
+      "id": "B2",
+      "category": "js_size",
+      "metric": "Pure module emitted JS runtime bytes",
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "floor": 0,
+      "budget": 0,
+      "engines": ["node", "bun"],
+      "rationale": "Pure modules import and inline zero runtime helpers."
+    },
+    "B3": {
+      "id": "B3",
+      "category": "js_runtime",
+      "metric": "Static service handler op vs direct JS call",
+      "unit": "x",
+      "direction": "lower_is_better",
+      "floor": 1.0,
+      "budget": 1.05,
+      "secondary_budgets": {
+        "per_call_heap_allocations": {
+          "floor": 0,
+          "budget": 0,
+          "unit": "allocs"
+        }
+      },
+      "engines": ["node", "bun"],
+      "rationale": "Static specialization devirtualizes or inlines tail-resumptive service handlers into direct calls with zero allocations."
+    },
+    "B4": {
+      "id": "B4",
+      "category": "js_runtime",
+      "metric": "Sync Fail<E> raise-and-handle vs tagged-result JS",
+      "unit": "x",
+      "direction": "lower_is_better",
+      "floor": 1.0,
+      "budget": 1.15,
+      "secondary_budgets": {
+        "error_objects_allocated": {
+          "floor": 0,
+          "budget": 0,
+          "unit": "allocs"
+        }
+      },
+      "engines": ["node", "bun"],
+      "rationale": "Tier 3 Fail<E> lowers to monomorphic tagged results or structured control flow without allocating Error objects."
+    },
+    "B5": {
+      "id": "B5",
+      "category": "effect_ts_parity",
+      "metric": "Effect-TS parity workloads vs idiomatic Effect-TS",
+      "unit": "x",
+      "direction": "lower_is_better",
+      "floor": 0.05,
+      "budget": 0.25,
+      "secondary_budgets": {
+        "heap_allocations_ratio": {
+          "floor": 0.05,
+          "budget": 0.25,
+          "unit": "x"
+        },
+        "gzipped_bundle_ratio": {
+          "floor": 0.03,
+          "budget": 0.15,
+          "unit": "x"
+        }
+      },
+      "engines": ["node", "bun"],
+      "rationale": "Compile-time DI wiring, static handler specialization, and native try/finally eliminate fiber/Layer/Effect runtime machinery."
+    },
+    "B6": {
+      "id": "B6",
+      "category": "js_runtime",
+      "metric": "Sync instantiation of effect-polymorphic helper (Promise allocs)",
+      "unit": "allocs",
+      "direction": "lower_is_better",
+      "floor": 0,
+      "budget": 0,
+      "secondary_budgets": {
+        "microtask_ticks": {
+          "floor": 0,
+          "budget": 0,
+          "unit": "ticks"
+        }
+      },
+      "engines": ["node", "bun"],
+      "rationale": "Tier 4 sync/async specialization emits plain synchronous JS when Async is absent from the concrete effect row."
+    },
+    "B7": {
+      "id": "B7",
+      "category": "js_size",
+      "metric": "Full JS runtime footprint (all features)",
+      "unit": "bytes_min",
+      "direction": "lower_is_better",
+      "floor": 4096,
+      "budget": 8192,
+      "secondary_budgets": {
+        "gzipped_bytes": {
+          "floor": 1536,
+          "budget": 3072,
+          "unit": "bytes_gz"
+        }
+      },
+      "engines": ["node", "bun"],
+      "rationale": "Compact supervision, cancellation scope, resource cleanup, and isolated continuation runtime."
+    },
+    "B8": {
+      "id": "B8",
+      "category": "compiler",
+      "metric": "Cold full pipeline throughput (single core)",
+      "unit": "LOC/s",
+      "direction": "higher_is_better",
+      "floor": 2000000,
+      "budget": 500000,
+      "rationale": "Flat index-addressed arrays, pre-sized arenas, and linear codegen in native Odin approach ~2M LOC/s single-core hardware ceiling."
+    },
+    "B9": {
+      "id": "B9",
+      "category": "compiler",
+      "metric": "Incremental body-only edit p99 (50k-LOC workspace)",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "floor": 0.25,
+      "budget": 5.0,
+      "rationale": "Early cutoff via per-declaration interface hashes limits work to a single module regardless of workspace size."
+    },
+    "B10": {
+      "id": "B10",
+      "category": "compiler",
+      "metric": "No-op rebuild latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "floor": 0.15,
+      "budget": 2.0,
+      "secondary_budgets": {
+        "files_reparsed_or_reemitted": {
+          "floor": 0,
+          "budget": 0,
+          "unit": "files"
+        }
+      },
+      "rationale": "Unchanged workspace triggers zero lexing, parsing, inference, lowering, or emission."
+    },
+    "B11": {
+      "id": "B11",
+      "category": "compiler",
+      "metric": "Cold build peak resident memory",
+      "unit": "KB/LOC",
+      "direction": "lower_is_better",
+      "floor": 0.35,
+      "budget": 1.5,
+      "rationale": "Compact u32-handle SoA pools and cold side tables keep live memory near ~350 bytes per source line."
+    },
+    "B12": {
+      "id": "B12",
+      "category": "compiler_server",
+      "metric": "Long-lived server committed memory after peak / 200 edits",
+      "unit": "x_steady",
+      "direction": "lower_is_better",
+      "floor": 1.0,
+      "budget": 1.25,
+      "rationale": "Compilation arenas decommit pages back to OS after peak workloads instead of retaining high-water marks."
+    },
+    "B13": {
+      "id": "B13",
+      "category": "compiler_server",
+      "metric": "Idle LSP / watch / MCP wakeups over 60s",
+      "unit": "wakeups/s",
+      "direction": "lower_is_better",
+      "floor": 0.0,
+      "budget": 1.0,
+      "secondary_budgets": {
+        "compilations": {
+          "floor": 0,
+          "budget": 0,
+          "unit": "count"
+        },
+        "cpu_pct": {
+          "floor": 0.0,
+          "budget": 0.1,
+          "unit": "%"
+        }
+      },
+      "rationale": "Event-driven OS file watching and I/O readiness require zero polling timers while idle."
+    },
+    "B14": {
+      "id": "B14",
+      "category": "compiler",
+      "metric": "Stripped release compiler binary size",
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "floor": 524288,
+      "budget": 4194304,
+      "rationale": "Pure Odin compiler with zero external native dependencies compiles to a compact single native executable."
+    }
+  }
+}

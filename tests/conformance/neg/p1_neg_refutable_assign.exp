@@ -1,0 +1,7 @@
+-- feature: p1.val.pattern_bindings_refinement
+-- expect-error: E0037
+
+export fn badRefutable(opt: Option<Int>) -> Int
+    Some(x) = opt
+    x
+end

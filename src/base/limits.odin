@@ -1,0 +1,15 @@
+package base
+
+MAX_SOURCE_BYTES            :: u32(64 * 1024 * 1024)
+MAX_TOKENS                  :: u32(16 * 1024 * 1024)
+MAX_AST_NODES               :: u32(8 * 1024 * 1024)
+MAX_NESTING_DEPTH           :: u32(256)
+MAX_UNIFICATION_STEPS       :: u32(1_000_000)
+MAX_SCC_ITERATIONS          :: u32(1024)
+MAX_SPECIALIZATION_DEPTH    :: u32(64)
+MAX_ROW_LENGTH              :: u32(4096)
+MAX_DIAGNOSTICS             :: u32(4096)
+MAX_STRING_INTERN_BYTES     :: u32(64 * 1024 * 1024)
+MAX_STRING_INTERN_COUNT     :: u32(1 * 1024 * 1024)
+MAX_EMIT_BYTES              :: u32(128 * 1024 * 1024)
+DEFAULT_ARENA_RESERVE_BYTES :: uint(64 * 1024 * 1024)

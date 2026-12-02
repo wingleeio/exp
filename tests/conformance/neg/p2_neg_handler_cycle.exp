@@ -1,0 +1,25 @@
+-- feature: p2.eff.dependency_wiring
+-- expect-error: E0051
+
+effect Alpha
+    a() -> Int
+end
+
+effect Beta
+    b() -> Int
+end
+
+handler HandlerA: Alpha
+    fn a() Beta.b() + 1 end
+end
+
+handler HandlerB: Beta
+    fn b() Alpha.a() + 1 end
+end
+
+export fn badCycle() -> Int
+    handle Alpha.a() with
+        HandlerA
+        HandlerB
+    end
+end

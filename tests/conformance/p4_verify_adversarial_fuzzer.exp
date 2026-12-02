@@ -1,0 +1,74 @@
+-- feature: p4.verify.adversarial_fuzzer
+-- expect-stdout: kw_rec:1|2|3|ok
+-- expect-stdout: str_edge:{}|a{3}b|c{2,5}d|{"k":7}
+-- expect-stdout: int64_edge:-9223372036854775808|9223372036854775807|-1
+-- expect-stdout: match_edge:pair:10|single:4|zero
+-- expect-stdout: raw_edge:lineA {raw} \n|lineB
+-- assert-js: no_async_promise, monomorphic_fields
+
+export type EdgeToken
+    Zero
+    Single(Int)
+    Pair(Int, Int)
+end
+
+export type KwFieldRec
+    end: Int
+    in: Int
+    match: Int
+    type: String
+end
+
+export fn inspectKwFields(r: KwFieldRec) -> String
+    "{r.end}|{r.in}|{r.match}|{r.type}"
+end
+
+export fn classifyEdge(tok: EdgeToken) -> String
+    match tok with
+        Pair(a, b) if a + b >= 10 then "pair:{a + b}"
+        Pair(a, _) | Single(a) if a > 0 then "single:{a}"
+        Pair(_, _) | Single(_) | Zero then "zero"
+    end
+end
+
+export fn chainedIf(n: Int) -> Int
+    if n == 0 then
+        0
+    else if n == 1 then
+        1
+    else if n == 2 then
+        2
+    else if n == 3 then
+        3
+    else
+        4
+    end
+end
+
+export fn main()
+    kw: KwFieldRec = { end: 1, in: 2, match: 3, type: "ok" }
+    print("kw_rec:{inspectKwFields(kw)}")
+
+    n = 7
+    print("str_edge:{}|a{3}b|c{2,5}d|{\"k\":{n}}")
+
+    maxI = 9223372036854775807
+    minI = -9223372036854775808
+    w1 = maxI +% 1
+    w2 = minI -% 1
+    hAll = 0xffff_ffff_ffff_ffff
+    print("int64_edge:{w1}|{w2}|{hAll}")
+
+    -- Multiline continuation via leading dot and binary operator
+    mRes = [Pair(6, 4), Single(chainedIf(4)), Zero]
+        .map(t => classifyEdge(t))
+        .join("|")
+    print("match_edge:{mRes}")
+
+    raw = '''
+        lineA {raw} \n
+        lineB
+        '''
+    joinedRaw = raw.split("\n").join("|")
+    print("raw_edge:{joinedRaw}")
+end

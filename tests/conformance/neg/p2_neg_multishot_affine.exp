@@ -1,0 +1,27 @@
+-- feature: p2.lin.multishot_safety
+-- expect-error: E0049
+
+type Connection
+    Connection(url: String)
+end
+
+fn Connection.close(c: Connection)
+    _ = c.url
+end
+
+effect Choose
+    pick() -> Bool
+end
+
+export fn badMultiShotAffine() -> List<String>
+    handle
+        conn = Connection(url: "db://multi")
+        suffix = if Choose.pick() then "a" else "b" end
+        "{conn.url}:{suffix}"
+    with
+        fn value(x) [x] end
+        fn Choose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+end

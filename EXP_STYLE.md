@@ -10,7 +10,7 @@ Exp compiles `.exp` programs with exact type, error and effect inference, preser
 - **Rules that begin with "Prefer" are defaults.** Deviate with a waiver giving the reason.
 - **Unnumbered text is rationale.** It explains a rule and cannot be cited to block a change.
 - **Cite rules by number** in review, for example "5.1".
-- **Waivers** are a comment at the site: `// WAIVER(5.1): <reason>, <measurement or issue link>`. Waiving a requirement needs the measurement or issue link. Deviating from a "Prefer" rule needs only the reason. Waivers are the only comments in the compiler codebase (17.5).
+- **Waivers** are a comment at the site: `// WAIVER(5.1): <reason>, <measurement or issue link>`. Waiving a requirement needs the measurement or issue link. Deviating from a "Prefer" rule needs only the reason. Waivers, along with structured `// INVARIANT:` and `// SAFETY:` annotations, are the only comments in the compiler codebase (17.5).
 - **Every number lives in §2.** Other sections refer to budgets by ID (B1, B2, ...). Change a budget by pull request to §2, with the measurement that justifies it.
 - **§18 lists the check that enforces each rule.** A rule with no check is a rule nobody is keeping; add the check or delete the rule.
 - **Build a check when the first code it covers lands.** The rules apply from the first commit. Enforcement is not built ahead of the code it checks, with three exceptions that exist from the start: the counting allocator, the compiler work counters (14.2) and the benchmark runner.
@@ -35,9 +35,9 @@ Budgets are minimum acceptance criteria, not optimization targets. Meeting a bud
 
 Simplicity is the price every optimization pays. The price is worth paying whenever the benefit is real, and never when it is inside the noise.
 
-11. Every design decision chooses the option with the highest performance ceiling on every metric the budgets cover. Simplicity breaks ties only between options whose ceilings are equal.
-12. A design note surveys how the fastest existing compilers and effect systems solve the problem (Koka, Effekt, Flix, OCaml 5, Gleam, ReScript, esbuild, oxc, Effect-TS), estimates the floor (14.10) each option can reach, and states why the chosen option's ceiling is the highest. A note without the survey and the estimates is incomplete. The survey is a reference and the bar to beat. The design itself starts from the target engine's execution floor and the workload, and aims to beat every surveyed system. An existing technique is adopted only when no faster one can be found, and the note says what was tried or reasoned through first.
-13. A design note is reviewed before implementation by a reviewer who sees only the note, the survey and this document. The review asks whether a faster known approach exists and whether any choice caps the ceiling. Implementation starts after the review passes.
+11. Every design decision chooses an architecture that avoids known performance ceilings on every metric the budgets cover. Simplicity breaks ties only between options whose ceilings are equal. Review depth follows the risk-based tiers (Tier 0, Tier 1, Tier 2) in `DEVELOPMENT.md`.
+12. Foundational, difficult-to-reverse decisions (Tier 2 in `DEVELOPMENT.md`: type/effect/linearity soundness, Core IR and ABI contracts, capability/continuation semantics, allocator architecture, `T0` oracle semantics, and `#extern` trust boundaries) maintain reusable design notes in `docs/design/`. Each Tier-2 note surveys how the fastest existing compilers and effect systems solve the problem (Koka, Effekt, Flix, OCaml 5, Gleam, ReScript, esbuild, oxc, Effect-TS), estimates the floor (14.10) each option can reach, and states why the chosen option's ceiling is highest. Routine (Tier 0) and within-contract subsystem (Tier 1) changes rely on existing `docs/design/` contracts and automated verification rather than conducting a fresh survey.
+13. Tier-2 design notes pass independent review before merging contract changes, asking whether a faster known approach exists, whether any choice caps the ceiling, and whether soundness invariants hold. Tier-1 changes proceed concurrently with implementation and automated/benchmark checks without blocking pre-implementation approval; Tier-0 changes require no design note (`DEVELOPMENT.md`).
 14. Rule 9, B15 and 16.5 govern adding complexity inside a chosen design. They never justify choosing a design with a lower ceiling. When the surveyed systems establish that a structure has a higher ceiling (for example, flat index-addressed trees and lexical capability passing), that is the evidence needed until Exp's own benchmark exists.
 
 Correcting course later costs more than choosing the higher ceiling now. When a choice turns out to cap performance, it is replaced, and the design note records why it was missed.
@@ -66,7 +66,7 @@ These are starting values. Replace them with measured targets for the reference 
 | B16 | Regression that fails the build | a gated metric worsens by > 3% with non-overlapping ranges across 10 runs, or exceeds its budget |
 | B17 | Procedure length (compiler Odin code) | ≤ 70 lines |
 | B18 | Line length (compiler Odin code) | ≤ 100 columns |
-| B19 | Every-change check suite, wall time on a development machine | ≤ 3 minutes |
+| B19 | Merge/CI check suite, wall time on a development machine (target 1–10 s local feedback loop; see `DEVELOPMENT.md`) | ≤ 3 minutes |
 | B20 | Incremental debug rebuild of `exp` after a one-file Odin change | ≤ 10 seconds |
 
 **Reference engines and machines:** to be pinned by the project owner before benchmark gating activates. Every JS budget (B1 to B7) is measured on pinned V8 (Node) and pinned JavaScriptCore (Bun).
@@ -275,10 +275,10 @@ Performance claims require evidence, both for the compiler and for emitted code.
 4. A change that improves one metric and regresses another states the tradeoff in its description.
 5. An optimization states what limited performance before the change and what limits it now: compiler algorithm, compiler allocation/cache behavior, JS allocation, IC polymorphism, Promise/microtask overhead, closure capture or BigInt boxing.
 6. No implementation is called optimal because it beats an existing one (including Effect-TS). Estimate the lower bound set by hand-written target code and hardware, and report actual divided by floor.
-7. A known inefficiency left in place has an open issue stating its cause and why it stays.
+7. A known inefficiency left in place is tracked either by an open issue or by an auto-generated performance debt ledger produced from benchmark and floor data (14.10), stating its cause, measured gap, and why it stays.
 8. Every subsystem with a budget in §2 has a benchmark that runs standalone.
 9. A change that claims no performance improvement needs no local benchmark run before submitting. The merge gate catches regressions under B16.
-10. Every gated metric has an estimated floor stored as data with its benchmark, and the benchmark reports `actual / floor`. A gap is either being worked on, tracked by an open issue, or recorded with the reason the remaining cost is unavoidable.
+10. Every gated metric has an estimated floor stored as data with its benchmark, and the benchmark reports `actual / floor`. A gap is either being worked on, tracked by an open issue or the auto-generated performance debt ledger (14.7), or recorded with the reason the remaining cost is unavoidable.
 
 ## 15. Backends
 
@@ -306,7 +306,7 @@ Rules for all Odin code in the compiler and reference evaluator.
 2. Procedures meet B17. Split by pushing branches up into the caller and loops down into helpers.
 3. Every procedure asserts the preconditions its types cannot express. Invariants that matter are asserted at both the write and the read.
 4. Assertions stay enabled in release builds. One is compiled out only when a measurement shows its cost is outside noise (B15) and its invariant is established elsewhere.
-5. The only comments in the Odin codebase are waivers (`// WAIVER(rule): ...`). No explanatory comments, documentation comments, TODOs or commented-out code. What the code does goes into a name, a type or an assertion. Why a change was made goes into the commit message or design note.
+5. The only comments in the Odin codebase are structured annotations: waivers (`// WAIVER(<rule>): <reason>`), non-obvious invariants and algorithmic proofs (`// INVARIANT: <statement>`), and unsafe/boundary/security assumptions (`// SAFETY: <statement>`). No explanatory narration, documentation comments, TODOs, block comments, or commented-out code. What the code does goes into a name, a type or an assertion. Why a change was made goes into the commit message or design note.
 6. Code that is more complicated than the obvious alternative has a test or benchmark in the repository that the obvious alternative fails.
 7. Formatting is whatever the formatter produces, within B18. It is not discussed in review.
 8. A change ships with a correctness test for the behavior it changes. It adds a performance test when it touches a hot compiler pass or a gated emitted-JS metric.
@@ -319,9 +319,9 @@ Correctness tests do not share the assumptions of the code they verify. Optimize
 
 Checks exist so that changes can land quickly and safely. A check that makes every change slow is a defect.
 
-1. The every-change suite meets B19. When a check pushes it over, that check moves to the merge gate. The budget does not move.
+1. The merge/CI check suite meets B19, and the local edit-test loop targets 1–10 s (`DEVELOPMENT.md`). When a check pushes a tier over budget, it moves to a slower verification tier. The budget does not move.
 2. Every-change checks are deterministic. They assert on outputs, emitted artifacts and work counters (14.2), never on wall-clock time.
-3. Every change runs the checks for the subsystems it touches, the differential `T0`-vs-JS tests for the features it touches, and the zero-overhead emitted-code assertions. Full fuzzing, idle checks and cross-engine benchmark suites run on every merge to main.
+3. Verification is separated into deterministic fast gates and continuous exhaustive runs (`DEVELOPMENT.md`): the 1–10 s local feedback loop runs incremental build (`B20`), touched unit tests, lint, Core IR verifier, and targeted differential tests; PR (30–90 s) and merge-queue (≤ 3 min, `B19`) suites run deterministic regression gates — full `T0`-vs-JS differential tests, negative tests, zero-overhead emitted-code assertions, counting allocator checks, batched `tsc --strict`, deterministic counters, and bounded seeded fuzzing; continuous 24/7 pipelines run unbounded differential/malformed fuzzing with sanitizers, 60 s idle checks (`B13`), cross-engine V8+JSC statistical benchmarks (`B1`–`B11`, `B16`), and the performance debt ledger (`14.7`).
 4. A merge-gate failure is fixed, or its cause reverted, before other work continues in that subsystem.
 5. A flaky check is taken out of the suite the day it is found and tracked by an open issue until it is fixed.
 6. Incremental Odin rebuilds meet B20. Generated tables (diagnostic code catalogs, prelude reachability graphs) are regenerated only when their inputs change.
@@ -340,7 +340,7 @@ Checks exist so that changes can land quickly and safely. A check that makes eve
 
 | Rules | Check | Runs |
 |---|---|---|
-| 1.11 to 1.14 | Design note with survey of fastest existing compilers/effect systems and floor estimates, then independent design review | Before implementation of each subsystem or design change |
+| 1.11 to 1.14 | Tier-2 design note (`docs/design/`) with prior-art survey, floor estimates, and independent review (`DEVELOPMENT.md` defines Tier 0/1/2 scope) | Before merging Tier-2 foundational contract changes |
 | 11.4 | Core IR verifier runs after every lowering/optimization pass in debug and test builds | Every change |
 | 1.1, 11.6, 15.1 | Differential test suite: every golden `.exp` program produces identical stdout, traces, error values and defect codes on `T0` and JS backend (pinned V8) | Every change |
 | 12.1, 12.2, 12.5 (B2, B4, B6) | Emitted-JS structural assertions: zero runtime bytes for pure modules, zero `Promise`/`async` for sync instantiations, zero `new Error` on expected `Fail`, canonical monomorphic property order | Every change |
@@ -352,18 +352,18 @@ Checks exist so that changes can land quickly and safely. A check that makes eve
 | 9.4, 8.7 | Boundary tests for pool cursors, spans, integer overflow/folding and recovery | Every change |
 | 8.4 | Compiler check for exhaustive switches; no default branch on compiler state enums | Every change |
 | B17, B18, 17.7 | Formatter and lint on Odin source | Every change |
-| 17.5 | Lint rejects any comment in Odin code that is not a well-formed waiver citing an existing rule | Every change |
+| 17.5 | Lint rejects any comment in Odin code that is not a well-formed `// WAIVER(<rule>): ...`, `// INVARIANT: ...`, or `// SAFETY: ...` annotation | Every change |
 | 5.7 | Poison-fill tests for every non-zeroed allocation site | Every change |
 | 8.1, 7.4, 18.2 | Lint: `find_` and `get_` call nothing that allocates or performs I/O; capacity-checked appends are checked; every-change tests read no wall clock and do not sleep | Every change |
 | 5.5, 8.5, 8.7 | Failure injection: each allocation fails in turn, error is reported and state recovers | Every change |
 | 4.3 (B12) | 200-edit LSP/watch memory retention test | Every change |
 | 18.1, 18.6 (B19, B20) | Suite and rebuild times recorded by the test runner | Every change |
-| 1.1, 15.1 | Type-directed random well-typed effectful program fuzzer: differential `T0` vs JS (pinned V8 and JSC) | Every merge to main |
-| 7.1, 7.2, 8.6 | Fuzzing of lexer, parser, checker, formatter and JS emitter on malformed and adversarial inputs, with sanitizers and bounds checks on | Every merge to main |
-| B1, B3, B4, B5, B7 | Emitted-JS performance, heap-allocation, deopt/IC and bundle-size benchmarks against hand-written JS and Effect-TS on pinned V8 and JSC, gated by B16 | Every merge to main |
-| B8, B9, B11 | Compiler throughput, incremental latency and peak-memory benchmarks, gated by B16 | Every merge to main |
-| 3.1 (B13) | Idle LSP/watch test: open workspace, stop edits, sample counters for 60 s | Every merge to main |
-| B14 | Stripped release compiler binary size check | Every merge to main |
+| 1.1, 15.1 | Type-directed random well-typed effectful program fuzzer: differential `T0` vs JS (pinned V8 and JSC) | Merge queue (bounded seeded); Continuous (unbounded) |
+| 7.1, 7.2, 8.6 | Fuzzing of lexer, parser, checker, formatter and JS emitter on malformed and adversarial inputs, with sanitizers and bounds checks on | Merge queue (bounded seeded); Continuous (unbounded, sanitizers) |
+| B1, B3, B4, B5, B7 | Emitted-JS performance, heap-allocation, deopt/IC and bundle-size benchmarks against hand-written JS and Effect-TS on pinned V8 and JSC, gated by B16 | Continuous (cross-engine V8+JSC) & Release |
+| B8, B9, B11 | Compiler throughput, incremental latency and peak-memory benchmarks, gated by B16 | Continuous & Release |
+| 3.1 (B13) | Idle LSP/watch test: open workspace, stop edits, sample counters for 60 s | Continuous & Release |
+| B14 | Stripped release compiler binary size check | Merge queue & Release |
 
 A check that is expensive in release builds (for example, full Core IR re-verification after every micro-pass) is disabled there only when its invariant is established by another check in this table.
 

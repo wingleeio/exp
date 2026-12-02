@@ -1,0 +1,90 @@
+-- feature: p4.cli.diff_authority
+-- expect-stdout: tax:120
+-- expect-stdout: balance:1000|missing:99
+-- expect-stdout: transfer:ok:750:audit=2
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+export type LedgerError
+    AccountNotFound(Int)
+    InsufficientFunds(Int)
+end
+
+export effect Ledger
+    balanceOf(id: Int) -> Int ! {Fail<LedgerError[AccountNotFound]>}
+    setBalance(id: Int, amount: Int) -> Unit
+end
+
+export effect Audit
+    record(entry: String) -> Unit
+end
+
+export handler MemoryLedger: Ledger
+    accounts = Ref.new(["1": 1000, "2": 200])
+    fn balanceOf(id)
+        match accounts.get().get("{id}") with
+            Some(bal) then bal
+            None then fail(AccountNotFound(id))
+        end
+    end
+    fn setBalance(id, amount)
+        accounts.set(accounts.get().set("{id}", amount))
+    end
+end
+
+export handler ListAudit(log: Ref<List<String>>): Audit
+    fn record(entry)
+        log.set(log.get() ++ [entry])
+    end
+end
+
+--- Pure public helper (empty effect authority).
+export fn computeTax(amount: Int, ratePct: Int) -> Int
+    (amount * ratePct) / 100
+end
+
+--- Read-only Ledger authority with restricted AccountNotFound error set.
+export fn fetchBalance(id: Int) -> Int ! {Ledger, Fail<LedgerError[AccountNotFound]>}
+    Ledger.balanceOf(id)
+end
+
+--- Write + Audit authority with widened error row.
+export fn transfer(fromId: Int, toId: Int, amount: Int) -> Int ! {Ledger, Audit, Fail<LedgerError[AccountNotFound | InsufficientFunds]>}
+    src = Ledger.balanceOf(fromId)
+    if src < amount then
+        fail(InsufficientFunds(src))
+    end
+    dst = Ledger.balanceOf(toId)
+    nextSrc = src - amount
+    Ledger.setBalance(fromId, nextSrc)
+    Ledger.setBalance(toId, dst + amount)
+    Audit.record("debit:{fromId}:{amount}")
+    Audit.record("credit:{toId}:{amount}")
+    nextSrc
+end
+
+export fn main()
+    print("tax:{computeTax(1000, 12)}")
+
+    auditLog = Ref.new([])
+    use handle MemoryLedger, ListAudit(auditLog)
+
+    b1 = handle fetchBalance(1) with
+        fn Fail.raise(AccountNotFound(_)) -1 end
+    end
+    bMiss = handle
+        v = fetchBalance(99)
+        "found:{v}"
+    with
+        fn Fail.raise(AccountNotFound(id)) "missing:{id}" end
+    end
+    print("balance:{b1}|{bMiss}")
+
+    tRes = handle
+        rem = transfer(1, 2, 250)
+        "ok:{rem}:audit={auditLog.get().len()}"
+    with
+        fn Fail.raise(AccountNotFound(id)) "nf:{id}" end
+        fn Fail.raise(InsufficientFunds(have)) "low:{have}" end
+    end
+    print("transfer:{tRes}")
+end

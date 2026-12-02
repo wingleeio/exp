@@ -1,0 +1,68 @@
+-- feature: p1.core.ir_verifier
+-- expect-stdout: 15,20,30
+-- expect-stdout: 55
+-- expect-stdout: 120,42
+-- expect-stdout: 10|true
+-- assert-js: no_async_promise
+
+export type Id = distinct Int
+
+export type Entry
+    id: Id
+    weight: Int = 10
+    note: Option<String>
+end
+
+export type Tree
+    Leaf(Int)
+    Node(Tree, Tree)
+end
+
+export type Summable
+    fn sumVal(self) -> Int
+end
+
+fn Tree.sumVal(self: Tree) -> Int
+    match self with
+        Leaf(n) then n
+        Node(l, r) then l.sumVal() + r.sumVal()
+    end
+end
+
+#tail
+export fn factTail(n: Int, acc: Int) -> Int
+    if n <= 1 then acc else factTail(n - 1, acc * n) end
+end
+
+export fn polySum<a>(x: a) -> Int where a: Summable
+    x.sumVal()
+end
+
+export fn main()
+    -- Unique vs aliased updates
+    r = { a: 5, b: 10 }
+    r.a = r.a + 10
+    xs = [10, 20, 30]
+    ys = xs
+    ys[0] = 99
+    assertEq(ys[0], 99)
+    print("{r.a},{xs[1]},{xs[2]}")
+
+    -- Tail call + loop + break/continue + closure
+    loopTotal = 0
+    for i in 1..=12 do
+        if i == 11 then break end
+        loopTotal = loopTotal + i
+    end
+    print("{loopTotal}")
+
+    -- Ability dispatch + distinct + named defaults
+    t = Node(Leaf(20), Leaf(22))
+    e: Entry = { id: Id(1) }
+    assertEq(e.weight, 10)
+    print("{factTail(5, 1)},{polySum(t)}")
+
+    -- Row.map verification
+    mapped = Row.map({ k: 10, ok: true }, x => show(x))
+    print("{mapped.k}|{mapped.ok}")
+end

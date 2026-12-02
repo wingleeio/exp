@@ -1,0 +1,325 @@
+package sema
+
+import "exp:ast"
+import "exp:base"
+import "exp:core_ir"
+
+ensure_affine_guard_slot :: proc(lc: ^Lower_Ctx, lsym: Local_Sym) -> core_ir.Local_Id {
+	if lsym == INVALID_LOCAL || int(u32(lsym)) >= len(lc.affine_guards) {
+		return core_ir.INVALID_LOCAL
+	}
+	if lc.affine_guards[u32(lsym)] != core_ir.INVALID_LOCAL {
+		return lc.affine_guards[u32(lsym)]
+	}
+	gloc, _ := core_ir.add_func_local(lc.b, lc.cur_core_fn, core_ir.Core_Local{
+		name = make_synth_sym(lc, "__alive_"), type_id = lc.cty_bool, is_mutated = true,
+	})
+	lc_set_guard(lc, u32(lsym), gloc)
+	return gloc
+}
+
+get_or_create_close_fn :: proc(
+	lc: ^Lower_Ctx,
+	sema_ty: base.Type_Id,
+	core_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> base.Func_Id {
+	s := lc.s
+	if sema_ty == base.INVALID_TYPE {
+		return base.INVALID_FUNC
+	}
+	rt := resolve_type_root(&s.tp, sema_ty)
+	idx := u32(rt)
+	k := s.tp.kinds.items[idx]
+	if k == .Variant || k == .Distinct {
+		td := s.type_defs.items[s.tp.a.items[idx]]
+		if td.close_fn != INVALID_FN_DEF {
+			return lc.fn_def_to_core[u32(td.close_fn)]
+		}
+	}
+	if k == .Record && s.tp.b.items[idx] != 0 {
+		td := s.type_defs.items[s.tp.b.items[idx]]
+		if td.close_fn != INVALID_FN_DEF {
+			return lc.fn_def_to_core[u32(td.close_fn)]
+		}
+	}
+	if !type_is_affine(s, rt) {
+		return base.INVALID_FUNC
+	}
+	for entry in buf_slice(&lc.agg_drop_fns) {
+		if entry.core_ty == core_ty {
+			return entry.drop_fn
+		}
+	}
+	cfn, _ := core_ir.reserve_func(
+		lc.b, make_synth_sym(lc, "__drop_agg_"), lc.cty_unit, {}, .Pure, {}, sp,
+	)
+	_, _ = buf_push(&lc.agg_drop_fns, lc.scratch, Agg_Drop_Entry{core_ty = core_ty, drop_fn = cfn})
+	_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
+		kind = .Agg_Drop_Fn, core_fn = cfn, fn_type = rt, body_ty = core_ty,
+	})
+	return cfn
+}
+
+lower_pending_agg_drop_fn :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
+	s := lc.s
+	ploc, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
+		name = make_synth_sym(lc, "__v"), type_id = pc.body_ty, ownership = .Sink, is_affine = true,
+	})
+	stmts: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts, 8)
+	defer buf_destroy(&stmts, lc.scratch)
+	k := s.tp.kinds.items[u32(pc.fn_type)]
+	if k == .Tuple {
+		elems := get_tuple_elems(&s.tp, pc.fn_type)
+		for i := len(elems) - 1; i >= 0; i -= 1 {
+			if !type_is_affine(s, elems[i]) {
+				continue
+			}
+			ecty := lower_type(lc, elems[i])
+			cfn := get_or_create_close_fn(lc, elems[i], ecty, {})
+			if cfn == base.INVALID_FUNC {
+				continue
+			}
+			vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+			eg, _ := core_ir.emit_node(
+				lc.b, .Tuple_Get, ecty, core_ir.Core_Node_Data{a = u32(vg), b = u32(i)}, {}, {}, .Pure, {},
+			)
+			args := [1]base.Core_Id{eg}
+			call, _ := core_ir.emit_call_direct(lc.b, cfn, args[:], nil, lc.cty_unit, {}, {}, .Pure, {})
+			_, _ = buf_push(&stmts, lc.scratch, call)
+		}
+	} else if k == .Record {
+		row := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(pc.fn_type)]))
+		es: Dyn_Buf(Row_Entry)
+		buf_init(&es, 32)
+		defer buf_destroy(&es, lc.scratch)
+		_, _, _ = flatten_row(&s.uc, row, &es)
+		sl := buf_slice(&es)
+		for i := len(sl) - 1; i >= 0; i -= 1 {
+			if !type_is_affine(s, sl[i].payload) {
+				continue
+			}
+			fcty := lower_type(lc, sl[i].payload)
+			cfn := get_or_create_close_fn(lc, sl[i].payload, fcty, {})
+			if cfn == base.INVALID_FUNC {
+				continue
+			}
+			vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+			fg, _ := core_ir.emit_record_get(lc.b, vg, sl[i].label_sym, u32(i), fcty, {})
+			args := [1]base.Core_Id{fg}
+			call, _ := core_ir.emit_call_direct(lc.b, cfn, args[:], nil, lc.cty_unit, {}, {}, .Pure, {})
+			_, _ = buf_push(&stmts, lc.scratch, call)
+		}
+	}
+	_, _ = buf_push(&stmts, lc.scratch, emit_unit(lc, {}))
+	body, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), lc.cty_unit, {})
+	core_ir.set_func_body(lc.b, pc.core_fn, body)
+}
+
+emit_affine_move_read :: proc(
+	lc: ^Lower_Ctx,
+	lsym: Local_Sym,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	val := emit_read_local_sym(lc, lsym, sp)
+	if lsym == INVALID_LOCAL || int(u32(lsym)) >= len(lc.affine_guards) {
+		return val
+	}
+	gloc := lc.affine_guards[u32(lsym)]
+	if gloc == core_ir.INVALID_LOCAL {
+		return val
+	}
+	vty := lc.b.types[u32(val)]
+	stmts: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts, 4)
+	defer buf_destroy(&stmts, lc.scratch)
+	tmp := make_temp_local(lc, vty, val, sp, &stmts)
+	cf, _ := core_ir.emit_const_bool(lc.b, lc.cty_bool, false, sp)
+	gs, _ := core_ir.emit_local_set(lc.b, gloc, cf, lc.cty_unit, sp)
+	_, _ = buf_push(&stmts, lc.scratch, gs)
+	tg, _ := core_ir.emit_local_get(lc.b, tmp, vty, sp)
+	_, _ = buf_push(&stmts, lc.scratch, tg)
+	seq, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), vty, sp)
+	return seq
+}
+
+emit_affine_overwrite :: proc(
+	lc: ^Lower_Ctx,
+	lsym: Local_Sym,
+	val_core: base.Core_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	loc := lc.s.locals.items[u32(lsym)]
+	vty := lc.b.types[u32(val_core)]
+	target_loc := ensure_local_slot(lc, lsym)
+	gloc := ensure_affine_guard_slot(lc, lsym)
+	close_fn := get_or_create_close_fn(lc, loc.type_id, vty, sp)
+	stmts: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts, 6)
+	defer buf_destroy(&stmts, lc.scratch)
+	tmp := make_temp_local(lc, vty, val_core, sp, &stmts)
+	if close_fn != base.INVALID_FUNC {
+		dr, _ := core_ir.emit_drop_affine(lc.b, target_loc, gloc, close_fn, lc.cty_unit, sp)
+		_, _ = buf_push(&stmts, lc.scratch, dr)
+	}
+	tg, _ := core_ir.emit_local_get(lc.b, tmp, vty, sp)
+	_, _ = buf_push(&stmts, lc.scratch, emit_write_local_sym(lc, lsym, tg, sp))
+	ct, _ := core_ir.emit_const_bool(lc.b, lc.cty_bool, true, sp)
+	gs, _ := core_ir.emit_local_set(lc.b, gloc, ct, lc.cty_unit, sp)
+	_, _ = buf_push(&stmts, lc.scratch, gs)
+	seq, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), lc.cty_unit, sp)
+	return seq
+}
+
+collect_pat_affine_locals :: proc(
+	lc: ^Lower_Ctx,
+	pat: base.Node_Id,
+	out: ^Dyn_Buf(Local_Sym),
+) {
+	if pat == base.INVALID_NODE {
+		return
+	}
+	s := lc.s
+	k := ast.ast_get_kind(s.ast_mod, pat)
+	d := ast.ast_get_data(s.ast_mod, pat)
+	if k == .Pat_Ident && s.node_res[u32(pat)].kind == .Local {
+		lsym := Local_Sym(s.node_res[u32(pat)].id)
+		if type_is_affine(s, s.locals.items[u32(lsym)].type_id) {
+			_, _ = buf_push(out, lc.scratch, lsym)
+		}
+		return
+	}
+	if k == .Pat_Or {
+		collect_pat_affine_locals(lc, base.Node_Id(d.a), out)
+		return
+	}
+	if k == .Pat_Record_Field {
+		collect_pat_affine_locals(lc, base.Node_Id(d.b), out)
+		return
+	}
+	if k == .Pat_Tuple || k == .Pat_List || k == .Pat_Record || k == .Pat_Ctor {
+		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		start := 1 if k == .Pat_Ctor else 0
+		for i := start; i < len(items); i += 1 {
+			collect_pat_affine_locals(lc, base.Node_Id(items[i]), out)
+		}
+	}
+}
+
+collect_stmt_new_affine_locals :: proc(
+	lc: ^Lower_Ctx,
+	st: base.Node_Id,
+	out: ^Dyn_Buf(Local_Sym),
+) {
+	s := lc.s
+	k := ast.ast_get_kind(s.ast_mod, st)
+	if k == .Assign {
+		res := s.node_res[u32(st)]
+		if res.kind == .Local && res.aux == 0 {
+			lsym := Local_Sym(res.id)
+			if type_is_affine(s, s.locals.items[u32(lsym)].type_id) {
+				_, _ = buf_push(out, lc.scratch, lsym)
+			}
+		}
+		return
+	}
+	if k == .Bind_Pattern {
+		d := ast.ast_get_data(s.ast_mod, st)
+		collect_pat_affine_locals(lc, base.Node_Id(d.a), out)
+	}
+}
+
+wrap_stmt_with_affine_drops :: proc(
+	lc: ^Lower_Ctx,
+	bind_core: base.Core_Id,
+	aff_locals: []Local_Sym,
+	rest_start: u32,
+	rest_end: u32,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
+	pre: Dyn_Buf(base.Core_Id)
+	buf_init(&pre, u32(len(aff_locals)) + 2)
+	defer buf_destroy(&pre, lc.scratch)
+	_, _ = buf_push(&pre, lc.scratch, bind_core)
+	for lsym in aff_locals {
+		gloc := ensure_affine_guard_slot(lc, lsym)
+		ct, _ := core_ir.emit_const_bool(lc.b, lc.cty_bool, true, sp)
+		gb, _ := core_ir.emit_let_bind(lc.b, gloc, ct, lc.cty_unit, sp)
+		_, _ = buf_push(&pre, lc.scratch, gb)
+	}
+	lc.tail_barrier += 1
+	wrapped := lower_stmt_slice(lc, rest_start, rest_end, sp)
+	lc.tail_barrier -= 1
+	for i := len(aff_locals) - 1; i >= 0; i -= 1 {
+		lsym := aff_locals[i]
+		loc := s.locals.items[u32(lsym)]
+		tloc := ensure_local_slot(lc, lsym)
+		gloc := lc.affine_guards[u32(lsym)]
+		cty := lc.b.locals.items[u32(tloc)].type_id
+		cfn := get_or_create_close_fn(lc, loc.type_id, cty, sp)
+		if cfn == base.INVALID_FUNC {
+			continue
+		}
+		dr, _ := core_ir.emit_drop_affine(lc.b, tloc, gloc, cfn, lc.cty_unit, sp)
+		rty := lc.b.types[u32(wrapped)]
+		wrapped, _ = core_ir.emit_try_finally(lc.b, wrapped, dr, rty, {}, sp)
+	}
+	_, _ = buf_push(&pre, lc.scratch, wrapped)
+	rty := lc.b.types[u32(wrapped)]
+	seq, _ := core_ir.emit_seq(lc.b, buf_slice(&pre), rty, sp)
+	return seq
+}
+
+init_fn_sink_param_guards :: proc(
+	lc: ^Lower_Ctx,
+	fd: Fn_Def,
+	stmts: ^Dyn_Buf(base.Core_Id),
+) {
+	s := lc.s
+	for p := u32(0); p < u32(fd.params_len); p += 1 {
+		if is_close_fn_def(s, fd.id) && p == 0 {
+			continue
+		}
+		if !is_fn_param_sink(s, fd.id, p) {
+			continue
+		}
+		lsym := s.fn_param_locals.items[fd.params_start + p]
+		gloc := ensure_affine_guard_slot(lc, lsym)
+		ct, _ := core_ir.emit_const_bool(lc.b, lc.cty_bool, true, fd.span)
+		gb, _ := core_ir.emit_let_bind(lc.b, gloc, ct, lc.cty_unit, fd.span)
+		_, _ = buf_push(stmts, lc.scratch, gb)
+	}
+}
+
+wrap_fn_sink_param_drops :: proc(
+	lc: ^Lower_Ctx,
+	fd: Fn_Def,
+	body_core: base.Core_Id,
+) -> base.Core_Id {
+	s := lc.s
+	cur := body_core
+	for pi := int(fd.params_len) - 1; pi >= 0; pi -= 1 {
+		p := u32(pi)
+		if is_close_fn_def(s, fd.id) && p == 0 {
+			continue
+		}
+		if !is_fn_param_sink(s, fd.id, p) {
+			continue
+		}
+		lsym := s.fn_param_locals.items[fd.params_start + p]
+		loc := s.locals.items[u32(lsym)]
+		tloc := lc.local_map[u32(lsym)]
+		gloc := lc.affine_guards[u32(lsym)]
+		cty := lc.b.locals.items[u32(tloc)].type_id
+		cfn := get_or_create_close_fn(lc, loc.type_id, cty, fd.span)
+		if cfn == base.INVALID_FUNC {
+			continue
+		}
+		dr, _ := core_ir.emit_drop_affine(lc.b, tloc, gloc, cfn, lc.cty_unit, fd.span)
+		rty := lc.b.types[u32(cur)]
+		cur, _ = core_ir.emit_try_finally(lc.b, cur, dr, rty, {}, fd.span)
+	}
+	return cur
+}

@@ -1,0 +1,23 @@
+-- feature: p2.lin.affine_resources
+-- expect-error: E0050
+
+type Connection
+    Connection(url: String)
+end
+
+fn Connection.close(c: Connection)
+    _ = c.url
+end
+
+fn consume(c: Connection) -> String
+    u = c.url
+    Connection.close(c)
+    u
+end
+
+export fn badUseAfterMove() -> String
+    conn = Connection(url: "db://local")
+    first = consume(conn)
+    second = conn.url
+    "{first}:{second}"
+end

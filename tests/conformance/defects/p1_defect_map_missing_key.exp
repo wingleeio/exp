@@ -1,0 +1,8 @@
+-- feature: p1.type.tuples_collections, p1.oracle.t0_differential
+-- expect-defect: true
+
+export fn main()
+    m = ["a": 1, "b": 2]
+    val = m["missing"]
+    print("{val}")
+end

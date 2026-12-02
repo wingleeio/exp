@@ -1,0 +1,54 @@
+-- feature: p1.val.mutable_value_semantics
+-- expect-stdout: 36,37
+-- expect-stdout: 20,99
+-- expect-stdout: 15,1
+-- expect-stdout: 10,20,30,40
+-- expect-stdout: 1.0,9.0
+-- assert-js: zero_runtime_bytes, monomorphic_fields, native_loop
+
+export type Point
+    Point(x: Float, y: Float)
+end
+
+export fn bumpAge(age: Int) -> (Int, Int)
+    orig = { name: "Ada", age: age }
+    copy = orig
+    copy.age = age + 1
+    (orig.age, copy.age)
+end
+
+export fn buildScaled(n: Int) -> List<Int>
+    xs = [0, 0, 0, 0]
+    for i in 0..n do
+        xs[i] = (i + 1) * 10
+    end
+    xs
+end
+
+export fn main()
+    (a1, a2) = bumpAge(36)
+    print("{a1},{a2}")
+
+    -- Value semantics: aliased list update must not mutate original
+    listA = [10, 20, 30]
+    listB = listA
+    listB[1] = 99
+    print("{listA[1]},{listB[1]}")
+
+    -- Uniquely owned record updated in place across loop
+    r = { x: 0, y: 1 }
+    for i in 1..=5 do
+        r.x = r.x + i
+    end
+    print("{r.x},{r.y}")
+
+    -- Uniquely owned list updated in place across loop
+    scaled = buildScaled(4)
+    print("{scaled[0]},{scaled[1]},{scaled[2]},{scaled[3]}")
+
+    -- Nominal record field assignment preserves value semantics
+    p1 = Point(x: 1.0, y: 2.0)
+    p2 = p1
+    p2.x = 9.0
+    print("{p1.x:.1},{p2.x:.1}")
+end

@@ -1,0 +1,85 @@
+-- feature: p4.cli.sig_roundtrip
+-- expect-stdout: sig_poly:42|Ada
+-- expect-stdout: sig_row:Grace
+-- expect-stdout: sig_eff:15:log=1
+-- expect-stdout: sig_err:ok:10|sub:neg|outer:zero
+-- expect-stdout: sig_async:99
+-- assert-js: monomorphic_fields
+
+export type SigError
+    NegValue(Int)
+    ZeroValue
+end
+
+export effect CounterLog
+    bump(label: String) -> Int
+end
+
+export handler MemCounterLog(n: Ref<Int>): CounterLog
+    fn bump(_label)
+        nxt = n.get() + 1
+        n.set(nxt)
+        nxt
+    end
+end
+
+export fn identity(x)
+    x
+end
+
+export fn getName(rec)
+    rec.name
+end
+
+export fn logAndAdd(a, b)
+    _ = CounterLog.bump("add")
+    a + b
+end
+
+export fn validateNum(n)
+    if n < 0 then
+        fail(NegValue(n))
+    end
+    if n == 0 then
+        fail(ZeroValue)
+    end
+    "ok:{n}"
+end
+
+export fn validateNonZero(n)
+    handle validateNum(n) with
+        fn Fail.raise(NegValue(_)) "sub:neg" end
+    end
+end
+
+export fn asyncDouble(n)
+    Async.yield()
+    n * 2 + 1
+end
+
+export fn main()
+    a = identity(42)
+    b = identity("Ada")
+    print("sig_poly:{a}|{b}")
+
+    r = { name: "Grace", rank: 1 }
+    print("sig_row:{getName(r)}")
+
+    hits = Ref.new(0)
+    sum = handle logAndAdd(7, 8) with MemCounterLog(hits) end
+    print("sig_eff:{sum}:log={hits.get()}")
+
+    e1 = handle validateNonZero(10) with
+        fn Fail.raise(ZeroValue) "outer:zero" end
+    end
+    e2 = handle validateNonZero(-3) with
+        fn Fail.raise(ZeroValue) "outer:zero" end
+    end
+    e3 = handle validateNonZero(0) with
+        fn Fail.raise(ZeroValue) "outer:zero" end
+    end
+    print("sig_err:{e1}|{e2}|{e3}")
+
+    av = asyncDouble(49)
+    print("sig_async:{av}")
+end

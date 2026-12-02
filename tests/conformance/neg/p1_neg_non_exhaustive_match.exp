@@ -1,0 +1,15 @@
+-- feature: p1.ctrl.match_maranget
+-- expect-error: E0043
+
+type Color
+    Red
+    Green
+    Blue
+end
+
+export fn badMatch(c: Color) -> Int
+    match c with
+        Red then 1
+        Green then 2
+    end
+end

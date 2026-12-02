@@ -1,0 +1,29 @@
+-- feature: p2.err.defects_separation, p2.lin.defer_lifo_cleanup
+-- expect-stdout: before_overflow
+-- expect-stdout: close:ovf_guard
+-- expect-stdout: defer:ovf_defer
+-- expect-defect: true
+
+type OvfGuard
+    OvfGuard(tag: String)
+end
+
+fn OvfGuard.close(g: OvfGuard)
+    print("close:{g.tag}")
+end
+
+export fn main()
+    _ = handle
+        defer print("defer:ovf_defer")
+        g = OvfGuard(tag: "ovf_guard")
+        _ = g.tag
+        print("before_overflow")
+        maxInt = 9_223_372_036_854_775_807
+        _ = maxInt + 1
+    with
+        fn Fail.raise(_)
+            print("BUG_CAUGHT_OVERFLOW")
+            ()
+        end
+    end
+end

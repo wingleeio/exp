@@ -1,0 +1,6 @@
+-- feature: p1.oracle.t0_differential
+-- expect-defect: true
+
+export fn main()
+    assert(1 == 2)
+end

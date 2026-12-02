@@ -1,0 +1,18 @@
+-- feature: p2.lin.multishot_safety, p2.lin.defer_lifo_cleanup
+-- expect-error: E0049
+
+effect Choose
+    pick() -> Bool
+end
+
+export fn badMultiShotDefer() -> List<Int>
+    handle
+        defer print("cleanup")
+        if Choose.pick() then 1 else 2 end
+    with
+        fn value(x) [x] end
+        fn Choose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+end

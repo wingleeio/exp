@@ -1,0 +1,57 @@
+-- feature: p2.js.tier1_service_inline
+-- expect-stdout: hot:15250
+-- expect-stdout: accum:30
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields, native_loop
+
+effect ScaleCfg
+    factor() -> Int
+    bias() -> Int
+end
+
+effect StepMath
+    transform(x: Int) -> Int
+end
+
+effect Accum
+    add(n: Int) -> Unit
+    total() -> Int
+end
+
+handler StaticCfg: ScaleCfg
+    fn factor() 3 end
+    fn bias() 1 end
+end
+
+handler LinearMath: StepMath
+    fn transform(x) x * ScaleCfg.factor() + ScaleCfg.bias() end
+end
+
+handler LocalAccum: Accum
+    acc = Ref.new(0)
+    fn add(n) acc.set(acc.get() + n) end
+    fn total() acc.get() end
+end
+
+export fn computeSeries(n: Int) -> Int
+    use handle LinearMath, StaticCfg
+    sum = 0
+    for i in 1..=n do
+        sum = sum + StepMath.transform(i)
+    end
+    sum
+end
+
+export fn sumEvens(n: Int) -> Int
+    use handle LocalAccum
+    for i in 1..=n do
+        if i % 2 == 0 then
+            Accum.add(i)
+        end
+    end
+    Accum.total()
+end
+
+export fn main()
+    print("hot:{computeSeries(100)}")
+    print("accum:{sumEvens(10)}")
+end

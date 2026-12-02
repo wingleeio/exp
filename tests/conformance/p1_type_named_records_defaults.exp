@@ -1,0 +1,63 @@
+-- feature: p1.type.named_records_defaults
+-- expect-stdout: 5000,3,none
+-- expect-stdout: dark,14,none
+-- expect-stdout: light,14,none
+-- expect-stdout: solar,18,hi
+-- expect-stdout: url1:5000:2:none
+-- expect-stdout: url2:5000:5:none
+-- expect-stdout: url3:5000:2:tok
+-- assert-js: monomorphic_fields
+
+export type RequestOptions
+    timeoutMs: Int = 5000
+    retries: Int = 2
+    bearerToken: Option<String>
+end
+
+export type Settings
+    theme: String
+    fontSize: Int = 14
+    note: Option<String>
+end
+
+export fn defaultRequest() -> RequestOptions
+    { retries: 3 }
+end
+
+export fn describeRequest(url: String, opts: RequestOptions) -> String
+    tok = match opts.bearerToken with
+        Some(t) then t
+        None then "none"
+    end
+    "{url}:{opts.timeoutMs}:{opts.retries}:{tok}"
+end
+
+export fn formatSettings(s: Settings) -> String
+    n = match s.note with
+        Some(v) then v
+        None then "none"
+    end
+    "{s.theme},{s.fontSize},{n}"
+end
+
+export fn main()
+    req = defaultRequest()
+    reqTok = match req.bearerToken with
+        Some(t) then t
+        None then "none"
+    end
+    print("{req.timeoutMs},{req.retries},{reqTok}")
+
+    -- All three named-record construction styles
+    s1 = Settings({ theme: "dark" })
+    s2 = Settings(theme: "light")
+    s3: Settings = { theme: "solar", fontSize: 18, note: Some("hi") }
+    print(formatSettings(s1))
+    print(formatSettings(s2))
+    print(formatSettings(s3))
+
+    -- Trailing named record argument: omitted entirely, partially filled, and Option filled
+    print(describeRequest("url1"))
+    print(describeRequest("url2", { retries: 5 }))
+    print(describeRequest("url3", { bearerToken: Some("tok") }))
+end

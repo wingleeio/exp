@@ -1,0 +1,49 @@
+-- feature: p4.inc.reachability_dce
+-- expect-stdout: dce_live:45
+-- expect-stdout: dce_active:active:ok
+-- assert-js: no_async_promise, monomorphic_fields
+-- assert-js-not-contains: deadUnusedHelper
+-- assert-js-not-contains: deadSecondaryHelper
+-- assert-js-not-contains: DeadTelemetryHandler
+
+effect DeadTelemetry
+    send(tag: String) -> Unit
+end
+
+handler DeadTelemetryHandler: DeadTelemetry
+    fn send(_tag)
+        ()
+    end
+end
+
+fn deadUnusedHelper(x: Int) -> Int
+    x * 100 + 7
+end
+
+fn deadSecondaryHelper(x: Int) -> Int
+    deadUnusedHelper(x) + 1
+end
+
+export effect ActiveService
+    status() -> String
+end
+
+export handler LiveActiveService: ActiveService
+    fn status()
+        "active:ok"
+    end
+end
+
+export fn liveCompute(n: Int) -> Int
+    acc = 0
+    for i in 0..n do
+        acc = acc + i
+    end
+    acc
+end
+
+export fn main()
+    print("dce_live:{liveCompute(10)}")
+    st = handle ActiveService.status() with LiveActiveService end
+    print("dce_active:{st}")
+end

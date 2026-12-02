@@ -1,0 +1,626 @@
+package js_backend
+
+Runtime_Flag :: enum u8 {
+	Defect,
+	Int64_Norm,
+	Int64_Arith,
+	Int64_Div,
+	Int64_Wrap,
+	Int64_Bit,
+	Int64_Inc,
+	Int_Boundary,
+	Fail_Sync,
+	Abort_Sync,
+	Option_Unwrap,
+	Option_Nested,
+	Rec_Open,
+	List_Bounds,
+	List_Hofs,
+	Bytes_Helpers,
+	Str_Helpers,
+	Fmt_Show,
+	Fmt_Spec,
+	Eq_Deep,
+	Cmp_Deep,
+	Vector_Rt,
+	Map_Rt,
+	Async_Rt,
+	Vclock_Rt,
+	Cps_Rt,
+	Cps_Ctrl_Rt,
+	Async_Cps_Rt,
+	Extern_Validate,
+	Tco_Mutual,
+	Generic_Iter,
+}
+
+Runtime_Needs :: bit_set[Runtime_Flag; u32]
+
+@(private = "package")
+close_runtime_needs :: proc(raw: Runtime_Needs) -> Runtime_Needs {
+	n := raw
+	if .Vclock_Rt in n {
+		n += {.Async_Rt}
+	}
+	if .Async_Cps_Rt in n {
+		n += {.Cps_Rt, .Async_Rt}
+	}
+	if .Cps_Ctrl_Rt in n {
+		n += {.Cps_Rt}
+	}
+	if .Async_Rt in n {
+		n += {.Fail_Sync, .Defect, .Option_Nested}
+	}
+	if .List_Hofs in n {
+		n += {.Eq_Deep, .Cmp_Deep}
+	}
+	if .Map_Rt in n {
+		n += {.Defect, .Cmp_Deep, .Option_Nested}
+	}
+	if .Vector_Rt in n {
+		n += {.Defect, .Option_Nested}
+	}
+	if .Fmt_Spec in n {
+		n += {.Fmt_Show}
+	}
+	if .Int64_Arith in n || .Int64_Div in n || .Int_Boundary in n || .Extern_Validate in n {
+		n += {.Defect, .Int64_Norm}
+	}
+	if .Int64_Wrap in n || .Int64_Bit in n || .Int64_Inc in n || .Str_Helpers in n {
+		n += {.Int64_Norm}
+	}
+	if .Option_Unwrap in n || .Option_Nested in n || .List_Bounds in n || .Bytes_Helpers in n {
+		n += {.Defect}
+	}
+	return n
+}
+
+@(private = "file")
+js_parts :: proc(em: ^Js_Emitter, parts: []string) -> bool {
+	for p in parts {
+		if !js_str(em, p) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+rt_emit_core_int :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if .Defect in n {
+		cnt^ += 1
+		if !js_str(em, "const $defect=(k,m)=>{throw{$defect:k,message:m??k};};\n") {
+			return false
+		}
+	}
+	if .Int64_Norm in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"const $M=9007199254740991n,$S=Number($M),$B=BigInt,$I=$B.asIntN,",
+			"$N=v=>typeof v===\"number\",$n64=b=>b>=-$M&&b<=$M?Number(b):b,$w64=b=>$n64($I(64,b));\n",
+		}) {
+			return false
+		}
+	}
+	if .Int64_Arith in n || .Int64_Div in n {
+		if !js_str(em, "const $c64=r=>($I(64,r)!==r&&$defect(\"Int_Overflow\"),$n64(r));\n") {
+			return false
+		}
+	}
+	if .Int64_Arith in n {
+		cnt^ += 4
+		if !js_parts(em, []string{
+			"const $add64=(a,b)=>{if($N(a)&&$N(b)){const r=a+b;if(r>=-$S&&r<=$S)return r;}",
+			"return $c64($B(a)+$B(b));},",
+			"$sub64=(a,b)=>{if($N(a)&&$N(b)){const r=a-b;if(r>=-$S&&r<=$S)return r;}",
+			"return $c64($B(a)-$B(b));},",
+			"$mul64=(a,b)=>{if($N(a)&&$N(b)){const r=a*b;if(r>=-$S&&r<=$S)return r||0;}",
+			"return $c64($B(a)*$B(b));},",
+			"$neg64=a=>$N(a)?-a||0:$c64(-a);\n",
+		}) {
+			return false
+		}
+	}
+	if .Int64_Div in n {
+		cnt^ += 2
+		if !js_parts(em, []string{
+			"const $div64=(a,b)=>{if(b===0||b===0n)$defect(\"Div_By_Zero\");",
+			"return $N(a)&&$N(b)?Math.trunc(a/b)||0:$c64($B(a)/$B(b));},",
+			"$rem64=(a,b)=>{if(b===0||b===0n)$defect(\"Div_By_Zero\");",
+			"if($N(a)&&$N(b))return(a%b)||0;",
+			"if(a===-9223372036854775808n&&(b===-1||b===-1n))$defect(\"Int_Overflow\");",
+			"return $n64($B(a)%$B(b));};\n",
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+rt_emit_int_extra :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if .Int64_Wrap in n {
+		cnt^ += 3
+		if !js_parts(em, []string{
+			"const $addw64=(a,b)=>$w64($B(a)+$B(b)),$subw64=(a,b)=>$w64($B(a)-$B(b)),",
+			"$mulw64=(a,b)=>$w64($B(a)*$B(b));\n",
+		}) {
+			return false
+		}
+	}
+	if .Int64_Bit in n {
+		cnt^ += 7
+		if !js_parts(em, []string{
+			"const $bnot64=a=>$w64(~$B(a)),$band64=(a,b)=>$w64($B(a)&$B(b)),",
+			"$bor64=(a,b)=>$w64($B(a)|$B(b)),$bxor64=(a,b)=>$w64($B(a)^$B(b)),",
+			"$shl64=(a,b)=>$w64($B(a)<<($B(b)&63n)),$shr64=(a,b)=>$w64($B(a)>>($B(b)&63n)),",
+			"$ushr64=(a,b)=>$w64($B.asUintN(64,$B(a))>>($B(b)&63n));\n",
+		}) {
+			return false
+		}
+	}
+	if .Int64_Inc in n {
+		cnt^ += 1
+		if !js_str(em, "const $inc64=x=>$N(x)?(x<$S?x+1:9007199254740992n):$n64(x+1n);\n") {
+			return false
+		}
+	}
+	if .Int_Boundary in n {
+		cnt^ += 2
+		if !js_parts(em, []string{
+			"const $inInt=v=>((typeof v!==\"bigint\"||$I(64,v)!==v)&&",
+			"$defect(\"Extern_Contract\",\"Int\"),$n64(v)),",
+			"$outInt=v=>typeof v===\"bigint\"?v:$B(v);\n",
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+rt_emit_effects_opt_rec :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if .Fail_Sync in n {
+		cnt^ += 1
+		if !js_str(em, "const $FAIL=Symbol.for(\"exp.fail.v1\"),$err={k:0,v:void 0},$CANCEL=-1;\n") {
+			return false
+		}
+	}
+	if .Abort_Sync in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"const $ABORT=Object.freeze({$abort:1}),$abortSlot={id:0,v:void 0};",
+			"let $abortSeq=0;\n",
+		}) {
+			return false
+		}
+	}
+	if .Tco_Mutual in n {
+		cnt^ += 1
+		if !js_str(em, "const $TCO=Symbol(),$tb={f:null,a:null};\n") {
+			return false
+		}
+	}
+	if .Option_Unwrap in n && !(.Option_Nested in n) {
+		cnt^ += 1
+		if !js_str(em, "const $uO=o=>(o===void 0&&$defect(\"Unwrap_None\"),o);\n") {
+			return false
+		}
+	}
+	if .Option_Nested in n {
+		cnt^ += 4
+		if !js_parts(em, []string{
+			"class $Opt{constructor(d){this.d=d;}}const $O0=new $Opt(0),",
+			"$some=v=>v===void 0?$O0:v instanceof $Opt?new $Opt(v.d+1):v,",
+			"$val=o=>o instanceof $Opt?o.d?new $Opt(o.d-1):void 0:o,",
+			"$uO=o=>o===void 0?$defect(\"Unwrap_None\"):o,$uN=o=>$val($uO(o));\n",
+		}) {
+			return false
+		}
+	}
+	if .Rec_Open in n {
+		cnt^ += 3
+		if !js_parts(em, []string{
+			"const $rM=(r,k,d,p)=>{const q=k+\"$\";for(const x in r){",
+			"const m=x===k?0:x.startsWith(q)?+x.slice(q.length):-1;",
+			"if(m<0||d>0||m>0)p.push([m<0?x:m+d?q+(m+d):k,r[x]]);}",
+			"return Object.fromEntries(p.sort((a,b)=>a[0]<b[0]?-1:1));},",
+			"$rE=(r,k,v)=>$rM(r,k,1,[[k,v]]),$rR=(r,k)=>$rM(r,k,-1,[]),",
+			"$rU=(r,u)=>Object.assign({...r},Object.fromEntries(u));\n",
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+rt_emit_list_bytes :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if .List_Bounds in n || .Bytes_Helpers in n || .Vector_Rt in n {
+		if !js_parts(em, []string{
+			"const $ix=(i,n)=>((typeof i!==\"number\"||i<0||i>=n)&&$defect(\"Index_Bounds\"),i);\n",
+		}) {
+			return false
+		}
+	}
+	if .List_Bounds in n || .Bytes_Helpers in n || .Str_Helpers in n || .Vector_Rt in n {
+		if !js_parts(em, []string{
+			"const $cl=(n,s,e)=>{const l=s<0?0:s>n?n:Number(s);",
+			"return[l,e<l?l:e>n?n:Number(e)];};\n",
+		}) {
+			return false
+		}
+	}
+	if .List_Bounds in n {
+		cnt^ += 5
+		if !js_parts(em, []string{
+			"const $listGet=(a,i)=>a[$ix(i,a.length)],",
+			"$listGetOpt=(a,i)=>typeof i===\"number\"&&i>=0&&i<a.length?a[i]:void 0,",
+			"$listSet=(a,i,v)=>{const c=a.slice();c[$ix(i,a.length)]=v;return c;},",
+			"$listSetMut=(a,i,v)=>(a[$ix(i,a.length)]=v,a),",
+			"$listSlice=(a,s,e)=>a.slice(...$cl(a.length,s,e));\n",
+		}) {
+			return false
+		}
+		if .Option_Nested in n {
+			cnt^ += 1
+			if !js_str(
+				em,
+				"const $listGetOptN=(a,i)=>typeof i===\"number\"&&i>=0&&i<a.length?$some(a[i]):void 0;\n",
+			) {
+				return false
+			}
+		}
+	}
+	if .List_Hofs in n {
+		cnt^ += 11
+		if !js_parts(em, []string{
+			"const $listIndexOf=(a,v)=>{for(let i=0;i<a.length;i++)if($eq(a[i],v))return i;},",
+			"$listContains=(a,v)=>$listIndexOf(a,v)!==undefined,",
+			"$listMap=(a,f)=>{const r=[];for(let i=0;i<a.length;i++)r.push(f(a[i]));return r;},",
+			"$listFilter=(a,f)=>{const r=[];for(const x of a)if(f(x))r.push(x);return r;},",
+			"$listFold=(a,v,f)=>{for(const x of a)v=f(v,x);return v;},",
+			"$listEach=(a,f)=>{for(const x of a)f(x);},",
+			"$listAny=(a,f)=>{for(const x of a)if(f(x))return true;return false;},",
+			"$listAll=(a,f)=>{for(const x of a)if(!f(x))return false;return true;},",
+			"$listFlatMap=(a,f)=>{const r=[];for(const x of a)for(const y of f(x))r.push(y);return r;},",
+			"$listSort=(a,c)=>a.slice().sort(c||$cmp),",
+			"$listZip=(a,b)=>{const r=[];for(let i=0;i<a.length&&i<b.length;i++)",
+			"r.push({_0:a[i],_1:b[i]});return r;};\n",
+		}) {
+			return false
+		}
+	}
+	return rt_emit_bytes_helpers(em, n, cnt)
+}
+
+@(private = "file")
+rt_emit_bytes_helpers :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if !(.Bytes_Helpers in n) {
+		return true
+	}
+	cnt^ += 6
+	return js_parts(em, []string{
+		"const $bytesNew=x=>Array.isArray(x)?Uint8Array.from(x,v=>Number(v)&255):",
+		"new Uint8Array(Number(x||0)),",
+		"$bytesGet=(b,i)=>b[$ix(i,b.length)],",
+		"$bytesGetOpt=(b,i)=>typeof i===\"number\"&&i>=0&&i<b.length?b[i]:undefined,",
+		"$bytesSet=(b,i,v,m)=>{const o=m?b:b.slice();o[$ix(i,b.length)]=Number(v)&255;return o;},",
+		"$bytesSlice=(b,s,e)=>b.slice(...$cl(b.length,s,e)),",
+		"$bytesConcat=(a,b)=>{const r=new Uint8Array(a.length+b.length);",
+		"r.set(a);r.set(b,a.length);return r;};\n",
+	})
+}
+
+@(private = "file")
+rt_emit_fmt_show :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if !(.Fmt_Show in n) {
+		return true
+	}
+	cnt^ += 3
+	if !js_parts(em, []string{
+		"const $sD=v=>$show(v,1),",
+		"$sO=(v,d)=>v===void 0?\"None\":\"Some(\"+(d>1?$sO($val(v),d-1):$sD(d?$val(v):v))+\")\",",
+		"$show=(v,q)=>{let t=typeof v,k,j=(a,f=$sD)=>a.map(f).join(\", \");",
+		"return t[0]==\"s\"?q?JSON.stringify(v).replace(/\\\\u0000/g,\"\\\\0\"):v:",
+		"t[0]==\"n\"?Object.is(v,-0)?\"-0\":\"\"+v:t[0]==\"u\"?\"()\":t[0]==\"f\"?\"<fn>\":",
+		"t[0]!=\"o\"||!v?\"\"+v:Array.isArray(v)?\"[\"+j(v)+\"]\":",
+		"ArrayBuffer.isView(v)?\"Bytes([\"+v.join(\", \")+\"])\":",
+	}) {
+		return false
+	}
+	if .Vector_Rt in n && !js_str(em, "v.$vec?\"Vector([\"+j($vL(v))+\"])\":") {
+		return false
+	}
+	if .Map_Rt in n &&
+		!js_str(em, "v.$map?v.n?\"[\"+j($mE(v),e=>$sD(e._0)+\": \"+$sD(e._1))+\"]\":\"[:]\":") {
+		return false
+	}
+	return js_parts(em, []string{
+		"(k=Object.keys(v)).length?k.every((x,i)=>x==\"_\"+i)?\"(\"+j(k,x=>$sD(v[x]))+\")\":",
+		"\"{ \"+j(k,x=>x+\": \"+$sD(v[x]))+\" }\":\"{}\";};\n",
+	})
+}
+
+@(private = "file")
+rt_emit_fmt_spec :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if !(.Fmt_Spec in n) {
+		return true
+	}
+	cnt^ += 1
+	return js_parts(em, []string{
+		"const $fmt=(v,p,o)=>{let m=p&&/^([^<>^]?[<>^])?([+\\- ])?(#)?(0)?(\\d+)?",
+		"(?:\\.(\\d+))?([xXbBoOeEfFgG?])?$/u.exec(p),O=o&&$sO(v,o-1);",
+		"if(!m)return O||$show(v);let[,a=\"\",g,h,z,w,d,t=\"\"]=m,c=t.toLowerCase(),",
+		"b={b:2,o:8,x:16}[c],T=typeof v,B=T[1]==\"i\",n=!o&&c!=\"?\"&&(B||T[0]==\"n\"),px=\"\",s,zp=0;",
+		"if(n){let ng=v<0||Object.is(v,-0),av=B?ng?-v:v:Math.abs(v),q=+(d??6);zp=B||isFinite(v);",
+		"px=(v!=v?\"\":ng?\"-\":g&&g!=\"-\"?g:\"\")+(zp&&b&&h?\"0\"+t:\"\");",
+		"s=!zp?\"\"+av:b?BigInt(av).toString(b):c==\"e\"?(+av).toExponential(q):",
+		"c==\"f\"||d?(+av).toFixed(q):\"\"+av;zp&&t!=c&&(s=s.toUpperCase());}",
+		"else s=O||$show(v,c==\"?\"),d&&(s=[...s].slice(0,+d).join(\"\"));",
+		"let P=(w|0)-px.length-[...s].length;if(P>0){if(z&&!a&&zp)return px+\"0\".repeat(P)+s;",
+		"let u=[...a],f=u[1]?u[0]:\" \",l=u.at(-1)||(n?\">\":\"<\"),L=l==\">\"?P:l==\"^\"?P>>1:0;",
+		"return f.repeat(L)+px+s+f.repeat(P-L);}return px+s;};\n",
+	})
+}
+
+@(private = "file")
+rt_emit_str_fmt :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if .Str_Helpers in n {
+		cnt^ += 7
+		if !js_parts(em, []string{
+			"const $strLenBytes=s=>new TextEncoder().encode(s).length,",
+			"$strLenChars=s=>Array.from(s).length,",
+			"$strIndexOf=(s,u)=>{const i=s.indexOf(u);return i<0?undefined:i;},",
+			"$strSlice=(s,a,b)=>{const c=Array.from(s);return c.slice(...$cl(c.length,a,b)).join(\"\");},",
+			"$strToInt=s=>{const t=s.trim();if(!/^[+-]?\\d+$/.test(t))return;",
+			"const b=$B(t);return $I(64,b)===b?$n64(b):undefined;},",
+			"$strToFloat=s=>{const t=s.trim();if(!t)return;const v=+t;return Number.isNaN(v)?undefined:v;},",
+			"$strFromBytes=b=>{try{return new TextDecoder(\"utf-8\",{fatal:true}).decode(b);}catch{}};\n",
+		}) {
+			return false
+		}
+	}
+	return rt_emit_fmt_show(em, n, cnt) && rt_emit_fmt_spec(em, n, cnt)
+}
+
+@(private = "file")
+rt_emit_eq_cmp_iter :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if .Eq_Deep in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"const $eq=(a,b)=>{if(a===b)return true;if(!a||!b||typeof a!=\"object\"||",
+			"a.constructor!==b.constructor)return false;",
+			"const K=Object.keys,k=K(a);if(k.length!==K(b).length)return false;",
+			"for(const x of k)if(!(x in b)||!$eq(a[x],b[x]))return false;return true;};\n",
+		}) {
+			return false
+		}
+	}
+	if .Cmp_Deep in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"const $cmp=(a,b)=>{if(a===b)return 0;if(!a||!b||typeof a!=\"object\")return a<b?-1:1;",
+			"const K=Object.keys,x=K(a),y=K(b);for(let i=0,c;i<x.length&&i<y.length;i++){",
+			"if(x[i]!==y[i])return x[i]<y[i]?-1:1;if(c=$cmp(a[x[i]],b[y[i]]))return c;}",
+			"return x.length-y.length;};\n",
+		}) {
+			return false
+		}
+	}
+	if .Generic_Iter in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"function* $iter(c){if(c&&\"inc\" in c){let i=c.start;while(c.inc?i<=c.end:i<c.end){",
+			"yield i;i=typeof i===\"number\"&&i<9007199254740991?i+1:BigInt(i)+1n;}}",
+			"else yield*(c&&c.$map?$mE(c):c&&c.$vec?$vL(c):c);}\n",
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+rt_emit_vector :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if !(.Vector_Rt in n) {
+		return true
+	}
+	cnt^ += 9
+	return js_parts(em, []string{
+		"const $vg=(v,i)=>{let n=v.r,s=v.sh;for(;s;s-=5)n=n[(i>>>s)&31];return n[i&31];},",
+		"$vs=(n,s,i,x)=>{const c=n.slice(),k=(i>>>s)&31;c[k]=s?$vs(c[k]||[],s-5,i,x):x;return c;},",
+		"$vN=()=>({$vec:1,len:0,sh:0,r:[]}),$vG=(v,i)=>$vg(v,$ix(i,v.len)),",
+		"$vO=(v,i)=>typeof i===\"number\"&&i>=0&&i<v.len?$some($vg(v,i)):undefined,",
+		"$vT=(v,i,x)=>({...v,r:$vs(v.r,v.sh,$ix(i,v.len),x)}),",
+		"$vP=(v,x)=>{let s=v.sh,r=v.r;if(v.len>>>s>31)r=[r],s+=5;",
+		"return{$vec:1,len:v.len+1,sh:s,r:$vs(r,s,v.len,x)};},",
+		"$vX=v=>v.len?{_0:{...v,len:v.len-1},_1:$vg(v,v.len-1)}:undefined,",
+		"$vL=v=>Array.from({length:v.len},(_,i)=>$vg(v,i)),",
+		"$vF=a=>{let v=$vN();for(const x of a)v=$vP(v,x);return v;},",
+		"$vC=(v,s,e)=>$vF($vL(v).slice(...$cl(v.len,s,e)));\n",
+	})
+}
+
+@(private = "file")
+rt_emit_map :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if !(.Map_Rt in n) {
+		return true
+	}
+	cnt^ += 11
+	return js_parts(em, []string{
+		"const $mk=t=>t?.l?.h===t?.h?{...t.l,r:{...t,l:t.l.r}}:t,",
+		"$mp=t=>t?.r?.r&&t.h===t.r.r.h?{...t.r,h:t.r.h+1,l:{...t,r:t.r.l}}:t,",
+		"$mi=(t,k,v,c,a)=>{if(!t)return a.d=1,{k,v,h:1,l:0,r:0};const d=c(k,t.k);",
+		"return d?$mp($mk(d<0?{...t,l:$mi(t.l,k,v,c,a)}:{...t,r:$mi(t.r,k,v,c,a)})):{...t,k,v};},",
+		"$mf=(m,k)=>{for(let t=m.t,d;t;t=d<0?t.l:t.r)if(!(d=m.c(k,t.k)))return t;},",
+		"$mw=(t,m,o=[])=>(t&&($mw(t.l,m,o),o.push(m?m<2?t.v:{_0:t.k,_1:t.v}:t.k),$mw(t.r,m,o)),o),",
+		"$mN=c=>({$map:1,c:c||$cmp,n:0,t:0}),",
+		"$mS=(m,k,v,a={d:0})=>({...m,t:$mi(m.t,k,v,m.c,a),n:m.n+a.d}),",
+		"$mF=(c,p)=>{let m=$mN(c);for(const x of p)m=$mS(m,x[0]??x._0,x[1]??x._1);return m;},",
+		"$mG=(m,k)=>($mf(m,k)??$defect(\"Missing_Key\")).v,",
+		"$mO=(m,k)=>{const r=$mf(m,k);return r?$some(r.v):undefined;},",
+		"$mH=(m,k)=>!!$mf(m,k),$mK=m=>$mw(m.t,0),$mV=m=>$mw(m.t,1),$mE=m=>$mw(m.t,2),",
+		"$mM=(a,b)=>{for(const e of $mE(b))a=$mS(a,e._0,e._1);return a;},",
+		"$mD=(m,k)=>{let r=$mN(m.c);for(const e of $mE(m))",
+		"if(m.c(e._0,k))r=$mS(r,e._0,e._1);return r;};\n",
+	})
+}
+
+@(private = "file")
+rt_emit_async_core :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if !(.Async_Rt in n) {
+		return true
+	}
+	cnt^ += 12
+	return js_parts(em, []string{
+		"let $yc=0;const $P=Promise,$W=g=>new $P(g),$F=$FAIL,$U=Number,$V=void 0,",
+		"$mkF=(p,k)=>({scope:{x:!!p?.x,k:p?p.k:k,c:[],h:new Set,e:0},",
+		"errK:0,errV:0,abortId:0,abortV:0,st:0,p:0}),$rootFiber=k=>$mkF(0,k),",
+		"$onC=(s,g)=>s.x?(g(),()=>0):(s.h.add(g),()=>s.h.delete(g)),",
+		"$wQ=(f,q,o,v)=>$W(r=>{o.r=r;q.push(o);o.u=$onC(f.scope,()=>{o.x||(o.x=1,$cF(f),r(v));});}),",
+		"$pop=q=>{for(let w;w=q.shift();)if(!w.x)return w.x=1,w.u(),w;},",
+		"$cS=s=>{if(!s.x){s.x=1;s.c.map(c=>$cS(c.scope));s.h.forEach(g=>g());s.h.clear();}},",
+		"$cF=f=>f.scope.x&&(f.errK=$CANCEL,f.errV=$V,1),$sE=(s,f)=>s.e||={k:f.errK,v:f.errV},",
+		"$aSp=(f,g)=>{const s=f.scope,c=$mkF(s);s.c.push(c);c.p=(async()=>{",
+		"let r=$cF(c)?$F:await g(c);return r===$F?",
+		"(c.st=c.errK===$CANCEL?2:($sE(s,c),$cS(s),3),r):(c.st=1,r);})();return c;},",
+		"$aSc=async(f,g)=>{const p=f.scope,sf=$mkF(p),s=sf.scope,u=$onC(p,()=>$cS(s));let r;",
+		"try{r=await g(sf);}finally{u();r===$F&&sf.errK!==$CANCEL&&$sE(s,sf);",
+		"(s.e||p.x)&&$cS(s);for(const c of s.c)await c.p;}",
+		"return s.e?(f.errK=s.e.k,f.errV=s.e.v,$F):$cF(f)?$F:r;},",
+		"$aJn=async(f,c)=>((c=await c.p),$cF(f)?$F:c),$aCn=c=>$cS(c.scope),$aSt=c=>c.st,",
+		"$aAl=(f,a)=>$aSc(f,async s=>(a=await $P.all(a.map(g=>$aSp(s,g).p)),a.includes($F)?$F:a)),",
+		"$aAr=async(f,r,o={})=>((f=await $aAl(f,Object.values(r)))===$F?f:",
+		"(Object.keys(r).map((x,i)=>o[x]=f[i]),o)),",
+		"$aRc=(f,a)=>$aSc(f,async s=>(a.length||$defect(\"Unreachable\"),",
+		"a=await $P.race(a.map(g=>$aSp(s,g).p)),$cS(s.scope),a)),",
+		"$aRt=async(f,n,g)=>{for(let i=$U(n),r;i--;){",
+		"if((r=await g(f))!==$F||f.errK===$CANCEL||!i)return r;f.errK=f.errV=0;}return $F;},",
+		"$aPr=(f,x,l,g,s=$sNw(l))=>$aAl(f,x.map(v=>c=>$sHd(c,s,k=>g(k,v)))),",
+	})
+}
+
+@(private = "file")
+rt_emit_async_prims :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if !(.Async_Rt in n) {
+		return true
+	}
+	cnt^ += 10
+	if !js_parts(em, []string{
+		"$aTm=(f,m)=>$W(r=>{let t=setTimeout(()=>(u(),r($cF(f)?$F:$V)),m),",
+		"u=$onC(f.scope,()=>(clearTimeout(t),$cF(f),r($F)));}),",
+		"$aSl=(f,m,k=f.scope.k)=>$cF(f)?$F:k?k.sleep(f,$U(m)):$aTm(f,$U(m)),",
+		"$aNw=f=>f.scope.k?.now()??Date.now(),",
+		"$aYd=async(f,k=f.scope.k)=>$cF(f)?$F:k?k.yield(f):",
+		"++$yc&1023?(await 0,await 0,$cF(f)?$F:$V):$aTm(f,0),",
+		"$aTo=(f,m,g)=>$aSc(f,async s=>{let d=0,w=$aSp(s,g),t=$aSp(s,async c=>{",
+		"await $aSl(c,m)===$F||d||$cS(s.scope);}),r=await w.p;",
+		"return d=1,$cS(t.scope),r===$F?w.errK===$CANCEL&&!$cF(f)?$V:r:$some(r);}),",
+		"$sNw=n=>({p:$U(n),q:[]}),$sHd=async(f,s,g)=>{if($cF(f))return $F;",
+		"if(s.p)s.p--;else if(!await $wQ(f,s.q,{},0))return $F;",
+		"try{return $cF(f)?$F:await g(f);}finally{const w=$pop(s.q);w?w.r(1):s.p++;}},",
+		"$cNw=m=>({m:$U(m||0),b:[],r:[],w:[],x:0}),$cSd=(f,c,v,k)=>$cF(f)?$F:c.x?$defect(\"Panic\"):",
+		"(k=$pop(c.r))?(k.r($some(v)),$V):!c.m||c.b.length<c.m?(c.b.push(v),$V):$wQ(f,c.w,{v},$F),",
+		"$cRv=async(f,c,v,w)=>$cF(f)?$F:c.b.length?(v=c.b.shift(),(w=$pop(c.w))&&",
+		"(c.b.push(w.v),w.r()),$some(v)):c.x?$V:(v=await $wQ(f,c.r,{},$F),$cF(f)?$F:v),",
+		"$cCl=c=>{for(let k=c.x=1;k=$pop(c.r);)k.r();};\n",
+	}) {
+		return false
+	}
+	if .Vclock_Rt in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"function $makeVClock(){let t=0,s=0,a=0;const q=[],ts=[],",
+			"k=()=>{a||(!q.length&&!ts.length)||(a=1,setTimeout(p,0));},",
+			"w=e=>{e.x||(e.x=1,e.u(),e.r($cF(e.f)?$F:$V));},",
+			"p=()=>{a=0;if(q.length)for(const e of q.splice(0))w(e);else{",
+			"ts.sort((x,y)=>x.d-y.d||x.s-y.s);while(ts.length&&ts[0].x)ts.shift();if(ts.length){",
+			"t=ts[0].d;const b=[];while(ts.length&&ts[0].d===t)b.push(ts.shift());for(const e of b)w(e);}}",
+			"k();},en=(f,l,o)=>{const r=$wQ(f,l,o,$F);return k(),r;};",
+			"return{now:()=>t,yield:f=>en(f,q,{f}),sleep:(f,m)=>en(f,ts,{f,d:t+m,s:++s})};}\n",
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+rt_emit_cps_extern :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
+	if .Cps_Rt in n {
+		cnt^ += 2
+		if !js_parts(em, []string{
+			"const $unwind=(c,b)=>{for(;c&&c!==b;c=c.prev)c.fn();},",
+			"$run=s=>{let c=0;try{for(;s?.$t===1;s=s.fn())c=s.cf||c;}catch(e){$unwind(c,0);throw e;}",
+			"return s;};\n",
+		}) {
+			return false
+		}
+	}
+	if .Cps_Ctrl_Rt in n {
+		cnt^ += 2
+		if !js_parts(em, []string{
+			"const $bC=(d,c,g)=>d<64?g(d+1):{$t:1,cf:c,fn:()=>g(0)},",
+			"$cH=(p,f)=>(...a)=>{let d=a.pop(),cf=a.pop(),k=a.pop(),hk=p.k,hc=p.cf,u=0;",
+			"return $bC(d,hc,n=>f(...a,(v,ck,cc,cd)=>{u=1;let pk=p.k,pc=p.cf;",
+			"p.k=(rv,_,e)=>(p.k=pk,p.cf=pc,$bC(e,cc,m=>ck(rv,cc,m)));p.cf=cc;",
+			"return $bC(cd,cf,m=>k(v,cf,m));},(rv,_,e)=>(u||$unwind(cf,hc),",
+			"$bC(e,hc,m=>hk(rv,hc,m))),hc,n));};\n",
+		}) {
+			return false
+		}
+	}
+	if .Async_Cps_Rt in n {
+		cnt^ += 1
+		if !js_parts(em, []string{
+			"const $runAsync=async(f,s)=>{let c=0;try{for(;s?.$t===1||s?.$t===2;){c=s.cf||c;",
+			"if(s.$t===1)s=s.fn();else{const v=await s.p;if($cF(f)||v===$F)return $unwind(c,0),$F;",
+			"s=s.k(v,c,0);}}}catch(e){$unwind(c,0);throw e;}return s;};\n",
+		}) {
+			return false
+		}
+	}
+	if .Extern_Validate in n {
+		cnt^ += 8
+		if !js_parts(em, []string{
+			"const $ec=m=>$defect(\"Extern_Contract\",m),$vt=(v,t)=>typeof v===t?v:$ec(t),",
+			"$eB=v=>$vt(v,\"boolean\"),$eF=v=>$vt(v,\"number\"),$eS=v=>$vt(v,\"string\"),",
+			"$eC=v=>$vt(v,\"function\"),$eY=v=>v instanceof Uint8Array?v:$ec(0),",
+			"$eO=v=>v&&typeof v==\"object\"?v:$ec(0),",
+			"$eI=v=>$N(v)&&Number.isSafeInteger(v)?v||0:typeof v==\"bigint\"&&$I(64,v)===v?$n64(v):$ec(0),",
+			"$eA=(v,e)=>Array.isArray(v)?v.map(e):$ec(0);\n",
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "package")
+emit_runtime_helpers :: proc(em: ^Js_Emitter) -> (u32, u32, bool) {
+	if em.needs == {} {
+		return 0, 0, true
+	}
+	closed := close_runtime_needs(em.needs)
+	em.needs = closed
+	start_bytes := em.js_out.len_bytes
+	helper_count: u32 = 0
+	ok := rt_emit_core_int(em, closed, &helper_count)
+	ok = ok && rt_emit_int_extra(em, closed, &helper_count)
+	ok = ok && rt_emit_effects_opt_rec(em, closed, &helper_count)
+	ok = ok && rt_emit_list_bytes(em, closed, &helper_count)
+	ok = ok && rt_emit_str_fmt(em, closed, &helper_count)
+	ok = ok && rt_emit_eq_cmp_iter(em, closed, &helper_count)
+	ok = ok && rt_emit_vector(em, closed, &helper_count)
+	ok = ok && rt_emit_map(em, closed, &helper_count)
+	ok = ok && rt_emit_async_core(em, closed, &helper_count)
+	ok = ok && rt_emit_async_prims(em, closed, &helper_count)
+	ok = ok && rt_emit_cps_extern(em, closed, &helper_count)
+	if !ok {
+		return 0, 0, false
+	}
+	end_bytes := em.js_out.len_bytes
+	assert(end_bytes >= start_bytes)
+	return helper_count, end_bytes - start_bytes, true
+}

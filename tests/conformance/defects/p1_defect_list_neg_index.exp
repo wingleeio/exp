@@ -1,0 +1,9 @@
+-- feature: p1.type.tuples_collections
+-- expect-defect: true
+
+export fn main()
+    xs = [10, 20, 30]
+    idx = -1
+    val = xs[idx]
+    print("{val}")
+end

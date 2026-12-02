@@ -1,0 +1,130 @@
+-- B7: Full JS Runtime Footprint Benchmark
+-- Budget (EXP_STYLE.md §2): <= 8 KB minified, <= 3 KB gzipped when every feature
+-- (supervision, cancellation, resource scopes, multi-shot continuations) is used.
+
+type RuntimeErr
+    Transient(Int)
+    Fatal(String)
+end
+
+effect Logger
+    log(msg: String) -> Unit
+end
+
+effect Abort
+    stop() -> Never
+end
+
+effect Choose
+    pick() -> Bool
+end
+
+type Lease
+    Lease(tag: String, closed: Ref<Int>)
+end
+
+fn Lease.close(l: Lease)
+    l.closed.set(l.closed.get() + 1)
+end
+
+handler QuietLogger: Logger
+    fn log(_) () end
+end
+
+fn scopedCleanup(closed: Ref<Int>, shouldFail: Bool) -> Int ! {Logger, Fail<RuntimeErr>}
+    defer Logger.log("done")
+    l = Lease("b7", closed)
+    _ = l.tag
+    if shouldFail then fail(Transient(1)) end
+    42
+end
+
+fn multiShotOutcomes() -> List<Int>
+    handle
+        a = if Choose.pick() then 10 else 20 end
+        b = if Choose.pick() then 1 else 2 end
+        a + b
+    with
+        fn value(x) [x] end
+        fn Choose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+end
+
+fn abortEarly(flag: Bool) -> Int
+    handle
+        if flag then Abort.stop() end
+        7
+    with
+        fn Abort.stop() 99 end
+    end
+end
+
+export fn runAllFeatures() -> Int ! {Async}
+    use handle QuietLogger
+    closed = Ref.new(0)
+    attempts = Ref.new(0)
+    sem = Semaphore.new(2)
+    ch = Channel.bounded(4)
+
+    res = handle
+        Async.scope do
+            f1 = Async.spawn do
+                sem.hold do
+                    Async.yield()
+                    ch.send(10)
+                    10
+                end
+            end
+            f2 = Async.spawn do
+                Async.sleep(50.ms())
+                20
+            end
+            f2.cancel()
+            _ = f2.status()
+            v1 = f1.join()
+            ch.close()
+            _ = ch.receive()
+
+            rec = Async.all({
+                a: => Async.retry(attempts: 3) do
+                    n = attempts.get() + 1
+                    attempts.set(n)
+                    if n == 1 then fail(Transient(n)) end
+                    scopedCleanup(closed, false)
+                end,
+                b: => Async.timeout(200.ms(), =>
+                    Async.yield()
+                    Async.race([
+                        =>
+                            Async.yield()
+                            5
+                        ,
+                        =>
+                            Async.sleep(100.ms())
+                            6
+                        ,
+                    ])
+                ),
+            })
+
+            par = Async.parallel([1, 2, 3], limit: 2) do |x|
+                Async.yield()
+                x * 2
+            end
+
+            bVal = match rec.b with
+                Some(v) then v
+                None then 0
+            end
+            v1 + rec.a + bVal + par.len()
+        end
+    with
+        fn Fail.raise(Transient(n)) n end
+        fn Fail.raise(Fatal(_)) -1 end
+    end
+
+    outs = multiShotOutcomes()
+    res + outs.len() + abortEarly(true) + closed.get()
+end

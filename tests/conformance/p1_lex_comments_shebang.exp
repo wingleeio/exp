@@ -1,0 +1,28 @@
+-- feature: p1.lex.comments_shebang
+-- expect-stdout: 15
+-- expect-stdout: 42
+-- assert-js: zero_runtime_bytes
+
+-- Standalone line comment with symbols: "not a string" '''not raw''' 1 + 2
+--
+
+--- A documented point value.
+export type Vec1
+    Vec1(x: Int) -- inline trailing comment
+end
+
+--- Default offset constant.
+export defaultOffset: Int = 5
+
+--- Adds the default offset to a Vec1 value.
+export fn addOffset(v: Vec1) -> Int
+    -- Compute sum
+    v.x + defaultOffset -- return sum
+end
+
+--- Entrypoint printing results.
+export fn main()
+    v = Vec1(x: 10) -- create Vec1
+    print("{addOffset(v)}")
+    print("{addOffset(Vec1(x: 37))}")
+end

@@ -1,0 +1,11 @@
+-- feature: p1.val.bindings_assign
+-- expect-error: E0034
+
+export fn badShadow() -> Int
+    x = 10
+    total = x
+    for x in 0..3 do
+        total = total + x
+    end
+    total
+end

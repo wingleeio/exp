@@ -1,0 +1,41 @@
+-- feature: p4.cli.explain_build
+-- expect-stdout: build_geo:12.00|14.00
+-- expect-stdout: build_swatch:card=#14b8a6:area=12.0
+-- expect-stdout: build_total:22.0
+-- assert-js: no_async_promise, monomorphic_fields
+-- assert-js-contains: export
+
+import geo = "lib/geometry"
+import "lib/colors"
+
+export type SwatchCard
+    label: String
+    hex: String
+    shape: geo.Shape
+end
+
+export fn makeSwatch(label: String, palette: colors.Palette, w: Float, h: Float) -> SwatchCard
+    {
+        label: label,
+        hex: colors.hexCode(palette),
+        shape: geo.Shape.Rect(w: w, h: h),
+    }
+end
+
+export fn totalCardArea(cards: List<SwatchCard>) -> Float
+    acc = 0.0
+    for c in cards do
+        acc = acc + geo.area(c.shape)
+    end
+    acc
+end
+
+export fn main()
+    rect = geo.Shape.Rect(w: 3.0, h: 4.0)
+    print("build_geo:{geo.area(rect):.2}|{geo.perimeter(rect):.2}")
+
+    card1 = makeSwatch("card", colors.Palette.Teal, 3.0, 4.0)
+    card2 = makeSwatch("banner", colors.Palette.Coral, 2.0, 5.0)
+    print("build_swatch:{card1.label}={card1.hex}:area={geo.area(card1.shape):.1}")
+    print("build_total:{totalCardArea([card1, card2]):.1}")
+end

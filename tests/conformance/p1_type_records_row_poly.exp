@@ -1,0 +1,34 @@
+-- feature: p1.type.records_row_poly
+-- expect-stdout: Ada Lovelace
+-- expect-stdout: Grace Hopper
+-- expect-stdout: 10,20
+-- expect-stdout: true
+-- expect-stdout: 1,20,3,2
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export fn fullName(x)
+    x.first ++ " " ++ x.last
+end
+
+export fn getId<r>(x: { id: Int | r }) -> Int
+    x.id
+end
+
+export fn main()
+    p1 = { first: "Ada", last: "Lovelace" }
+    p2 = { id: 10, first: "Grace", last: "Hopper", active: true }
+    print(fullName(p1))
+    print(fullName(p2))
+
+    p3 = { id: 20, label: "extra" }
+    print("{getId(p2)},{getId(p3)}")
+
+    -- Canonical field ordering ensures equal shapes regardless of literal order
+    r1 = { z: 3, a: 1, m: 2 }
+    r2 = { a: 1, m: 2, z: 3 }
+    print("{r1 == r2}")
+
+    -- Record spread preserves original record immutably
+    r3 = { ...r1, m: 20 }
+    print("{r3.a},{r3.m},{r3.z},{r1.m}")
+end

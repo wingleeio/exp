@@ -1,0 +1,130 @@
+-- feature: p1.type.abilities
+-- expect-stdout: cpu=0.75, mem=1.50
+-- expect-stdout: 9.14
+-- expect-stdout: true,true,true
+-- expect-stdout: R(1),true,true,false
+-- expect-stdout: 6,8,2,2,8,15,2,1,0,2,-4,-5
+-- assert-js: no_async_promise
+
+export type Printable
+    fn format(self) -> String
+end
+
+export type Measurable
+    fn area(self) -> Float
+end
+
+export type Metric
+    Metric(name: String, value: Float)
+end
+
+fn Metric.format(m: Metric) -> String
+    "{m.name}={m.value:.2}"
+end
+
+export fn renderAll(xs)
+    xs.map(x => x.format()).join(", ")
+end
+
+export type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+end
+
+fn Shape.area(self: Shape) -> Float
+    match self with
+        Circle(r) then Float.pi * r * r
+        Rect(w, h) then w * h
+    end
+end
+
+export fn totalMeasurable<a>(xs: List<a>) -> Float where a: Measurable
+    sum = 0.0
+    for item in xs do
+        sum = sum + item.area()
+    end
+    sum
+end
+
+-- Nominal Show / Eq / Ord overrides
+export type Rank
+    Rank(priority: Int, tag: String)
+end
+
+fn Rank.show(self: Rank) -> String
+    "R({self.priority})"
+end
+
+fn Rank.eq(self: Rank, other: Rank) -> Bool
+    self.priority == other.priority
+end
+
+fn Rank.compare(self: Rank, other: Rank) -> Int
+    if self.priority < other.priority then
+        -1
+    else if self.priority > other.priority then
+        1
+    else
+        0
+    end
+end
+
+-- Split arithmetic abilities (Add, Sub, Mul, Div, Rem, Neg) on custom nominal type
+export type Vec2
+    Vec2(x: Int, y: Int)
+end
+
+fn Vec2.add(self: Vec2, other: Vec2) -> Vec2
+    Vec2(x: self.x + other.x, y: self.y + other.y)
+end
+
+fn Vec2.sub(self: Vec2, other: Vec2) -> Vec2
+    Vec2(x: self.x - other.x, y: self.y - other.y)
+end
+
+fn Vec2.mul(self: Vec2, other: Vec2) -> Vec2
+    Vec2(x: self.x * other.x, y: self.y * other.y)
+end
+
+fn Vec2.div(self: Vec2, other: Vec2) -> Vec2
+    Vec2(x: self.x / other.x, y: self.y / other.y)
+end
+
+fn Vec2.rem(self: Vec2, other: Vec2) -> Vec2
+    Vec2(x: self.x % other.x, y: self.y % other.y)
+end
+
+fn Vec2.neg(self: Vec2) -> Vec2
+    Vec2(x: -self.x, y: -self.y)
+end
+
+export fn main()
+    metrics = [Metric(name: "cpu", value: 0.75), Metric(name: "mem", value: 1.5)]
+    print(renderAll(metrics))
+
+    shapes = [Circle(radius: 1.0), Rect(w: 2.0, h: 3.0)]
+    print("{totalMeasurable(shapes):.2}")
+
+    -- Structural Show, Eq, Ord derivation on records and tuples
+    recOrd = { a: 1, b: 2 } < { a: 1, b: 3 }
+    tupOrd = (1, "a") < (1, "b")
+    showEq = show({ b: 2, a: 1 }) == show({ a: 1, b: 2 })
+    print("{recOrd},{tupOrd},{showEq}")
+
+    -- Nominal overrides for Show, Eq, Ord
+    r1 = Rank(priority: 1, tag: "alpha")
+    r2 = Rank(priority: 1, tag: "beta")
+    r3 = Rank(priority: 2, tag: "alpha")
+    print("{show(r1)},{r1 == r2},{r1 < r3},{r3 < r1}")
+
+    -- Custom arithmetic abilities
+    v1 = Vec2(x: 4, y: 5)
+    v2 = Vec2(x: 2, y: 3)
+    vAdd = v1 + v2
+    vSub = v1 - v2
+    vMul = v1 * v2
+    vDiv = v1 / v2
+    vRem = v1 % v2
+    vNeg = -v1
+    print("{vAdd.x},{vAdd.y},{vSub.x},{vSub.y},{vMul.x},{vMul.y},{vDiv.x},{vDiv.y},{vRem.x},{vRem.y},{vNeg.x},{vNeg.y}")
+end

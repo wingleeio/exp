@@ -1,0 +1,7 @@
+-- feature: p1.type.records_row_poly
+-- expect-error: E0041
+
+export fn badField() -> Int
+    r = { a: 1, b: 2 }
+    r.c
+end

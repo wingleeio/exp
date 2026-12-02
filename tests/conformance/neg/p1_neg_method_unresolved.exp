@@ -1,0 +1,6 @@
+-- feature: p1.fn.method_resolution
+-- expect-error: E0029
+
+export fn badMethod(n: Int) -> Int
+    n.doesNotExist()
+end

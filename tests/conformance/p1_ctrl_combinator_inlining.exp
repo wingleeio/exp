@@ -1,0 +1,36 @@
+-- feature: p1.ctrl.combinator_inlining
+-- expect-stdout: 56
+-- expect-stdout: 21
+-- expect-stdout: 2,4,6
+-- assert-js: zero_runtime_bytes, no_closure_alloc, native_loop
+
+#inline_blocks
+export fn sumEvenSquares(xs: List<Int>) -> Int
+    xs
+        .filter(x => x % 2 == 0)
+        .map(x => x * x)
+        .fold(0, (acc, v) => acc + v)
+end
+
+#inline_blocks
+export fn sumWithEach(xs: List<Int>) -> Int
+    total = 0
+    xs.each do |x|
+        total = total + x
+    end
+    total
+end
+
+#inline_blocks
+export fn doubleAll(xs: List<Int>) -> List<Int>
+    xs.map(x => x * 2)
+end
+
+export fn main()
+    nums = [1, 2, 3, 4, 5, 6]
+    print("{sumEvenSquares(nums)}")
+    print("{sumWithEach(nums)}")
+
+    d = doubleAll([1, 2, 3])
+    print("{d[0]},{d[1]},{d[2]}")
+end

@@ -1,0 +1,12 @@
+-- feature: p1.js.int64_semantics
+-- expect-defect: true
+
+export fn mulPair(a: Int, b: Int) -> Int
+    a * b
+end
+
+export fn main()
+    vals = [3037000500, 3037000500]
+    res = mulPair(vals[0], vals[1])
+    print("{res}")
+end

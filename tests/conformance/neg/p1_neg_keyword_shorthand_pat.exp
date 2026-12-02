@@ -1,0 +1,7 @@
+-- feature: p1.lex.keywords
+-- expect-error: E0013
+
+export fn badKwShorthand(r: { end: Int }) -> Int
+    { end } = r
+    1
+end

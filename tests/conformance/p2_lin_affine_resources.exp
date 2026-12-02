@@ -1,0 +1,130 @@
+-- feature: p2.lin.affine_resources
+-- expect-stdout: batch_ok:2:writing r1 to db://main|writing r2 to db://main|close:db://main|import finished
+-- expect-stdout: batch_err:-1:writing r1 to db://err|close:db://err|import finished
+-- expect-stdout: batch_empty:0:0
+-- expect-stdout: lent_sink:db://a:db://a|close:db://a
+-- expect-stdout: branch:close:db://t|close:db://f
+-- expect-stdout: overwrite:close:db://1,close:db://2
+-- expect-stdout: pair:close:db://p2,close:db://p1
+-- assert-js: no_async_promise, no_new_error, try_finally
+
+type DbError
+    Disconnected
+end
+
+effect Logger
+    info(msg: String) -> Unit
+end
+
+type Connection
+    Connection(url: String, open: Ref<Bool>, events: Ref<List<String>>)
+end
+
+fn Connection.close(c: Connection)
+    c.open.set(false)
+    c.events.set(c.events.get() ++ ["close:{c.url}"])
+end
+
+fn openConnection(url: String, events: Ref<List<String>>) -> Connection
+    Connection(url, Ref.new(true), events)
+end
+
+fn importBatch(url: String, rows: List<String>, events: Ref<List<String>>) -> Int ! {Logger, Fail<DbError>}
+    if rows.isEmpty() then return 0 end
+    defer Logger.info("import finished")
+
+    conn = openConnection(url, events)
+    count = 0
+    for row in rows do
+        if row == "" then fail(Disconnected) end
+        Logger.info("writing {row} to {conn.url}")
+        count = count + 1
+    end
+    count
+end
+
+handler LogToEvents(events: Ref<List<String>>): Logger
+    fn info(msg)
+        events.set(events.get() ++ [msg])
+    end
+end
+
+-- Lent parameter: only reads non-affine field
+fn inspectUrl(c: Connection) -> String
+    c.url
+end
+
+-- Sink parameter: explicitly consumes via Connection.close
+fn closeNow(c: Connection)
+    Connection.close(c)
+end
+
+fn branchMove(moveEarly: Bool, url: String, events: Ref<List<String>>)
+    c = openConnection(url, events)
+    if moveEarly then
+        closeNow(c)
+    end
+end
+
+fn overwriteResource(events: Ref<List<String>>)
+    c = openConnection("db://1", events)
+    _ = inspectUrl(c)
+    c = openConnection("db://2", events)
+    _ = inspectUrl(c)
+end
+
+fn pairResources(events: Ref<List<String>>)
+    pair = (openConnection("db://p1", events), openConnection("db://p2", events))
+    (a, b) = pair
+    _ = inspectUrl(a)
+    _ = inspectUrl(b)
+end
+
+export fn main()
+    ev1 = Ref.new([])
+    n1 = handle importBatch("db://main", ["r1", "r2"], ev1) with
+        LogToEvents(ev1)
+        fn Fail.raise(Disconnected) -1 end
+    end
+    j1 = ev1.get().join("|")
+    print("batch_ok:{n1}:{j1}")
+
+    ev2 = Ref.new([])
+    n2 = handle importBatch("db://err", ["r1", ""], ev2) with
+        LogToEvents(ev2)
+        fn Fail.raise(Disconnected) -1 end
+    end
+    j2 = ev2.get().join("|")
+    print("batch_err:{n2}:{j2}")
+
+    ev3 = Ref.new([])
+    n3 = handle importBatch("db://empty", [], ev3) with
+        LogToEvents(ev3)
+        fn Fail.raise(Disconnected) -1 end
+    end
+    print("batch_empty:{n3}:{ev3.get().len()}")
+
+    ev4 = Ref.new([])
+    c4 = openConnection("db://a", ev4)
+    u1 = inspectUrl(c4)
+    u2 = inspectUrl(c4)
+    closeNow(c4)
+    j4 = ev4.get().join("|")
+    print("lent_sink:{u1}:{u2}|{j4}")
+
+    ev5 = Ref.new([])
+    branchMove(true, "db://t", ev5)
+    branchMove(false, "db://f", ev5)
+    j5 = ev5.get().join("|")
+    print("branch:{j5}")
+
+    ev6 = Ref.new([])
+    overwriteResource(ev6)
+    j6 = ev6.get().join(",")
+    print("overwrite:{j6}")
+
+    ev7 = Ref.new([])
+    pairResources(ev7)
+    j7 = ev7.get().join(",")
+    print("pair:{j7}")
+end

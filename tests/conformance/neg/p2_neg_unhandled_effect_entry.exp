@@ -1,0 +1,14 @@
+-- feature: p2.eff.unhandled_rejected
+-- expect-error: E0046
+
+effect Audit
+    emit(msg: String) -> Unit
+end
+
+fn logStart() -> Unit ! {Audit}
+    Audit.emit("start")
+end
+
+export fn main()
+    logStart()
+end

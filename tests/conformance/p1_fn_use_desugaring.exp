@@ -1,0 +1,36 @@
+-- feature: p1.fn.use_desugaring
+-- expect-stdout: step:1
+-- expect-stdout: result:22
+-- expect-stdout: chain:15
+-- assert-js: zero_runtime_bytes
+
+fn runBlock(f)
+    f()
+end
+
+fn withValue(x, f)
+    f(x)
+end
+
+fn withPair(a, b, f)
+    f(a, b)
+end
+
+export fn computeViaUse(x: Int, y: Int) -> Int
+    use a = withValue(x)
+    use b, c = withPair(y, 4)
+    use _ = withValue(999)
+    a + b * c
+end
+
+export fn main()
+    use runBlock()
+    print("step:1")
+
+    res = computeViaUse(10, 3)
+    print("result:{res}")
+
+    use p = withValue(5)
+    use q = withValue(10)
+    print("chain:{p + q}")
+end

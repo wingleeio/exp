@@ -1,0 +1,6 @@
+-- feature: p1.lex.strings_interpolation
+-- expect-error: E0009
+
+export fn badFormat(n: Int) -> String
+    "{n:???}"
+end

@@ -1,0 +1,8 @@
+-- feature: p1.type.tuples_collections, p1.oracle.t0_differential
+-- expect-defect: true
+
+export fn main()
+    xs = [10, 20, 30]
+    val = xs[5]
+    print("{val}")
+end

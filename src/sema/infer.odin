@@ -1,0 +1,836 @@
+package sema
+
+import "exp:ast"
+import "exp:base"
+
+queue_ability_check :: proc(
+	s: ^Sema,
+	ty: base.Type_Id,
+	abil: Abil_Def_Id,
+	span: base.Byte_Span,
+) {
+	if ty == base.INVALID_TYPE || abil == INVALID_ABIL_DEF {
+		return
+	}
+	_, _ = buf_push(&s.abil_checks, s.comp_alloc, Abil_Check_Task{
+		ty = ty, abil = abil, span = span, fn_def = s.current_fn,
+	})
+}
+
+@(private = "file")
+var_has_ability :: proc(s: ^Sema, ty: base.Type_Id, abil: Abil_Def_Id) -> bool {
+	cur := tp_get_var_abil_head(&s.tp, ty)
+	for cur != 0 {
+		if s.tp.var_abils.items[cur].abil_def == abil {
+			return true
+		}
+		cur = s.tp.var_abils.items[cur].next
+	}
+	return false
+}
+
+@(private = "file")
+type_has_explicit_impl :: proc(s: ^Sema, def_id: Type_Def_Id, abil: Abil_Def_Id) -> bool {
+	for impl in buf_slice(&s.abil_impls) {
+		if impl.type_def == def_id && impl.abil_def == abil {
+			return true
+		}
+	}
+	return false
+}
+
+type_satisfies_ability :: proc(
+	s: ^Sema,
+	raw_ty: base.Type_Id,
+	abil: Abil_Def_Id,
+	depth: u32 = 0,
+) -> bool {
+	if raw_ty == base.INVALID_TYPE || depth >= MAX_TYPE_DEPTH {
+		return true
+	}
+	ty := resolve_type_root(&s.tp, raw_ty)
+	idx := u32(ty)
+	k := s.tp.kinds.items[idx]
+	if k == .Var || k == .Gen || k == .Rigid {
+		if abil == ABIL_SHOW || abil == ABIL_EQ || abil == ABIL_ORD {
+			return true
+		}
+		return var_has_ability(s, ty, abil)
+	}
+	if abil == ABIL_SHOW || abil == ABIL_EQ || abil == ABIL_ORD {
+		return type_satisfies_structural_abil(s, ty, k, abil, depth)
+	}
+	if abil >= ABIL_ADD && abil <= ABIL_NEG {
+		if k == .Prim_Int || k == .Prim_Float || k == .Int_Lit_Poly {
+			return true
+		}
+		if k == .Distinct {
+			td := s.type_defs.items[s.tp.a.items[idx]]
+			uk := s.tp.kinds.items[u32(resolve_type_root(&s.tp, td.underlying_type))]
+			return uk == .Prim_Int || uk == .Prim_Float
+		}
+	}
+	if k == .Variant || k == .Distinct {
+		return type_has_explicit_impl(s, Type_Def_Id(s.tp.a.items[idx]), abil)
+	}
+	if k == .Record && s.tp.b.items[idx] != 0 {
+		return type_has_explicit_impl(s, Type_Def_Id(s.tp.b.items[idx]), abil)
+	}
+	return false
+}
+
+@(private = "file")
+type_satisfies_structural_abil :: proc(
+	s: ^Sema,
+	ty: base.Type_Id,
+	k: Type_Kind,
+	abil: Abil_Def_Id,
+	depth: u32,
+) -> bool {
+	idx := u32(ty)
+	switch k {
+	case .Invalid, .Prim_Unit, .Prim_Never, .Prim_Bool, .Prim_Int, .Prim_Float, .Prim_String,
+		.Prim_Bytes, .Int_Lit_Poly, .Range:
+		return true
+	case .Fn, .Handler, .Ref, .Channel, .Semaphore, .Opaque_Extern, .Fiber:
+		return false
+	case .Option, .List, .Vector:
+		return type_satisfies_ability(s, base.Type_Id(s.tp.a.items[idx]), abil, depth + 1)
+	case .Map:
+		return type_satisfies_ability(s, base.Type_Id(s.tp.a.items[idx]), abil, depth + 1) &&
+			type_satisfies_ability(s, base.Type_Id(s.tp.b.items[idx]), abil, depth + 1)
+	case .Tuple:
+		for e in get_tuple_elems(&s.tp, ty) {
+			if !type_satisfies_ability(s, e, abil, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Record:
+		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[idx]))
+		for e in get_row_entries(&s.tp, row_id) {
+			if !type_satisfies_ability(s, e.payload, abil, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Distinct:
+		td_id := Type_Def_Id(s.tp.a.items[idx])
+		if type_has_explicit_impl(s, td_id, abil) {
+			return true
+		}
+		return type_satisfies_ability(s, s.type_defs.items[u32(td_id)].underlying_type, abil, depth + 1)
+	case .Variant:
+		td_id := Type_Def_Id(s.tp.a.items[idx])
+		if type_has_explicit_impl(s, td_id, abil) {
+			return true
+		}
+		td := s.type_defs.items[u32(td_id)]
+		for c := u32(0); c < u32(td.ctors_len); c += 1 {
+			cd := s.ctor_defs.items[td.ctors_start + c]
+			for f := u32(0); f < u32(cd.fields_len); f += 1 {
+				ft := s.field_defs.items[cd.fields_start + f].type_id
+				if !type_satisfies_ability(s, ft, abil, depth + 1) {
+					return false
+				}
+			}
+		}
+		return true
+	case .Var, .Link, .Gen, .Rigid, .App, .Error_Union, .Fail_Set:
+		return true
+	}
+	unreachable()
+}
+
+@(private = "file")
+check_all_ability_tasks :: proc(s: ^Sema) {
+	for task in buf_slice(&s.abil_checks) {
+		if !type_satisfies_ability(s, task.ty, task.abil, 0) {
+			emit_sema_error(
+				s, .E0058_Missing_Ability_Instance, task.span,
+				"type does not satisfy required ability constraint",
+			)
+		}
+	}
+}
+
+@(private = "file")
+check_default_field_exprs :: proc(s: ^Sema) {
+	for i := u32(1); i < s.type_defs.count; i += 1 {
+		td := s.type_defs.items[i]
+		if td.is_imported || td.kind != .Record {
+			continue
+		}
+		for f := u32(0); f < u32(td.fields_len); f += 1 {
+			fd := s.field_defs.items[td.fields_start + f]
+			if fd.has_default && fd.default_node != base.INVALID_NODE {
+				dty := infer_expr(s, fd.default_node, fd.type_id)
+				emit_unify_diag(
+					s, unify_types(&s.uc, dty, fd.type_id), ast.ast_get_span(s.ast_mod, fd.default_node),
+				)
+			}
+		}
+	}
+	default_int_lit_vars(&s.uc, 0)
+}
+
+@(private = "file")
+check_top_level_bindings :: proc(s: ^Sema) {
+	for i := u32(1); i < s.bind_defs.count; i += 1 {
+		bd := &s.bind_defs.items[i]
+		if bd.is_imported || bd.ast_node == base.INVALID_NODE {
+			continue
+		}
+		d := ast.ast_get_data(s.ast_mod, bd.ast_node)
+		ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(ex) < 3 {
+			continue
+		}
+		ty_node := base.Node_Id(ex[1])
+		init_node := base.Node_Id(ex[2])
+		annot := lower_type_node(s, ty_node, nil) if ty_node != base.INVALID_NODE else base.INVALID_TYPE
+		s.current_level = 1
+		ity := infer_expr(s, init_node, annot)
+		if annot != base.INVALID_TYPE {
+			emit_unify_diag(s, unify_types(&s.uc, ity, annot), bd.span)
+			bd.type_id = annot
+		} else {
+			default_int_lit_vars(&s.uc, 1)
+			bd.type_id = resolve_type_root(&s.tp, ity)
+		}
+		s.current_level = 0
+	}
+}
+
+@(private = "file")
+bind_fn_type_params_and_where :: proc(
+	s: ^Sema,
+	ex: []u32,
+	tp_binds: ^Dyn_Buf(Ty_Param_Binding),
+) {
+	ret_node := base.Node_Id(ex[2])
+	eff_node := base.Node_Id(ex[3])
+	tp_base := 9 + ex[5]
+	p_base := tp_base + ex[6]
+	c_base := p_base + ex[7]
+	buf_clear(tp_binds)
+	for i := u32(0); i < ex[6]; i += 1 {
+		tpn := base.Node_Id(ex[tp_base + i])
+		sym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, tpn).a))
+		is_row := is_row_type_param_used(s, ex[p_base:p_base + ex[7]], ret_node, eff_node, sym)
+		if is_row {
+			rv, _ := tp_new_row_rigid(&s.tp, .Record, sym, s.current_level)
+			b := Ty_Param_Binding{name = sym, row_id = rv, is_row = true}
+			_, _ = buf_push(tp_binds, s.scratch_alloc, b)
+		} else {
+			tv, _ := tp_new_rigid(&s.tp, sym, s.current_level)
+			_, _ = buf_push(tp_binds, s.scratch_alloc, Ty_Param_Binding{name = sym, type_id = tv})
+		}
+	}
+	for i := u32(0); i < ex[8]; i += 1 {
+		cd := ast.ast_get_data(s.ast_mod, base.Node_Id(ex[c_base + i]))
+		vsym := map_ast_str(s, base.Str_Id(cd.a))
+		ab_node := base.Node_Id(cd.b)
+		if ast.ast_get_kind(s.ast_mod, ab_node) != .Ty_Named {
+			continue
+		}
+		ad := ast.ast_get_data(s.ast_mod, ab_node)
+		aitems := ast.ast_get_extra_slice(s.ast_mod, ad.a, ad.b)
+		if len(aitems) == 0 {
+			continue
+		}
+		asym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(aitems[0])).a))
+		if abil_id, ok := find_abil_def(s, asym); ok {
+			for b in buf_slice(tp_binds) {
+				if b.name == vsym && !b.is_row {
+					_ = tp_add_var_ability(&s.tp, b.type_id, abil_id)
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+setup_fn_sig :: proc(s: ^Sema, fn_id: Fn_Def_Id, tp_binds: ^Dyn_Buf(Ty_Param_Binding)) {
+	fd := &s.fn_defs.items[u32(fn_id)]
+	d := ast.ast_get_data(s.ast_mod, fd.ast_node)
+	ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+	ret_node := base.Node_Id(ex[2])
+	eff_node := base.Node_Id(ex[3])
+	p_cnt := ex[7]
+	p_base := 9 + ex[5] + ex[6]
+	bind_fn_type_params_and_where(s, ex, tp_binds)
+	env := Ty_Env{bindings = buf_slice(tp_binds), level = s.current_level}
+	ptys: Dyn_Buf(base.Type_Id)
+	buf_init(&ptys, 64)
+	defer buf_destroy(&ptys, s.scratch_alloc)
+	fd.params_start = s.fn_param_locals.count
+	for i := u32(0); i < p_cnt; i += 1 {
+		pn := base.Node_Id(ex[p_base + i])
+		pd := ast.ast_get_data(s.ast_mod, pn)
+		psym := map_ast_str(s, base.Str_Id(pd.a))
+		pty := base.INVALID_TYPE
+		if base.Node_Id(pd.b) != base.INVALID_NODE {
+			pty = lower_type_node(s, base.Node_Id(pd.b), &env)
+			fd.has_type_annots = true
+		} else if i == 0 && fd.is_method && fd.recv_type_def != INVALID_TYPE_DEF {
+			pty = instantiate_type_def(s, fd.recv_type_def, nil, fd.span)
+		} else {
+			pty, _ = tp_new_var(&s.tp, s.current_level)
+		}
+		_, _ = buf_push(&ptys, s.scratch_alloc, pty)
+		lsym := declare_param_placeholder(s, fn_id, psym, pty, pn)
+		_, _ = buf_push(&s.fn_param_locals, s.comp_alloc, lsym)
+		s.node_res[u32(pn)] = Node_Res{kind = .Local, id = u32(lsym)}
+		s.node_types[u32(pn)] = pty
+	}
+	fd.has_ret_annot = ret_node != base.INVALID_NODE
+	fd.has_eff_annot = eff_node != base.INVALID_NODE
+	ret_ty := base.INVALID_TYPE
+	if ret_node != base.INVALID_NODE {
+		ret_ty = lower_type_node(s, ret_node, &env)
+		fd.has_type_annots = true
+	} else {
+		ret_ty, _ = tp_new_var(&s.tp, s.current_level)
+	}
+	eff_r, err_r := ROW_EMPTY_EFF, ROW_EMPTY_ERR
+	if eff_node != base.INVALID_NODE {
+		eff_r, err_r = lower_effect_row_node(s, eff_node, &env, 0)
+	} else if !fd.has_ret_annot {
+		eff_r, _ = tp_new_row_var(&s.tp, .Effect, s.current_level)
+		err_r, _ = tp_new_row_var(&s.tp, .Error, s.current_level)
+	}
+	fn_ty, _ := tp_new_fn(&s.tp, buf_slice(&ptys), ret_ty, eff_r, err_r)
+	fd.fn_type = fn_ty
+}
+
+@(private = "file")
+declare_param_placeholder :: proc(
+	s: ^Sema,
+	fn_id: Fn_Def_Id,
+	name: base.Str_Id,
+	ty: base.Type_Id,
+	pn: base.Node_Id,
+) -> Local_Sym {
+	idx, ok := buf_push(&s.locals, s.comp_alloc, Local_Var_Desc{
+		name        = name,
+		type_id     = ty,
+		decl_node   = pn,
+		span        = ast.ast_get_span(s.ast_mod, pn),
+		owner_fn    = fn_id,
+		scope_depth = 1,
+		is_param    = true,
+		esc_node    = new_esc_node(s, .Second_Class),
+	})
+	if !ok {
+		return INVALID_LOCAL
+	}
+	s.locals.items[idx].id = Local_Sym(idx)
+	return Local_Sym(idx)
+}
+
+@(private = "file")
+is_row_type_param_used :: proc(
+	s: ^Sema,
+	params: []u32,
+	ret_node: base.Node_Id,
+	eff_node: base.Node_Id,
+	sym: base.Str_Id,
+) -> bool {
+	if eff_node != base.INVALID_NODE && node_mentions_row_var(s, eff_node, sym, 0) {
+		return true
+	}
+	if ret_node != base.INVALID_NODE && node_mentions_row_var(s, ret_node, sym, 0) {
+		return true
+	}
+	for raw in params {
+		ty_n := base.Node_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(raw)).b)
+		if ty_n != base.INVALID_NODE && node_mentions_row_var(s, ty_n, sym, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+node_mentions_row_var :: proc(s: ^Sema, node: base.Node_Id, sym: base.Str_Id, depth: u32) -> bool {
+	if node == base.INVALID_NODE || depth >= MAX_TYPE_DEPTH {
+		return false
+	}
+	k := ast.ast_get_kind(s.ast_mod, node)
+	d := ast.ast_get_data(s.ast_mod, node)
+	if k == .Ty_Record || k == .Ty_Effect_Row {
+		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(items) > 0 && base.Node_Id(items[0]) != base.INVALID_NODE {
+			tsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(items[0])).a))
+			if tsym == sym {
+				return true
+			}
+		}
+	}
+	if k == .Ty_Named || k == .Ty_Tuple || k == .Ty_Fn || k == .Ty_Record {
+		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		for raw in items {
+			if node_mentions_row_var(s, base.Node_Id(raw), sym, depth + 1) {
+				return true
+			}
+		}
+	}
+	if k == .Ty_Record_Field {
+		return node_mentions_row_var(s, base.Node_Id(d.b), sym, depth + 1)
+	}
+	return false
+}
+
+@(private = "file")
+infer_fn_body :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
+	fd := &s.fn_defs.items[u32(fn_id)]
+	if .Extern in fd.attrs {
+		validate_extern_fn_decl(s, fn_id)
+		return
+	}
+	d := ast.ast_get_data(s.ast_mod, fd.ast_node)
+	ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+	body := base.Node_Id(ex[4])
+	fdesc := get_fn_desc(&s.tp, fd.fn_type)
+	body_eff, _ := tp_new_row_var(&s.tp, .Effect, s.current_level)
+	body_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
+	fd.body_eff_row = body_eff
+	fd.body_err_row = body_err
+	s.current_fn = fn_id
+	s.current_ret_ty = fdesc.ret_type
+	s.current_eff_row = body_eff
+	s.current_err_row = body_err
+	push_scope_frame(s, Scope_Frame{is_fn_boundary = true})
+	for i := u32(0); i < u32(fd.params_len); i += 1 {
+		lsym := s.fn_param_locals.items[fd.params_start + i]
+		loc := s.locals.items[u32(lsym)]
+		if loc.name != base.INVALID_STR && loc.name != s.prelude.s_wildcard {
+			_, _ = buf_push(&s.scopes, s.comp_alloc, Scope_Entry{
+				name = loc.name, local_sym = lsym, depth = s.scope_frames.count,
+			})
+		}
+	}
+	bty := infer_block(s, body, fdesc.ret_type)
+	emit_unify_diag(s, unify_types(&s.uc, bty, fdesc.ret_type), ast.ast_get_span(s.ast_mod, body))
+	mark_block_tail_escape(s, body)
+	pop_scope_frame(s, true)
+	if !fd.has_eff_annot && !fd.has_ret_annot {
+		_ = unify_rows(&s.uc, fdesc.effect_row, body_eff)
+		_ = unify_rows(&s.uc, fdesc.error_row, body_err)
+	}
+	s.current_fn = INVALID_FN_DEF
+}
+
+@(private = "file")
+mark_block_tail_escape :: proc(s: ^Sema, block_node: base.Node_Id) {
+	if block_node == base.INVALID_NODE {
+		return
+	}
+	if ast.ast_get_kind(s.ast_mod, block_node) == .Block {
+		d := ast.ast_get_data(s.ast_mod, block_node)
+		stmts := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(stmts) > 0 {
+			last := base.Node_Id(stmts[len(stmts) - 1])
+			mark_esc_first_class(s, s.node_esc[u32(last)])
+		}
+		return
+	}
+	mark_esc_first_class(s, s.node_esc[u32(block_node)])
+}
+
+@(private = "file")
+push_unique_abil_req :: proc(s: ^Sema, reqs: ^Dyn_Buf(Fn_Abil_Req), req: Fn_Abil_Req) {
+	for prev in buf_slice(reqs) {
+		if prev.gen_idx == req.gen_idx && prev.abil_def == req.abil_def {
+			return
+		}
+	}
+	_, _ = buf_push(reqs, s.scratch_alloc, req)
+}
+
+@(private = "file")
+collect_abil_reqs_row :: proc(
+	s: ^Sema,
+	raw_row: base.Row_Id,
+	reqs: ^Dyn_Buf(Fn_Abil_Req),
+	depth: u32,
+) {
+	if raw_row == base.INVALID_ROW || depth >= MAX_TYPE_DEPTH {
+		return
+	}
+	row := resolve_row_root(&s.tp, raw_row)
+	rd := s.tp.row_descs.items[u32(row)]
+	switch rd.kind {
+	case .Closed, .Open:
+		for e in get_row_entries(&s.tp, row) {
+			collect_abil_reqs_type(s, e.payload, reqs, depth + 1)
+		}
+		if rd.kind == .Open {
+			collect_abil_reqs_row(s, rd.tail, reqs, depth + 1)
+		}
+	case .Var, .Link, .Gen, .Rigid:
+	}
+}
+
+@(private = "file")
+collect_abil_reqs_type :: proc(
+	s: ^Sema,
+	raw_ty: base.Type_Id,
+	reqs: ^Dyn_Buf(Fn_Abil_Req),
+	depth: u32,
+) {
+	if raw_ty == base.INVALID_TYPE || depth >= MAX_TYPE_DEPTH {
+		return
+	}
+	ty := resolve_type_root(&s.tp, raw_ty)
+	idx := u32(ty)
+	switch s.tp.kinds.items[idx] {
+	case .Gen:
+		gen_idx := s.tp.a.items[idx]
+		cur := s.tp.b.items[idx]
+		for cur != 0 {
+			node := s.tp.var_abils.items[cur]
+			ab := node.abil_def
+			if ab != INVALID_ABIL_DEF && !s.abil_defs.items[u32(ab)].is_builtin {
+				push_unique_abil_req(s, reqs, Fn_Abil_Req{gen_idx = gen_idx, abil_def = ab})
+			}
+			cur = node.next
+		}
+	case .Option, .List, .Vector, .Ref, .Fiber, .Channel, .Fail_Set:
+		collect_abil_reqs_type(s, base.Type_Id(s.tp.a.items[idx]), reqs, depth + 1)
+	case .Map:
+		collect_abil_reqs_type(s, base.Type_Id(s.tp.a.items[idx]), reqs, depth + 1)
+		collect_abil_reqs_type(s, base.Type_Id(s.tp.b.items[idx]), reqs, depth + 1)
+	case .Tuple:
+		for e in get_tuple_elems(&s.tp, ty) {
+			collect_abil_reqs_type(s, e, reqs, depth + 1)
+		}
+	case .Record, .Error_Union:
+		collect_abil_reqs_row(s, base.Row_Id(s.tp.a.items[idx]), reqs, depth + 1)
+	case .Handler:
+		for arg in get_handler_args(&s.tp, ty) {
+			collect_abil_reqs_type(s, arg, reqs, depth + 1)
+		}
+	case .Variant, .Distinct, .Opaque_Extern, .App:
+		for arg in get_nominal_args(&s.tp, ty) {
+			collect_abil_reqs_type(s, arg, reqs, depth + 1)
+		}
+	case .Fn:
+		fdesc := get_fn_desc(&s.tp, ty)
+		for p in get_fn_params(&s.tp, fdesc) {
+			collect_abil_reqs_type(s, p, reqs, depth + 1)
+		}
+		collect_abil_reqs_type(s, fdesc.ret_type, reqs, depth + 1)
+		collect_abil_reqs_row(s, fdesc.effect_row, reqs, depth + 1)
+		collect_abil_reqs_row(s, fdesc.error_row, reqs, depth + 1)
+	case .Invalid, .Prim_Unit, .Prim_Never, .Prim_Bool, .Prim_Int, .Prim_Float, .Prim_String,
+		.Prim_Bytes, .Int_Lit_Poly, .Var, .Link, .Rigid, .Range, .Semaphore:
+	}
+}
+
+@(private = "file")
+collect_fn_abil_reqs :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
+	fd := &s.fn_defs.items[u32(fn_id)]
+	if fd.gen_ty_count == 0 || fd.fn_type == base.INVALID_TYPE {
+		return
+	}
+	reqs: Dyn_Buf(Fn_Abil_Req)
+	buf_init(&reqs, 16)
+	defer buf_destroy(&reqs, s.scratch_alloc)
+	collect_abil_reqs_type(s, fd.fn_type, &reqs, 0)
+	if reqs.count == 0 {
+		return
+	}
+	sl := buf_slice(&reqs)
+	for i := 1; i < len(sl); i += 1 {
+		key := sl[i]
+		j := i - 1
+		for j >= 0 && (sl[j].gen_idx > key.gen_idx ||
+			(sl[j].gen_idx == key.gen_idx && u32(sl[j].abil_def) > u32(key.abil_def))) {
+			sl[j + 1] = sl[j]
+			j -= 1
+		}
+		sl[j + 1] = key
+	}
+	start, ok := buf_push_slice(&s.fn_abil_reqs, s.comp_alloc, sl)
+	if ok {
+		fd.abil_params_start = start
+		fd.abil_params_len = u16(len(sl))
+	}
+}
+
+@(private = "file")
+check_fn_sccs :: proc(s: ^Sema) {
+	if s.scc_starts.count < 2 {
+		return
+	}
+	tp_binds: Dyn_Buf(Ty_Param_Binding)
+	buf_init(&tp_binds, 32)
+	defer buf_destroy(&tp_binds, s.scratch_alloc)
+	for scc_i := u32(0); scc_i + 1 < s.scc_starts.count; scc_i += 1 {
+		if s.counters != nil {
+			s.counters.scc_passes += 1
+		}
+		start := s.scc_starts.items[scc_i]
+		end := s.scc_starts.items[scc_i + 1]
+		s.current_level = 1
+		for k := start; k < end; k += 1 {
+			setup_fn_sig(s, s.scc_order.items[k], &tp_binds)
+		}
+		for k := start; k < end; k += 1 {
+			infer_fn_body(s, s.scc_order.items[k])
+		}
+		for k := start; k < end; k += 1 {
+			fn_id := s.scc_order.items[k]
+			fd := &s.fn_defs.items[u32(fn_id)]
+			close_unreferenced_fn_row_tails(s, fn_id)
+			ty_cnt, row_cnt := generalize_type(&s.uc, fd.fn_type, 1)
+			fd.gen_ty_count = ty_cnt
+			fd.gen_row_count = row_cnt
+			collect_fn_abil_reqs(s, fn_id)
+		}
+		s.current_level = 0
+		for k := start; k < end; k += 1 {
+			verify_fn_attributes(s, s.scc_order.items[k])
+		}
+	}
+}
+
+@(private = "file")
+verify_fn_attributes :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
+	fd := s.fn_defs.items[u32(fn_id)]
+	if .Extern in fd.attrs || fd.ast_node == base.INVALID_NODE {
+		return
+	}
+	d := ast.ast_get_data(s.ast_mod, fd.ast_node)
+	ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+	body := base.Node_Id(ex[4])
+	check_tail_calls_walk(s, fn_id, fd.scc_id, .Tail in fd.attrs, body, true, 0)
+	if .Inline_Blocks in fd.attrs {
+		check_inline_blocks_walk(s, body, 0)
+	}
+}
+
+@(private = "file")
+check_tail_call_node :: proc(
+	s: ^Sema,
+	fn_id: Fn_Def_Id,
+	scc_id: u32,
+	require_tail: bool,
+	node: base.Node_Id,
+	in_tail: bool,
+	depth: u32,
+) {
+	d := ast.ast_get_data(s.ast_mod, node)
+	res := s.node_res[u32(node)]
+	if res.kind == .Fn {
+		callee := Fn_Def_Id(res.id)
+		if callee == fn_id || s.fn_defs.items[u32(callee)].scc_id == scc_id {
+			if in_tail {
+				s.node_res[u32(node)].flags |= NODE_FLAG_TAIL_CALL
+			} else if require_tail {
+				emit_sema_error(
+					s, .E0059_Tail_Call_Proof_Failed, ast.ast_get_span(s.ast_mod, node),
+					"recursive call is not in proper tail position",
+				)
+			}
+		}
+	}
+	for raw in ast.ast_get_extra_slice(s.ast_mod, d.a, d.b) {
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(raw), false, depth + 1)
+	}
+}
+
+@(private = "file")
+check_tail_match_node :: proc(
+	s: ^Sema,
+	fn_id: Fn_Def_Id,
+	scc_id: u32,
+	require_tail: bool,
+	node: base.Node_Id,
+	in_tail: bool,
+	depth: u32,
+) {
+	d := ast.ast_get_data(s.ast_mod, node)
+	items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+	if len(items) == 0 {
+		return
+	}
+	check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(items[0]), false, depth + 1)
+	for raw in items[1:] {
+		ad := ast.ast_get_data(s.ast_mod, base.Node_Id(raw))
+		ap := ast.ast_get_extra_slice(s.ast_mod, ad.b, ad.b + 2)
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(ap[0]), false, depth + 1)
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(ap[1]), in_tail, depth + 1)
+	}
+}
+
+@(private = "file")
+check_tail_calls_walk :: proc(
+	s: ^Sema,
+	fn_id: Fn_Def_Id,
+	scc_id: u32,
+	require_tail: bool,
+	node: base.Node_Id,
+	in_tail: bool,
+	depth: u32,
+) {
+	if node == base.INVALID_NODE || depth >= base.MAX_NESTING_DEPTH {
+		return
+	}
+	k := ast.ast_get_kind(s.ast_mod, node)
+	d := ast.ast_get_data(s.ast_mod, node)
+	switch k {
+	case .Block:
+		stmts := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		has_defer := false
+		for raw in stmts {
+			if ast.ast_get_kind(s.ast_mod, base.Node_Id(raw)) == .Defer_Stmt {
+				has_defer = true
+			}
+		}
+		for raw, idx in stmts {
+			tail_here := in_tail && idx == len(stmts) - 1 && !has_defer
+			check_tail_calls_walk(
+				s, fn_id, scc_id, require_tail, base.Node_Id(raw), tail_here, depth + 1,
+			)
+		}
+	case .If_Expr:
+		pair := ast.ast_get_extra_slice(s.ast_mod, d.b, d.b + 2)
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.a), false, depth + 1)
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(pair[0]), in_tail, depth + 1)
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(pair[1]), in_tail, depth + 1)
+	case .Match_Expr:
+		check_tail_match_node(s, fn_id, scc_id, require_tail, node, in_tail, depth)
+	case .Return_Stmt:
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.a), true, depth + 1)
+	case .Paren_Expr:
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.a), in_tail, depth + 1)
+	case .Call:
+		check_tail_call_node(s, fn_id, scc_id, require_tail, node, in_tail, depth)
+	case .Binary_Op:
+		pair := ast.ast_get_extra_slice(s.ast_mod, d.b, d.b + 2)
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(pair[0]), false, depth + 1)
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(pair[1]), false, depth + 1)
+	case .Unary_Op:
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.a), false, depth + 1)
+	case .Assign, .Bind_Pattern:
+		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.b), false, depth + 1)
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
+		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
+		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Ident_Upper, .Wildcard, .Field_Accessor, .Field_Access, .Index_Access, .Named_Arg,
+		.Record_Lit, .Record_Field, .Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry,
+		.Range_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr, .Break_Stmt, .Continue_Stmt,
+		.Defer_Stmt, .Use_Bind, .Use_Expr, .Use_Handle, .Lambda, .Do_Block, .Handle_Expr,
+		.Handler_Clause, .Value_Clause, .Path_Expr, .Typed_Expr, .Pat_Wildcard, .Pat_Ident,
+		.Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit, .Pat_Ctor,
+		.Pat_Record, .Pat_Record_Field, .Pat_Tuple, .Pat_List, .Pat_List_Rest, .Pat_Or, .Ty_Named,
+		.Ty_Var, .Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record, .Ty_Record_Field, .Ty_Effect_Row,
+		.Ty_Effect_Entry, .Ty_Fail_Set, .Ty_Error_Union, .Ty_Constraint, .Param, .Type_Param:
+	}
+}
+
+@(private = "file")
+check_inline_blocks_walk :: proc(s: ^Sema, root: base.Node_Id, depth: u32) {
+	if root == base.INVALID_NODE || depth >= base.MAX_NESTING_DEPTH {
+		return
+	}
+	stack, ok := alloc_zero_slice(s.scratch_alloc, base.Node_Id, base.MAX_NESTING_DEPTH * 4)
+	if !ok {
+		return
+	}
+	defer free_typed_slice(s.scratch_alloc, stack)
+	sp: u32 = 1
+	stack[0] = root
+	for sp > 0 {
+		sp -= 1
+		cur := stack[sp]
+		if cur == base.INVALID_NODE {
+			continue
+		}
+		if ast.ast_get_kind(s.ast_mod, cur) == .Call {
+			res := s.node_res[u32(cur)]
+			if res.kind == .Prelude_Method {
+				pm := Prelude_Method_Kind(res.id)
+				is_comb := pm == .List_Map || pm == .List_Filter || pm == .List_Fold ||
+					pm == .List_Each
+				if is_comb && (res.flags & NODE_FLAG_INLINED_BLOCK) == 0 {
+					emit_sema_error(
+						s, .E0060_Inline_Blocks_Proof_Failed, ast.ast_get_span(s.ast_mod, cur),
+						"combinator callback cannot be proved inlineable",
+					)
+				}
+			}
+		}
+		push_ast_children_for_scan(s.ast_mod, cur, stack, &sp)
+	}
+}
+
+@(private = "file")
+solve_escape_modes :: proc(s: ^Sema) {
+	n := s.esc_modes.count
+	if n <= 1 {
+		return
+	}
+	queue, ok := alloc_zero_slice(s.scratch_alloc, Esc_Node_Id, n)
+	if !ok {
+		return
+	}
+	defer free_typed_slice(s.scratch_alloc, queue)
+	q_head: u32 = 0
+	q_tail: u32 = 0
+	for i := u32(1); i < n; i += 1 {
+		if s.esc_modes.items[i] == .First_Class {
+			queue[q_tail] = Esc_Node_Id(i)
+			q_tail += 1
+		}
+	}
+	for q_head < q_tail {
+		v := queue[q_head]
+		q_head += 1
+		edge := s.esc_rev_head.items[u32(v)]
+		for edge != NO_EDGE {
+			e := s.esc_rev_edges.items[edge]
+			if s.esc_modes.items[u32(e.src)] == .Second_Class {
+				s.esc_modes.items[u32(e.src)] = .First_Class
+				queue[q_tail] = e.src
+				q_tail += 1
+			}
+			edge = e.next
+		}
+	}
+	for ow in buf_slice(&s.outer_writes) {
+		if ow.esc_node != INVALID_ESC_NODE && s.esc_modes.items[u32(ow.esc_node)] == .First_Class {
+			emit_sema_error(
+				s, .E0048_Closure_Assigns_Outer_Local, ow.span,
+				"escaping closure cannot assign to outer local variable; use Ref",
+			)
+		}
+	}
+}
+
+check_module :: proc(s: ^Sema) -> bool {
+	assert(s != nil)
+	if s.counters != nil {
+		s.counters.modules_checked += 1
+	}
+	resolve_module_decls(s)
+	setup_all_handler_sigs(s)
+	check_default_field_exprs(s)
+	check_top_level_bindings(s)
+	check_fn_sccs(s)
+	check_all_handler_bodies(s)
+	for expr in buf_slice(&s.top_exprs) {
+		_ = infer_stmt(s, expr, base.INVALID_TYPE)
+	}
+	default_int_lit_vars(&s.uc, 0)
+	check_all_ability_tasks(s)
+	solve_escape_modes(s)
+	finalize_effects_and_escapes(s)
+	check_affine_and_defer(s)
+	compute_module_hashes(s)
+	return !s.error_occurred && (s.diags == nil || !base.has_errors(s.diags))
+}

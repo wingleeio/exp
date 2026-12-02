@@ -1,0 +1,66 @@
+-- feature: p1.fn.lambdas_do_blocks
+-- expect-stdout: 2,4,6
+-- expect-stdout: 12
+-- expect-stdout: 42,50
+-- expect-stdout: ada,grace
+-- expect-stdout: x,y
+-- expect-stdout: 100
+-- expect-stdout: 3,6,9
+-- expect-stdout: 15,17
+-- assert-js: no_async_promise
+
+export fn runThunk(f)
+    f()
+end
+
+fn applyInt(x: Int, f: (Int) -> Int) -> Int
+    f(x)
+end
+
+fn triple(n: Int) -> Int
+    n * 3
+end
+
+export fn makeAdder(k: Int) -> (Int) -> Int
+    x => x + k
+end
+
+export fn main()
+    xs = [1, 2, 3]
+    doubled = xs.map(x => x * 2)
+    print(doubled.map(show).join(","))
+
+    sum = doubled.fold(0, (a, b) => a + b)
+    print("{sum}")
+
+    t1 = runThunk(=> 40 + 2)
+    t2 = runThunk(=>
+        a = 10
+        b = 5
+        a * b
+    )
+    print("{t1},{t2}")
+
+    users = [{ name: "ada" }, { name: "grace" }]
+    print(users.map(.name).join(","))
+
+    kwItems = [{ end: "x" }, { end: "y" }]
+    print(kwItems.map(.end).join(","))
+
+    -- Trailing do blocks (with param and zero-arg)
+    v = applyInt(10) do |n|
+        sq = n * n
+        sq
+    end
+    z = runThunk do
+        0
+    end
+    print("{v + z}")
+
+    -- Function reference
+    print(xs.map(triple).map(show).join(","))
+
+    -- First-class closure capturing immutable outer param
+    add10 = makeAdder(10)
+    print("{add10(5)},{add10(7)}")
+end

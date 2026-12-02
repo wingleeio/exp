@@ -1,0 +1,8 @@
+-- feature: p2.eff.capability_classes, p2.eff.escape_effect
+-- expect-error: E0047
+
+export fn badEscapeCap() -> () -> Int
+    escape do |exit|
+        => exit(42)
+    end
+end

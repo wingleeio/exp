@@ -1,0 +1,7 @@
+-- feature: p1.lex.keywords
+-- expect-error: E0011
+
+export fn badKwVar() -> Int
+    match = 1
+    match
+end

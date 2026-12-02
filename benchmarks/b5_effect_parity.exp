@@ -1,0 +1,311 @@
+-- B5: Effect-TS Parity Benchmark
+-- Budget (EXP_STYLE.md §2): <= 0.25x wall time, <= 0.25x heap allocations,
+-- <= 0.15x gzipped bundle bytes vs real idiomatic Effect-TS (benchmarks/effect_ts/b5_effect_ts.mjs).
+-- Exercises all 4 core Effect-TS workloads from SCOPE.md & EXAMPLES.md §§2–5:
+--   1. Dependency injection layers (handle ... with CachedUsers, MemoryCache, TestDb, CountingLogger)
+--   2. Typed error handling + exact constructor subtraction (Fail<UserError[...]>, Fail<DbError>)
+--   3. Scoped resource acquisition & deterministic LIFO cleanup (Connection.close + defer)
+--   4. Structured concurrency (Async.scope + Async.all record shape + Async.retry + Async.timeout)
+
+-- ---------------------------------------------------------------------------
+-- Domain types & typed errors
+-- ---------------------------------------------------------------------------
+
+export type User
+    id: Int
+    name: String
+    email: String
+end
+
+export type Post
+    id: Int
+    title: String
+end
+
+export type Alert
+    text: String
+end
+
+type UserError
+    InvalidId(Int)
+    NotFound(Int)
+    Banned(String)
+end
+
+type DbError
+    Timeout
+    Disconnected
+end
+
+type PostError
+    PostTransient
+end
+
+type AlertError
+    AlertUnavailable
+end
+
+-- ---------------------------------------------------------------------------
+-- Services (effects)
+-- ---------------------------------------------------------------------------
+
+effect Cache
+    get(key: String) -> Option<User>
+    set(key: String, user: User) -> Unit
+end
+
+effect Database
+    queryUser(id: Int) -> User ! {Fail<UserError[NotFound | Banned]>, Fail<DbError>}
+end
+
+effect Logger
+    info(msg: String) -> Unit
+end
+
+effect Users
+    find(id: Int) -> User ! {Fail<UserError[NotFound | Banned]>, Fail<DbError>}
+end
+
+effect Posts
+    byUser(id: Int, attempt: Ref<Int>) -> List<Post> ! {Async, Fail<PostError>}
+end
+
+effect Alerts
+    unread(id: Int) -> List<Alert> ! {Async, Fail<AlertError>}
+end
+
+-- ---------------------------------------------------------------------------
+-- Service handlers (compile-time DI graph — EXAMPLES.md §3)
+-- ---------------------------------------------------------------------------
+
+handler MemoryCache: Cache
+    store = Ref.new([:])
+    fn get(key) store.get().get(key) end
+    fn set(key, user) store.set(store.get().set(key, user)) end
+end
+
+handler TestDb: Database
+    fn queryUser(id)
+        if id == 1 then
+            { id: 1, name: "Ada", email: "ada@example.com" }
+        else if id == 2 then
+            { id: 2, name: "Grace", email: "grace@example.com" }
+        else if id == 3 then
+            { id: 3, name: "Linus", email: "linus@example.com" }
+        else if id == 4 then
+            fail(Banned("tos"))
+        else if id == 9 then
+            fail(Timeout)
+        else if id == 10 then
+            fail(Disconnected)
+        else
+            fail(NotFound(id))
+        end
+    end
+end
+
+handler CountingLogger(counter: Ref<Int>): Logger
+    fn info(_)
+        counter.set(counter.get() + 1)
+    end
+end
+
+handler CachedUsers(db: Handler<Database>): Users
+    fn find(id)
+        key = "user:{id}"
+        match Cache.get(key) with
+            Some(user) then user
+            None then
+                user = db.queryUser(id)
+                Cache.set(key, user)
+                Logger.info("cached {user.name}")
+                user
+        end
+    end
+end
+
+handler FlakyPosts: Posts
+    fn byUser(id, attempt)
+        _ = id
+        Async.yield()
+        n = attempt.get() + 1
+        attempt.set(n)
+        if n < 2 then
+            fail(PostTransient)
+        end
+        [{ id: 1, title: "p1" }, { id: 2, title: "p2" }]
+    end
+end
+
+handler LiveAlerts: Alerts
+    fn unread(id)
+        _ = id
+        Async.yield()
+        [{ text: "welcome" }]
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Workload 1 & 2: DI Layers + Typed Error Handling & Narrowing (EXAMPLES.md §2)
+-- ---------------------------------------------------------------------------
+
+fn loadProfile(id: Int) -> User ! {Users, Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError>}
+    if id <= 0 then fail(InvalidId(id)) end
+    Users.find(id)
+end
+
+fn loadOrGuest(id: Int) -> User ! {Users, Fail<DbError>}
+    handle loadProfile(id) with
+        fn Fail.raise(InvalidId(_) | NotFound(_)) { id: 0, name: "guest", email: "" } end
+        fn Fail.raise(Banned(reason)) { id: 0, name: "banned:{reason}", email: "" } end
+    end
+end
+
+fn scoreUser(u: User) -> Int
+    tag = if u.name == "guest" then
+        5
+    else if u.name == "banned:tos" then
+        11
+    else
+        3
+    end
+    u.id * 10 + tag
+end
+
+fn runDiAndErrors(logCount: Ref<Int>) -> Int ! {Users}
+    cycle: List<Int> = [1, 2, 3, 1, 0, 4, 77, 9, 10, 2]
+    score = 0
+    for _ in 0..20 do
+        for id in cycle do
+            step = handle
+                u = loadOrGuest(id)
+                scoreUser(u)
+            with
+                fn Fail.raise(Timeout) 100 end
+                fn Fail.raise(Disconnected) 200 end
+            end
+            score = score + step
+        end
+    end
+    score + logCount.get() * 7
+end
+
+-- ---------------------------------------------------------------------------
+-- Workload 3: Scoped Resource Acquisition & Deterministic LIFO Cleanup (§4)
+-- ---------------------------------------------------------------------------
+
+fn pushTrace(trace: Ref<Int>, code: Int)
+    trace.set((trace.get() * 31 + code) % 1000003)
+end
+
+type Connection
+    Connection(url: String, open: Ref<Bool>, trace: Ref<Int>)
+end
+
+fn Connection.close(c: Connection)
+    c.open.set(false)
+    pushTrace(c.trace, 1)
+end
+
+fn openConnection(url: String, trace: Ref<Int>) -> Connection
+    Connection(url, Ref.new(true), trace)
+end
+
+fn importBatch(url: String, rows: List<String>, trace: Ref<Int>) -> Int ! {Logger, Fail<DbError[Disconnected]>}
+    if rows.isEmpty() then return 0 end
+    defer do
+        pushTrace(trace, 2)
+        Logger.info("import finished")
+    end
+
+    conn = openConnection(url, trace)
+    count = 0
+    for row in rows do
+        if row == "" then fail(Disconnected) end
+        Logger.info("writing {row} to {conn.url}")
+        count = count + 1
+    end
+    count
+end
+
+fn runScopedResources(logCount: Ref<Int>) -> Int ! {Logger}
+    goodRows: List<String> = ["r1", "r2", "r3", "r4"]
+    badRows: List<String> = ["r1", "r2", ""]
+    emptyRows: List<String> = []
+    trace = Ref.new(17)
+    total = 0
+
+    for _ in 0..20 do
+        a = handle importBatch("db://main", goodRows, trace) with
+            fn Fail.raise(Disconnected) -1 end
+        end
+        b = handle importBatch("db://err", badRows, trace) with
+            fn Fail.raise(Disconnected) -1 end
+        end
+        c = handle importBatch("db://empty", emptyRows, trace) with
+            fn Fail.raise(Disconnected) -1 end
+        end
+        total = total + a + b + c
+    end
+    total + trace.get() + logCount.get()
+end
+
+-- ---------------------------------------------------------------------------
+-- Workload 4: Structured Concurrency (EXAMPLES.md §5)
+-- ---------------------------------------------------------------------------
+
+fn fetchDashboard(userId: Int)
+    postAttempt = Ref.new(0)
+    Async.scope do
+        Async.all({
+            user: =>
+                Async.yield()
+                Users.find(userId)
+            ,
+            posts: => Async.retry(attempts: 3) do
+                Posts.byUser(userId, postAttempt)
+            end,
+            notifications: => Async.timeout(500.ms(), => Alerts.unread(userId)),
+        })
+    end
+end
+
+fn runStructuredConcurrency() -> Int ! {Users, Posts, Alerts, Async}
+    dashIds: List<Int> = [1, 2, 3, 99]
+    score = 0
+    for _ in 0..10 do
+        for uid in dashIds do
+            step = handle
+                d = fetchDashboard(uid)
+                alertCount = match d.notifications with
+                    Some(xs) then xs.len()
+                    None then 0
+                end
+                d.user.id * 100 + d.posts.len() * 10 + alertCount
+            with
+                fn Fail.raise(NotFound(id)) id end
+                fn Fail.raise(Banned(_)) -1 end
+                fn Fail.raise(Timeout) -2 end
+                fn Fail.raise(Disconnected) -3 end
+                fn Fail.raise(PostTransient) -4 end
+                fn Fail.raise(AlertUnavailable) -5 end
+            end
+            score = score + step
+        end
+    end
+    score
+end
+
+-- ---------------------------------------------------------------------------
+-- Entrypoint
+-- ---------------------------------------------------------------------------
+
+export fn bench() -> Float ! {Async}
+    db = TestDb
+    logCount = Ref.new(0)
+    use handle CachedUsers(db), MemoryCache, CountingLogger(logCount), FlakyPosts, LiveAlerts
+    diScore = runDiAndErrors(logCount)
+    resScore = runScopedResources(logCount)
+    concScore = runStructuredConcurrency()
+    (diScore + resScore + concScore).toFloat()
+end

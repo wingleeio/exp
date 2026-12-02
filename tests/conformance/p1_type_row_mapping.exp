@@ -1,0 +1,36 @@
+-- feature: p1.type.row_mapping
+-- expect-stdout: 42|true|exp
+-- expect-stdout: 1|hi
+-- expect-stdout: 10|true|ok
+-- assert-js: no_async_promise
+
+export fn stringifyFields(rec: { count: Int, flag: Bool, name: String }) -> { count: String, flag: String, name: String }
+    Row.map(rec, x => show(x))
+end
+
+export fn wrapFields(rec: { a: Int, b: String }) -> { a: Option<Int>, b: Option<String> }
+    Row.map(rec, x => Some(x))
+end
+
+export fn foldCanonical(rec: { b: Bool, a: Int, c: String }) -> String
+    Row.fold(rec, "", (acc, x) => if acc == "" then show(x) else acc ++ "|" ++ show(x) end)
+end
+
+export fn main()
+    s = stringifyFields({ count: 42, flag: true, name: "exp" })
+    print("{s.count}|{s.flag}|{s.name}")
+
+    w = wrapFields({ a: 1, b: "hi" })
+    aStr = match w.a with
+        Some(n) then "{n}"
+        None then "none"
+    end
+    bStr = match w.b with
+        Some(v) then v
+        None then "none"
+    end
+    print("{aStr}|{bStr}")
+
+    -- Row.fold visits fields in canonical sorted order (a, b, c)
+    print(foldCanonical({ b: true, a: 10, c: "ok" }))
+end

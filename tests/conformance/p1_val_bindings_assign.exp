@@ -1,0 +1,37 @@
+-- feature: p1.val.bindings_assign
+-- expect-stdout: 126
+-- expect-stdout: 2.00
+-- expect-stdout: ok:5
+-- assert-js: zero_runtime_bytes
+
+export baseOffset: Int = 100
+export taxRate: Float = 0.25
+
+export fn computeTax(amount: Float) -> Float
+    amount * taxRate
+end
+
+export fn main()
+    x = 1
+    x = x + 4
+
+    limit: Int = 10
+    if x == 5 then
+        limit = limit + 5
+    end
+
+    acc = 0
+    for i in 0..4 do
+        acc = acc + i
+    end
+
+    _ = 999
+    total = baseOffset + limit + acc + x
+    print("{total}")
+
+    tax = computeTax(8.0)
+    print("{tax:.2}")
+
+    label: String = "ok"
+    print("{label}:{x}")
+end

@@ -1,0 +1,18 @@
+-- feature: p3.async.scope_cancellation
+-- expect-error: E0047
+
+type TaskErr
+    TaskFailed
+end
+
+fn runTask() -> Int ! {Async, Fail<TaskErr>}
+    Async.yield()
+    fail(TaskFailed)
+end
+
+-- Escaping closure capturing lexical Spawn capability out of Async.scope is rejected
+export fn badEscapeSpawn() -> () -> Fiber<Int> ! {Async}
+    Async.scope do
+        => Async.spawn do runTask() end
+    end
+end

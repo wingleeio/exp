@@ -1,0 +1,351 @@
+-- feature: p5.backend.differential_parity
+-- check-c-backend: true
+-- expect-stdout: invoice:000001a4|     BOOKS|gross=6650|net=5985|wt=3.75|tag="VIP"
+-- expect-stdout: abilities:M(1250)|true|true|M(750)|M(-1250)|entries=3
+-- expect-stdout: structs:vec=3:40|map=books:3000,cloud:2400,mug:1250|tco=500500
+-- expect-stdout: effects:billed=6650|metrics=3|err=unknown:BAD|qty:-2|throttled
+-- expect-stdout: retry:ok=88:tries=3|exhausted=over:9999:tries=2
+-- expect-stdout: cleanup:close:s2,flush:s2,close:s1,flush:s1|ret=7:close:sr,ret_defer|esc=found:30:close:se,esc_defer
+-- expect-stdout: closures:final=4985|filtered=5400
+-- assert-js: no_async_promise, no_new_error, try_finally, monomorphic_fields
+
+export type Cents = distinct Int
+
+export type DiscountPolicy
+    ratePct: Int = 10
+    capCents: Int = 5000
+    label: Option<String>
+end
+
+export type LineItem
+    Physical(sku: String, unitCents: Int, qty: Int, weightKg: Float)
+    Digital(sku: String, unitCents: Int, seats: Int)
+end
+
+export type Billable
+    fn lineCents(self) -> Int
+end
+
+export type Money
+    Money(amount: Int)
+end
+
+fn LineItem.lineCents(self: LineItem) -> Int
+    match self with
+        Physical(_, unit, qty, _) then unit * qty
+        Digital(_, unit, seats) then unit * seats
+    end
+end
+
+fn totalWeight(xs: List<LineItem>) -> Float
+    w = 0.0
+    for item in xs do
+        w = w + match item with
+            Physical(_, _, qty, kg) then kg * (if qty == 2 then 2.0 else 1.0 end)
+            Digital(_, _, _) then 0.0
+        end
+    end
+    w
+end
+
+fn Money.show(self: Money) -> String
+    "M({self.amount})"
+end
+
+fn Money.eq(self: Money, other: Money) -> Bool
+    self.amount == other.amount
+end
+
+fn Money.compare(self: Money, other: Money) -> Int
+    if self.amount < other.amount then
+        -1
+    else if self.amount > other.amount then
+        1
+    else
+        0
+    end
+end
+
+fn Money.add(self: Money, other: Money) -> Money
+    Money(amount: self.amount + other.amount)
+end
+
+fn Money.sub(self: Money, other: Money) -> Money
+    Money(amount: self.amount - other.amount)
+end
+
+fn Money.neg(self: Money) -> Money
+    Money(amount: -self.amount)
+end
+
+type OrderErr
+    UnknownSku(String)
+    InvalidQty(Int)
+    OverLimit(Int)
+end
+
+type RateErr
+    Throttled
+end
+
+effect Catalog
+    priceOf(sku: String) -> Int ! {Fail<OrderErr[UnknownSku]>}
+end
+
+effect Metrics
+    track(event: String) -> Unit
+end
+
+effect Billing
+    charge(sku: String, qty: Int) -> Int ! {Fail<OrderErr[UnknownSku | InvalidQty]>}
+end
+
+handler StaticCatalog(prices: Map<String, Int>): Catalog
+    fn priceOf(sku)
+        match prices.get(sku) with
+            Some(p) then p
+            None then fail(UnknownSku(sku))
+        end
+    end
+end
+
+handler MetricsRecorder(log: Ref<List<String>>): Metrics
+    fn track(event)
+        log.set(log.get() ++ [event])
+    end
+end
+
+handler LiveBilling: Billing
+    fn charge(sku, qty)
+        if qty <= 0 then fail(InvalidQty(qty)) end
+        unit = Catalog.priceOf(sku)
+        Metrics.track("{sku}x{qty}")
+        unit * qty
+    end
+end
+
+type Session
+    Session(id: String, log: Ref<List<String>>)
+end
+
+fn Session.close(s: Session)
+    s.log.set(s.log.get() ++ ["close:{s.id}"])
+end
+
+fn logEvt(log: Ref<List<String>>, s: String)
+    log.set(log.get() ++ [s])
+end
+
+fn retryCall(maxAttempts: Int, tries: Ref<Int>, f)
+    attempt = 1
+    loop do
+        tries.set(attempt)
+        res = handle
+            Some(f())
+        with
+            fn Fail.raise(err)
+                if attempt >= maxAttempts then
+                    fail(err)
+                end
+                None
+            end
+        end
+        match res with
+            Some(v) then return v
+            None then attempt = attempt + 1
+        end
+    end
+    f()
+end
+
+fn flakyCharge(counter: Ref<Int>, failAlways: Bool) -> Int ! {Fail<OrderErr[OverLimit]>}
+    n = counter.get() + 1
+    counter.set(n)
+    if failAlways or n < 3 then
+        fail(OverLimit(9999))
+    end
+    88
+end
+
+fn totalBillable<a>(xs: List<a>) -> Int where a: Billable
+    sum = 0
+    for item in xs do
+        sum = sum + item.lineCents()
+    end
+    sum
+end
+
+#tail
+export fn sumTo(n: Int, acc: Int) -> Int
+    if n <= 0 then acc else sumTo(n - 1, acc + n) end
+end
+
+export fn applyPolicy(total: Int, ratePct: Int, capCents: Int) -> Int
+    disc = total * ratePct / 100
+    applied = if disc > capCents then capCents else disc end
+    total - applied
+end
+
+export fn makeDiscount(policy: DiscountPolicy) -> (Int) -> Int
+    rate = policy.ratePct
+    cap = policy.capCents
+    total => applyPolicy(total, rate, cap)
+end
+
+export fn makeFee(flat: Int) -> (Int) -> Int
+    total => total + flat
+end
+
+export fn pipeTransforms(v: Int, fns: List<(Int) -> Int>) -> Int
+    cur = v
+    for f in fns do
+        cur = f(cur)
+    end
+    cur
+end
+
+fn runSessionNormal(log: Ref<List<String>>)
+    defer logEvt(log, "flush:s1")
+    s1 = Session("s1", log)
+    defer logEvt(log, "flush:s2")
+    s2 = Session("s2", log)
+    _ = s1.id
+    _ = s2.id
+end
+
+fn runSessionReturn(log: Ref<List<String>>) -> Int
+    defer logEvt(log, "ret_defer")
+    sr = Session("sr", log)
+    _ = sr.id
+    for i in 0..10 do
+        if i == 7 then return i end
+    end
+    0
+end
+
+fn runSessionEscape(log: Ref<List<String>>) -> String
+    escape do |exit|
+        defer logEvt(log, "esc_defer")
+        se = Session("se", log)
+        _ = se.id
+        for x in [10, 20, 30, 40] do
+            if x == 30 then exit("found:{x}") end
+        end
+        "none"
+    end
+end
+
+fn runOrderPipeline(prices: Map<String, Int>, metricsLog: Ref<List<String>>) -> String
+    use handle LiveBilling, StaticCatalog(prices), MetricsRecorder(metricsLog)
+    b1 = handle
+        c1 = Billing.charge("books", 2)
+        c2 = Billing.charge("cloud", 1)
+        c3 = Billing.charge("mug", 1)
+        c1 + c2 + c3
+    with
+        fn Fail.raise(_) -1 end
+    end
+    e1 = handle
+        _ = Billing.charge("BAD", 1)
+        "ok"
+    with
+        fn Fail.raise(UnknownSku(s)) "unknown:{s}" end
+        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
+    end
+    e2 = handle
+        _ = Billing.charge("mug", -2)
+        "ok"
+    with
+        fn Fail.raise(UnknownSku(s)) "unknown:{s}" end
+        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
+    end
+    e3 = handle
+        if true then fail(Throttled) end
+        "ok"
+    with
+        fn Fail.raise(Throttled) "throttled" end
+    end
+    "billed={b1}|metrics={metricsLog.get().len()}|err={e1}|{e2}|{e3}"
+end
+
+export fn main()
+    -- 1. Format specs, named records with defaults, distinct types
+    items = [
+        Physical(sku: "books", unitCents: 1500, qty: 2, weightKg: 1.5),
+        Digital(sku: "cloud", unitCents: 1200, seats: 2),
+        Physical(sku: "mug", unitCents: 1250, qty: 1, weightKg: 0.75),
+    ]
+    grossCents = Cents(totalBillable(items))
+    pol = DiscountPolicy(label: Some("VIP"))
+    applyDisc = makeDiscount(pol)
+    netCents = applyDisc(grossCents.value())
+    wt = totalWeight(items)
+    invId = 420
+    dept = "BOOKS"
+    tagStr = match pol.label with
+        Some(v) then v
+        None then "STD"
+    end
+    print("invoice:{invId:08x}|{dept:>10}|gross={grossCents.value()}|net={netCents}|wt={wt:.2}|tag={tagStr:?}")
+
+    -- 2. Abilities (Show/Eq/Ord + split arithmetic)
+    m1 = Money(amount: 1250)
+    m2 = Money(amount: 500)
+    m3 = Money(amount: 1250)
+    mDiff = m1 - m2
+    mNeg = -m1
+    print("abilities:{show(m1)}|{m1 == m3}|{m2 < m1}|{show(mDiff)}|{show(mNeg)}|entries={items.len()}")
+
+    -- 3. Persistent Vector, sorted Map, TCO
+    v0: Vector<Int> = Vector.new()
+    v1 = v0.push(10).push(20).push(30).set(2, 40)
+    totalsMap = ["mug": 1250, "books": 3000, "cloud": 2400]
+    mParts = []
+    for (k, v) in totalsMap do
+        mParts = mParts ++ ["{k}:{v}"]
+    end
+    mj = mParts.join(",")
+    print("structs:vec={v1.len()}:{v1[2]}|map={mj}|tco={sumTo(1000, 0)}")
+
+    -- 4. Dependency-wired service handlers & typed errors
+    catalog = ["books": 1500, "cloud": 2400, "mug": 1250]
+    mLog = Ref.new([])
+    print("effects:{runOrderPipeline(catalog, mLog)}")
+
+    -- 5. Catch-all Error<u> polymorphic retry
+    c1 = Ref.new(0)
+    t1 = Ref.new(0)
+    r1 = handle
+        retryCall(3, t1, => flakyCharge(c1, false))
+    with
+        fn Fail.raise(OverLimit(n)) -n end
+    end
+    c2 = Ref.new(0)
+    t2 = Ref.new(0)
+    r2 = handle
+        v = retryCall(2, t2, => flakyCharge(c2, true))
+        "ok:{v}"
+    with
+        fn Fail.raise(OverLimit(n)) "over:{n}" end
+    end
+    print("retry:ok={r1}:tries={t1.get()}|exhausted={r2}:tries={t2.get()}")
+
+    -- 6. Affine resources + defer LIFO across normal, return, escape
+    cl1 = Ref.new([])
+    runSessionNormal(cl1)
+    cl2 = Ref.new([])
+    rv = runSessionReturn(cl2)
+    cl3 = Ref.new([])
+    ev = runSessionEscape(cl3)
+    cj1 = cl1.get().join(",")
+    cj2 = cl2.get().join(",")
+    cj3 = cl3.get().join(",")
+    print("cleanup:{cj1}|ret={rv}:{cj2}|esc={ev}:{cj3}")
+
+    -- 7. First-class closures + second-class combinator blocks
+    pipeline = [makeDiscount(DiscountPolicy(ratePct: 20, capCents: 2000)), makeFee(-335)]
+    finalVal = pipeTransforms(grossCents.value(), pipeline)
+    -- 6650 * 20% = 1330 => 6650 - 1330 = 5320 => 5320 - 335 = 4985
+    filteredTotal = items.map(it => it.lineCents()).filter(c => c >= 2000).fold(0, (a, b) => a + b)
+    print("closures:final={finalVal}|filtered={filteredTotal}")
+end

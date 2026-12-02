@@ -1,0 +1,39 @@
+-- feature: p1.lex.identifiers_case
+-- expect-stdout: Box(42)
+-- expect-stdout: Card[Ada:Engineer]
+-- expect-stdout: empty
+-- expect-stdout: item:99
+-- assert-js: zero_runtime_bytes
+
+export type Box
+    Box(value: Int)
+end
+
+export type MaybeInt
+    Empty
+    Full(Int)
+end
+
+export fn ProfileCard(name: String, role: String) -> String
+    "Card[{name}:{role}]"
+end
+
+export fn describeMaybe(m: MaybeInt) -> String
+    match m with
+        Empty then "empty"
+        Full(empty) then "item:{empty}"
+    end
+end
+
+export fn main()
+    -- Type namespace (Box) and value namespace (box) do not collide
+    box = Box(value: 42)
+    print("Box({box.value})")
+
+    -- Capitalized top-level function
+    print(ProfileCard("Ada", "Engineer"))
+
+    -- Symbol-free pattern parsing: uppercase Empty is ctor, lowercase empty is binder
+    print(describeMaybe(Empty))
+    print(describeMaybe(Full(99)))
+end

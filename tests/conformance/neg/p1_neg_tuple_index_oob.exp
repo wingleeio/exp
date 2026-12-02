@@ -1,0 +1,6 @@
+-- feature: p1.type.tuples_collections
+-- expect-error: E0041
+
+export fn badTupleIndex(p: (Int, Int)) -> Int
+    p.2
+end

@@ -1,0 +1,7 @@
+-- feature: p3.interop.extern_promise_throws
+-- expect-error: E0055
+
+-- async: true requires Async in the declared effect row
+#extern(js, global: "fetch", async: true)
+fn badExternMissingAsync(url: String) -> String
+end

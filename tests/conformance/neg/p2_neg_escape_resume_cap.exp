@@ -1,0 +1,16 @@
+-- feature: p2.eff.capability_classes, p2.eff.lexical_tunneling
+-- expect-error: E0047
+
+effect Flip
+    flip() -> Bool
+end
+
+export fn badResumeCap() -> () -> Bool
+    handle
+        => Flip.flip()
+    with
+        fn Flip.flip() with resume
+            resume(true)
+        end
+    end
+end

@@ -1,0 +1,19 @@
+-- feature: p2.err.catch_all_polymorphic
+-- expect-error: E0046
+
+type NetError
+    Timeout
+end
+
+fn observeAndReraise(f)
+    handle f() with
+        fn Fail.raise(err)
+            fail(err)
+        end
+    end
+end
+
+-- Re-raised polymorphic Error<u> still requires Fail<NetError[Timeout]> at entry
+export fn badPure() -> Int ! {}
+    observeAndReraise(=> fail(Timeout))
+end

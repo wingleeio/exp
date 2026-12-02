@@ -1,0 +1,6 @@
+-- feature: p1.fn.declarations_generalization
+-- expect-error: E0039
+
+export fn selfApply(f)
+    f(f)
+end

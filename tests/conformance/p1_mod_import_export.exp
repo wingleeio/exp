@@ -1,0 +1,44 @@
+-- feature: p1.mod.import_export
+-- expect-stdout: 3.14
+-- expect-stdout: 14.0
+-- expect-stdout: #ff6b6b,#1e293b
+-- expect-stdout: 6.0
+-- expect-stdout: custom:42
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+import geo = "lib/geometry"
+import "lib/colors"
+
+export type Bounds
+    width: Float
+    height: Float
+end
+
+export fn area(shape: geo.Shape) -> Float
+    geo.area(shape)
+end
+
+export fn boundsArea(b: Bounds) -> Float
+    b.width * b.height
+end
+
+-- Program declaration cleanly shadows prelude `show`
+fn show(n: Int) -> String
+    "custom:{n}"
+end
+
+export fn main()
+    c = geo.Shape.Circle(radius: geo.unitRadius)
+    r = geo.Shape.Rect(w: 3.0, h: 4.0)
+    print("{area(c):.2}")
+    print("{geo.perimeter(r):.1}")
+
+    -- Default alias `colors` derived from final path segment
+    print("{colors.hexCode(colors.Palette.Coral)},{colors.defaultHex}")
+
+    b: Bounds = { width: 2.0, height: 3.0 }
+    print("{boundsArea(b):.1}")
+
+    -- Uses local shadowed `show`
+    print(show(42))
+end

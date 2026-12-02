@@ -1,0 +1,11 @@
+-- feature: p2.err.defects_separation
+-- expect-error: E0046
+
+type AppError
+    Invalid
+end
+
+-- Unlike defects (panic/assert), Fail<AppError> is tracked in effect rows and rejected in ! {}
+export fn badFailInPure() -> Int ! {}
+    fail(Invalid)
+end

@@ -1,0 +1,79 @@
+-- feature: p3.async.retry
+-- expect-stdout: retry_pass:ok:tries=3
+-- expect-stdout: retry_exhaust:transient:net:tries=3
+-- expect-stdout: retry_union:expired:tok|transient:io
+-- expect-stdout: retry_first:99:tries=1
+-- assert-js: monomorphic_fields
+
+type NetErr
+    Transient(String)
+end
+
+type AuthErr
+    Expired(String)
+end
+
+fn failUntilThird(counter: Ref<Int>) -> String ! {Async, Fail<NetErr[Transient]>}
+    Async.yield()
+    n = counter.get() + 1
+    counter.set(n)
+    if n < 3 then
+        fail(Transient("net"))
+    end
+    "ok"
+end
+
+fn alwaysTransient(counter: Ref<Int>) -> String ! {Async, Fail<NetErr[Transient]>}
+    Async.yield()
+    counter.set(counter.get() + 1)
+    fail(Transient("net"))
+end
+
+fn multiRetryFail(kind: Int) -> String ! {Async, Fail<NetErr[Transient]>, Fail<AuthErr[Expired]>}
+    Async.yield()
+    if kind == 1 then
+        fail(Expired("tok"))
+    else
+        fail(Transient("io"))
+    end
+end
+
+export fn main()
+    c1 = Ref.new(0)
+    r1 = handle
+        Async.retry(attempts: 3) do failUntilThird(c1) end
+    with
+        fn Fail.raise(Transient(s)) "failed:{s}" end
+    end
+    print("retry_pass:{r1}:tries={c1.get()}")
+
+    c2 = Ref.new(0)
+    r2 = handle
+        Async.retry(attempts: 3) do alwaysTransient(c2) end
+    with
+        fn Fail.raise(Transient(s)) "transient:{s}" end
+    end
+    print("retry_exhaust:{r2}:tries={c2.get()}")
+
+    u1 = handle
+        Async.retry(attempts: 2) do multiRetryFail(1) end
+    with
+        fn Fail.raise(Expired(s)) "expired:{s}" end
+        fn Fail.raise(Transient(s)) "transient:{s}" end
+    end
+    u2 = handle
+        Async.retry(attempts: 2) do multiRetryFail(2) end
+    with
+        fn Fail.raise(Expired(s)) "expired:{s}" end
+        fn Fail.raise(Transient(s)) "transient:{s}" end
+    end
+    print("retry_union:{u1}|{u2}")
+
+    c4 = Ref.new(0)
+    r4 = Async.retry(attempts: 3) do
+        Async.yield()
+        c4.set(c4.get() + 1)
+        99
+    end
+    print("retry_first:{r4}:tries={c4.get()}")
+end

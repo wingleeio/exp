@@ -1,0 +1,36 @@
+-- feature: p1.lex.newline_rule
+-- expect-stdout: 20,30,40
+-- expect-stdout: 26
+-- expect-stdout: 10
+-- expect-stdout: 42
+-- assert-js: no_async_promise
+
+export fn chainedCalc(xs: List<Int>) -> String
+    xs
+        .filter(x => x > 1)
+        .map(x => x * 10)
+        .map(show)
+        .join(",")
+end
+
+export fn multilineExpr(a: Int, b: Int, c: Int) -> Int
+    a
+        + b
+        * c
+end
+
+export fn main()
+    print(chainedCalc([1, 2, 3, 4]))
+    print("{multilineExpr(2, 4, 6)}")
+
+    -- Operator at end of line continues onto next line
+    sum = 3 +
+        7
+    print("{sum}")
+
+    -- Leading '(' or '[' on a new line starts a fresh expression, NOT a call/index
+    _ = 99
+    (val, _) = (42, 0)
+    _ = [1, 2, 3]
+    print("{val}")
+end

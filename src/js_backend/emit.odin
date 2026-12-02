@@ -1,0 +1,2271 @@
+package js_backend
+
+import "core:math"
+import "core:mem"
+import "exp:base"
+import "exp:core_ir"
+
+Emit_Options :: struct {
+	source_name:     string,
+	js_file_name:    string,
+	emit_source_map: bool,
+	emit_dts:        bool,
+	virtual_clock:   bool,
+	include_tests:   bool,
+}
+
+Emit_Error_Kind :: enum u8 {
+	None,
+	Invalid_Module,
+	Max_Depth_Exceeded,
+	Output_Capacity_Exceeded,
+	Scratch_Alloc_Failed,
+}
+
+Emit_Result :: struct {
+	ok:              bool,
+	error:           Emit_Error_Kind,
+	runtime_helpers: u32,
+	runtime_bytes:   u32,
+}
+
+@(private = "package")
+Variant_Layout_Kind :: enum u8 {
+	Enum_Int,
+	Named_Small,
+	Positional_Wide,
+}
+
+@(private = "package")
+Emit_Dest_Kind :: enum u8 {
+	Discard,
+	Return,
+	Assign_Local,
+	Assign_Temp,
+}
+
+@(private = "package")
+Emit_Dest :: struct {
+	kind:     Emit_Dest_Kind,
+	local_id: core_ir.Local_Id,
+	temp_id:  u32,
+}
+
+@(private = "package")
+Active_Label :: struct {
+	label_id: core_ir.Label_Id,
+	dest:     Emit_Dest,
+}
+
+@(private = "package")
+Active_Fail_Target :: struct {
+	is_local_catch: bool,
+	catch_label_id: u32,
+	failed_temp_id: u32,
+	is_async:       bool,
+}
+
+@(private = "package")
+Scan_Frame :: struct {
+	node_id:     base.Core_Id,
+	child_idx:   u32,
+	block_depth: u32,
+}
+
+@(private = "package")
+Expr_Frame :: struct {
+	node_id:   base.Core_Id,
+	step:      u32,
+	aux_a:     u32,
+	aux_b:     u32,
+}
+
+@(private = "package")
+Stmt_Frame :: struct {
+	node_id:     base.Core_Id,
+	dest:        Emit_Dest,
+	step:        u32,
+	aux_a:       u32,
+	aux_b:       u32,
+	aux_c:       u32,
+	temp_base:   u32,
+	temp_count:  u32,
+}
+
+@(private = "package")
+Js_Emitter :: struct {
+	mod:                   ^core_ir.Core_Module,
+	ranges:                []core_ir.Int_Range,
+	opts:                  Emit_Options,
+	js_out:                ^base.Byte_Builder,
+	sm:                    Source_Map_Writer,
+	counters:              ^base.Work_Counters,
+	scratch:               mem.Allocator,
+	needs:                 Runtime_Needs,
+	node_simple:           []bool,
+	node_suspends:         []bool,
+	fn_is_exported:        []bool,
+	fn_export_name:        []base.Str_Id,
+	fn_needs_wrapper:      []bool,
+	fn_direct_ident:       []bool,
+	fn_is_self_tco:        []bool,
+	fn_is_mutual_tco:      []bool,
+	global_is_exported:    []bool,
+	global_export_name:    []base.Str_Id,
+	global_needs_wrapper:  []bool,
+	extern_used:           []bool,
+	local_hoisted:         []bool,
+	local_declared:        []bool,
+	local_mutated:         []bool,
+	local_name_mode:       []u8,
+	local_inline_rhs:      []base.Core_Id,
+	local_hdl_state:       []u8,
+	local_hdl_id:          []base.Handler_Id,
+	local_hdl_extra:       []u32,
+	local_hdl_skip_bind:   []bool,
+	handler_hoisted:       []bool,
+	hoisted_nullary_tags:  u64,
+	exported_name_set:     []base.Str_Id,
+	scan_stack:            []Scan_Frame,
+	expr_stack:            []Expr_Frame,
+	stmt_stack:            []Stmt_Frame,
+	label_stack:           []Active_Label,
+	label_len:             u32,
+	fail_stack:            []Active_Fail_Target,
+	fail_len:              u32,
+	temp_pool:             []u32,
+	temp_pool_len:         u32,
+	sort_buf:              []u32,
+	cur_fn:                core_ir.Core_Func,
+	has_cur_fn:            bool,
+	cur_fn_self_tco:       bool,
+	cur_fn_in_tco_step:    bool,
+	indent:                u16,
+	temp_seq:              u32,
+	label_seq:             u32,
+	cps_k_seq:             u32,
+	active_ctrl_prompt_t:  u32,
+	active_ctrl_body_k_t:  u32,
+	cps_break_k:           i32,
+	cps_cont_k:            i32,
+	err:                   Emit_Error_Kind,
+}
+
+@(private = "package")
+alloc_scratch_slice :: proc(
+	scratch: mem.Allocator,
+	$T: typeid,
+	count: u32,
+) -> ([]T, bool) {
+	if count == 0 {
+		return nil, true
+	}
+	bytes, mul_ok := base.checked_mul_u32(count, u32(size_of(T)))
+	if !mul_ok {
+		return nil, false
+	}
+	raw, err := scratch.procedure(
+		scratch.data,
+		.Alloc,
+		int(bytes),
+		align_of(T),
+		nil,
+		0,
+	)
+	if err != nil {
+		return nil, false
+	}
+	return ([^]T)(raw_data(raw))[:count], true
+}
+
+@(private = "package")
+free_scratch_slice :: proc(scratch: mem.Allocator, slice: []$T) {
+	if len(slice) > 0 && scratch.procedure != nil {
+		mem.free_with_size(raw_data(slice), len(slice) * size_of(T), scratch)
+	}
+}
+
+@(private = "package")
+get_str_from_mod :: proc(mod: ^core_ir.Core_Module, id: base.Str_Id) -> string {
+	if id == base.INVALID_STR || mod.interner == nil {
+		return ""
+	}
+	if u32(id) > mod.interner.entry_count {
+		return ""
+	}
+	return base.get_interned_string(mod.interner, id)
+}
+
+@(private = "package")
+unwrap_distinct_type :: proc(mod: ^core_ir.Core_Module, ty_id: base.Type_Id) -> base.Type_Id {
+	cur := ty_id
+	for step := u32(0); step < 32; step += 1 {
+		idx := u32(cur)
+		if idx == 0 || int(idx) >= len(mod.types_table) {
+			return cur
+		}
+		td := mod.types_table[idx]
+		if !td.is_erased_distinct || td.underlying_type == base.INVALID_TYPE {
+			return cur
+		}
+		cur = td.underlying_type
+	}
+	return cur
+}
+
+@(private = "package")
+get_variant_layout :: proc(
+	mod: ^core_ir.Core_Module,
+	td: core_ir.Core_Type_Desc,
+) -> (Variant_Layout_Kind, u16) {
+	payload_ctors: u32 = 0
+	max_arity: u16 = 0
+	end, ok := base.checked_add_u32(td.ctors_start, u32(td.ctors_len))
+	if !ok || int(end) > len(mod.ctors_table) {
+		return .Enum_Int, 0
+	}
+	for i := td.ctors_start; i < end; i += 1 {
+		c := mod.ctors_table[i]
+		if c.fields_len > 0 {
+			payload_ctors += 1
+			if c.fields_len > max_arity {
+				max_arity = c.fields_len
+			}
+		}
+	}
+	if payload_ctors == 0 {
+		return .Enum_Int, 0
+	}
+	if payload_ctors > 4 {
+		return .Positional_Wide, max_arity
+	}
+	return .Named_Small, max_arity
+}
+
+@(private = "package")
+option_needs_box :: proc(mod: ^core_ir.Core_Module, elem_ty: base.Type_Id) -> bool {
+	real_ty := unwrap_distinct_type(mod, elem_ty)
+	idx := u32(real_ty)
+	if idx == 0 || int(idx) >= len(mod.types_table) {
+		return true
+	}
+	kind := mod.types_table[idx].kind
+	switch kind {
+	case .Unit, .Option, .Poly_Var, .Opaque_Extern:
+		return true
+	case .Never, .Bool, .Int, .Float, .String, .Bytes, .Record, .Tuple, .Variant, .List,
+		.Vector, .Map, .Ref, .Fn, .Handler, .Error_Union, .Fiber, .Channel, .Semaphore:
+		return false
+	}
+	unreachable()
+}
+
+@(private = "package")
+get_option_nesting_depth :: proc(mod: ^core_ir.Core_Module, ty_id: base.Type_Id) -> u32 {
+	cur := ty_id
+	depth: u32 = 0
+	for step := u32(0); step < 16; step += 1 {
+		real := unwrap_distinct_type(mod, cur)
+		idx := u32(real)
+		if idx == 0 || int(idx) >= len(mod.types_table) {
+			break
+		}
+		td := mod.types_table[idx]
+		if td.kind != .Option {
+			break
+		}
+		depth += 1
+		cur = td.elem_type
+	}
+	return depth
+}
+
+@(private = "package")
+is_opt_get_result :: proc(
+	mod: ^core_ir.Core_Module,
+	node_id: base.Core_Id,
+	coll_id: base.Core_Id,
+	is_map: bool,
+) -> bool {
+	node_depth := get_option_nesting_depth(mod, mod.types[u32(node_id)])
+	if node_depth == 0 {
+		return false
+	}
+	elem_ty := base.INVALID_TYPE
+	if u32(coll_id) > 0 && int(u32(coll_id)) < len(mod.types) {
+		coll_ty := unwrap_distinct_type(mod, mod.types[u32(coll_id)])
+		if u32(coll_ty) > 0 && int(u32(coll_ty)) < len(mod.types_table) {
+			cd := mod.types_table[u32(coll_ty)]
+			elem_ty = cd.value_type if is_map else cd.elem_type
+		}
+	}
+	return node_depth > get_option_nesting_depth(mod, elem_ty)
+}
+
+@(private = "package")
+get_option_show_mode :: proc(mod: ^core_ir.Core_Module, ty_id: base.Type_Id) -> (bool, u32) {
+	real := unwrap_distinct_type(mod, ty_id)
+	idx := u32(real)
+	if idx == 0 || int(idx) >= len(mod.types_table) {
+		return false, 0
+	}
+	td := mod.types_table[idx]
+	if td.kind != .Option {
+		return false, 0
+	}
+	if !option_needs_box(mod, td.elem_type) {
+		return true, 0
+	}
+	return true, get_option_nesting_depth(mod, real)
+}
+
+@(private = "package")
+find_custom_show_fn :: proc(mod: ^core_ir.Core_Module, id: base.Core_Id) -> (base.Func_Id, bool) {
+	idx := u32(id)
+	if mod.ops[idx] != .Show_Value {
+		return base.INVALID_FUNC, false
+	}
+	fn_idx := mod.data[idx].b
+	if fn_idx == 0 || int(fn_idx) >= len(mod.funcs) {
+		return base.INVALID_FUNC, false
+	}
+	return base.Func_Id(fn_idx), true
+}
+
+@(private = "package")
+is_primitive_eq_type :: proc(mod: ^core_ir.Core_Module, ty_id: base.Type_Id) -> bool {
+	real_ty := unwrap_distinct_type(mod, ty_id)
+	idx := u32(real_ty)
+	if idx == 0 || int(idx) >= len(mod.types_table) {
+		return false
+	}
+	td := mod.types_table[idx]
+	switch td.kind {
+	case .Unit, .Never, .Bool, .Int, .Float, .String:
+		return true
+	case .Variant, .Error_Union:
+		layout, _ := get_variant_layout(mod, td)
+		return layout == .Enum_Int
+	case .Bytes, .Record, .Tuple, .Option, .List, .Vector, .Map, .Ref, .Fn, .Handler,
+		.Fiber, .Channel, .Semaphore, .Opaque_Extern, .Poly_Var:
+		return false
+	}
+	unreachable()
+}
+
+@(private = "file")
+push_ty_work :: proc(stack: ^[64]base.Type_Id, top: ^u32, id: base.Type_Id) -> bool {
+	if id == base.INVALID_TYPE {
+		return true
+	}
+	if top^ >= 64 {
+		return false
+	}
+	stack[top^] = id
+	top^ += 1
+	return true
+}
+
+@(private = "package")
+type_contains_int :: proc(mod: ^core_ir.Core_Module, root: base.Type_Id) -> bool {
+	stack: [64]base.Type_Id
+	top: u32 = 0
+	if !push_ty_work(&stack, &top, root) {
+		return true
+	}
+	steps: u32 = 0
+	for top > 0 && steps < 256 {
+		steps += 1
+		top -= 1
+		cur := unwrap_distinct_type(mod, stack[top])
+		idx := u32(cur)
+		if idx == 0 || int(idx) >= len(mod.types_table) {
+			continue
+		}
+		td := mod.types_table[idx]
+		switch td.kind {
+		case .Int:
+			return true
+		case .Unit, .Never, .Bool, .Float, .String, .Bytes, .Semaphore, .Opaque_Extern,
+			.Poly_Var, .Handler, .Fn:
+		case .Option, .List, .Vector, .Ref, .Fiber, .Channel:
+			if !push_ty_work(&stack, &top, td.elem_type) {
+				return true
+			}
+		case .Map:
+			if !push_ty_work(&stack, &top, td.elem_type) ||
+				!push_ty_work(&stack, &top, td.value_type) {
+				return true
+			}
+		case .Record, .Tuple:
+			end, ok := base.checked_add_u32(td.fields_start, u32(td.fields_len))
+			if ok && int(end) <= len(mod.fields_table) {
+				for i := td.fields_start; i < end; i += 1 {
+					if !push_ty_work(&stack, &top, mod.fields_table[i].type_id) {
+						return true
+					}
+				}
+			}
+		case .Variant, .Error_Union:
+			c_end, c_ok := base.checked_add_u32(td.ctors_start, u32(td.ctors_len))
+			if c_ok && int(c_end) <= len(mod.ctors_table) {
+				for ci := td.ctors_start; ci < c_end; ci += 1 {
+					c := mod.ctors_table[ci]
+					f_end, f_ok := base.checked_add_u32(c.fields_start, u32(c.fields_len))
+					if f_ok && int(f_end) <= len(mod.fields_table) {
+						for fi := c.fields_start; fi < f_end; fi += 1 {
+							if !push_ty_work(&stack, &top, mod.fields_table[fi].type_id) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return steps >= 256
+}
+
+@(private = "package")
+is_js_reserved_word :: proc(s: string) -> bool {
+	switch s {
+	case "arguments", "async", "await", "break", "case", "catch", "class", "const",
+		"continue", "debugger", "default", "delete", "do", "else", "enum", "eval", "export",
+		"extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
+		"instanceof", "interface", "let", "new", "null", "package", "private", "protected",
+		"public", "return", "static", "super", "switch", "this", "throw", "true", "try",
+		"typeof", "undefined", "var", "void", "while", "with", "yield":
+		return true
+	}
+	return false
+}
+
+@(private = "package")
+is_valid_js_ident :: proc(s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		is_alpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$'
+		is_digit := ch >= '0' && ch <= '9'
+		if i == 0 {
+			if !is_alpha {
+				return false
+			}
+		} else if !is_alpha && !is_digit {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+INDENT_SPACES :: "                                                                "
+
+@(private = "package")
+js_byte :: proc(em: ^Js_Emitter, ch: byte) -> bool {
+	if !base.push_byte(em.js_out, ch) {
+		em.err = .Output_Capacity_Exceeded
+		return false
+	}
+	if em.sm.enabled {
+		sm_advance_byte(&em.sm, ch)
+	}
+	return true
+}
+
+@(private = "package")
+js_str :: proc(em: ^Js_Emitter, text: string) -> bool {
+	if !base.push_string(em.js_out, text) {
+		em.err = .Output_Capacity_Exceeded
+		return false
+	}
+	if em.sm.enabled {
+		sm_advance_string(&em.sm, text)
+	}
+	return true
+}
+
+@(private = "package")
+js_nl :: proc(em: ^Js_Emitter) -> bool {
+	return js_byte(em, '\n')
+}
+
+@(private = "package")
+js_indent :: proc(em: ^Js_Emitter) -> bool {
+	spaces := u32(em.indent) * 2
+	if spaces == 0 {
+		return true
+	}
+	pad := INDENT_SPACES
+	for spaces > 0 {
+		chunk := min(spaces, u32(len(pad)))
+		if !base.push_string(em.js_out, pad[:chunk]) {
+			em.err = .Output_Capacity_Exceeded
+			return false
+		}
+		if em.sm.enabled {
+			em.sm.gen_col += chunk
+		}
+		spaces -= chunk
+	}
+	return true
+}
+
+@(private = "package")
+js_i64 :: proc(em: ^Js_Emitter, v: i64) -> bool {
+	start := em.js_out.len_bytes
+	if !base.push_i64(em.js_out, v) {
+		em.err = .Output_Capacity_Exceeded
+		return false
+	}
+	if em.sm.enabled {
+		em.sm.gen_col += em.js_out.len_bytes - start
+	}
+	return true
+}
+
+@(private = "package")
+js_u64 :: proc(em: ^Js_Emitter, v: u64) -> bool {
+	start := em.js_out.len_bytes
+	if !base.push_u64(em.js_out, v) {
+		em.err = .Output_Capacity_Exceeded
+		return false
+	}
+	if em.sm.enabled {
+		em.sm.gen_col += em.js_out.len_bytes - start
+	}
+	return true
+}
+
+@(private = "package")
+js_f64 :: proc(em: ^Js_Emitter, v: f64) -> bool {
+	if math.is_nan(v) {
+		return js_str(em, "NaN")
+	}
+	if math.is_inf(v, 1) {
+		return js_str(em, "Infinity")
+	}
+	if math.is_inf(v, -1) {
+		return js_str(em, "(-Infinity)")
+	}
+	bits := transmute(u64)v
+	if bits == 0x8000_0000_0000_0000 {
+		return js_str(em, "(-0)")
+	}
+	if v >= -999999.0 && v <= 999999.0 {
+		iv := i64(v)
+		if f64(iv) == v {
+			return js_i64(em, iv)
+		}
+	}
+	start := em.js_out.len_bytes
+	if !base.push_f64(em.js_out, v) {
+		em.err = .Output_Capacity_Exceeded
+		return false
+	}
+	if em.sm.enabled {
+		em.sm.gen_col += em.js_out.len_bytes - start
+	}
+	return true
+}
+
+@(private = "package")
+js_int_norm_const :: proc(em: ^Js_Emitter, v: i64) -> bool {
+	if v >= core_ir.SAFE_INT53_MIN && v <= core_ir.SAFE_INT53_MAX {
+		if v < 0 {
+			return js_byte(em, '(') && js_i64(em, v) && js_byte(em, ')')
+		}
+		return js_i64(em, v)
+	}
+	if v < 0 {
+		return js_byte(em, '(') && js_i64(em, v) && js_str(em, "n)")
+	}
+	return js_i64(em, v) && js_byte(em, 'n')
+}
+
+@(private = "package")
+js_quoted_str :: proc(em: ^Js_Emitter, text: string) -> bool {
+	start := em.js_out.len_bytes
+	if !base.push_json_string(em.js_out, text) {
+		em.err = .Output_Capacity_Exceeded
+		return false
+	}
+	sm_advance_string(&em.sm, string(em.js_out.data[start:em.js_out.len_bytes]))
+	return true
+}
+
+@(private = "package")
+js_ascii_str :: proc(em: ^Js_Emitter, text: string) -> bool {
+	if !base.push_string(em.js_out, text) {
+		em.err = .Output_Capacity_Exceeded
+		return false
+	}
+	if em.sm.enabled {
+		em.sm.gen_col += u32(len(text))
+	}
+	return true
+}
+
+@(private = "package")
+js_temp_name :: proc(em: ^Js_Emitter, temp_id: u32) -> bool {
+	return js_ascii_str(em, "$t") && js_u64(em, u64(temp_id))
+}
+
+@(private = "package")
+js_sanitized_ident :: proc(em: ^Js_Emitter, raw: string) -> bool {
+	for i := 0; i < len(raw); i += 1 {
+		ch := raw[i]
+		ok_ch := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') || ch == '_'
+		if !js_byte(em, ch if ok_ch else '_') {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "package")
+js_fn_name :: proc(em: ^Js_Emitter, fn_id: base.Func_Id) -> bool {
+	idx := u32(fn_id)
+	assert(idx > 0 && int(idx) < len(em.mod.funcs))
+	if em.fn_direct_ident[idx] {
+		return js_ascii_str(em, get_str_from_mod(em.mod, em.fn_export_name[idx]))
+	}
+	fn := em.mod.funcs[idx]
+	name := get_str_from_mod(em.mod, fn.name)
+	if len(name) == 0 {
+		return js_str(em, "$f") && js_u64(em, u64(idx))
+	}
+	if !js_str(em, "$f") || !js_u64(em, u64(idx)) || !js_byte(em, '_') {
+		return false
+	}
+	return js_sanitized_ident(em, name)
+}
+
+@(private = "package")
+js_global_name :: proc(em: ^Js_Emitter, gid: core_ir.Global_Id) -> bool {
+	idx := u32(gid)
+	assert(idx > 0 && int(idx) < len(em.mod.globals))
+	glb := em.mod.globals[idx]
+	if em.global_is_exported[idx] && !em.global_needs_wrapper[idx] {
+		exp_name := get_str_from_mod(em.mod, em.global_export_name[idx])
+		if is_valid_js_ident(exp_name) && !is_js_reserved_word(exp_name) {
+			return js_str(em, exp_name)
+		}
+	}
+	name := get_str_from_mod(em.mod, glb.name)
+	if !js_str(em, "$g") || !js_u64(em, u64(idx)) || !js_byte(em, '_') {
+		return false
+	}
+	return js_sanitized_ident(em, name)
+}
+
+@(private = "package")
+js_local_name :: proc(em: ^Js_Emitter, loc_id: core_ir.Local_Id) -> bool {
+	idx := u32(loc_id)
+	assert(idx > 0 && int(idx) < len(em.mod.locals))
+	loc := em.mod.locals[idx]
+	name := get_str_from_mod(em.mod, loc.name)
+	mode := em.local_name_mode[idx]
+	if mode == 0 {
+		valid := is_valid_js_ident(name) && name[0] != '$'
+		if em.has_cur_fn && valid && !is_js_reserved_word(name) {
+			unique := true
+			l_end := em.cur_fn.locals_start + u32(em.cur_fn.locals_len)
+			for i := em.cur_fn.locals_start; i < l_end; i += 1 {
+				if i != idx && em.mod.locals[i].name == loc.name {
+					unique = false
+					break
+				}
+			}
+			if unique && !name_collides_with_module(em, loc.name) {
+				mode = 1
+			}
+		}
+		if mode == 0 {
+			mode = 2 if valid else 3
+		}
+		em.local_name_mode[idx] = mode
+	}
+	if mode == 1 {
+		return js_ascii_str(em, name)
+	}
+	if mode == 2 {
+		return js_ascii_str(em, name) && js_byte(em, '$') && js_u64(em, u64(idx))
+	}
+	return js_ascii_str(em, "$l") && js_u64(em, u64(idx))
+}
+
+@(private = "file")
+is_js_runtime_global :: proc(s: string) -> bool {
+	switch s {
+	case "Array", "ArrayBuffer", "BigInt", "Date", "Infinity", "JSON", "Math", "NaN", "Number",
+		"Object", "Promise", "String", "Symbol", "TextDecoder", "TextEncoder", "Uint8Array",
+		"console", "globalThis", "isFinite", "queueMicrotask", "setTimeout":
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+insert_exported_name :: proc(set: []base.Str_Id, name: base.Str_Id) {
+	if name == base.INVALID_STR || len(set) == 0 {
+		return
+	}
+	mask := u32(len(set)) - 1
+	slot := (u32(name) * 2654435761) & mask
+	for {
+		cur := set[slot]
+		if cur == base.INVALID_STR || cur == name {
+			set[slot] = name
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+build_exported_name_set :: proc(em: ^Js_Emitter) -> bool {
+	cnt := u32(0)
+	for i := 1; i < len(em.mod.funcs); i += 1 {
+		if em.fn_is_exported[i] && !em.fn_needs_wrapper[i] {
+			cnt += 1
+		}
+	}
+	for i := 1; i < len(em.mod.globals); i += 1 {
+		if em.global_is_exported[i] && !em.global_needs_wrapper[i] {
+			cnt += 1
+		}
+	}
+	if cnt == 0 {
+		return true
+	}
+	cap_n := u32(16)
+	for cap_n < cnt * 2 + 4 {
+		cap_n *= 2
+	}
+	set, ok := alloc_scratch_slice(em.scratch, base.Str_Id, cap_n)
+	if !ok {
+		em.err = .Scratch_Alloc_Failed
+		return false
+	}
+	em.exported_name_set = set
+	for i := 1; i < len(em.mod.funcs); i += 1 {
+		if em.fn_is_exported[i] && !em.fn_needs_wrapper[i] {
+			insert_exported_name(set, em.fn_export_name[i])
+		}
+	}
+	for i := 1; i < len(em.mod.globals); i += 1 {
+		if em.global_is_exported[i] && !em.global_needs_wrapper[i] {
+			insert_exported_name(set, em.global_export_name[i])
+		}
+	}
+	return true
+}
+
+@(private = "file")
+name_collides_with_module :: proc(em: ^Js_Emitter, name: base.Str_Id) -> bool {
+	if name == base.INVALID_STR {
+		return false
+	}
+	if is_js_runtime_global(get_str_from_mod(em.mod, name)) {
+		return true
+	}
+	n := u32(len(em.exported_name_set))
+	if n == 0 {
+		return false
+	}
+	mask := n - 1
+	slot := (u32(name) * 2654435761) & mask
+	for {
+		cur := em.exported_name_set[slot]
+		if cur == base.INVALID_STR {
+			return false
+		}
+		if cur == name {
+			return true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "package")
+compare_type_fields :: proc(
+	mod: ^core_ir.Core_Module,
+	a: core_ir.Core_Type_Field,
+	b: core_ir.Core_Type_Field,
+) -> int {
+	na := get_str_from_mod(mod, a.name)
+	nb := get_str_from_mod(mod, b.name)
+	if na < nb {
+		return -1
+	}
+	if na > nb {
+		return 1
+	}
+	if a.occ_index < b.occ_index {
+		return -1
+	}
+	if a.occ_index > b.occ_index {
+		return 1
+	}
+	return 0
+}
+
+@(private = "package")
+sort_field_indices :: proc(
+	em: ^Js_Emitter,
+	start: u32,
+	count: u16,
+) -> ([]u32, bool) {
+	n := u32(count)
+	if int(n) > len(em.sort_buf) {
+		return nil, false
+	}
+	for i := u32(0); i < n; i += 1 {
+		em.sort_buf[i] = i
+	}
+	for i := u32(1); i < n; i += 1 {
+		key := em.sort_buf[i]
+		key_f := em.mod.fields_table[start + key]
+		j := i
+		for j > 0 {
+			prev := em.sort_buf[j - 1]
+			if compare_type_fields(em.mod, em.mod.fields_table[start + prev], key_f) <= 0 {
+				break
+			}
+			em.sort_buf[j] = prev
+			j -= 1
+		}
+		em.sort_buf[j] = key
+	}
+	return em.sort_buf[:n], true
+}
+
+@(private = "package")
+js_field_key :: proc(em: ^Js_Emitter, f: core_ir.Core_Type_Field) -> bool {
+	name := get_str_from_mod(em.mod, f.name)
+	if f.occ_index == 0 {
+		if is_valid_js_ident(name) {
+			return js_str(em, name)
+		}
+		return js_quoted_str(em, name)
+	}
+	if is_valid_js_ident(name) {
+		return js_str(em, name) && js_byte(em, '$') && js_u64(em, u64(f.occ_index))
+	}
+	return js_byte(em, '"') && js_str(em, name) && js_byte(em, '$') &&
+		js_u64(em, u64(f.occ_index)) && js_byte(em, '"')
+}
+
+@(private = "package")
+js_prop_access_field :: proc(em: ^Js_Emitter, f: core_ir.Core_Type_Field) -> bool {
+	name := get_str_from_mod(em.mod, f.name)
+	if f.occ_index == 0 && is_valid_js_ident(name) {
+		return js_byte(em, '.') && js_str(em, name)
+	}
+	if f.occ_index > 0 && is_valid_js_ident(name) {
+		return js_byte(em, '.') && js_str(em, name) && js_byte(em, '$') &&
+			js_u64(em, u64(f.occ_index))
+	}
+	if !js_byte(em, '[') {
+		return false
+	}
+	if f.occ_index == 0 {
+		return js_quoted_str(em, name) && js_byte(em, ']')
+	}
+	return js_byte(em, '"') && js_str(em, name) && js_byte(em, '$') &&
+		js_u64(em, u64(f.occ_index)) && js_str(em, "\"]")
+}
+
+@(private = "package")
+get_node_range :: proc(em: ^Js_Emitter, id: base.Core_Id) -> core_ir.Int_Range {
+	idx := u32(id)
+	if int(idx) < len(em.ranges) {
+		return em.ranges[idx]
+	}
+	return core_ir.INT_RANGE_UNSET
+}
+
+@(private = "package")
+is_div_int32_safe :: proc(a: core_ir.Int_Range, b: core_ir.Int_Range) -> bool {
+	if !core_ir.is_range_int32(a) || !core_ir.is_range_int32(b) {
+		return false
+	}
+	b_nonzero := b.min_i64 > 0 || b.max_i64 < 0
+	if !b_nonzero {
+		return false
+	}
+	not_min_div_neg1 := a.min_i64 > i64(min(i32)) || b.min_i64 > -1 || b.max_i64 < -1
+	return not_min_div_neg1
+}
+
+@(private = "package")
+is_div_int53_safe :: proc(a: core_ir.Int_Range, b: core_ir.Int_Range) -> bool {
+	if !core_ir.is_range_safe_int53(a) || !core_ir.is_range_safe_int53(b) {
+		return false
+	}
+	return b.min_i64 > 0 || b.max_i64 < 0
+}
+
+@(private = "package")
+is_simple_float_prec_spec :: proc(spec: string) -> (u32, bool) {
+	if len(spec) < 2 || spec[0] != '.' {
+		return 0, false
+	}
+	prec: u32 = 0
+	for i := 1; i < len(spec); i += 1 {
+		ch := spec[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		prec = prec * 10 + u32(ch - '0')
+		if prec > 20 {
+			return 0, false
+		}
+	}
+	return prec, true
+}
+
+@(private = "file")
+scan_mark_bin_op_need :: proc(em: ^Js_Emitter, id: base.Core_Id) {
+	mod := em.mod
+	d := mod.data[u32(id)]
+	if int(d.a + 2) > len(mod.extra) {
+		return
+	}
+	lhs := base.Core_Id(mod.extra[d.a])
+	rhs := base.Core_Id(mod.extra[d.a + 1])
+	ra := get_node_range(em, lhs)
+	rb := get_node_range(em, rhs)
+	rr := get_node_range(em, id)
+	bin_op := core_ir.Core_Bin_Op(d.b)
+	switch bin_op {
+	case .Add_Int, .Sub_Int, .Mul_Int:
+		if !(core_ir.is_range_safe_int53(ra) && core_ir.is_range_safe_int53(rb) &&
+			core_ir.is_range_safe_int53(rr)) {
+			em.needs += {.Int64_Arith}
+		}
+	case .Div_Int, .Rem_Int:
+		if !is_div_int53_safe(ra, rb) {
+			em.needs += {.Int64_Div}
+		}
+	case .Add_Wrap, .Sub_Wrap, .Mul_Wrap:
+		if !(core_ir.is_range_safe_int53(ra) && core_ir.is_range_safe_int53(rb) &&
+			core_ir.is_range_safe_int53(rr)) {
+			em.needs += {.Int64_Wrap}
+		}
+	case .Bit_And, .Bit_Or, .Bit_Xor:
+		if !(core_ir.is_range_int32(ra) && core_ir.is_range_int32(rb)) {
+			em.needs += {.Int64_Bit}
+		}
+	case .Shl:
+		const_s := rb.min_i64 == rb.max_i64 && rb.min_i64 >= 0 && rb.min_i64 <= 31
+		if !(const_s && core_ir.is_range_int32(ra) && core_ir.is_range_int32(rr)) {
+			em.needs += {.Int64_Bit}
+		}
+	case .Shr:
+		const_s := rb.min_i64 == rb.max_i64 && rb.min_i64 >= 0 && rb.min_i64 <= 31
+		if !(const_s && core_ir.is_range_int32(ra)) {
+			em.needs += {.Int64_Bit}
+		}
+	case .Ushr:
+		const_s := rb.min_i64 == rb.max_i64 && rb.min_i64 >= 0 && rb.min_i64 <= 31
+		if !(const_s && core_ir.is_range_int32(ra) && ra.min_i64 >= 0) {
+			em.needs += {.Int64_Bit}
+		}
+	case .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim,
+		.Lt_Int, .Lte_Int, .Gt_Int, .Gte_Int, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float,
+		.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
+	}
+}
+
+@(private = "file")
+scan_mark_show_fmt_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
+	mod := em.mod
+	idx := u32(id)
+	op := mod.ops[idx]
+	d := mod.data[idx]
+	if op == .Show_Value {
+		if _, has_custom := find_custom_show_fn(mod, id); has_custom {
+			return
+		}
+	}
+	arg_raw_ty := mod.types[d.a]
+	is_opt, opt_d := get_option_show_mode(mod, arg_raw_ty)
+	if is_opt && opt_d > 0 {
+		em.needs += {.Option_Nested}
+	}
+	arg_kind := mod.types_table[u32(unwrap_distinct_type(mod, arg_raw_ty))].kind
+	if op == .String_Format {
+		spec := get_str_from_mod(mod, base.Str_Id(d.b))
+		if len(spec) > 0 {
+			_, is_fp := is_simple_float_prec_spec(spec)
+			if !(arg_kind == .Float && is_fp) {
+				em.needs += {.Fmt_Spec}
+			}
+			return
+		}
+	}
+	if is_opt || (arg_kind != .String && arg_kind != .Int && arg_kind != .Bool &&
+		arg_kind != .Float) {
+		em.needs += {.Fmt_Show}
+	}
+}
+
+@(private = "file")
+scan_mark_prim_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
+	mod := em.mod
+	idx := u32(id)
+	op := mod.ops[idx]
+	d := mod.data[idx]
+	switch op {
+	case .Unary_Op:
+		uop := core_ir.Core_Unary_Op(d.a)
+		r := get_node_range(em, base.Core_Id(d.b))
+		if uop == .Neg_Int && !core_ir.is_range_safe_int53(r) {
+			em.needs += {.Int64_Arith}
+		} else if uop == .Bit_Not && !core_ir.is_range_int32(r) {
+			em.needs += {.Int64_Bit}
+		}
+	case .Binary_Op:
+		scan_mark_bin_op_need(em, id)
+	case .String_Format, .Show_Value, .Print_Val:
+		scan_mark_show_fmt_needs(em, id)
+	case .Eq_Value:
+		if !is_primitive_eq_type(mod, mod.types[d.a]) {
+			em.needs += {.Eq_Deep}
+		}
+	case .Compare_Value:
+		em.needs += {.Cmp_Deep}
+	case .Assert_Eq:
+		em.needs += {.Defect}
+		if int(d.a + 2) <= len(mod.extra) {
+			lhs := mod.extra[d.a]
+			if !is_primitive_eq_type(mod, mod.types[lhs]) {
+				em.needs += {.Eq_Deep}
+			}
+		}
+	case .Assert_Cond, .Defect_Trap:
+		em.needs += {.Defect}
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .String_Concat,
+		.Record_New, .Record_Get, .Record_Update, .Record_Extend, .Record_Restrict,
+		.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_None,
+		.Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set,
+		.List_Len, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get,
+		.Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New,
+		.Seq, .Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
+		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop, .Continue_Loop,
+		.Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally, .Drop_Affine, .Closure_New,
+		.Call_Direct, .Call_Indirect, .Call_Extern, .Dict_Make, .Dict_Call, .Handler_New,
+		.Handle_Scope, .Perform_Service, .Perform_Fail, .Perform_Control, .Resume_Cont,
+		.Error_Wrap, .Error_Unwrap, .Error_Match_Tag, .Async_Prim:
+	}
+}
+
+@(private = "file")
+scan_mark_prim_coll_needs :: proc(em: ^Js_Emitter, op: core_ir.Core_Op, d: core_ir.Core_Node_Data) {
+	if op == .List_Op {
+		kind := core_ir.List_Prim_Kind(d.b)
+		if kind != .Push && kind != .Pop && kind != .Append && kind != .Reverse &&
+			kind != .Is_Empty {
+			em.needs += {.List_Hofs}
+		}
+	} else if op == .Vector_Op {
+		em.needs += {.Vector_Rt}
+	} else if op == .Map_New || op == .Map_Get || op == .Map_Set || op == .Map_Op {
+		em.needs += {.Map_Rt}
+	} else if op == .String_Op {
+		kind := core_ir.String_Prim_Kind(d.b)
+		if kind == .Len_Bytes || kind == .Len_Chars || kind == .Index_Of || kind == .Slice ||
+			kind == .To_Int || kind == .To_Float || kind == .From_Bytes {
+			em.needs += {.Str_Helpers}
+		}
+	} else if op == .Bytes_Op {
+		kind := core_ir.Bytes_Prim_Kind(d.b)
+		if kind == .To_String {
+			em.needs += {.Str_Helpers}
+		} else if kind != .Len {
+			em.needs += {.Bytes_Helpers}
+		}
+	}
+}
+
+@(private = "file")
+scan_mark_coll_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
+	mod := em.mod
+	idx := u32(id)
+	op := mod.ops[idx]
+	d := mod.data[idx]
+	switch op {
+	case .Option_Some:
+		td := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[idx]))]
+		if td.kind == .Option && option_needs_box(mod, td.elem_type) {
+			em.needs += {.Option_Nested}
+		}
+	case .Option_Unwrap:
+		td := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[d.a]))]
+		nested := td.kind == .Option && option_needs_box(mod, td.elem_type)
+		if nested {
+			em.needs += {.Option_Nested}
+		} else if !(.Is_Elided_Check in mod.flags[idx]) {
+			em.needs += {.Option_Unwrap}
+		}
+	case .Record_Extend, .Record_Restrict:
+		em.needs += {.Rec_Open}
+	case .Record_Update:
+		td := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[idx]))]
+		if !(.Unique_In_Place in mod.flags[idx]) && (td.kind != .Record || td.fields_len == 0) {
+			em.needs += {.Rec_Open}
+		}
+	case .List_Get:
+		if is_opt_get_result(mod, id, base.Core_Id(d.a), false) {
+			em.needs += {.List_Bounds}
+			td := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[idx]))]
+			if td.kind == .Option && option_needs_box(mod, td.elem_type) {
+				em.needs += {.Option_Nested}
+			}
+		} else if !(.Is_Elided_Check in mod.flags[idx]) {
+			em.needs += {.List_Bounds}
+		}
+	case .List_Set:
+		if !(.Unique_In_Place in mod.flags[idx]) || !(.Is_Elided_Check in mod.flags[idx]) {
+			em.needs += {.List_Bounds}
+		}
+	case .List_Slice:
+		em.needs += {.List_Bounds}
+	case .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op:
+		scan_mark_prim_coll_needs(em, op, d)
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
+		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
+		.Record_Get, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
+		.Option_None, .Option_Is_Some, .List_New, .List_Len, .List_Concat, .Ref_New,
+		.Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag,
+		.Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range, .Loop_For_Each,
+		.Loop_Infinite, .Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Block,
+		.Labeled_Break, .Try_Finally, .Drop_Affine, .Defect_Trap, .Closure_New, .Call_Direct,
+		.Call_Indirect, .Call_Extern, .Dict_Make, .Dict_Call, .Handler_New, .Handle_Scope,
+		.Perform_Service, .Perform_Fail, .Perform_Control, .Resume_Cont, .Error_Wrap,
+		.Error_Unwrap, .Error_Match_Tag, .Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
+	}
+}
+
+@(private = "file")
+scan_mark_call_direct_needs :: proc(em: ^Js_Emitter, idx: u32, callee_idx: u32) {
+	mod := em.mod
+	if callee_idx == 0 || int(callee_idx) >= len(mod.funcs) {
+		return
+	}
+	callee := mod.funcs[callee_idx]
+	if .Is_Extern in callee.flags && callee.extern_idx > 0 &&
+		int(callee.extern_idx) < len(mod.externs) {
+		em.extern_used[callee.extern_idx] = true
+		em.needs += {.Extern_Validate}
+	}
+	if .Is_Tail_Call in mod.flags[idx] && em.has_cur_fn {
+		if callee.id == em.cur_fn.id {
+			em.fn_is_self_tco[u32(em.cur_fn.id)] = true
+		} else if (em.cur_fn.abi_mode == .Pure || em.cur_fn.abi_mode == .Fail) &&
+			callee.abi_mode == em.cur_fn.abi_mode && !(.Is_Extern in callee.flags) {
+			em.fn_is_mutual_tco[u32(em.cur_fn.id)] = true
+			em.fn_is_mutual_tco[callee_idx] = true
+			em.needs += {.Tco_Mutual}
+		}
+	}
+}
+
+@(private = "package")
+is_fail_handler :: proc(mod: ^core_ir.Core_Module, hid: base.Handler_Id) -> bool {
+	if u32(hid) == 0 || int(u32(hid)) >= len(mod.handlers) {
+		return false
+	}
+	eff_id := mod.handlers[u32(hid)].effect_id
+	if u32(eff_id) == 0 || int(u32(eff_id)) >= len(mod.effects) {
+		return false
+	}
+	return get_str_from_mod(mod, mod.effects[u32(eff_id)].name) == "Fail"
+}
+
+@(private = "package")
+find_fail_binding_in_handle_scope :: proc(
+	mod: ^core_ir.Core_Module,
+	d: core_ir.Core_Node_Data,
+	bc: u32,
+) -> (core_ir.Local_Id, base.Handler_Id, bool) {
+	if int(d.a + 3 + bc * 2) > len(mod.extra) {
+		return core_ir.INVALID_LOCAL, base.INVALID_HANDLER, false
+	}
+	for i := bc; i > 0; i -= 1 {
+		cap_loc := core_ir.Local_Id(mod.extra[d.a + 2 + (i - 1) * 2])
+		hdl_expr := base.Core_Id(mod.extra[d.a + 2 + (i - 1) * 2 + 1])
+		if u32(hdl_expr) > 0 && int(u32(hdl_expr)) < len(mod.ops) &&
+			mod.ops[u32(hdl_expr)] == .Handler_New {
+			hid := base.Handler_Id(mod.data[u32(hdl_expr)].b)
+			if is_fail_handler(mod, hid) {
+				return cap_loc, hid, true
+			}
+		}
+	}
+	return core_ir.INVALID_LOCAL, base.INVALID_HANDLER, false
+}
+
+@(private = "file")
+scan_mark_handle_scope_needs :: proc(em: ^Js_Emitter, idx: u32, d: core_ir.Core_Node_Data) {
+	mod := em.mod
+	if int(d.a + 2) <= len(mod.extra) {
+		bc := mod.extra[d.a + 1]
+		if int(d.a + 3 + bc * 2) <= len(mod.extra) {
+			for i := u32(0); i < bc; i += 1 {
+				cap_loc := mod.extra[d.a + 2 + i * 2]
+				if cap_loc < u32(len(em.local_hoisted)) {
+					em.local_hoisted[cap_loc] = true
+				}
+			}
+		}
+		_, _, has_fail_bind := find_fail_binding_in_handle_scope(mod, d, bc)
+		body_id := base.Core_Id(mod.extra[d.a])
+		catches_sync_fail := has_fail_bind || (core_ir.Handler_Shape(d.b) == .Service &&
+			body_id != base.INVALID_CORE && int(u32(body_id)) < len(mod.eff_flags) &&
+			(.Fail in mod.eff_flags[u32(body_id)]) && !(.Fail in mod.eff_flags[idx]))
+		if catches_sync_fail && !(.Async in mod.eff_flags[idx]) {
+			em.needs += {.Fail_Sync}
+		}
+	}
+	shape := core_ir.Handler_Shape(d.b)
+	if shape == .Abortive {
+		em.needs += {.Abort_Sync}
+	} else if shape == .One_Shot_Control || shape == .Multi_Shot_Control {
+		em.needs += {.Cps_Rt, .Cps_Ctrl_Rt}
+		if .Async in mod.eff_flags[idx] {
+			em.needs += {.Async_Cps_Rt}
+		}
+	}
+}
+
+@(private = "file")
+scan_mark_call_eff_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
+	mod := em.mod
+	idx := u32(id)
+	op := mod.ops[idx]
+	d := mod.data[idx]
+	switch op {
+	case .Call_Direct:
+		scan_mark_call_direct_needs(em, idx, d.b)
+	case .Call_Extern:
+		if d.b > 0 && int(d.b) < len(mod.externs) {
+			em.extern_used[d.b] = true
+			em.needs += {.Extern_Validate}
+			if meta, is_js := mod.externs[d.b].target_meta.(core_ir.Js_Extern_Meta); is_js {
+				if meta.throws_fail_ty != base.INVALID_TYPE {
+					em.needs += {.Fail_Sync}
+				}
+				if meta.is_async_bridge {
+					em.needs += {.Async_Rt}
+				}
+			}
+		}
+	case .Perform_Fail:
+		em.needs += {.Fail_Sync}
+	case .Handle_Scope:
+		scan_mark_handle_scope_needs(em, idx, d)
+	case .Perform_Control:
+		if .One_Shot in mod.eff_flags[idx] || .Multi_Shot in mod.eff_flags[idx] {
+			em.needs += {.Cps_Rt}
+		} else {
+			em.needs += {.Abort_Sync}
+		}
+	case .Resume_Cont:
+		em.needs += {.Cps_Rt}
+	case .Async_Prim:
+		em.needs += {.Async_Rt}
+		if em.opts.virtual_clock {
+			em.needs += {.Vclock_Rt}
+		}
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
+		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
+		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
+		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
+		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
+		.Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
+		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop, .Continue_Loop,
+		.Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally, .Drop_Affine, .Defect_Trap,
+		.Closure_New, .Call_Indirect, .Dict_Make, .Dict_Call, .Handler_New, .Perform_Service,
+		.Error_Wrap, .Error_Unwrap, .Error_Match_Tag, .Print_Val, .Assert_Cond, .Assert_Eq:
+	}
+}
+
+@(private = "file")
+scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32) {
+	mod := em.mod
+	idx := u32(id)
+	op := mod.ops[idx]
+	d := mod.data[idx]
+	switch op {
+	case .Let_Bind:
+		if block_depth > 0 && d.a < u32(len(em.local_hoisted)) {
+			em.local_hoisted[d.a] = true
+		}
+	case .Local_Set:
+		if d.a < u32(len(em.local_mutated)) {
+			em.local_mutated[d.a] = true
+		}
+	case .Loop_For_Range:
+		if int(d.a + 4) <= len(mod.extra) {
+			loc := mod.extra[d.a]
+			if loc < u32(len(em.local_hoisted)) {
+				em.local_hoisted[loc] = true
+			}
+			rs := get_node_range(em, base.Core_Id(mod.extra[d.a + 1]))
+			re := get_node_range(em, base.Core_Id(mod.extra[d.a + 2]))
+			safe := core_ir.is_range_safe_int53(rs) && core_ir.is_range_safe_int53(re) &&
+				(d.b == 0 || re.max_i64 < core_ir.SAFE_INT53_MAX)
+			if !safe {
+				em.needs += {.Int64_Inc}
+			}
+		}
+	case .Loop_For_Each:
+		if int(d.a + 3) <= len(mod.extra) {
+			loc := mod.extra[d.a]
+			if loc < u32(len(em.local_hoisted)) {
+				em.local_hoisted[loc] = true
+			}
+			coll := base.Core_Id(mod.extra[d.a + 1])
+			ck := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[u32(coll)]))].kind
+			if ck == .Vector {
+				em.needs += {.Vector_Rt}
+			} else if ck == .Map {
+				em.needs += {.Map_Rt}
+			} else if ck == .Channel {
+				em.needs += {.Async_Rt}
+			} else if ck != .List && ck != .Bytes && ck != .String {
+				em.needs += {.Generic_Iter}
+			}
+		}
+	case .Try_Finally:
+		if .May_Touch_Sync_Fail in mod.flags[idx] {
+			em.needs += {.Fail_Sync}
+		}
+	case .Call_Direct, .Call_Extern, .Perform_Fail, .Handle_Scope, .Perform_Control,
+		.Resume_Cont, .Async_Prim:
+		scan_mark_call_eff_needs(em, id)
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
+		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
+		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
+		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
+		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
+		.If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While, .Loop_Infinite,
+		.Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break,
+		.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Indirect, .Dict_Make, .Dict_Call,
+		.Handler_New, .Perform_Service, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
+		.Print_Val, .Assert_Cond, .Assert_Eq:
+	}
+}
+
+@(private = "file")
+node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
+	if !em.has_cur_fn || (em.cur_fn.abi_mode != .Cps && em.cur_fn.abi_mode != .Async_Cps) {
+		return false
+	}
+	mod := em.mod
+	idx := u32(id)
+	op := mod.ops[idx]
+	switch op {
+	case .Perform_Control:
+		return .One_Shot in mod.eff_flags[idx] || .Multi_Shot in mod.eff_flags[idx]
+	case .Resume_Cont, .Try_Finally, .Return_Val, .Break_Loop, .Continue_Loop:
+		return true
+	case .Call_Direct:
+		fn_idx := mod.data[idx].b
+		if fn_idx > 0 && int(fn_idx) < len(mod.funcs) {
+			abi := mod.funcs[fn_idx].abi_mode
+			return abi == .Cps || abi == .Async_Cps
+		}
+		return false
+	case .Call_Indirect:
+		abi := mod.abi_modes[idx]
+		return abi == .Cps || abi == .Async_Cps
+	case .Handle_Scope:
+		sh := core_ir.Handler_Shape(mod.data[idx].b)
+		return sh == .One_Shot_Control || sh == .Multi_Shot_Control
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
+		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
+		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
+		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
+		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
+		.Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
+		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Labeled_Block, .Labeled_Break,
+		.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Extern, .Dict_Make, .Dict_Call,
+		.Handler_New, .Perform_Service, .Perform_Fail, .Error_Wrap, .Error_Unwrap,
+		.Error_Match_Tag, .Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
+		return false
+	}
+	unreachable()
+}
+
+@(private = "file")
+node_op_allows_simple :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
+	mod := em.mod
+	idx := u32(id)
+	op := mod.ops[idx]
+	if mod.abi_modes[idx] != .Pure {
+		return false
+	}
+	switch op {
+	case .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String, .Const_Bytes,
+		.Local_Get, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op, .String_Concat,
+		.String_Format, .Eq_Value, .Compare_Value, .Record_New, .Record_Get,
+		.Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag,
+		.Variant_Field, .Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap,
+		.List_New, .List_Get, .List_Len, .List_Concat, .List_Slice, .List_Op, .Vector_Op,
+		.Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get,
+		.Range_New, .Dict_Make, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag:
+		return true
+	case .Show_Value:
+		if fn_id, has_custom := find_custom_show_fn(mod, id); has_custom {
+			callee := mod.funcs[u32(fn_id)]
+			return !(.Is_Extern in callee.flags) && callee.abi_mode == .Pure
+		}
+		return true
+	case .Closure_New:
+		d := mod.data[idx]
+		return int(d.a + 2) <= len(mod.extra) && mod.extra[d.a + 1] == 0
+	case .Call_Direct:
+		if .Is_Tail_Call in mod.flags[idx] {
+			return false
+		}
+		fn_idx := mod.data[idx].b
+		if fn_idx == 0 || int(fn_idx) >= len(mod.funcs) {
+			return false
+		}
+		callee := mod.funcs[fn_idx]
+		return !(.Is_Extern in callee.flags) && callee.abi_mode == .Pure
+	case .Call_Indirect, .Dict_Call, .Perform_Service:
+		return !(.Is_Tail_Call in mod.flags[idx])
+	case .If_Branch:
+		d := mod.data[idx]
+		if int(d.a + 3) > len(mod.extra) || base.Core_Id(mod.extra[d.a + 2]) == base.INVALID_CORE {
+			return false
+		}
+		ty_k := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[idx]))].kind
+		return ty_k != .Unit && ty_k != .Never
+	case .Invalid, .Local_Set, .Record_Update, .List_Set, .Ref_Set, .Seq, .Let_Bind,
+		.Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range, .Loop_For_Each,
+		.Loop_Infinite, .Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Block,
+		.Labeled_Break, .Try_Finally, .Drop_Affine, .Defect_Trap, .Call_Extern, .Handler_New,
+		.Handle_Scope, .Perform_Fail, .Perform_Control, .Resume_Cont, .Async_Prim, .Print_Val,
+		.Assert_Cond, .Assert_Eq:
+		return false
+	}
+	unreachable()
+}
+
+@(private = "file")
+op_increases_block_depth :: proc(op: core_ir.Core_Op) -> bool {
+	switch op {
+	case .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range,
+		.Loop_For_Each, .Loop_Infinite, .Labeled_Block, .Try_Finally, .Handle_Scope:
+		return true
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
+		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
+		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
+		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
+		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
+		.Let_Bind, .Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Break, .Drop_Affine,
+		.Defect_Trap, .Closure_New, .Call_Direct, .Call_Indirect, .Call_Extern, .Dict_Make,
+		.Dict_Call, .Handler_New, .Perform_Service, .Perform_Fail, .Perform_Control,
+		.Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag, .Async_Prim, .Print_Val,
+		.Assert_Cond, .Assert_Eq:
+		return false
+	}
+	unreachable()
+}
+
+@(private = "package")
+get_node_child_at :: proc(
+	mod: ^core_ir.Core_Module,
+	id: base.Core_Id,
+	idx: u32,
+) -> (base.Core_Id, bool) {
+	op := mod.ops[u32(id)]
+	d := mod.data[u32(id)]
+	switch op {
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Global_Ref, .Fn_Ref, .Option_None, .Continue_Loop,
+		.Drop_Affine, .Dict_Make:
+		return base.INVALID_CORE, false
+	case .Local_Set, .Let_Bind, .Unary_Op, .Labeled_Block, .Resume_Cont:
+		if idx == 0 {
+			return base.Core_Id(d.b), true
+		}
+		return base.INVALID_CORE, false
+	case .String_Format, .Show_Value, .Record_Restrict, .Tuple_Get, .Variant_Tag,
+		.Option_Some, .Option_Is_Some, .Option_Unwrap, .List_Len, .Ref_New, .Ref_Get,
+		.Loop_Infinite, .Return_Val, .Perform_Fail, .Error_Wrap, .Error_Unwrap,
+		.Error_Match_Tag, .Print_Val:
+		if idx == 0 {
+			return base.Core_Id(d.a), true
+		}
+		return base.INVALID_CORE, false
+	case .Break_Loop:
+		if idx == 0 && base.Core_Id(d.a) != base.INVALID_CORE {
+			return base.Core_Id(d.a), true
+		}
+		return base.INVALID_CORE, false
+	case .Labeled_Break, .Defect_Trap:
+		if idx == 0 && base.Core_Id(d.b) != base.INVALID_CORE {
+			return base.Core_Id(d.b), true
+		}
+		return base.INVALID_CORE, false
+	case .Eq_Value, .Compare_Value, .List_Get, .List_Concat, .Map_Get, .Ref_Set,
+		.Loop_While, .Try_Finally:
+		if idx == 0 {
+			return base.Core_Id(d.a), true
+		}
+		if idx == 1 {
+			return base.Core_Id(d.b), true
+		}
+		return base.INVALID_CORE, false
+	case .Assert_Cond:
+		if idx == 0 {
+			return base.Core_Id(d.a), true
+		}
+		if idx == 1 && base.Core_Id(d.b) != base.INVALID_CORE {
+			return base.Core_Id(d.b), true
+		}
+		return base.INVALID_CORE, false
+	case .Binary_Op, .Record_Extend, .Range_New, .Record_Get, .Variant_Field, .Record_Update,
+		.String_Concat, .Record_New, .Tuple_New, .List_New, .Seq, .Variant_New, .List_Op,
+		.Vector_Op, .Map_Op, .String_Op, .Bytes_Op, .List_Set, .List_Slice, .Map_Set,
+		.Map_New, .If_Branch, .Assert_Eq:
+		return get_extra_data_child(mod, id, idx)
+	case .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_For_Range, .Loop_For_Each, .Closure_New,
+		.Call_Direct, .Call_Indirect, .Call_Extern, .Dict_Call, .Handler_New, .Handle_Scope,
+		.Perform_Service, .Perform_Control, .Async_Prim:
+		return get_extra_ctrl_child(mod, id, idx)
+	}
+	unreachable()
+}
+
+@(private = "file")
+get_extra_data_child :: proc(
+	mod: ^core_ir.Core_Module,
+	id: base.Core_Id,
+	idx: u32,
+) -> (base.Core_Id, bool) {
+	op := mod.ops[u32(id)]
+	d := mod.data[u32(id)]
+	ex_len := u32(len(mod.extra))
+	switch op {
+	case .Record_Get, .Variant_Field:
+		if idx == 0 && d.a + 2 <= ex_len {
+			return base.Core_Id(mod.extra[d.a]), true
+		}
+	case .Binary_Op, .Record_Extend, .Range_New:
+		if idx < 2 && d.a + 2 <= ex_len {
+			return base.Core_Id(mod.extra[d.a + idx]), true
+		}
+	case .List_Set, .List_Slice, .Map_Set:
+		if idx < 3 && d.a + 3 <= ex_len {
+			return base.Core_Id(mod.extra[d.a + idx]), true
+		}
+	case .If_Branch, .Assert_Eq:
+		if idx < 3 && d.a + 3 <= ex_len {
+			c := base.Core_Id(mod.extra[d.a + idx])
+			if idx == 2 && c == base.INVALID_CORE {
+				return base.INVALID_CORE, false
+			}
+			return c, true
+		}
+	case .String_Concat, .Record_New, .Tuple_New, .List_New, .Seq:
+		if idx < d.b && d.a + d.b <= ex_len {
+			return base.Core_Id(mod.extra[d.a + idx]), true
+		}
+	case .Record_Update:
+		if d.a + 1 + d.b * 3 <= ex_len {
+			if idx == 0 {
+				return base.Core_Id(mod.extra[d.a]), true
+			}
+			if idx - 1 < d.b {
+				return base.Core_Id(mod.extra[d.a + 1 + (idx - 1) * 3 + 2]), true
+			}
+		}
+	case .Variant_New, .List_Op, .Vector_Op, .Map_Op, .String_Op, .Bytes_Op:
+		if d.a + 1 <= ex_len {
+			cnt := mod.extra[d.a]
+			if idx < cnt && d.a + 1 + cnt <= ex_len {
+				return base.Core_Id(mod.extra[d.a + 1 + idx]), true
+			}
+		}
+	case .Map_New:
+		tot := d.b * 2
+		if idx < tot && d.a + 1 + tot <= ex_len {
+			return base.Core_Id(mod.extra[d.a + 1 + idx]), true
+		}
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .String_Format,
+		.Show_Value, .Eq_Value, .Compare_Value, .Record_Restrict, .Tuple_Get, .Variant_Tag,
+		.Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap, .List_Get, .List_Len,
+		.List_Concat, .Map_Get, .Ref_New, .Ref_Get, .Ref_Set, .Let_Bind, .Switch_Tag,
+		.Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range, .Loop_For_Each, .Loop_Infinite,
+		.Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally,
+		.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Direct, .Call_Indirect, .Call_Extern,
+		.Dict_Make, .Dict_Call, .Handler_New, .Handle_Scope, .Perform_Service, .Perform_Fail,
+		.Perform_Control, .Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
+		.Async_Prim, .Print_Val, .Assert_Cond:
+	}
+	return base.INVALID_CORE, false
+}
+
+@(private = "file")
+get_extra_switch_handle_child :: proc(
+	mod: ^core_ir.Core_Module,
+	op: core_ir.Core_Op,
+	d: core_ir.Core_Node_Data,
+	idx: u32,
+) -> (base.Core_Id, bool) {
+	ex_len := u32(len(mod.extra))
+	if op == .Handle_Scope {
+		if d.a + 2 <= ex_len {
+			bc := mod.extra[d.a + 1]
+			if d.a + 3 + bc * 2 <= ex_len {
+				if idx < bc {
+					return base.Core_Id(mod.extra[d.a + 2 + idx * 2 + 1]), true
+				}
+				if idx == bc {
+					return base.Core_Id(mod.extra[d.a]), true
+				}
+			}
+		}
+		return base.INVALID_CORE, false
+	}
+	stride: u32 = 3 if op == .Switch_Str else 2
+	if d.a + 2 + d.b * stride <= ex_len {
+		if idx == 0 {
+			return base.Core_Id(mod.extra[d.a]), true
+		}
+		if idx - 1 < d.b {
+			return base.Core_Id(mod.extra[d.a + 2 + (idx - 1) * stride + stride - 1]), true
+		}
+		if idx - 1 == d.b {
+			def_id := base.Core_Id(mod.extra[d.a + 1])
+			if def_id != base.INVALID_CORE {
+				return def_id, true
+			}
+		}
+	}
+	return base.INVALID_CORE, false
+}
+
+@(private = "file")
+get_extra_ctrl_child :: proc(
+	mod: ^core_ir.Core_Module,
+	id: base.Core_Id,
+	idx: u32,
+) -> (base.Core_Id, bool) {
+	op := mod.ops[u32(id)]
+	d := mod.data[u32(id)]
+	ex_len := u32(len(mod.extra))
+	switch op {
+	case .Switch_Tag, .Switch_Int, .Switch_Str, .Handle_Scope:
+		return get_extra_switch_handle_child(mod, op, d, idx)
+	case .Loop_For_Range:
+		if idx < 3 && d.a + 4 <= ex_len {
+			return base.Core_Id(mod.extra[d.a + 1 + idx]), true
+		}
+	case .Loop_For_Each:
+		if idx < 2 && d.a + 3 <= ex_len {
+			return base.Core_Id(mod.extra[d.a + 1 + idx]), true
+		}
+	case .Call_Extern, .Handler_New, .Async_Prim:
+		if d.a + 1 <= ex_len {
+			cnt := mod.extra[d.a]
+			if idx < cnt && d.a + 1 + cnt <= ex_len {
+				return base.Core_Id(mod.extra[d.a + 1 + idx]), true
+			}
+		}
+	case .Closure_New, .Perform_Service, .Perform_Control:
+		if d.a + 2 <= ex_len {
+			cnt := mod.extra[d.a + 1]
+			if idx < cnt && d.a + 2 + cnt <= ex_len {
+				return base.Core_Id(mod.extra[d.a + 2 + idx]), true
+			}
+		}
+	case .Call_Direct:
+		if d.a + 2 <= ex_len {
+			sum := mod.extra[d.a] + mod.extra[d.a + 1]
+			if idx < sum && d.a + 2 + sum <= ex_len {
+				return base.Core_Id(mod.extra[d.a + 2 + idx]), true
+			}
+		}
+	case .Call_Indirect, .Dict_Call:
+		if d.a + 2 <= ex_len {
+			cnt := mod.extra[d.a + 1] + (d.b if op == .Call_Indirect else 0)
+			if idx == 0 {
+				return base.Core_Id(mod.extra[d.a]), true
+			}
+			if idx - 1 < cnt && d.a + 2 + cnt <= ex_len {
+				return base.Core_Id(mod.extra[d.a + 2 + idx - 1]), true
+			}
+		}
+	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
+		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
+		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
+		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
+		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
+		.Let_Bind, .If_Branch, .Loop_While, .Loop_Infinite, .Break_Loop, .Continue_Loop,
+		.Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally, .Drop_Affine, .Defect_Trap,
+		.Dict_Make, .Perform_Fail, .Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
+		.Print_Val, .Assert_Cond, .Assert_Eq:
+	}
+	return base.INVALID_CORE, false
+}
+
+@(private = "file")
+scan_tree :: proc(em: ^Js_Emitter, root: base.Core_Id) -> bool {
+	if root == base.INVALID_CORE {
+		return true
+	}
+	em.scan_stack[0] = Scan_Frame{node_id = root, child_idx = 0, block_depth = 0}
+	top: u32 = 1
+	for top > 0 {
+		frame := &em.scan_stack[top - 1]
+		cur := frame.node_id
+		if frame.child_idx == 0 {
+			em.node_simple[u32(cur)] = node_op_allows_simple(em, cur)
+			em.node_suspends[u32(cur)] = node_op_directly_suspends(em, cur)
+			scan_mark_prim_needs(em, cur)
+			scan_mark_coll_needs(em, cur)
+			scan_mark_ctrl_needs(em, cur, frame.block_depth)
+		}
+		child, has_child := get_node_child_at(em.mod, cur, frame.child_idx)
+		if has_child {
+			frame.child_idx += 1
+			if child == base.INVALID_CORE || int(u32(child)) >= len(em.mod.ops) {
+				continue
+			}
+			if top >= core_ir.MAX_IR_DEPTH {
+				em.err = .Max_Depth_Exceeded
+				return false
+			}
+			next_bd := frame.block_depth
+			cur_op := em.mod.ops[u32(cur)]
+			if op_increases_block_depth(cur_op) ||
+				(cur_op == .Binary_Op &&
+					(core_ir.Core_Bin_Op(em.mod.data[u32(cur)].b) == .And_Bool ||
+						core_ir.Core_Bin_Op(em.mod.data[u32(cur)].b) == .Or_Bool)) {
+				next_bd += 1
+			}
+			em.scan_stack[top] = Scan_Frame{
+				node_id     = child,
+				child_idx   = 0,
+				block_depth = next_bd,
+			}
+			top += 1
+		} else {
+			cur_simple := em.node_simple[u32(cur)]
+			cur_susp := em.node_suspends[u32(cur)]
+			top -= 1
+			if top > 0 {
+				parent := em.scan_stack[top - 1].node_id
+				if !cur_simple {
+					em.node_simple[u32(parent)] = false
+				}
+				if cur_susp {
+					em.node_suspends[u32(parent)] = true
+				}
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+func_needs_export_wrapper :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool {
+	if fn.abi_mode != .Pure || fn.cap_params_len > 0 {
+		return true
+	}
+	if type_contains_int(em.mod, fn.ret_type) {
+		return true
+	}
+	for i := u32(0); i < u32(fn.params_len); i += 1 {
+		if type_contains_int(em.mod, em.mod.locals[fn.params_start + i].type_id) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+scan_exports_and_abi :: proc(em: ^Js_Emitter) {
+	mod := em.mod
+	for ex in mod.exports {
+		switch ex.kind {
+		case .Func:
+			idx := u32(ex.func_id)
+			if idx > 0 && int(idx) < len(mod.funcs) {
+				fn := mod.funcs[idx]
+				em.fn_is_exported[idx] = true
+				em.fn_export_name[idx] = ex.name
+				wrap := func_needs_export_wrapper(em, fn)
+				em.fn_needs_wrapper[idx] = wrap
+				if !wrap {
+					exp_name := get_str_from_mod(mod, ex.name)
+					em.fn_direct_ident[idx] = is_valid_js_ident(exp_name) &&
+						!is_js_reserved_word(exp_name)
+				}
+				if wrap && (type_contains_int(mod, fn.ret_type) ||
+					func_params_have_int(mod, fn)) {
+					em.needs += {.Int_Boundary}
+				}
+			}
+		case .Global:
+			idx := u32(ex.global_id)
+			if idx > 0 && int(idx) < len(mod.globals) {
+				glb := mod.globals[idx]
+				em.global_is_exported[idx] = true
+				em.global_export_name[idx] = ex.name
+				if type_contains_int(mod, glb.type_id) {
+					em.global_needs_wrapper[idx] = true
+					em.needs += {.Int_Boundary}
+				}
+			}
+		case .Type:
+		}
+	}
+	for i := 1; i < len(mod.funcs); i += 1 {
+		fn := mod.funcs[i]
+		if .Is_Extern in fn.flags {
+			continue
+		}
+		switch fn.abi_mode {
+		case .Pure:
+		case .Fail:
+			em.needs += {.Fail_Sync}
+		case .Async, .Async_Fail:
+			em.needs += {.Async_Rt}
+			if em.opts.virtual_clock {
+				em.needs += {.Vclock_Rt}
+			}
+		case .Cps:
+			em.needs += {.Cps_Rt}
+		case .Async_Cps:
+			em.needs += {.Async_Cps_Rt}
+			if em.opts.virtual_clock {
+				em.needs += {.Vclock_Rt}
+			}
+		}
+	}
+}
+
+@(private = "file")
+func_params_have_int :: proc(mod: ^core_ir.Core_Module, fn: core_ir.Core_Func) -> bool {
+	for i := u32(0); i < u32(fn.params_len); i += 1 {
+		if type_contains_int(mod, mod.locals[fn.params_start + i].type_id) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+scan_module :: proc(em: ^Js_Emitter) -> bool {
+	scan_exports_and_abi(em)
+	if !build_exported_name_set(em) {
+		return false
+	}
+	for g := 1; g < len(em.mod.globals); g += 1 {
+		em.has_cur_fn = false
+		em.cur_fn = {}
+		if !scan_tree(em, em.mod.globals[g].init) {
+			return false
+		}
+	}
+	for f := 1; f < len(em.mod.funcs); f += 1 {
+		fn := em.mod.funcs[f]
+		if .Is_Extern in fn.flags {
+			continue
+		}
+		if fn.abi_mode == .Cps || fn.abi_mode == .Async_Cps {
+			np_start := fn.params_start + u32(fn.params_len) + u32(fn.cap_params_len)
+			l_end := fn.locals_start + u32(fn.locals_len)
+			for li := np_start; li < l_end && int(li) < len(em.local_hoisted); li += 1 {
+				em.local_hoisted[li] = true
+			}
+		}
+		em.has_cur_fn = true
+		em.cur_fn = fn
+		if !scan_tree(em, fn.body) {
+			return false
+		}
+	}
+	em.has_cur_fn = false
+	em.cur_fn = {}
+	return true
+}
+
+@(private = "file")
+init_emitter :: proc(
+	em: ^Js_Emitter,
+	mod: ^core_ir.Core_Module,
+	source: string,
+	opts: Emit_Options,
+	js_out: ^base.Byte_Builder,
+	counters: ^base.Work_Counters,
+	scratch: mem.Allocator,
+) -> bool {
+	node_n, ok_n := base.int_to_u32(len(mod.ops))
+	fn_n, ok_f := base.int_to_u32(len(mod.funcs))
+	glb_n, ok_g := base.int_to_u32(len(mod.globals))
+	loc_n, ok_l := base.int_to_u32(len(mod.locals))
+	ext_n, ok_e := base.int_to_u32(len(mod.externs))
+	if !ok_n || !ok_f || !ok_g || !ok_l || !ok_e {
+		return false
+	}
+	src_name := opts.source_name
+	if len(src_name) == 0 {
+		mname := get_str_from_mod(mod, mod.name)
+		src_name = mname if len(mname) > 0 else "module.exp"
+	}
+	js_name := opts.js_file_name
+	if len(js_name) == 0 {
+		js_name = "module.mjs"
+	}
+	em^ = Js_Emitter{
+		mod      = mod,
+		opts     = opts,
+		js_out   = js_out,
+		counters = counters,
+		scratch  = scratch,
+	}
+	if !sm_init(&em.sm, opts.emit_source_map, source, src_name, js_name, scratch) {
+		return false
+	}
+	ranges, r_ok := core_ir.compute_int_ranges(mod, scratch)
+	if r_ok {
+		em.ranges = ranges
+	}
+	return alloc_emitter_tables(em, node_n, fn_n, glb_n, loc_n, ext_n)
+}
+
+@(private = "file")
+alloc_emitter_tables :: proc(
+	em: ^Js_Emitter,
+	node_n: u32,
+	fn_n: u32,
+	glb_n: u32,
+	loc_n: u32,
+	ext_n: u32,
+) -> bool {
+	s := em.scratch
+	ok := true
+	em.node_simple, ok = alloc_scratch_slice(s, bool, node_n)
+	if !ok {
+		return false
+	}
+	em.fn_is_exported, ok = alloc_scratch_slice(s, bool, fn_n)
+	if !ok {
+		return false
+	}
+	em.fn_export_name, ok = alloc_scratch_slice(s, base.Str_Id, fn_n)
+	if !ok {
+		return false
+	}
+	em.fn_needs_wrapper, ok = alloc_scratch_slice(s, bool, fn_n)
+	if !ok {
+		return false
+	}
+	em.fn_direct_ident, ok = alloc_scratch_slice(s, bool, fn_n)
+	if !ok {
+		return false
+	}
+	em.fn_is_self_tco, ok = alloc_scratch_slice(s, bool, fn_n)
+	if !ok {
+		return false
+	}
+	em.fn_is_mutual_tco, ok = alloc_scratch_slice(s, bool, fn_n)
+	if !ok {
+		return false
+	}
+	em.global_is_exported, ok = alloc_scratch_slice(s, bool, glb_n)
+	if !ok {
+		return false
+	}
+	em.global_export_name, ok = alloc_scratch_slice(s, base.Str_Id, glb_n)
+	if !ok {
+		return false
+	}
+	em.global_needs_wrapper, ok = alloc_scratch_slice(s, bool, glb_n)
+	if !ok {
+		return false
+	}
+	em.extern_used, ok = alloc_scratch_slice(s, bool, ext_n)
+	if !ok {
+		return false
+	}
+	em.local_hoisted, ok = alloc_scratch_slice(s, bool, loc_n)
+	if !ok {
+		return false
+	}
+	em.local_declared, ok = alloc_scratch_slice(s, bool, loc_n)
+	if !ok {
+		return false
+	}
+	return alloc_emitter_stacks(em, node_n, loc_n)
+}
+
+@(private = "file")
+alloc_emitter_stacks :: proc(em: ^Js_Emitter, node_n: u32, loc_n: u32) -> bool {
+	s := em.scratch
+	ok := true
+	em.node_suspends, ok = alloc_scratch_slice(s, bool, node_n)
+	if !ok {
+		return false
+	}
+	em.local_mutated, ok = alloc_scratch_slice(s, bool, loc_n)
+	if !ok {
+		return false
+	}
+	em.local_name_mode, ok = alloc_scratch_slice(s, u8, loc_n)
+	if !ok {
+		return false
+	}
+	em.local_inline_rhs, ok = alloc_scratch_slice(s, base.Core_Id, loc_n)
+	if !ok {
+		return false
+	}
+	hdl_n := u32(len(em.mod.handlers))
+	if hdl_n > 1 {
+		em.local_hdl_state, ok = alloc_scratch_slice(s, u8, loc_n)
+		if !ok {
+			return false
+		}
+		em.local_hdl_id, ok = alloc_scratch_slice(s, base.Handler_Id, loc_n)
+		if !ok {
+			return false
+		}
+		em.local_hdl_extra, ok = alloc_scratch_slice(s, u32, loc_n)
+		if !ok {
+			return false
+		}
+		em.local_hdl_skip_bind, ok = alloc_scratch_slice(s, bool, loc_n)
+		if !ok {
+			return false
+		}
+		em.handler_hoisted, ok = alloc_scratch_slice(s, bool, hdl_n)
+		if !ok {
+			return false
+		}
+	}
+	em.scan_stack, ok = alloc_scratch_slice(s, Scan_Frame, core_ir.MAX_IR_DEPTH)
+	if !ok {
+		return false
+	}
+	em.expr_stack, ok = alloc_scratch_slice(s, Expr_Frame, core_ir.MAX_IR_DEPTH)
+	if !ok {
+		return false
+	}
+	em.stmt_stack, ok = alloc_scratch_slice(s, Stmt_Frame, core_ir.MAX_IR_DEPTH)
+	if !ok {
+		return false
+	}
+	em.label_stack, ok = alloc_scratch_slice(s, Active_Label, core_ir.MAX_IR_DEPTH)
+	if !ok {
+		return false
+	}
+	em.fail_stack, ok = alloc_scratch_slice(s, Active_Fail_Target, core_ir.MAX_IR_DEPTH)
+	if !ok {
+		return false
+	}
+	em.temp_pool, ok = alloc_scratch_slice(s, u32, core_ir.MAX_IR_DEPTH * 8)
+	if !ok {
+		return false
+	}
+	em.sort_buf, ok = alloc_scratch_slice(s, u32, base.MAX_ROW_LENGTH)
+	return ok
+}
+
+@(private = "file")
+destroy_emitter :: proc(em: ^Js_Emitter) {
+	s := em.scratch
+	sm_destroy(&em.sm, s)
+	free_scratch_slice(s, em.ranges)
+	free_scratch_slice(s, em.node_simple)
+	free_scratch_slice(s, em.node_suspends)
+	free_scratch_slice(s, em.fn_is_exported)
+	free_scratch_slice(s, em.fn_export_name)
+	free_scratch_slice(s, em.fn_needs_wrapper)
+	free_scratch_slice(s, em.fn_direct_ident)
+	free_scratch_slice(s, em.fn_is_self_tco)
+	free_scratch_slice(s, em.fn_is_mutual_tco)
+	free_scratch_slice(s, em.global_is_exported)
+	free_scratch_slice(s, em.global_export_name)
+	free_scratch_slice(s, em.global_needs_wrapper)
+	free_scratch_slice(s, em.extern_used)
+	free_scratch_slice(s, em.local_hoisted)
+	free_scratch_slice(s, em.local_declared)
+	free_scratch_slice(s, em.local_mutated)
+	free_scratch_slice(s, em.local_name_mode)
+	free_scratch_slice(s, em.local_inline_rhs)
+	free_scratch_slice(s, em.local_hdl_state)
+	free_scratch_slice(s, em.local_hdl_id)
+	free_scratch_slice(s, em.local_hdl_extra)
+	free_scratch_slice(s, em.local_hdl_skip_bind)
+	free_scratch_slice(s, em.handler_hoisted)
+	free_scratch_slice(s, em.exported_name_set)
+	free_scratch_slice(s, em.scan_stack)
+	free_scratch_slice(s, em.expr_stack)
+	free_scratch_slice(s, em.stmt_stack)
+	free_scratch_slice(s, em.label_stack)
+	free_scratch_slice(s, em.fail_stack)
+	free_scratch_slice(s, em.temp_pool)
+	free_scratch_slice(s, em.sort_buf)
+}
+
+@(private = "file")
+emit_extern_imports :: proc(em: ^Js_Emitter) -> bool {
+	mod := em.mod
+	for i := 1; i < len(mod.externs); i += 1 {
+		if !em.extern_used[i] {
+			continue
+		}
+		ext := mod.externs[i]
+		meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta)
+		if !is_js || meta.binding_kind != .Module {
+			continue
+		}
+		fname := get_str_from_mod(mod, meta.foreign_name)
+		mname := get_str_from_mod(mod, meta.module_name)
+		if !js_str(em, "import { ") || !js_str(em, fname) ||
+			!js_str(em, " as $ext_") || !js_u64(em, u64(i)) ||
+			!js_str(em, " } from ") || !js_quoted_str(em, mname) ||
+			!js_str(em, ";\n") {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+emit_tests_manifest :: proc(em: ^Js_Emitter) -> bool {
+	if !em.opts.include_tests || len(em.mod.tests) == 0 {
+		return true
+	}
+	if !js_str(em, "export const __exp_tests = [") {
+		return false
+	}
+	for td, i in em.mod.tests {
+		if i > 0 && !js_str(em, ", ") {
+			return false
+		}
+		tname := get_str_from_mod(em.mod, td.name)
+		if !js_str(em, "{ fn: ") || !js_fn_name(em, td.fn_id) ||
+			!js_str(em, ", name: ") || !js_quoted_str(em, tname) ||
+			!js_str(em, " }") {
+			return false
+		}
+	}
+	return js_str(em, "];\n")
+}
+
+emit_js_module_ex :: proc(
+	mod: ^core_ir.Core_Module,
+	source: string,
+	opts: Emit_Options,
+	js_out: ^base.Byte_Builder,
+	map_out: ^base.Byte_Builder,
+	dts_out: ^base.Byte_Builder,
+	counters: ^base.Work_Counters,
+	scratch_alloc: mem.Allocator,
+) -> Emit_Result {
+	assert(mod != nil)
+	assert(js_out != nil)
+	assert(scratch_alloc.procedure != nil)
+	if len(mod.ops) < 1 || len(mod.funcs) < 1 || len(mod.types_table) < 1 {
+		return Emit_Result{ok = false, error = .Invalid_Module}
+	}
+	em: Js_Emitter
+	if !init_emitter(&em, mod, source, opts, js_out, counters, scratch_alloc) {
+		destroy_emitter(&em)
+		return Emit_Result{ok = false, error = .Scratch_Alloc_Failed}
+	}
+	defer destroy_emitter(&em)
+	if !scan_module(&em) || !analyze_handlers_and_consts(&em) {
+		err := em.err if em.err != .None else .Max_Depth_Exceeded
+		return Emit_Result{ok = false, error = err}
+	}
+	pre_bytes := max(u32(256), u32(len(mod.ops)) * 10)
+	if !base.pre_size(js_out, pre_bytes) {
+		return Emit_Result{ok = false, error = .Output_Capacity_Exceeded}
+	}
+	if !emit_extern_imports(&em) {
+		return Emit_Result{ok = false, error = em.err}
+	}
+	rt_cnt, rt_bytes, rt_ok := emit_runtime_helpers(&em)
+	if !rt_ok {
+		return Emit_Result{ok = false, error = em.err}
+	}
+	if !emit_hoisted_module_consts(&em) || !emit_all_globals(&em) ||
+		!emit_all_funcs(&em) || !emit_tests_manifest(&em) {
+		err := em.err if em.err != .None else .Output_Capacity_Exceeded
+		return Emit_Result{ok = false, error = err}
+	}
+	if opts.emit_source_map && map_out != nil {
+		if !js_str(&em, "//# sourceMappingURL=") || !js_str(&em, em.sm.js_file_name) ||
+			!js_str(&em, ".map\n") {
+			return Emit_Result{ok = false, error = .Output_Capacity_Exceeded}
+		}
+		if !sm_finish(&em.sm, map_out) {
+			return Emit_Result{ok = false, error = .Output_Capacity_Exceeded}
+		}
+	}
+	if opts.emit_dts && dts_out != nil {
+		_ = base.pre_size(dts_out, max(u32(256), u32(len(mod.exports)) * 128))
+		if !emit_dts_module(mod, dts_out, scratch_alloc) {
+			return Emit_Result{ok = false, error = .Output_Capacity_Exceeded}
+		}
+	}
+	if counters != nil {
+		counters.emitted_js_bytes += u64(js_out.len_bytes)
+		counters.emitted_runtime_helpers += u64(rt_cnt)
+		counters.modules_reemitted += 1
+	}
+	return Emit_Result{
+		ok              = true,
+		error           = .None,
+		runtime_helpers = rt_cnt,
+		runtime_bytes   = rt_bytes,
+	}
+}
+
+emit_js_module :: proc(
+	mod: ^core_ir.Core_Module,
+	source: string,
+	opts: Emit_Options,
+	js_out: ^base.Byte_Builder,
+	map_out: ^base.Byte_Builder,
+	dts_out: ^base.Byte_Builder,
+	counters: ^base.Work_Counters,
+	scratch_alloc: mem.Allocator,
+) -> bool {
+	res := emit_js_module_ex(mod, source, opts, js_out, map_out, dts_out, counters, scratch_alloc)
+	return res.ok
+}

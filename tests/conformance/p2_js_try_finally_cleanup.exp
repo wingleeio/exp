@@ -1,0 +1,47 @@
+-- feature: p2.js.try_finally_cleanup
+-- expect-stdout: ok:open:f1,write:f1,close:f1,defer:done
+-- expect-stdout: fail:open:f2,close:f2,defer:done
+-- assert-js: no_async_promise, no_new_error, try_finally
+-- assert-js-not-contains: FinalizationRegistry
+
+type IoErr
+    WriteFailed
+end
+
+type FileHandle
+    FileHandle(name: String, log: Ref<List<String>>)
+end
+
+fn FileHandle.close(f: FileHandle)
+    f.log.set(f.log.get() ++ ["close:{f.name}"])
+end
+
+fn openFile(name: String, log: Ref<List<String>>) -> FileHandle
+    log.set(log.get() ++ ["open:{name}"])
+    FileHandle(name, log)
+end
+
+fn writeAll(name: String, shouldFail: Bool, log: Ref<List<String>>) -> Unit ! {Fail<IoErr>}
+    defer log.set(log.get() ++ ["defer:done"])
+    f = openFile(name, log)
+    if shouldFail then
+        fail(WriteFailed)
+    end
+    log.set(log.get() ++ ["write:{f.name}"])
+end
+
+export fn main()
+    l1 = Ref.new([])
+    handle writeAll("f1", false, l1) with
+        fn Fail.raise(WriteFailed) () end
+    end
+    j1 = l1.get().join(",")
+    print("ok:{j1}")
+
+    l2 = Ref.new([])
+    handle writeAll("f2", true, l2) with
+        fn Fail.raise(WriteFailed) () end
+    end
+    j2 = l2.get().join(",")
+    print("fail:{j2}")
+end

@@ -1,0 +1,11 @@
+-- feature: p3.interop.extern_promise_throws
+-- expect-error: E0055
+
+type DecodeError
+    BadUri(String)
+end
+
+-- throws: DecodeError requires Fail<DecodeError> in the declared effect row
+#extern(js, global: "decodeURIComponent", throws: DecodeError)
+fn badExternMissingFail(s: String) -> String
+end

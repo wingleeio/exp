@@ -1,0 +1,89 @@
+-- feature: p1.ctrl.loops_native
+-- expect-stdout: 10,0,15
+-- expect-stdout: 12
+-- expect-stdout: a=1,b=2,c=3
+-- expect-stdout: 33
+-- expect-stdout: 9
+-- expect-stdout: 6
+-- expect-stdout: 12
+-- assert-js: native_loop, no_async_promise
+
+export fn sumHalfOpen(n: Int) -> Int
+    total = 0
+    for i in 0..n do
+        total = total + i
+    end
+    total
+end
+
+export fn sumClosed(n: Int) -> Int
+    total = 0
+    for i in 1..=n do
+        total = total + i
+    end
+    total
+end
+
+export fn main()
+    -- Half-open, empty, and closed ranges
+    emptySum = 0
+    for i in 5..2 do
+        emptySum = emptySum + i
+    end
+    print("{sumHalfOpen(5)},{emptySum},{sumClosed(5)}")
+
+    -- List iteration
+    listSum = 0
+    for x in [2, 4, 6] do
+        listSum = listSum + x
+    end
+    print("{listSum}")
+
+    -- Map iteration with irrefutable tuple pattern in sorted key order
+    counts = ["b": 2, "a": 1, "c": 3]
+    parts = []
+    for (k, v) in counts do
+        parts = parts ++ ["{k}={v}"]
+    end
+    print(parts.join(","))
+
+    -- List of tuples with irrefutable pattern binding
+    pairSum = 0
+    for (a, b) in [(1, 10), (2, 20)] do
+        pairSum = pairSum + a + b
+    end
+    print("{pairSum}")
+
+    -- while loop with continue and break
+    i = 0
+    oddSum = 0
+    while i < 10 do
+        i = i + 1
+        if i % 2 == 0 then continue end
+        if i > 6 then break end
+        oddSum = oddSum + i
+    end
+    -- 1 + 3 + 5 = 9
+    print("{oddSum}")
+
+    -- Infinite loop with break
+    k = 0
+    loopAcc = 0
+    loop do
+        k = k + 1
+        if k > 3 then break end
+        loopAcc = loopAcc + k
+    end
+    print("{loopAcc}")
+
+    -- Nested loops: break targets innermost loop only
+    outerCount = 0
+    for r in 0..3 do
+        _ = r
+        for c in 0..10 do
+            if c == 4 then break end
+            outerCount = outerCount + 1
+        end
+    end
+    print("{outerCount}")
+end

@@ -1,0 +1,8 @@
+-- feature: p3.interop.extern_module_global
+-- expect-error: E0055
+
+-- #extern declaration must have an empty body
+#extern(js, global: "encodeURIComponent")
+fn badExternBody(s: String) -> String
+    s
+end

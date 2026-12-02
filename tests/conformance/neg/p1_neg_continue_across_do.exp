@@ -1,0 +1,13 @@
+-- feature: p1.ctrl.loops_native
+-- expect-error: E0053
+
+export fn badContinueAcrossDo(xs: List<Int>) -> Int
+    total = 0
+    for i in 0..3 do
+        xs.each do |x|
+            if x == i then continue end
+            total = total + x
+        end
+    end
+    total
+end

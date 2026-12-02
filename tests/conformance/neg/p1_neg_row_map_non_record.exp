@@ -1,0 +1,6 @@
+-- feature: p1.type.row_mapping
+-- expect-error: E0038
+
+export fn badRowMap()
+    Row.map(42, x => x)
+end

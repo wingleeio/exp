@@ -1,0 +1,67 @@
+-- feature: p3.interop.dts_esm_contract
+-- expect-stdout: esm:v3:acct=42:host=api.exp:retries=2
+-- expect-stdout: async:hello:Ada:100
+-- assert-js: monomorphic_fields
+-- assert-js-contains: export
+
+export type AccountId = distinct Int
+
+export type Outcome<a, e>
+    Ok(a)
+    Err(e)
+end
+
+export type AuditEntry
+    AuditEntry(actor: String, seq: Int)
+end
+
+export type ClientConfig
+    host: String = "api.exp"
+    retries: Int = 2
+    token: Option<String>
+end
+
+export type ParseError
+    NonPositive(Int)
+end
+
+export effect ClockService
+    tick() -> Int
+end
+
+export handler FixedClock(start: Int): ClockService
+    fn tick() start end
+end
+
+export apiVersion: String = "v3"
+
+export fn parseAccount(n: Int) -> AccountId ! {Fail<ParseError[NonPositive]>}
+    if n <= 0 then fail(NonPositive(n)) end
+    AccountId(n)
+end
+
+export fn fetchGreeting(name: String) -> String ! {Async, ClockService}
+    Async.yield()
+    t = ClockService.tick()
+    "hello:{name}:{t}"
+end
+
+export fn wrapEntry(actor: String, seq: Int) -> Outcome<AuditEntry, String>
+    Ok(AuditEntry(actor: actor, seq: seq))
+end
+
+export fn main()
+    acct = handle parseAccount(42) with
+        fn Fail.raise(NonPositive(_)) AccountId(0) end
+    end
+    cfg: ClientConfig = {}
+    entry = wrapEntry("Ada", 1)
+    actor = match entry with
+        Ok(e) then e.actor
+        Err(msg) then msg
+    end
+    print("esm:{apiVersion}:acct={acct.value()}:host={cfg.host}:retries={cfg.retries}")
+
+    msg = handle fetchGreeting(actor) with FixedClock(100) end
+    print("async:{msg}")
+end

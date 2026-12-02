@@ -1,0 +1,55 @@
+-- B6: Synchronous Instantiation of Effect-Polymorphic Helper Benchmark
+-- Budget (EXP_STYLE.md §2): 0 Promise allocations, 0 microtask ticks.
+-- Workload: Effect-polymorphic higher-order helpers (applyTwice, foldPoly,
+-- mapSumPoly) instantiated synchronously (no concrete Async in the effect row),
+-- both with pure callbacks and with a synchronous service handler.
+
+effect Weight
+    scale() -> Float
+end
+
+handler FixedWeight: Weight
+    fn scale() 1.25 end
+end
+
+fn applyTwice(x, f)
+    f(f(x))
+end
+
+fn foldPoly(xs, init, f)
+    acc = init
+    for x in xs do
+        acc = f(acc, x)
+    end
+    acc
+end
+
+fn mapSumPoly(xs, f)
+    foldPoly(xs, 0.0, (acc, x) => acc + applyTwice(x, f))
+end
+
+export fn setup() -> List<Float>
+    seed: List<Float> = [
+        1.0, 2.5, 3.25, 4.75, 5.5,
+        6.125, 7.375, 8.0, 9.5, 10.25,
+        11.5, 12.75, 13.0, 14.25, 15.5,
+        16.0, 17.25, 18.5, 19.75, 20.0,
+        21.25, 22.5, 23.75, 24.0, 25.5,
+    ]
+    s50 = seed ++ seed
+    s100 = s50 ++ s50
+    s200 = s100 ++ s100
+    s400 = s200 ++ s200
+    s800 = s400 ++ s400
+    s1600 = s800 ++ s800
+    s3200 = s1600 ++ s1600
+    s6400 = s3200 ++ s3200
+    s6400 ++ s3200 ++ s400
+end
+
+export fn bench(xs: List<Float>) -> Float
+    use handle FixedWeight
+    pureSum = mapSumPoly(xs, x => x * 1.5 + 0.5)
+    svcSum = foldPoly(xs, 0.0, (acc, x) => acc + x * Weight.scale())
+    pureSum + svcSum
+end

@@ -1,0 +1,28 @@
+-- feature: p1.mod.import_export
+-- entry: none
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+end
+
+export type Describable
+    fn describe(self) -> String
+end
+
+export unitRadius: Float = 1.0
+
+export fn area(shape: Shape) -> Float
+    match shape with
+        Circle(r) then Float.pi * r * r
+        Rect(w, h) then w * h
+    end
+end
+
+export fn perimeter(shape: Shape) -> Float
+    match shape with
+        Circle(r) then 2.0 * Float.pi * r
+        Rect(w, h) then 2.0 * (w + h)
+    end
+end

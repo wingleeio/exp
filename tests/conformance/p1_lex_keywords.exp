@@ -1,0 +1,54 @@
+-- feature: p1.lex.keywords
+-- expect-stdout: true
+-- expect-stdout: 60
+-- expect-stdout: 1:fin:true:42
+-- expect-stdout: 42
+-- expect-stdout: 7
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export type KwRecord
+    type: Int
+    end: String
+    in: Bool
+    match: Int
+end
+
+export type TagId = distinct Int
+
+export type Counter
+    Counter(count: Int)
+end
+
+fn Counter.inc(self: Counter) -> Counter
+    Counter(count: self.count + 1)
+end
+
+export fn inspectKw(r: KwRecord) -> String
+    { type: t, end: e, in: inside, match: m } = r
+    "{t}:{e}:{inside}:{m}"
+end
+
+export fn readMatchField(r: KwRecord) -> Int
+    accessor = .match
+    accessor(r)
+end
+
+export fn main()
+    flag = (true and not false) or false
+    print("{flag}")
+
+    -- Contextual words used as ordinary local identifiers
+    value = 10
+    distinct = 20
+    self = 30
+    print("{value + distinct + self}")
+
+    -- Reserved keywords in record field positions
+    rec: KwRecord = { type: 1, end: "fin", in: true, match: 42 }
+    print(inspectKw(rec))
+    print("{readMatchField(rec)}")
+
+    tid = TagId(6)
+    c = Counter(count: tid.value()).inc()
+    print("{c.count}")
+end

@@ -1,0 +1,772 @@
+package parser
+
+import "base:runtime"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "exp:ast"
+import "exp:base"
+import "exp:lexer"
+
+Test_Parse_Harness :: struct {
+	backing_alloc:  mem.Allocator,
+	counting:       base.Counting_Allocator,
+	explicit_alloc: mem.Allocator,
+	trap:           base.Trap_Allocator,
+	saved_alloc:    mem.Allocator,
+	saved_temp:     mem.Allocator,
+	ast_mod:        ast.Ast_Module,
+	interner:       lexer.Local_Interner,
+	str_buf:        base.Byte_Builder,
+	diags:          base.Diag_List,
+	counters:       base.Work_Counters,
+}
+
+@(private = "file")
+parse_harness_init :: proc(
+	h: ^Test_Parse_Harness,
+	source_len: u32,
+	capture_trivia := false,
+	limits := ast.DEFAULT_AST_POOL_LIMITS,
+) -> mem.Allocator_Error {
+	h^ = {}
+	h.backing_alloc = runtime.default_allocator()
+	base.counting_allocator_init(&h.counting, h.backing_alloc, true)
+	h.explicit_alloc = base.counting_allocator(&h.counting)
+	h.saved_alloc = context.allocator
+	h.saved_temp = context.temp_allocator
+	context.allocator = base.trap_allocator(&h.trap)
+	context.temp_allocator = base.trap_allocator(&h.trap)
+	err := ast.ast_module_init_with_limits(&h.ast_mod, source_len, capture_trivia, limits, true)
+	if err != nil {
+		context.allocator = h.saved_alloc
+		context.temp_allocator = h.saved_temp
+		return err
+	}
+	lexer.local_interner_init(&h.interner, h.explicit_alloc)
+	base.builder_init(&h.str_buf, h.explicit_alloc)
+	base.diag_list_init(&h.diags, h.explicit_alloc)
+	return nil
+}
+
+@(private = "file")
+parse_harness_destroy :: proc(t: ^testing.T, h: ^Test_Parse_Harness) {
+	base.diag_list_destroy(&h.diags)
+	base.builder_destroy(&h.str_buf)
+	lexer.local_interner_destroy(&h.interner)
+	ast.ast_module_destroy(&h.ast_mod)
+	context.allocator = h.saved_alloc
+	context.temp_allocator = h.saved_temp
+	testing.expect_value(t, h.trap.attempt_count, u64(0))
+	testing.expect_value(t, h.counting.live_bytes, u64(0))
+}
+
+@(private = "file")
+run_parse_ok :: proc(t: ^testing.T, src: string, capture_trivia := false) -> bool {
+	h: Test_Parse_Harness
+	err := parse_harness_init(&h, u32(len(src)), capture_trivia)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h)
+	ok := parse_module(
+		src,
+		&h.ast_mod,
+		&h.interner,
+		&h.str_buf,
+		&h.diags,
+		&h.counters,
+		h.explicit_alloc,
+		capture_trivia,
+	)
+	verified := ast.ast_verify_post_order(&h.ast_mod)
+	testing.expect(t, verified)
+	testing.expect(t, h.ast_mod.root != base.INVALID_NODE)
+	return ok
+}
+
+@(private = "file")
+run_parse_expect_code :: proc(t: ^testing.T, src: string, expected: base.Diag_Code) {
+	h: Test_Parse_Harness
+	err := parse_harness_init(&h, u32(len(src)), false)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	testing.expect(t, !ok)
+	testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+	found := false
+	for d in base.get_diagnostics(&h.diags) {
+		if d.code == expected {
+			found = true
+			break
+		}
+	}
+	testing.expect(t, found)
+}
+
+@(test)
+test_declarations_attributes_and_handlers :: proc(t: ^testing.T) {
+	src := `import geo = "lib/geometry"
+import "lib/colors"
+
+#extern(js, module: "node:fs/promises", name: "readFile", async: true, throws: JsError)
+export fn rawReadFile(path: String, encoding: String) -> String ! {Async, Fail<JsError>}
+end
+
+#tail
+#inline_blocks
+export fn ProfileCard(name: String) -> String
+    name
+end
+
+export type AliasPair<A, B> = (A, B)
+export type UserId = distinct Int
+
+export type Settings
+    theme: String
+    fontSize: Int = 14
+    end: Bool = false
+    note: Option<String>
+end
+
+export type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+    InvalidId(Int)
+    Empty
+end
+
+export type Measurable
+    fn area(self) -> Float
+end
+
+fn Shape.area(self: Shape) -> Float
+    match self with
+        Circle(r) then 3.14 * r * r
+        Rect(w, h) then w * h
+        InvalidId(_) | Empty then 0.0
+    end
+end
+
+fn colors.Palette.describe(self: colors.Palette) -> String
+    "palette"
+end
+
+effect Users<T>
+    find(id: Int) -> T ! {Fail<UserError[UserNotFound | Banned]>}
+    create(item: T) -> T
+end
+
+handler Postgres(url: String): Database
+    conn = Pg.connect(url)
+    fn find(id) conn.queryOne(id)
+    fn create(user) conn.insert(user) end
+    fn value(x)
+        x
+    end
+end
+
+export limit: Int = 10
+
+test("handler composition") do
+    use handle Postgres("url")
+    ()
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+}
+
+@(test)
+test_operator_precedence_and_non_assoc :: proc(t: ^testing.T) {
+	h: Test_Parse_Harness
+	src := `fn check(a: Int, b: Int, c: Int) -> Bool
+    x = 1 + 2 * 3
+    y = a & b == 0
+    z = (a < b) == true
+    w = not false and true or false
+    r = 0..=10
+    p = "a" ++ "b"
+    u = ~0 +% 1 -% 2 *% 3
+    s = (1 << 4) | (8 >> 1) ^ (16 >>> 2)
+    _ = (x, y, z, w, r, p, u, s)
+    true
+end
+`
+	err := parse_harness_init(&h, u32(len(src)), false)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+
+	run_parse_expect_code(t, "fn f(a, b, c)\n a < b < c\nend\n", .E0011_Unexpected_Token)
+	run_parse_expect_code(t, "fn f(a, b, c)\n a == b != c\nend\n", .E0011_Unexpected_Token)
+	run_parse_expect_code(t, "fn f()\n 1..2..3\nend\n", .E0011_Unexpected_Token)
+}
+
+@(test)
+test_literals_int64_floats_and_interp :: proc(t: ^testing.T) {
+	src := `fn lits()
+    minVal = -9223372036854775808
+    maxVal = 9223372036854775807
+    hexVal = 0xffff_ffff_ffff_ffff
+    f1 = 1.5
+    f2 = 2.0e-3
+    m = 5.abs()
+    s = "price={f1:.2} hex={maxVal:08x} right={f2:>10} dbg={minVal:?}"
+    r = '''
+        raw \n {notInterp}
+        '''
+    u = ()
+    _ = (minVal, maxVal, hexVal, f1, f2, m, s, r, u)
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+	run_parse_expect_code(t, "fn f()\n 9223372036854775808\nend\n", .E0007_Integer_Literal_Overflow)
+	run_parse_expect_code(
+		t, "fn f()\n -(9223372036854775808)\nend\n", .E0007_Integer_Literal_Overflow,
+	)
+	run_parse_expect_code(
+		t, "fn f()\n -9223372036854775808.abs()\nend\n", .E0007_Integer_Literal_Overflow,
+	)
+	run_parse_expect_code(t, "fn f()\n .5\nend\n", .E0008_Invalid_Float_Literal)
+	run_parse_expect_code(t, "fn f()\n 5.\nend\n", .E0008_Invalid_Float_Literal)
+	run_parse_expect_code(t, "fn f(n)\n \"{n:???}\"\nend\n", .E0009_Invalid_Format_Spec)
+}
+
+@(test)
+test_lambdas_records_maps_calls_and_newlines :: proc(t: ^testing.T) {
+	src := `fn testAll(xs, base)
+    a = x => x + 1
+    b = (x, y) => x + y
+    c = (x: Int, _: String) => x
+    d = () => 1
+    e = => 42
+    f = Async.timeout(100.ms(), =>
+        Async.sleep(500.ms())
+        42
+    )
+    g = .end
+    h = .match
+    rec = { a: 1, b, type: "ok", in: true, end: 9, ...base }
+    m1 = [:]
+    m2 = ["a": 1, "b": 2]
+    t = (1, "x")
+    v = t.0
+    xs
+        .filter(x => x > 0)
+        .map(.end)
+    res = withStep(1, timeout: 100, type: "x") do |x, y|
+        x + y
+    end
+    z = runThunk do
+        res
+    end
+    sum = 1
+        + 2
+    _ = 99
+    -5
+    (p, q) = (1, 2)
+    [1, 2, 3]
+    _ = (a, b, c, d, e, f, g, h, rec, m1, m2, v, z, sum, p, q)
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+}
+
+@(test)
+test_control_flow_use_handle_and_patterns :: proc(t: ^testing.T) {
+	src := `fn flow(opt, r, items)
+    if opt == None then return 0
+    else if opt == Some(1) then return 1
+    else () end
+    defer print("done")
+    defer do print("block defer") end
+    for (k, v) in items do
+        if k == 0 then continue end
+        if v > 10 then break end
+    end
+    while true do break end
+    loop do break end
+    use runBlock()
+    use a, b = withPair(1, 2)
+    use _ = withVal(3)
+    use (p, q) = withTuple()
+    use handle LiveUsers, MemoryCache
+    res = handle
+        Users.find(a + b + p + q)
+    with
+        LiveUsers,
+        MemoryCache
+        fn value(x) [x] end
+        fn Fail.raise(InvalidId(_) | NotFound(_)) []
+        fn Choose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+    m = match r with
+        -9223372036854775808 then 0
+        -1.5 then 1
+        () then 2
+        { name, age: y, end: e } if y > 0 then
+            flags = read_flag | write_flag
+            Rect(flags, y)
+            if y > 10 then e else 0 end
+        [h, ...t] then h
+        [] then 0
+        Some(1 | 2) then 3
+        geo.Shape.Circle(radius: rad) then rad
+        Point(x: px, y: py) then px + py
+        _ then 4
+    end
+    (_, last) = (1, 2)
+    { name, age: y2 } = { name: "a", age: 1 }
+    UserId(raw) = UserId(5)
+    Point(x: px2, y: py2) = Point(x: 1, y: 2)
+    u = { age: 1 }
+    u.age = 37
+    arr = [1, 2]
+    arr[0] = 10
+    _ = (res, m, last, name, y2, raw, px2, py2, u, arr)
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+}
+
+@(test)
+test_negative_parser_diagnostics :: proc(t: ^testing.T) {
+	run_parse_expect_code(t, "fn f(r)\n { end } = r\nend\n", .E0013_Expected_Pattern)
+	run_parse_expect_code(t, "fn f()\n BadVar = 10\nend\n", .E0018_Invalid_Assignment_Target)
+	run_parse_expect_code(t, "fn f()\n x = _\nend\n", .E0012_Expected_Expression)
+	run_parse_expect_code(t, "fn f()\n match = 1\nend\n", .E0011_Unexpected_Token)
+	run_parse_expect_code(t, "import = \"lib/a\"\n", .E0020_Invalid_Import_Declaration)
+	run_parse_expect_code(t, "handler Bad\n fn f() 1 end\nend\n", .E0022_Missing_Handler_Target)
+	run_parse_expect_code(t, "#123\nfn f() 1 end\n", .E0019_Invalid_Attribute)
+}
+
+@(test)
+test_generics_gt_split_and_parse_signature :: proc(t: ^testing.T) {
+	src := `export fn nested(
+    a: List<Option<Int>>,
+    b: List<List<Option<Int>>>,
+    c: (Int, String) -> Bool ! {Choose¹ | e},
+    d: { id: Int, end: String | r },
+) -> Result<List<Int>, Fail<UserError[NotFound | Banned]>>
+    ! {Users, Fail<A | B>} where a: Printable, b: Eq
+    xs: List<Int>= []
+    _ = (a, b, c, d, xs)
+    ()
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+
+	sigs := [?]string{
+		"fn area : (Shape) -> Float",
+		"fn totalArea : (List<Shape>) -> Float",
+		"fn loadProfile : (Int) -> { id: Int, name: String }" +
+			" ! {Users, Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError>}",
+		"fn loadOrGuest : (Int) -> { id: Int, name: String } ! {Users, Fail<DbError>}",
+		"fn fetchDashboard : (Int) -> { user: User, posts: List<Post>," +
+			" notifications: Option<List<Alert>> }" +
+			" ! {Users, Posts, Alerts, Async, Fail<UserError | PostError | AlertError>}",
+		"fn renderAll : (List<a>) -> String where a: Printable",
+		"fn linear : () -> Int ! {Choose¹ | e}",
+	}
+	for sig_src in sigs {
+		h: Test_Parse_Harness
+		err := parse_harness_init(&h, u32(len(sig_src)), false)
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		sig_id, ok := parse_signature(
+			sig_src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc,
+		)
+		testing.expect(t, ok)
+		testing.expect(t, sig_id != base.INVALID_NODE)
+		testing.expect_value(t, ast.ast_get_kind(&h.ast_mod, sig_id), ast.Ast_Kind.Fn_Sig)
+		testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+		parse_harness_destroy(t, &h)
+	}
+}
+
+@(test)
+test_adversarial_nesting_depth_and_linear_match :: proc(t: ^testing.T) {
+	backing := runtime.default_allocator()
+	b: base.Byte_Builder
+	base.builder_init(&b, backing)
+	defer base.builder_destroy(&b)
+
+	testing.expect(t, base.push_string(&b, "fn deep()\n"))
+	for i := 0; i < 400; i += 1 {
+		testing.expect(t, base.push_byte(&b, '('))
+	}
+	testing.expect(t, base.push_byte(&b, '1'))
+	for i := 0; i < 400; i += 1 {
+		testing.expect(t, base.push_byte(&b, ')'))
+	}
+	testing.expect(t, base.push_string(&b, "\nend\n"))
+	run_parse_expect_code(t, base.get_builder_string(&b), .E0026_Max_Nesting_Depth_Exceeded)
+
+	base.reset(&b)
+	testing.expect(t, base.push_string(&b, "fn deepTy(x: "))
+	for i := 0; i < 320; i += 1 {
+		testing.expect(t, base.push_string(&b, "List<"))
+	}
+	testing.expect(t, base.push_string(&b, "Int"))
+	for i := 0; i < 320; i += 1 {
+		testing.expect(t, base.push_byte(&b, '>'))
+	}
+	testing.expect(t, base.push_string(&b, ")\n x\nend\n"))
+	run_parse_expect_code(t, base.get_builder_string(&b), .E0026_Max_Nesting_Depth_Exceeded)
+
+	base.reset(&b)
+	testing.expect(t, base.push_string(&b, "fn chain()\n 1"))
+	for i := 0; i < 800; i += 1 {
+		testing.expect(t, base.push_string(&b, " + 1"))
+	}
+	testing.expect(t, base.push_string(&b, "\nend\n"))
+	testing.expect(t, run_parse_ok(t, base.get_builder_string(&b)))
+
+	base.reset(&b)
+	testing.expect(t, base.push_string(&b, "fn matchStress(x)\n match x with\n  1 then\n   a | b\n"))
+	for i := 0; i < 60; i += 1 {
+		testing.expect(t, base.push_string(&b, "   x if x if x if x\n"))
+	}
+	testing.expect(t, base.push_string(&b, "  _ then 0\n end\nend\n"))
+	h: Test_Parse_Harness
+	ms_src := base.get_builder_string(&b)
+	err := parse_harness_init(&h, u32(len(ms_src)), false)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	_ = parse_module(
+		ms_src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+	parse_harness_destroy(t, &h)
+}
+
+@(test)
+test_trivia_capture_and_node_limit :: proc(t: ^testing.T) {
+	src := `#!/usr/bin/env exp
+-- header comment
+
+--- Doc comment on add.
+export fn add(a: Int, b: Int) -> Int
+    a + b -- inline trailing
+end
+`
+	h: Test_Parse_Harness
+	err := parse_harness_init(&h, u32(len(src)), true)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, true,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+	tr := ast.ast_get_trivia(&h.ast_mod)
+	testing.expect(t, len(tr) >= 4)
+	testing.expect_value(t, tr[0].kind, ast.Trivia_Kind.Shebang)
+	testing.expect_value(t, tr[0].attach, ast.Trivia_Attach.Leading)
+	testing.expect_value(t, tr[0].owner_node, h.ast_mod.root)
+	found_trailing := false
+	found_doc_leading := false
+	for e in tr {
+		if e.kind == .Line_Comment && e.attach == .Trailing {
+			found_trailing = true
+		}
+		if e.kind == .Doc_Comment && e.attach == .Leading && e.owner_node != h.ast_mod.root {
+			found_doc_leading = true
+		}
+	}
+	testing.expect(t, found_trailing && found_doc_leading)
+	parse_harness_destroy(t, &h)
+
+	limits := ast.DEFAULT_AST_POOL_LIMITS
+	limits.max_nodes = 8
+	h2: Test_Parse_Harness
+	err2 := parse_harness_init(&h2, u32(len(src)), false, limits)
+	testing.expect_value(t, err2, mem.Allocator_Error.None)
+	ok2 := parse_module(
+		src, &h2.ast_mod, &h2.interner, &h2.str_buf, &h2.diags, &h2.counters, h2.explicit_alloc, false,
+	)
+	testing.expect(t, !ok2)
+	testing.expect(t, ast.ast_verify_post_order(&h2.ast_mod))
+	found_limit := false
+	for d in base.get_diagnostics(&h2.diags) {
+		if d.code == .E0025_Max_Ast_Nodes_Exceeded {
+			found_limit = true
+		}
+	}
+	testing.expect(t, found_limit)
+	parse_harness_destroy(t, &h2)
+}
+
+@(private = "file")
+extract_expected_error_code :: proc(src: string) -> (string, bool) {
+	prefix := "-- expect-error:"
+	rest := src
+	for len(rest) > 0 {
+		nl := strings.index_byte(rest, '\n')
+		line := rest if nl < 0 else rest[:nl]
+		if strings.has_prefix(line, prefix) {
+			code := strings.trim_space(line[len(prefix):])
+			return code, len(code) == 5
+		}
+		if nl < 0 {
+			break
+		}
+		rest = rest[nl + 1:]
+	}
+	return "", false
+}
+
+@(private = "file")
+is_frontend_error_code_str :: proc(code: string) -> bool {
+	if len(code) != 5 || code[0] != 'E' {
+		return false
+	}
+	num := (int(code[1] - '0') * 1000) + (int(code[2] - '0') * 100) +
+		(int(code[3] - '0') * 10) + int(code[4] - '0')
+	return num >= 1 && num <= 28
+}
+
+@(private = "file")
+verify_conformance_file :: proc(t: ^testing.T, path: string, is_neg: bool) {
+	raw, read_err := os.read_entire_file_from_path(path, context.allocator)
+	testing.expectf(t, read_err == nil, "failed reading %s", path)
+	if read_err != nil {
+		return
+	}
+	defer delete(raw)
+	src := string(raw)
+
+	h: Test_Parse_Harness
+	init_err := parse_harness_init(&h, u32(len(src)), false)
+	testing.expect_value(t, init_err, mem.Allocator_Error.None)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	verified := ast.ast_verify_post_order(&h.ast_mod)
+	testing.expectf(t, verified, "post-order verification failed on %s", path)
+
+	if !is_neg {
+		testing.expectf(t, ok, "expected clean parse on %s", path)
+	} else {
+		exp_code, has_code := extract_expected_error_code(src)
+		testing.expectf(t, has_code, "missing expect-error header in %s", path)
+		if has_code && is_frontend_error_code_str(exp_code) {
+			found := false
+			for d in base.get_diagnostics(&h.diags) {
+				if base.get_diag_code_string(d.code) == exp_code {
+					found = true
+					break
+				}
+			}
+			testing.expectf(t, found, "expected %s on %s", exp_code, path)
+		} else {
+			testing.expectf(t, ok, "semantic neg file %s should parse cleanly", path)
+		}
+	}
+	parse_harness_destroy(t, &h)
+}
+
+@(private = "file")
+run_conformance_dir :: proc(t: ^testing.T, dir: string, is_neg: bool) -> int {
+	infos, err := os.read_directory_by_path(dir, -1, context.allocator)
+	testing.expectf(t, err == nil, "failed reading dir %s", dir)
+	if err != nil {
+		return 0
+	}
+	defer os.file_info_slice_delete(infos, context.allocator)
+	count := 0
+	for info in infos {
+		if info.type != .Regular || !strings.has_suffix(info.name, ".exp") {
+			continue
+		}
+		verify_conformance_file(t, info.fullpath, is_neg)
+		count += 1
+	}
+	return count
+}
+
+@(test)
+test_all_90_conformance_files :: proc(t: ^testing.T) {
+	total := 0
+	total += run_conformance_dir(t, "/home/user/exp/tests/conformance", false)
+	total += run_conformance_dir(t, "/home/user/exp/tests/conformance/lib", false)
+	total += run_conformance_dir(t, "/home/user/exp/tests/conformance/defects", false)
+	total += run_conformance_dir(t, "/home/user/exp/tests/conformance/neg", true)
+	testing.expect(t, total >= 90)
+}
+
+@(private = "file")
+get_single_fn_body_stmts :: proc(mod: ^ast.Ast_Module) -> []u32 {
+	root_data := ast.ast_get_data(mod, mod.root)
+	items := ast.ast_get_extra_slice(mod, root_data.a, root_data.b)
+	if len(items) == 0 {
+		return nil
+	}
+	fn_id := base.Node_Id(items[0])
+	fn_data := ast.ast_get_data(mod, fn_id)
+	fn_extra := ast.ast_get_extra_slice(mod, fn_data.a, fn_data.b)
+	body_id := base.Node_Id(fn_extra[4])
+	body_data := ast.ast_get_data(mod, body_id)
+	return ast.ast_get_extra_slice(mod, body_data.a, body_data.b)
+}
+
+@(test)
+test_ast_structure_precedence_and_newlines :: proc(t: ^testing.T) {
+	src := `fn check(a, b, f)
+    1 + 2 * 3
+    a & b == 0
+    not false and true
+    -9223372036854775808
+    res: Int = f
+    (1)
+    a
+    -b
+    a -
+    b
+    match a with
+        1 then
+            a | b
+        2 then 0
+    end
+end
+`
+	h: Test_Parse_Harness
+	err := parse_harness_init(&h, u32(len(src)), false)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	testing.expect(t, ok && ast.ast_verify_post_order(&h.ast_mod))
+
+	stmts := get_single_fn_body_stmts(&h.ast_mod)
+	testing.expect_value(t, len(stmts), 10)
+
+	s0 := base.Node_Id(stmts[0])
+	testing.expect_value(t, ast.ast_get_kind(&h.ast_mod, s0), ast.Ast_Kind.Binary_Op)
+	d0 := ast.ast_get_data(&h.ast_mod, s0)
+	testing.expect_value(t, ast.Op_Kind(d0.a), ast.Op_Kind.Add)
+	rhs0 := base.Node_Id(ast.ast_get_extra_slice(&h.ast_mod, d0.b, d0.b + 2)[1])
+	testing.expect_value(t, ast.ast_get_kind(&h.ast_mod, rhs0), ast.Ast_Kind.Binary_Op)
+	testing.expect_value(t, ast.Op_Kind(ast.ast_get_data(&h.ast_mod, rhs0).a), ast.Op_Kind.Mul)
+
+	s1 := base.Node_Id(stmts[1])
+	d1 := ast.ast_get_data(&h.ast_mod, s1)
+	testing.expect_value(t, ast.Op_Kind(d1.a), ast.Op_Kind.Eq)
+	lhs1 := base.Node_Id(ast.ast_get_extra_slice(&h.ast_mod, d1.b, d1.b + 2)[0])
+	testing.expect_value(t, ast.Op_Kind(ast.ast_get_data(&h.ast_mod, lhs1).a), ast.Op_Kind.Bit_And)
+
+	s2 := base.Node_Id(stmts[2])
+	d2 := ast.ast_get_data(&h.ast_mod, s2)
+	testing.expect_value(t, ast.Op_Kind(d2.a), ast.Op_Kind.And)
+	lhs2 := base.Node_Id(ast.ast_get_extra_slice(&h.ast_mod, d2.b, d2.b + 2)[0])
+	testing.expect_value(t, ast.ast_get_kind(&h.ast_mod, lhs2), ast.Ast_Kind.Unary_Op)
+
+	s3 := base.Node_Id(stmts[3])
+	testing.expect_value(t, ast.ast_get_kind(&h.ast_mod, s3), ast.Ast_Kind.Lit_Int)
+	testing.expect(t, .Out_Of_Line_Pool in ast.ast_get_flags(&h.ast_mod, s3))
+	testing.expect_value(t, ast.ast_get_i64(&h.ast_mod, ast.ast_get_data(&h.ast_mod, s3).a), min(i64))
+
+	k4 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[4]))
+	k5 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[5]))
+	k6 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[6]))
+	k7 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[7]))
+	k8 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[8]))
+	testing.expect(t, k4 == .Assign && k5 == .Paren_Expr && k6 == .Ident_Lower)
+	testing.expect(t, k7 == .Unary_Op && k8 == .Binary_Op)
+
+	m_node := base.Node_Id(stmts[9])
+	testing.expect_value(t, ast.ast_get_kind(&h.ast_mod, m_node), ast.Ast_Kind.Match_Expr)
+	m_data := ast.ast_get_data(&h.ast_mod, m_node)
+	m_items := ast.ast_get_extra_slice(&h.ast_mod, m_data.a, m_data.b)
+	testing.expect_value(t, len(m_items), 3)
+}
+
+@(test)
+test_examples_md_effects_and_concurrency :: proc(t: ^testing.T) {
+	src := `effect Choose
+    pick() -> Bool
+end
+
+fn fetchDashboard(userId: Int)
+    Async.scope do
+        Async.all({
+            user: => Users.find(userId),
+            posts: => Async.retry(attempts: 3) do Posts.byUser(userId) end,
+            notifications: => Async.timeout(500.ms(), => Alerts.unread(userId)),
+        })
+    end
+end
+
+fn allOutcomes() -> List<Int>
+    handle pairs() with
+        fn value(x) [x] end
+        fn Choose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+end
+
+test("timeout returns None on virtual clock") do
+    result = Async.timeout(100.ms(), =>
+        Async.sleep(500.ms())
+        42
+    )
+    assertEq(result, None)
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+}
+
+@(test)
+test_malformed_recovery_and_failure_injection :: proc(t: ^testing.T) {
+	testing.expect(t, run_parse_ok(t, ""))
+	testing.expect(t, run_parse_ok(t, "-- comment only\n"))
+
+	bad_cases := [?]string{
+		"@@@ ### ))) ]]] end end end",
+		"fn f()\n (1, 2\n [3, 4\n { a: 5\n x: List<Int = []\n match x with = 1 end\nend\n",
+		"export",
+		"type Bad\n @@@\nend\n",
+	}
+	for bad in bad_cases {
+		h: Test_Parse_Harness
+		err := parse_harness_init(&h, u32(len(bad)), false)
+		testing.expect_value(t, err, mem.Allocator_Error.None)
+		ok := parse_module(
+			bad, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+		)
+		testing.expect(t, !ok)
+		testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+		parse_harness_destroy(t, &h)
+	}
+
+	sample := "export fn add(a: Int, b: Int) -> Int\n    x = [1, 2, 3]\n    a + b + x[0]\nend\n"
+	for fail_at := i64(0); fail_at < 16; fail_at += 1 {
+		backing := runtime.default_allocator()
+		counting: base.Counting_Allocator
+		base.counting_allocator_init(&counting, backing, true, fail_at)
+		alloc := base.counting_allocator(&counting)
+		mod: ast.Ast_Module
+		m_err := ast.ast_module_init(&mod, u32(len(sample)), false, true)
+		testing.expect_value(t, m_err, mem.Allocator_Error.None)
+		it: lexer.Local_Interner
+		lexer.local_interner_init(&it, alloc)
+		sb: base.Byte_Builder
+		base.builder_init(&sb, alloc)
+		dl: base.Diag_List
+		base.diag_list_init(&dl, alloc)
+		ct: base.Work_Counters
+		_ = parse_module(sample, &mod, &it, &sb, &dl, &ct, alloc, false)
+		testing.expect(t, ast.ast_verify_post_order(&mod))
+		base.diag_list_destroy(&dl)
+		base.builder_destroy(&sb)
+		lexer.local_interner_destroy(&it)
+		ast.ast_module_destroy(&mod)
+		testing.expect_value(t, counting.live_bytes, u64(0))
+	}
+}

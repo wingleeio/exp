@@ -1,0 +1,13 @@
+-- feature: p1.ctrl.match_maranget
+-- expect-error: E0044
+
+type Either
+    Left(Int)
+    Right(Int)
+end
+
+export fn badOrPattern(e: Either) -> Int
+    match e with
+        Left(a) | Right(b) then a
+    end
+end

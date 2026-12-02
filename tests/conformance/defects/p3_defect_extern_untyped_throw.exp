@@ -1,0 +1,24 @@
+-- feature: p3.interop.extern_promise_throws
+-- skip-t0: true
+-- expect-stdout: before_untyped_throw
+-- expect-stdout: defer:extern_cleanup
+-- expect-defect: true
+
+-- Without throws:, a thrown JS exception crosses the boundary as a Defect (not Fail<E>)
+#extern(js, global: "decodeURIComponent")
+fn jsDecodeUntyped(s: String) -> String
+end
+
+export fn main()
+    _ = handle
+        defer print("defer:extern_cleanup")
+        print("before_untyped_throw")
+        _ = jsDecodeUntyped("%E0%A4%A")
+        ()
+    with
+        fn Fail.raise(_)
+            print("BUG_FAIL_CAUGHT_UNTYPED_EXTERN_THROW")
+            ()
+        end
+    end
+end

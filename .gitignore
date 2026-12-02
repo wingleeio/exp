@@ -1,0 +1,9 @@
+build/
+.exp-cache/
+tmp/
+benchmarks/node_modules/
+benchmarks/effect_ts/node_modules/
+*.o
+*.tmp
+__pycache__/
+*.pyc

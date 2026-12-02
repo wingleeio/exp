@@ -1,0 +1,133 @@
+-- feature: p2.eff.dependency_wiring
+-- expect-stdout: use_handle:Ada:Ada:unknown:1:cached Ada
+-- expect-stdout: reordered:Ada
+-- expect-stdout: propagated:Ada:cached Ada
+-- expect-stdout: order:([ok])|[(ok)]
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+type User
+    id: Int
+    name: String
+    email: String
+end
+
+type UserError
+    NotFound(Int)
+end
+
+effect Cache
+    get(key: String) -> Option<User>
+    set(key: String, user: User) -> Unit
+end
+
+effect Database
+    queryUser(id: Int) -> User ! {Fail<UserError[NotFound]>}
+end
+
+effect Logger
+    info(msg: String) -> Unit
+end
+
+effect Users
+    find(id: Int) -> User ! {Fail<UserError[NotFound]>}
+end
+
+handler MemoryCache: Cache
+    store = Ref.new([:])
+    fn get(key) store.get().get(key) end
+    fn set(key, user) store.set(store.get().set(key, user)) end
+end
+
+handler CachedUsers(db: Handler<Database>): Users
+    fn find(id)
+        key = "user:{id}"
+        match Cache.get(key) with
+            Some(user) then user
+            None then
+                user = db.queryUser(id)
+                Cache.set(key, user)
+                Logger.info("cached {user.name}")
+                user
+        end
+    end
+end
+
+handler TestDb: Database
+    fn queryUser(id)
+        if id == 1 then
+            { id: 1, name: "Ada", email: "ada@example.com" }
+        else
+            fail(NotFound(id))
+        end
+    end
+end
+
+handler QuietLogger: Logger
+    fn info(_) () end
+end
+
+handler RecordingLogger(entries: Ref<List<String>>): Logger
+    fn info(msg)
+        entries.set(entries.get() ++ [msg])
+    end
+end
+
+effect Formatter
+    fmt(s: String) -> String
+end
+
+handler BaseFmt: Formatter
+    fn fmt(s) s end
+end
+
+handler WrapParen: Formatter
+    fn fmt(s) "(" ++ Formatter.fmt(s) ++ ")" end
+end
+
+handler WrapBracket: Formatter
+    fn fmt(s) "[" ++ Formatter.fmt(s) ++ "]" end
+end
+
+fn findOrUnknown(id: Int) -> User ! {Users}
+    handle Users.find(id) with
+        fn Fail.raise(NotFound(_)) { id: 0, name: "unknown", email: "" } end
+    end
+end
+
+fn runWithUseHandle() -> String
+    db = TestDb
+    logs = Ref.new([])
+    use handle CachedUsers(db), MemoryCache, RecordingLogger(logs)
+    u1 = findOrUnknown(1)
+    u2 = findOrUnknown(1)
+    u3 = findOrUnknown(99)
+    recorded = logs.get()
+    "use_handle:{u1.name}:{u2.name}:{u3.name}:{recorded.len()}:{recorded[0]}"
+end
+
+export fn main()
+    print(runWithUseHandle())
+
+    db = TestDb
+    reordered = handle findOrUnknown(1) with
+        QuietLogger
+        CachedUsers(db)
+        MemoryCache
+    end
+    print("reordered:{reordered.name}")
+
+    outerLogs = Ref.new([])
+    propagated = handle
+        handle findOrUnknown(1) with
+            CachedUsers(db)
+            MemoryCache
+        end
+    with
+        RecordingLogger(outerLogs)
+    end
+    print("propagated:{propagated.name}:{outerLogs.get()[0]}")
+
+    o1 = handle Formatter.fmt("ok") with WrapParen, WrapBracket, BaseFmt end
+    o2 = handle Formatter.fmt("ok") with WrapBracket, WrapParen, BaseFmt end
+    print("order:{o1}|{o2}")
+end

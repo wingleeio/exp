@@ -1,0 +1,9 @@
+-- feature: p1.lex.newline_rule
+-- expect-error: E0038
+
+export fn badNewlineCall() -> Int
+    f = (x: Int) => x + 1
+    res: Int = f
+    (1)
+    res
+end

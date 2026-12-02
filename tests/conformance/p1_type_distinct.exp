@@ -1,0 +1,42 @@
+-- feature: p1.type.distinct
+-- expect-stdout: 5,5,5
+-- expect-stdout: 12,7,12,-5
+-- expect-stdout: 4.00,10.00
+-- expect-stdout: hello-exp
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export type UserId = distinct Int
+export type Meters = distinct Float
+export type Slug = distinct String
+
+export fn nextUserId(id: UserId) -> UserId
+    id + UserId(1)
+end
+
+export fn addMeters(a: Meters, b: Meters) -> Meters
+    a + b
+end
+
+export fn main()
+    uid = UserId(5)
+    UserId(unwrappedPat) = uid
+    unwrappedMatch = match uid with
+        UserId(n) then n
+    end
+    print("{uid.value()},{unwrappedPat},{unwrappedMatch}")
+
+    -- Distinct numeric types preserve base arithmetic without implicit coercion
+    sum = UserId(5) + UserId(7)
+    diff = UserId(10) - UserId(3)
+    prod = UserId(3) * UserId(4)
+    neg = -UserId(5)
+    assertEq(nextUserId(uid), UserId(6))
+    print("{sum.value()},{diff.value()},{prod.value()},{neg.value()}")
+
+    mSum = addMeters(Meters(2.5), Meters(1.5))
+    mProd = Meters(2.5) * Meters(4.0)
+    print("{mSum.value():.2},{mProd.value():.2}")
+
+    slug = Slug("hello-exp")
+    print(slug.value())
+end

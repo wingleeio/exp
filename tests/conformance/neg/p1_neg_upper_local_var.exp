@@ -1,0 +1,7 @@
+-- feature: p1.lex.identifiers_case
+-- expect-error: E0018
+
+export fn badUpperLocal() -> Int
+    BadVar = 10
+    BadVar
+end

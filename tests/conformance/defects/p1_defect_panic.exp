@@ -1,0 +1,6 @@
+-- feature: p1.oracle.t0_differential, p1.type.primitives_int_float
+-- expect-defect: boom
+
+export fn main()
+    panic("boom")
+end

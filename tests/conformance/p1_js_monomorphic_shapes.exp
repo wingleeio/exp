@@ -1,0 +1,66 @@
+-- feature: p1.js.monomorphic_shapes
+-- expect-stdout: 111,222,333
+-- expect-stdout: 0,1,2
+-- expect-stdout: 10,20,30
+-- expect-stdout: 42
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export type TokenId = distinct Int
+
+export type Priority
+    Low
+    Medium
+    High
+end
+
+export type Payload
+    P0(Int)
+    P1(Int)
+    P2(Int)
+    P3(Int)
+    P4(Int)
+end
+
+export fn sumTriple(r: { a: Int, m: Int, z: Int }) -> Int
+    r.a + r.m + r.z
+end
+
+export fn priorityRank(p: Priority) -> Int
+    match p with
+        Low then 0
+        Medium then 1
+        High then 2
+    end
+end
+
+export fn payloadVal(p: Payload) -> Int
+    match p with
+        P0(v) then v
+        P1(v) then v
+        P2(v) then v
+        P3(v) then v
+        P4(v) then v
+    end
+end
+
+export fn main()
+    -- Same structural record constructed in three different source orders
+    r1 = { z: 3, a: 1, m: 2 }
+    r2 = { m: 20, z: 30, a: 10 }
+    r3 = { a: 100, m: 200, z: 300 }
+    sumA = r1.a + r2.a + r3.a
+    sumM = r1.m + r2.m + r3.m
+    sumZ = r1.z + r2.z + r3.z
+    assertEq(sumTriple(r1), 6)
+    print("{sumA},{sumM},{sumZ}")
+
+    -- Nullary enum compact tags
+    print("{priorityRank(Low)},{priorityRank(Medium)},{priorityRank(High)}")
+
+    -- >4 payload constructors monomorphic representation
+    print("{payloadVal(P0(10))},{payloadVal(P2(20))},{payloadVal(P4(30))}")
+
+    -- Erased distinct wrapper
+    tid = TokenId(42)
+    print("{tid.value()}")
+end

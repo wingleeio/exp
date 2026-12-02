@@ -1,0 +1,19 @@
+-- feature: p1.mod.import_export
+-- entry: none
+-- assert-js: zero_runtime_bytes, monomorphic_fields
+
+export type Palette
+    Coral
+    Teal
+    Slate
+end
+
+export defaultHex: String = "#1e293b"
+
+export fn hexCode(c: Palette) -> String
+    match c with
+        Coral then "#ff6b6b"
+        Teal then "#14b8a6"
+        Slate then "#1e293b"
+    end
+end

@@ -1,0 +1,129 @@
+-- feature: p2.lin.defer_lifo_cleanup
+-- expect-stdout: normal:close:r2,d2,close:r1,d1
+-- expect-stdout: return:10:d2,close:r1,d1
+-- expect-stdout: break:close:r0,iter:0,close:r1,iter:1,outer
+-- expect-stdout: continue:body:0,c:0,c:1,body:2,c:2
+-- expect-stdout: fail:caught:boom|inner_defer_ok,close:r1,d1
+-- expect-stdout: escape:escaped|d2,close:r1,d1
+-- assert-js: no_async_promise, no_new_error, try_finally
+
+type CleanupErr
+    Boom
+    InnerErr
+end
+
+type Handle
+    Handle(name: String, log: Ref<List<String>>)
+end
+
+fn Handle.close(h: Handle)
+    h.log.set(h.log.get() ++ ["close:{h.name}"])
+end
+
+fn pushLog(log: Ref<List<String>>, s: String)
+    log.set(log.get() ++ [s])
+end
+
+fn runNormal(log: Ref<List<String>>)
+    defer pushLog(log, "d1")
+    r1 = Handle("r1", log)
+    defer do
+        pushLog(log, "d2")
+    end
+    r2 = Handle("r2", log)
+    _ = r1.name
+    _ = r2.name
+end
+
+fn runReturn(log: Ref<List<String>>) -> Int
+    defer pushLog(log, "d1")
+    r1 = Handle("r1", log)
+    _ = r1.name
+    if true then
+        defer pushLog(log, "d2")
+        return 10
+    end
+    0
+end
+
+fn runBreak(log: Ref<List<String>>)
+    defer pushLog(log, "outer")
+    for i in 0..5 do
+        defer pushLog(log, "iter:{i}")
+        r = Handle("r{i}", log)
+        _ = r.name
+        if i == 1 then
+            break
+        end
+    end
+end
+
+fn runContinue(log: Ref<List<String>>)
+    for i in 0..3 do
+        defer pushLog(log, "c:{i}")
+        if i == 1 then
+            continue
+        end
+        pushLog(log, "body:{i}")
+    end
+end
+
+fn failWithInnerDeferFail(log: Ref<List<String>>) -> String ! {Fail<CleanupErr[Boom]>}
+    defer pushLog(log, "d1")
+    r1 = Handle("r1", log)
+    _ = r1.name
+    defer do
+        tag = handle
+            fail(InnerErr)
+        with
+            fn Fail.raise(InnerErr) "inner_defer_ok" end
+        end
+        pushLog(log, tag)
+    end
+    fail(Boom)
+end
+
+fn runEscape(log: Ref<List<String>>) -> String
+    escape do |exit|
+        defer pushLog(log, "d1")
+        r1 = Handle("r1", log)
+        _ = r1.name
+        defer pushLog(log, "d2")
+        exit("escaped")
+        "unreachable"
+    end
+end
+
+export fn main()
+    l1 = Ref.new([])
+    runNormal(l1)
+    j1 = l1.get().join(",")
+    print("normal:{j1}")
+
+    l2 = Ref.new([])
+    rv = runReturn(l2)
+    j2 = l2.get().join(",")
+    print("return:{rv}:{j2}")
+
+    l3 = Ref.new([])
+    runBreak(l3)
+    j3 = l3.get().join(",")
+    print("break:{j3}")
+
+    l4 = Ref.new([])
+    runContinue(l4)
+    j4 = l4.get().join(",")
+    print("continue:{j4}")
+
+    l5 = Ref.new([])
+    fres = handle failWithInnerDeferFail(l5) with
+        fn Fail.raise(Boom) "caught:boom" end
+    end
+    j5 = l5.get().join(",")
+    print("fail:{fres}|{j5}")
+
+    l6 = Ref.new([])
+    eres = runEscape(l6)
+    j6 = l6.get().join(",")
+    print("escape:{eres}|{j6}")
+end

@@ -1,0 +1,11 @@
+-- feature: p1.type.abilities
+-- expect-error: E0056
+
+import geo = "../lib/geometry"
+import "../lib/colors"
+
+fn colors.Palette.describe(self: colors.Palette) -> String
+    _ = self
+    _ = geo.unitRadius
+    "orphan"
+end

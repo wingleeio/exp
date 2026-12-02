@@ -1,0 +1,60 @@
+-- feature: p2.js.tier3_zero_error_alloc
+-- expect-stdout: sum:3560
+-- expect-stdout: counts:ok=70,dz=10,neg=10,big=10
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields, native_loop
+
+type CalcError
+    DivZero
+    Negative(Int)
+    TooLarge(Int)
+end
+
+fn validateStep(i: Int) -> Int ! {Fail<CalcError>}
+    rem = i % 10
+    if rem == 0 then
+        fail(DivZero)
+    else if rem == 3 then
+        fail(Negative(i))
+    else if rem == 7 then
+        fail(TooLarge(i))
+    else
+        i
+    end
+end
+
+fn propagateStep(i: Int) -> Int ! {Fail<CalcError>}
+    validateStep(i)
+end
+
+export fn main()
+    total = 0
+    okCount = 0
+    dzCount = 0
+    negCount = 0
+    bigCount = 0
+
+    for i in 0..100 do
+        v = handle
+            n = propagateStep(i)
+            okCount = okCount + 1
+            n
+        with
+            fn Fail.raise(DivZero)
+                dzCount = dzCount + 1
+                1
+            end
+            fn Fail.raise(Negative(_))
+                negCount = negCount + 1
+                2
+            end
+            fn Fail.raise(TooLarge(_))
+                bigCount = bigCount + 1
+                3
+            end
+        end
+        total = total + v
+    end
+
+    print("sum:{total}")
+    print("counts:ok={okCount},dz={dzCount},neg={negCount},big={bigCount}")
+end

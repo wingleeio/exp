@@ -1,0 +1,59 @@
+-- feature: p3.interop.extern_promise_throws
+-- skip-t0: true
+-- expect-stdout: sync_ok:hello exp
+-- expect-stdout: sync_throws:caught_decode_err
+-- expect-stdout: async_ok:true
+-- expect-stdout: async_throws:caught_fs_err
+-- assert-js-contains: node:fs/promises
+-- assert-js-contains: await
+
+export type DecodeError
+    DecodeFailed(String)
+end
+
+export type FsError
+    FsFailed(String)
+end
+
+export type JsStats
+    size: Int
+end
+
+#extern(js, global: "decodeURIComponent", throws: DecodeError)
+fn jsDecodeUriSafe(s: String) -> String ! {Fail<DecodeError>}
+end
+
+#extern(js, module: "node:fs/promises", name: "stat", async: true, throws: FsError)
+fn jsStat(path: String) -> JsStats ! {Async, Fail<FsError>}
+end
+
+#extern(js, method: "isDirectory")
+fn jsStatsIsDir(st: JsStats) -> Bool
+end
+
+export fn decodeOrFallback(raw: String) -> String
+    handle jsDecodeUriSafe(raw) with
+        fn Fail.raise(_) "caught_decode_err" end
+    end
+end
+
+export fn checkDir(path: String) -> String ! {Async}
+    handle
+        st = jsStat(path)
+        _ = st.size
+        "{jsStatsIsDir(st)}"
+    with
+        fn Fail.raise(_) "caught_fs_err" end
+    end
+end
+
+export fn main()
+    sOk = decodeOrFallback("hello%20exp")
+    sErr = decodeOrFallback("%E0%A4%A")
+    aOk = checkDir(".")
+    aErr = checkDir("/nonexistent_exp_conformance_path_99999")
+    print("sync_ok:{sOk}")
+    print("sync_throws:{sErr}")
+    print("async_ok:{aOk}")
+    print("async_throws:{aErr}")
+end

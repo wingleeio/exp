@@ -1,0 +1,6 @@
+-- feature: p1.ctrl.if_expressions
+-- expect-error: E0038
+
+export fn badIf(flag: Bool) -> Int
+    if flag then 1 else "nope" end
+end

@@ -1,0 +1,6 @@
+-- feature: p1.fn.declarations_generalization
+-- expect-error: E0052
+
+export fn badReturnInLambda(xs: List<Int>) -> List<Int>
+    xs.map(x => return x)
+end

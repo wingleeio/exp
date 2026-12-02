@@ -1,0 +1,126 @@
+-- feature: p2.err.constructor_subtraction
+-- expect-stdout: guest:Ada|guest|guest|banned:tos|db:timeout
+-- expect-stdout: staged:ok|id|nf|ban|to|disc
+-- expect-stdout: forward:zero_id|neg_id:-5
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+type UserError
+    InvalidId(Int)
+    NotFound(Int)
+    Banned(String)
+end
+
+type DbError
+    Timeout
+    Disconnected
+end
+
+effect Users
+    find(id: Int) -> { id: Int, name: String } ! {Fail<UserError[NotFound | Banned]>, Fail<DbError>}
+end
+
+fn loadProfile(id)
+    if id <= 0 then fail(InvalidId(id)) end
+    Users.find(id)
+end
+
+fn loadOrGuest(id)
+    handle loadProfile(id) with
+        fn Fail.raise(InvalidId(_) | NotFound(_)) { id: 0, name: "guest" } end
+        fn Fail.raise(Banned(reason)) { id: 0, name: "banned:{reason}" } end
+    end
+end
+
+handler MockUsers: Users
+    fn find(id)
+        if id == 1 then
+            { id: 1, name: "Ada" }
+        else if id == 2 then
+            fail(Banned("tos"))
+        else if id == 9 then
+            fail(Timeout)
+        else if id == 10 then
+            fail(Disconnected)
+        else
+            fail(NotFound(id))
+        end
+    end
+end
+
+fn runLoadOrGuest(id: Int) -> String
+    handle
+        u = loadOrGuest(id)
+        u.name
+    with
+        MockUsers
+        fn Fail.raise(Timeout) "db:timeout" end
+        fn Fail.raise(Disconnected) "db:disc" end
+    end
+end
+
+fn stageAll(code: Int) -> String ! {Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError[Timeout | Disconnected]>}
+    if code == 1 then fail(InvalidId(1)) end
+    if code == 2 then fail(NotFound(2)) end
+    if code == 3 then fail(Banned("b")) end
+    if code == 4 then fail(Timeout) end
+    if code == 5 then fail(Disconnected) end
+    "ok"
+end
+
+fn stageMinusInvalid(code: Int) -> String ! {Fail<UserError[NotFound | Banned]>, Fail<DbError[Timeout | Disconnected]>}
+    handle stageAll(code) with
+        fn Fail.raise(InvalidId(_)) "id" end
+    end
+end
+
+fn stageMinusUser(code: Int) -> String ! {Fail<DbError[Timeout | Disconnected]>}
+    handle stageMinusInvalid(code) with
+        fn Fail.raise(NotFound(_)) "nf" end
+        fn Fail.raise(Banned(_)) "ban" end
+    end
+end
+
+fn stageMinusTimeout(code: Int) -> String ! {Fail<DbError[Disconnected]>}
+    handle stageMinusUser(code) with
+        fn Fail.raise(Timeout) "to" end
+    end
+end
+
+fn stagePure(code: Int) -> String
+    handle stageMinusTimeout(code) with
+        fn Fail.raise(Disconnected) "disc" end
+    end
+end
+
+fn refutableForward(n: Int) -> String
+    handle
+        handle
+            fail(InvalidId(n))
+        with
+            fn Fail.raise(InvalidId(0)) "zero_id" end
+        end
+    with
+        fn Fail.raise(InvalidId(v)) "neg_id:{v}" end
+    end
+end
+
+export fn main()
+    g1 = runLoadOrGuest(1)
+    g2 = runLoadOrGuest(0)
+    g3 = runLoadOrGuest(77)
+    g4 = runLoadOrGuest(2)
+    g5 = runLoadOrGuest(9)
+    print("guest:{g1}|{g2}|{g3}|{g4}|{g5}")
+
+    s0 = stagePure(0)
+    s1 = stagePure(1)
+    s2 = stagePure(2)
+    s3 = stagePure(3)
+    s4 = stagePure(4)
+    s5 = stagePure(5)
+    print("staged:{s0}|{s1}|{s2}|{s3}|{s4}|{s5}")
+
+    f1 = refutableForward(0)
+    f2 = refutableForward(-5)
+    print("forward:{f1}|{f2}")
+end

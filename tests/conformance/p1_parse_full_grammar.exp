@@ -1,0 +1,78 @@
+-- feature: p1.parse.full_grammar
+-- expect-stdout: ok:10:6:30:true
+-- expect-stdout: nested:7:15
+-- assert-js: no_async_promise
+
+export type AliasPair = (Int, String)
+export type Score = distinct Int
+
+export type Config
+    host: String = "localhost"
+    port: Int = 8080
+    tag: Option<String>
+end
+
+export type Node
+    Leaf(Int)
+    Branch(left: Node, right: Node)
+end
+
+export type Labelled
+    fn label(self) -> String
+end
+
+fn Node.label(self: Node) -> String
+    match self with
+        Leaf(n) then "leaf:{n}"
+        Branch(_, _) then "branch"
+    end
+end
+
+export baseBonus: Int = 4
+
+export fn MakeGreeting(prefix: String) -> String
+    prefix ++ ":ok"
+end
+
+fn withStep(x, f)
+    f(x + 1)
+end
+
+#tail
+export fn countDown(n: Int, acc: Int) -> Int
+    if n <= 0 then
+        acc
+    else
+        countDown(n - 1, acc + n)
+    end
+end
+
+export fn parseShowcase(xs: List<Option<Int>>) -> Int
+    total = 0
+    for item in xs do
+        match item with
+            Some(v) if v > 0 then total = total + v
+            Some(_) | None then ()
+        end
+    end
+    total
+end
+
+export fn main()
+    cfg: Config = { port: 9000 }
+    pair: AliasPair = (cfg.port, cfg.host)
+    sc = Score(6)
+    s = sc + Score(baseBonus)
+
+    res = withStep(5) do |v|
+        v
+    end
+
+    use a = withStep(29)
+    flag = MakeGreeting("hi") == "hi:ok" and pair.1 == "localhost" and Leaf(1).label() == "leaf:1"
+    print("ok:{s.value()}:{res}:{a}:{flag}")
+
+    nested = parseShowcase([Some(3), None, Some(-1), Some(4)])
+    tailSum = countDown(5, 0)
+    print("nested:{nested}:{tailSum}")
+end

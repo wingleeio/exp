@@ -1,0 +1,92 @@
+-- feature: p1.ctrl.match_maranget
+-- expect-stdout: 12.57,9.00,12.00
+-- expect-stdout: min,neg1,zero,other
+-- expect-stdout: empty,single:9,cons:1+2
+-- expect-stdout: warm,warm,cool
+-- expect-stdout: small,small,other,none
+-- expect-stdout: 10,20
+-- expect-stdout: Ada:30:true
+-- assert-js: zero_runtime_bytes
+
+export type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+end
+
+export type Color
+    Red
+    Orange
+    Blue
+end
+
+export type Either
+    Left(Int)
+    Right(Int)
+end
+
+export fn area(shape: Shape) -> Float
+    match shape with
+        Circle(r) then Float.pi * r * r
+        Rect(w, h) if w == h then w * w
+        Rect(w, h) then w * h
+    end
+end
+
+export fn classifyInt(n: Int) -> String
+    match n with
+        -9223372036854775808 then "min"
+        -1 then "neg1"
+        0 then "zero"
+        _ then "other"
+    end
+end
+
+export fn describeList(xs: List<Int>) -> String
+    match xs with
+        [] then "empty"
+        [x] then "single:{x}"
+        [h, ...t] then "cons:{h}+{t.len()}"
+    end
+end
+
+export fn colorTemp(c: Color) -> String
+    match c with
+        Red | Orange then "warm"
+        Blue then "cool"
+    end
+end
+
+export fn checkOpt(o: Option<Int>) -> String
+    match o with
+        Some(1 | 2) then "small"
+        Some(_) then "other"
+        None then "none"
+    end
+end
+
+export fn unwrapEither(e: Either) -> Int
+    match e with
+        Left(v) | Right(v) then v
+    end
+end
+
+export fn main()
+    a1 = area(Circle(radius: 2.0))
+    a2 = area(Rect(w: 3.0, h: 3.0))
+    a3 = area(Rect(w: 3.0, h: 4.0))
+    print("{a1:.2},{a2:.2},{a3:.2}")
+
+    print("{classifyInt(-9223372036854775808)},{classifyInt(-1)},{classifyInt(0)},{classifyInt(7)}")
+    print("{describeList([])},{describeList([9])},{describeList([1, 2, 3])}")
+    print("{colorTemp(Red)},{colorTemp(Orange)},{colorTemp(Blue)}")
+    print("{checkOpt(Some(1))},{checkOpt(Some(2))},{checkOpt(Some(9))},{checkOpt(None)}")
+    print("{unwrapEither(Left(10))},{unwrapEither(Right(20))}")
+
+    -- Record + tuple + bool + string literal matching
+    entry = ({ name: "Ada", age: 30 }, ("ok", true))
+    res = match entry with
+        ({ name, age: a }, ("ok", flag)) then "{name}:{a}:{flag}"
+        _ then "mismatch"
+    end
+    print(res)
+end

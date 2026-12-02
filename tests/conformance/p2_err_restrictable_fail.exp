@@ -1,0 +1,67 @@
+-- feature: p2.err.restrictable_fail
+-- expect-stdout: restricted:Ada|missing:5|banned:abuse
+-- expect-stdout: multi:ok:1|bad_id:-3|not_found:8|timeout
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+export type UserError
+    InvalidId(Int)
+    NotFound(Int)
+    Banned(String)
+end
+
+export type DbError
+    Timeout
+    Disconnected
+end
+
+export fn findExisting(id: Int) -> { id: Int, name: String } ! {Fail<UserError[NotFound | Banned]>}
+    if id == 1 then
+        { id: 1, name: "Ada" }
+    else if id == 2 then
+        fail(Banned("abuse"))
+    else
+        fail(NotFound(id))
+    end
+end
+
+-- Exhaustive relative to the restricted set UserError[NotFound | Banned] (no InvalidId arm needed)
+export fn resolveExisting(id: Int) -> String
+    handle
+        u = findExisting(id)
+        u.name
+    with
+        fn Fail.raise(NotFound(n)) "missing:{n}" end
+        fn Fail.raise(Banned(reason)) "banned:{reason}" end
+    end
+end
+
+export fn queryMulti(id: Int) -> String ! {Fail<UserError[InvalidId | NotFound]>, Fail<DbError[Timeout]>}
+    if id <= 0 then fail(InvalidId(id)) end
+    if id == 9 then fail(Timeout) end
+    if id == 1 then
+        "ok:1"
+    else
+        fail(NotFound(id))
+    end
+end
+
+export fn runMulti(id: Int) -> String
+    handle queryMulti(id) with
+        fn Fail.raise(InvalidId(n)) "bad_id:{n}" end
+        fn Fail.raise(NotFound(n)) "not_found:{n}" end
+        fn Fail.raise(Timeout) "timeout" end
+    end
+end
+
+export fn main()
+    r1 = resolveExisting(1)
+    r2 = resolveExisting(5)
+    r3 = resolveExisting(2)
+    print("restricted:{r1}|{r2}|{r3}")
+
+    m1 = runMulti(1)
+    m2 = runMulti(-3)
+    m3 = runMulti(8)
+    m4 = runMulti(9)
+    print("multi:{m1}|{m2}|{m3}|{m4}")
+end

@@ -1,0 +1,238 @@
+-- feature: p5.backend.interface_contract
+-- check-c-backend: true
+-- expect-stdout: cfg:alpha:10:none|beta:25:hi|alpha
+-- expect-stdout: distinct:15,5,50,-10
+-- expect-stdout: shape:12.57,9.00,12.00,0.00|total:33.57
+-- expect-stdout: match:min|zero|other|empty|single:7|cons:1+2|small|other|none|Ada:30:true
+-- expect-stdout: loops:24|15|13
+-- expect-stdout: tco:200010000|true,false,true
+-- expect-stdout: abilities:V(3,4)|true|true|false|5,7|1,1|-3,-4
+-- expect-stdout: closures:23|50|70
+-- assert-js: no_async_promise, monomorphic_fields
+
+export type Score = distinct Int
+
+export type ItemConfig
+    label: String
+    weight: Int = 10
+    note: Option<String>
+end
+
+export type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+    EmptyShape
+end
+
+export type Measurable
+    fn area(self) -> Float
+end
+
+export type Vec2
+    Vec2(x: Int, y: Int)
+end
+
+fn Shape.area(self: Shape) -> Float
+    match self with
+        Circle(r) then Float.pi * r * r
+        Rect(w, h) if w == h then w * w
+        Rect(w, h) then w * h
+        EmptyShape then 0.0
+    end
+end
+
+fn Vec2.show(self: Vec2) -> String
+    "V({self.x},{self.y})"
+end
+
+fn Vec2.eq(self: Vec2, other: Vec2) -> Bool
+    self.x == other.x and self.y == other.y
+end
+
+fn Vec2.compare(self: Vec2, other: Vec2) -> Int
+    if self.x < other.x then
+        -1
+    else if self.x > other.x then
+        1
+    else if self.y < other.y then
+        -1
+    else if self.y > other.y then
+        1
+    else
+        0
+    end
+end
+
+fn Vec2.add(self: Vec2, other: Vec2) -> Vec2
+    Vec2(x: self.x + other.x, y: self.y + other.y)
+end
+
+fn Vec2.sub(self: Vec2, other: Vec2) -> Vec2
+    Vec2(x: self.x - other.x, y: self.y - other.y)
+end
+
+fn Vec2.neg(self: Vec2) -> Vec2
+    Vec2(x: -self.x, y: -self.y)
+end
+
+export fn getLabel<r>(x: { label: String | r }) -> String
+    x.label
+end
+
+export fn formatConfig(c: ItemConfig) -> String
+    n = match c.note with
+        Some(v) then v
+        None then "none"
+    end
+    "{c.label}:{c.weight}:{n}"
+end
+
+export fn totalArea<a>(xs: List<a>) -> Float where a: Measurable
+    acc = 0.0
+    for item in xs do
+        acc = acc + item.area()
+    end
+    acc
+end
+
+export fn classifyInt(n: Int) -> String
+    match n with
+        -9223372036854775808 then "min"
+        0 then "zero"
+        _ then "other"
+    end
+end
+
+export fn describeList(xs: List<Int>) -> String
+    match xs with
+        [] then "empty"
+        [x] then "single:{x}"
+        [h, ...t] then "cons:{h}+{t.len()}"
+    end
+end
+
+export fn checkOpt(o: Option<Int>) -> String
+    match o with
+        Some(1 | 2) then "small"
+        Some(_) then "other"
+        None then "none"
+    end
+end
+
+#tail
+export fn sumDown(n: Int, acc: Int) -> Int
+    if n <= 0 then
+        acc
+    else
+        sumDown(n - 1, acc + n)
+    end
+end
+
+#tail
+export fn isEven(n: Int) -> Bool
+    if n == 0 then
+        true
+    else
+        isOdd(n - 1)
+    end
+end
+
+#tail
+export fn isOdd(n: Int) -> Bool
+    if n == 0 then
+        false
+    else
+        isEven(n - 1)
+    end
+end
+
+export fn makeLinear(scale: Int, bias: Int) -> (Int) -> Int
+    x => x * scale + bias
+end
+
+export fn composeInt(f: (Int) -> Int, g: (Int) -> Int) -> (Int) -> Int
+    x => f(g(x))
+end
+
+fn applyTwice(n: Int, f: (Int) -> Int) -> Int
+    f(f(n))
+end
+
+export fn main()
+    -- Named records with defaults + row polymorphism
+    c1 = ItemConfig(label: "alpha")
+    c2: ItemConfig = { label: "beta", weight: 25, note: Some("hi") }
+    print("cfg:{formatConfig(c1)}|{formatConfig(c2)}|{getLabel(c1)}")
+
+    -- Distinct type (zero-cost wrapper)
+    s1 = Score(10)
+    s2 = Score(5)
+    Score(dAdd) = s1 + s2
+    dSub = (s1 - s2).value()
+    dMul = (s1 * s2).value()
+    dNeg = (-s1).value()
+    print("distinct:{dAdd},{dSub},{dMul},{dNeg}")
+
+    -- Variants + abilities + Maranget guarded match
+    shapes = [Circle(radius: 2.0), Rect(w: 3.0, h: 3.0), Rect(w: 3.0, h: 4.0), EmptyShape]
+    print("shape:{shapes[0].area():.2},{shapes[1].area():.2},{shapes[2].area():.2},{shapes[3].area():.2}|total:{totalArea(shapes):.2}")
+
+    -- Maranget pattern matrix: literals, lists, or-patterns, nested tuple+record
+    entry = ({ name: "Ada", age: 30 }, ("ok", true))
+    nested = match entry with
+        ({ name, age: a }, ("ok", flag)) then "{name}:{a}:{flag}"
+        _ then "mismatch"
+    end
+    print("match:{classifyInt(-9223372036854775808)}|{classifyInt(0)}|{classifyInt(9)}|{describeList([])}|{describeList([7])}|{describeList([1, 2, 3])}|{checkOpt(Some(2))}|{checkOpt(Some(9))}|{checkOpt(None)}|{nested}")
+
+    -- Native structured loops: for range (break/continue), while, loop
+    forSum = 0
+    for i in 0..10 do
+        if i % 2 == 1 then continue end
+        if i == 8 then break end
+        forSum = forSum + i
+    end
+    -- 0 + 2 + 4 + 6 = 12; add another pass over list [3, 4, 5] = 12 => 24
+    for x in [3, 4, 5] do
+        forSum = forSum + x
+    end
+
+    wAcc = 0
+    wIdx = 1
+    while wIdx <= 5 do
+        wAcc = wAcc + wIdx
+        wIdx = wIdx + 1
+    end
+
+    lAcc = 0
+    lStep = 0
+    loop do
+        lStep = lStep + 1
+        if lStep == 2 then continue end
+        lAcc = lAcc + lStep
+        if lStep == 5 then break end
+    end
+    print("loops:{forSum}|{wAcc}|{lAcc}")
+
+    -- Proper tail calls (self and mutual)
+    print("tco:{sumDown(20_000, 0)}|{isEven(20_000)},{isEven(20_001)},{isOdd(20_001)}")
+
+    -- Nominal Show/Eq/Ord overrides + split arithmetic abilities
+    v1 = Vec2(x: 3, y: 4)
+    v2 = Vec2(x: 2, y: 3)
+    v3 = Vec2(x: 3, y: 4)
+    vAdd = v1 + v2
+    vSub = v1 - v2
+    vNeg = -v1
+    print("abilities:{show(v1)}|{v1 == v3}|{v2 < v1}|{v1 < v2}|{vAdd.x},{vAdd.y}|{vSub.x},{vSub.y}|{vNeg.x},{vNeg.y}")
+
+    -- First-class closures + higher-order composition + second-class blocks
+    lin = makeLinear(4, 3)
+    inc = makeLinear(1, 1)
+    comp = composeInt(lin, inc)
+    blockVal = applyTwice(10) do |k|
+        k + 20
+    end
+    combFiltered = [1, 2, 3, 4].filter(x => x > 2).map(x => x * 10).fold(0, (a, b) => a + b)
+    print("closures:{comp(4)}|{blockVal}|{combFiltered}")
+end

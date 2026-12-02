@@ -1,0 +1,19 @@
+-- feature: p3.async.scope_cancellation
+-- expect-error: E0046
+
+type WorkerErr
+    Crashed
+end
+
+fn fallibleWork() -> Int ! {Async, Fail<WorkerErr>}
+    Async.yield()
+    fail(Crashed)
+end
+
+-- Spawning a fallible fiber outside Async.scope is rejected (root Spawn admits only infallible fibers)
+export fn main()
+    f = Async.spawn do
+        fallibleWork()
+    end
+    _ = f.join()
+end

@@ -1,0 +1,7 @@
+-- feature: p1.val.bindings_assign
+-- expect-error: E0035
+
+export fn badUnused() -> Int
+    unusedVal = 42
+    10
+end

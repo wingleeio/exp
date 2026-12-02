@@ -1,0 +1,62 @@
+-- feature: p2.eff.capability_classes
+-- expect-stdout: service:Hello, Exp|Hi, World
+-- expect-stdout: scoped_escape:found:12
+-- expect-stdout: scoped_resume:10,20,30
+-- assert-js: no_async_promise, monomorphic_fields
+
+effect Greeter
+    greet(name: String) -> String
+end
+
+effect Emit
+    emit(n: Int) -> Unit
+end
+
+handler PrefixGreeter(prefix: String): Greeter
+    fn greet(name) "{prefix}, {name}" end
+end
+
+fn makeGreeter(prefix: String) -> Handler<Greeter>
+    PrefixGreeter(prefix)
+end
+
+fn runGreeter(g: Handler<Greeter>, who: String) -> String
+    handle Greeter.greet(who) with g end
+end
+
+fn findOverTen(xs: List<Int>) -> String
+    escape do |exit|
+        xs.each do |x|
+            if x > 10 then
+                exit("found:{x}")
+            end
+        end
+        "none"
+    end
+end
+
+fn emitScaled(xs: List<Int>) -> List<Int>
+    handle
+        xs.each do |x|
+            Emit.emit(x * 10)
+        end
+        ()
+    with
+        fn value(_) [] end
+        fn Emit.emit(n) with resume
+            [n] ++ resume(())
+        end
+    end
+end
+
+export fn main()
+    g1 = makeGreeter("Hello")
+    g2 = makeGreeter("Hi")
+    s1 = g1.greet("Exp")
+    s2 = runGreeter(g2, "World")
+    print("service:{s1}|{s2}")
+    print("scoped_escape:{findOverTen([2, 8, 12, 20])}")
+
+    ys = emitScaled([1, 2, 3])
+    print("scoped_resume:{ys[0]},{ys[1]},{ys[2]}")
+end

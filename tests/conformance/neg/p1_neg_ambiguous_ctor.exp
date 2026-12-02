@@ -1,0 +1,14 @@
+-- feature: p1.type.variants_nominal_records
+-- expect-error: E0032
+
+type Alpha
+    Tag(Int)
+end
+
+type Beta
+    Tag(Int)
+end
+
+export fn badAmbiguous()
+    Tag(1)
+end

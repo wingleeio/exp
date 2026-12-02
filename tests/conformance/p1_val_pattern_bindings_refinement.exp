@@ -1,0 +1,71 @@
+-- feature: p1.val.pattern_bindings_refinement
+-- expect-stdout: 60,3
+-- expect-stdout: Grace:40
+-- expect-stdout: end
+-- expect-stdout: 77
+-- expect-stdout: 3.5,4.5
+-- expect-stdout: hi:Ada
+-- expect-stdout: Ada
+-- expect-stdout: guest
+-- assert-js: zero_runtime_bytes
+
+export type UserId = distinct Int
+
+export type Point
+    Point(x: Float, y: Float)
+end
+
+export fn stats(xs: List<Int>) -> (Int, Int)
+    sum = 0
+    count = 0
+    for x in xs do
+        sum = sum + x
+        count = count + 1
+    end
+    (sum, count)
+end
+
+export fn greetOption(user: Option<String>) -> String
+    greeting = match user with
+        Some(user) then "hi:" ++ user
+        None then "guest"
+    end
+    greeting
+end
+
+export fn main()
+    (total, count) = stats([10, 20, 30])
+    print("{total},{count}")
+
+    person = { name: "Grace", age: 40 }
+    { name, age: years } = person
+    print("{name}:{years}")
+
+    pair = (1, "end")
+    (_, last) = pair
+    print(last)
+
+    uid = UserId(77)
+    UserId(raw) = uid
+    print("{raw}")
+
+    pt = Point(x: 3.5, y: 4.5)
+    Point(x: px, y: py) = pt
+    print("{px},{py}")
+
+    -- Scrutinee refinement rebinds `user` inside arm only
+    user: Option<String> = Some("Ada")
+    msg = match user with
+        Some(user) then "hi:" ++ user
+        None then "guest"
+    end
+    print(msg)
+
+    -- After match, `user` still has type Option<String>
+    unwrapped = match user with
+        Some(u) then u
+        None then "none"
+    end
+    print(unwrapped)
+    print(greetOption(None))
+end

@@ -1,0 +1,35 @@
+-- feature: p3.async.tier4_sync_specialization
+-- expect-stdout: sync_poly:12:11,12,13,14:10:33
+-- assert-js: no_async_promise, zero_runtime_bytes, monomorphic_fields
+
+export fn applyTwice(x, f)
+    f(f(x))
+end
+
+export fn mapPoly(xs, f)
+    out = []
+    for x in xs do
+        out = out ++ [f(x)]
+    end
+    out
+end
+
+export fn foldPoly(xs, init, f)
+    acc = init
+    for x in xs do
+        acc = f(acc, x)
+    end
+    acc
+end
+
+export fn sumMapped(xs, f)
+    foldPoly(mapPoly(xs, f), 0, (acc, v) => acc + v)
+end
+
+export fn main()
+    a = applyTwice(3, x => x * 2)
+    ms = mapPoly([1, 2, 3, 4], x => x + 10)
+    tot = foldPoly([1, 2, 3, 4], 0, (acc, x) => acc + x)
+    sm = sumMapped([5, 6], x => x * 3)
+    print("sync_poly:{a}:{ms[0]},{ms[1]},{ms[2]},{ms[3]}:{tot}:{sm}")
+end

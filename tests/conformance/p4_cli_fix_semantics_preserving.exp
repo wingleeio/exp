@@ -1,0 +1,85 @@
+-- feature: p4.cli.fix_semantics_preserving
+-- expect-stdout: fix_sum:30
+-- expect-stdout: fix_di:item:42:logged
+-- expect-stdout: fix_err:recovered:0
+-- expect-stdout: fix_async:10,20
+-- assert-js: monomorphic_fields
+
+export type LookupError
+    MissingKey(Int)
+end
+
+export effect Store
+    read(id: Int) -> String ! {Fail<LookupError[MissingKey]>}
+end
+
+export effect Trace
+    emit(msg: String) -> Unit
+end
+
+export handler InMemStore: Store
+    fn read(id)
+        if id == 42 then
+            "item:42"
+        else
+            fail(MissingKey(id))
+        end
+    end
+end
+
+export handler BufferTrace(buf: Ref<List<String>>): Trace
+    fn emit(msg)
+        buf.set(buf.get() ++ [msg])
+    end
+end
+
+export fn sumPositive(xs: List<Int>) -> Int
+    total = 0
+    for x in xs do
+        if x <= 0 then
+            continue
+        end
+        total = total + x
+    end
+    total
+end
+
+export fn fetchWithLog(id: Int) -> String ! {Store, Trace, Fail<LookupError[MissingKey]>}
+    defer Trace.emit("logged")
+    Store.read(id)
+end
+
+export fn fetchPairAsync(a: Int, b: Int) -> List<Int> ! {Async}
+    Async.scope do
+        Async.all([
+            =>
+                Async.yield()
+                a
+            ,
+            =>
+                Async.yield()
+                b
+            ,
+        ])
+    end
+end
+
+export fn main()
+    print("fix_sum:{sumPositive([-5, 10, 0, 20, -1])}")
+
+    buf = Ref.new([])
+    use handle InMemStore, BufferTrace(buf)
+
+    okVal = handle fetchWithLog(42) with
+        fn Fail.raise(MissingKey(k)) "recovered:{k}" end
+    end
+    print("fix_di:{okVal}:{buf.get()[0]}")
+
+    errVal = handle fetchWithLog(0) with
+        fn Fail.raise(MissingKey(k)) "recovered:{k}" end
+    end
+    print("fix_err:{errVal}")
+
+    pair = fetchPairAsync(10, 20)
+    print("fix_async:{pair[0]},{pair[1]}")
+end

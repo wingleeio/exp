@@ -1,0 +1,83 @@
+-- feature: p2.eff.lexical_tunneling
+-- expect-stdout: tunnel:inner|outer|inner
+-- expect-stdout: map_tunnel:shadow:outer:1,outer:2
+-- expect-stdout: poly_map:11,22,33
+-- expect-stdout: pure:7
+-- assert-js: no_async_promise, monomorphic_fields
+
+effect Reader
+    ask() -> String
+end
+
+effect Counter
+    inc() -> Int
+end
+
+export fn pureAdd(a: Int, b: Int) -> Int
+    a + b
+end
+
+fn myMap(xs, f)
+    out = []
+    for x in xs do
+        out = out ++ [f(x)]
+    end
+    out
+end
+
+fn runWithInner(f)
+    handle
+        before = Reader.ask()
+        fromCaller = f()
+        after = Reader.ask()
+        "{before}|{fromCaller}|{after}"
+    with
+        fn Reader.ask() "inner" end
+    end
+end
+
+fn mapUnderShadow(xs, f)
+    handle
+        tag = Reader.ask()
+        mapped = myMap(xs, f)
+        joined = mapped.join(",")
+        "{tag}:{joined}"
+    with
+        fn Reader.ask() "shadow" end
+    end
+end
+
+handler SeqCounter: Counter
+    n = Ref.new(0)
+    fn inc()
+        next = n.get() + 1
+        n.set(next)
+        next
+    end
+end
+
+export fn main()
+    t1 = handle
+        readOuter = => Reader.ask()
+        runWithInner(readOuter)
+    with
+        fn Reader.ask() "outer" end
+    end
+    print("tunnel:{t1}")
+
+    t2 = handle
+        mapUnderShadow([1, 2], n => "{Reader.ask()}:{n}")
+    with
+        fn Reader.ask() "outer" end
+    end
+    print("map_tunnel:{t2}")
+
+    t3 = handle
+        myMap([10, 20, 30], x => x + Counter.inc())
+    with
+        SeqCounter
+    end
+    print("poly_map:{t3[0]},{t3[1]},{t3[2]}")
+
+    print("pure:{pureAdd(3, 4)}")
+end

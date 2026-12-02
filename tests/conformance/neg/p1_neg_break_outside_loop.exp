@@ -1,0 +1,7 @@
+-- feature: p1.ctrl.loops_native
+-- expect-error: E0053
+
+export fn badBreak() -> Int
+    break
+    1
+end

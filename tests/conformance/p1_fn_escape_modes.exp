@@ -1,0 +1,48 @@
+-- feature: p1.fn.escape_modes
+-- expect-stdout: 10
+-- expect-stdout: 16
+-- expect-stdout: 11,12,13
+-- assert-js: zero_runtime_bytes, native_loop
+
+fn repeat(n: Int, body)
+    for i in 0..n do
+        body(i)
+    end
+end
+
+fn forwardRepeat(n: Int, body)
+    repeat(n, body)
+end
+
+fn stepRef(state: Ref<Int>) -> Int
+    next = state.get() + 1
+    state.set(next)
+    next
+end
+
+export fn makeCounter(start: Int) -> () -> Int
+    state = Ref.new(start)
+    => stepRef(state)
+end
+
+export fn main()
+    -- Second-class block mutating enclosing local directly
+    sum = 0
+    repeat(5) do |i|
+        sum = sum + i
+    end
+    print("{sum}")
+
+    -- Second-class block forwarded through another second-class parameter
+    forwardRepeat(4) do |i|
+        sum = sum + i
+    end
+    print("{sum}")
+
+    -- First-class escaping closure using Ref for mutable state
+    inc = makeCounter(10)
+    c1 = inc()
+    c2 = inc()
+    c3 = inc()
+    print("{c1},{c2},{c3}")
+end

@@ -1,0 +1,7 @@
+-- feature: p2.lin.defer_lifo_cleanup
+-- expect-error: E0054
+
+export fn badAsyncInDefer() -> Unit ! {Async}
+    defer Async.sleep(10.ms())
+    Async.yield()
+end

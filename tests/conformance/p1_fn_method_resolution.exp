@@ -1,0 +1,83 @@
+-- feature: p1.fn.method_resolution
+-- expect-stdout: 105
+-- expect-stdout: nominal:w
+-- expect-stdout: item:7
+-- expect-stdout: 20
+-- expect-stdout: nominal:origin
+-- expect-stdout: 18
+-- assert-js: zero_runtime_bytes
+
+export type Describable
+    fn describe(self) -> String
+end
+
+export type Widget
+    Widget(name: String, code: Int)
+end
+
+export type Item
+    Item(id: Int)
+end
+
+-- Step 2: Nominal method on Widget
+fn Widget.label(self: Widget) -> String
+    "nominal:" ++ self.name
+end
+
+-- Static function on Widget (first parameter is not Widget / self)
+fn Widget.origin() -> Widget
+    Widget(name: "origin", code: 0)
+end
+
+fn Widget.addCode(self: Widget, delta: Int) -> Int
+    self.code + delta
+end
+
+-- Step 3: Ability implementation for Item
+fn Item.describe(self: Item) -> String
+    "item:{self.id}"
+end
+
+-- Lexical function (Step 4 UFCS) and competing names
+fn op(x: { op: (Int) -> Int }, n: Int) -> Int
+    _ = x
+    n + 1
+end
+
+fn label(w: Widget) -> String
+    "lexical:" ++ w.name
+end
+
+export fn quadruple(n: Int) -> Int
+    n * 4
+end
+
+export fn renderDescribable<a>(x: a) -> String where a: Describable
+    x.describe()
+end
+
+export fn main()
+    -- 1. Callable record field beats lexical function `op`
+    rec = { op: x => x + 100 }
+    print("{rec.op(5)}")
+
+    -- 2. Nominal method beats lexical function `label`
+    w = Widget(name: "w", code: 10)
+    print(w.label())
+
+    -- 3. Ability method resolution (direct and polymorphic)
+    it = Item(id: 7)
+    assertEq(it.describe(), renderDescribable(it))
+    print(renderDescribable(it))
+
+    -- 4. Uniform call syntax (lexical function)
+    print("{5.quadruple()}")
+
+    -- Static function call T.f(...)
+    orig = Widget.origin()
+    print(orig.label())
+
+    -- Bound method reference without parentheses
+    adder = w.addCode
+    print("{adder(8)}")
+end

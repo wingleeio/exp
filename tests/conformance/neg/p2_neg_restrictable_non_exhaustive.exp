@@ -1,0 +1,15 @@
+-- feature: p2.err.restrictable_fail
+-- expect-error: E0043
+
+type UserError
+    InvalidId(Int)
+    NotFound(Int)
+    Banned(String)
+end
+
+export fn describeIncomplete(err: UserError) -> String
+    match err with
+        InvalidId(n) then "bad:{n}"
+        NotFound(n) then "nf:{n}"
+    end
+end

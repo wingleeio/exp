@@ -1,0 +1,50 @@
+-- feature: p3.async.channel
+-- expect-stdout: unbounded:a,b,none
+-- expect-stdout: bounded_for:1,2,3,4
+-- expect-stdout: each:60
+-- assert-js: native_loop, monomorphic_fields
+
+fn showOptStr(o: Option<String>) -> String
+    match o with
+        Some(s) then s
+        None then "none"
+    end
+end
+
+export fn main()
+    ch = Channel.new()
+    ch.send("a")
+    ch.send("b")
+    ch.close()
+    r1 = showOptStr(ch.receive())
+    r2 = showOptStr(ch.receive())
+    r3 = showOptStr(ch.receive())
+    print("unbounded:{r1},{r2},{r3}")
+
+    bch = Channel.bounded(2)
+    collected = Async.scope do
+        _ = Async.spawn do
+            for i in 1..=4 do
+                bch.send(i)
+            end
+            bch.close()
+        end
+        out = []
+        for x in bch do
+            out = out ++ ["{x}"]
+        end
+        out.join(",")
+    end
+    print("bounded_for:{collected}")
+
+    ech = Channel.new()
+    ech.send(10)
+    ech.send(20)
+    ech.send(30)
+    ech.close()
+    sum = 0
+    ech.each do |v|
+        sum = sum + v
+    end
+    print("each:{sum}")
+end

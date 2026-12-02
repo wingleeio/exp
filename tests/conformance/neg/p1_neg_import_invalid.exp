@@ -1,0 +1,8 @@
+-- feature: p1.mod.import_export
+-- expect-error: E0020
+
+import = "lib/geometry"
+
+export fn main()
+    ()
+end

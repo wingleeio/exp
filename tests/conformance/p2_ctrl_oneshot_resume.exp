@@ -1,0 +1,78 @@
+-- feature: p2.ctrl.oneshot_resume
+-- expect-stdout: collect:v:10,v:20,v:30,done
+-- expect-stdout: bracket:62:pre,pre,post,post
+-- expect-stdout: abort:aborted:cleanup_ran
+-- assert-js: no_async_promise
+
+effect Yield
+    emit(n: Int) -> Unit
+end
+
+effect Ask
+    get() -> Int
+end
+
+fn push(log: Ref<List<String>>, s: String)
+    log.set(log.get() ++ [s])
+end
+
+fn emitThree() -> String ! {Yield}
+    Yield.emit(10)
+    Yield.emit(20)
+    Yield.emit(30)
+    "done"
+end
+
+fn collectYielded() -> List<String>
+    handle emitThree() with
+        fn value(x) [x] end
+        fn Yield.emit(n) with resume
+            ["v:{n}"] ++ resume(())
+        end
+    end
+end
+
+fn bracketResume(log: Ref<List<String>>) -> Int
+    handle
+        a = Ask.get()
+        b = Ask.get()
+        a + b
+    with
+        fn value(v) v * 10 end
+        fn Ask.get() with resume
+            push(log, "pre")
+            r = resume(3)
+            push(log, "post")
+            r + 1
+        end
+    end
+end
+
+fn abortWithDefer(log: Ref<List<String>>) -> String
+    handle
+        defer push(log, "cleanup_ran")
+        n = Ask.get()
+        "got:{n}"
+    with
+        fn Ask.get() with resume
+            _ = resume
+            "aborted"
+        end
+    end
+end
+
+export fn main()
+    xs = collectYielded()
+    j1 = xs.join(",")
+    print("collect:{j1}")
+
+    log2 = Ref.new([])
+    val2 = bracketResume(log2)
+    j2 = log2.get().join(",")
+    print("bracket:{val2}:{j2}")
+
+    log3 = Ref.new([])
+    val3 = abortWithDefer(log3)
+    j3 = log3.get().join(",")
+    print("abort:{val3}:{j3}")
+end

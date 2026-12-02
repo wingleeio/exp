@@ -1,0 +1,629 @@
+package driver
+
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "exp:base"
+import "exp:server"
+import "exp:t0"
+
+@(private = "file")
+make_conformance_path :: proc(sess: ^Compile_Session, rel: string) -> string {
+	parts := [5]string{#directory, "..", "..", "tests", "conformance"}
+	base_dir, err1 := os.join_path(parts[:], sess.lifetimes.workspace)
+	assert(err1 == nil)
+	full_parts := [2]string{base_dir, rel}
+	joined, err2 := os.join_path(full_parts[:], sess.lifetimes.workspace)
+	assert(err2 == nil)
+	cleaned, err3 := os.clean_path(joined, sess.lifetimes.workspace)
+	if err3 == nil {
+		return cleaned
+	}
+	return joined
+}
+
+@(test)
+test_cli_arg_parsing_valid :: proc(t: ^testing.T) {
+	a0 := parse_cli_args([]string{"exp"})
+	testing.expect(t, a0.cmd == .Help && len(a0.parse_error) == 0)
+
+	a1 := parse_cli_args([]string{"exp", "--version"})
+	testing.expect(t, a1.cmd == .Version && len(a1.parse_error) == 0)
+
+	a2 := parse_cli_args([]string{"exp", "check", "--json", "foo.exp"})
+	testing.expect(t, a2.cmd == .Check && a2.json_output && a2.file_path == "foo.exp")
+
+	a3 := parse_cli_args([]string{"exp", "check", "bar.exp", "--json"})
+	testing.expect(t, a3.cmd == .Check && a3.json_output && a3.file_path == "bar.exp")
+
+	a4 := parse_cli_args([]string{
+		"exp", "build", "app.exp", "--out-dir", "/tmp/o", "--virtual-clock", "--stats",
+	})
+	testing.expect(t, a4.cmd == .Build && a4.file_path == "app.exp")
+	testing.expect(t, a4.out_dir == "/tmp/o" && a4.virtual_clock && a4.print_stats)
+
+	a5 := parse_cli_args([]string{"exp", "build", "--out-dir=/tmp/o2", "app.exp"})
+	testing.expect(t, a5.cmd == .Build && a5.out_dir == "/tmp/o2" && a5.file_path == "app.exp")
+
+	a6 := parse_cli_args([]string{"exp", "eval", "app.exp", "--entry", "run"})
+	testing.expect(t, a6.cmd == .Eval && a6.entry_name == "run" && a6.file_path == "app.exp")
+
+	a7 := parse_cli_args([]string{"exp", "eval", "--entry=run2", "app.exp"})
+	testing.expect(t, a7.cmd == .Eval && a7.entry_name == "run2")
+
+	a8 := parse_cli_args([]string{"exp", "sig", "a.exp"})
+	testing.expect(t, a8.cmd == .Sig && a8.file_path == "a.exp")
+
+	a9 := parse_cli_args([]string{"exp", "test", "a.exp"})
+	testing.expect(t, a9.cmd == .Test && a9.file_path == "a.exp")
+
+	a10 := parse_cli_args([]string{"exp", "explain", "E0046"})
+	testing.expect(t, a10.cmd == .Explain && a10.explain_target == "E0046")
+
+	a11 := parse_cli_args([]string{"exp", "stats", "a.exp"})
+	testing.expect(t, a11.cmd == .Stats && a11.file_path == "a.exp")
+}
+
+@(test)
+test_cli_arg_parsing_errors :: proc(t: ^testing.T) {
+	e0 := parse_cli_args([]string{"exp", "bogus", "a.exp"})
+	testing.expect(t, len(e0.parse_error) > 0)
+
+	e1 := parse_cli_args([]string{"exp", "check"})
+	testing.expect(t, len(e1.parse_error) > 0)
+
+	e2 := parse_cli_args([]string{"exp", "build", "a.exp", "--out-dir"})
+	testing.expect(t, len(e2.parse_error) > 0)
+
+	e3 := parse_cli_args([]string{"exp", "eval", "a.exp", "--entry"})
+	testing.expect(t, len(e3.parse_error) > 0)
+
+	e4 := parse_cli_args([]string{"exp", "check", "--unknown", "a.exp"})
+	testing.expect(t, len(e4.parse_error) > 0)
+
+	e5 := parse_cli_args([]string{"exp", "sig", "a.exp", "b.exp"})
+	testing.expect(t, len(e5.parse_error) > 0)
+
+	e6 := parse_cli_args([]string{"exp", "explain"})
+	testing.expect(t, len(e6.parse_error) > 0)
+}
+
+@(test)
+test_check_sig_and_eval_tier0 :: proc(t: ^testing.T) {
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	path := make_conformance_path(&sess, "p1_js_tier0_zero_runtime.exp")
+	res := compile_file(&sess, path, Compile_Options{emit_sig = true, need_core_ir = true})
+	testing.expect(t, res.ok)
+	testing.expect(t, res.error_count == 0)
+	testing.expect(t, res.counters.modules_checked == 1)
+	testing.expect(t, res.counters.tokens_lexed > 0)
+	testing.expect(t, strings.contains(res.sig_text, "fn area : (Shape) -> Float"))
+	testing.expect(t, strings.contains(res.sig_text, "fn sumSquares : (Int) -> Int"))
+	testing.expect(t, strings.contains(res.sig_text, "fn main : () -> Unit"))
+
+	main_fn, found := find_root_func_by_name(&res, "main")
+	testing.expect(t, found)
+	out_buf: base.Byte_Builder
+	base.builder_init(&out_buf, sess.lifetimes.workspace)
+	t0_res := t0.t0_eval_module(
+		&res.core_mod, main_fn, sess.lifetimes.workspace,
+		&out_buf, sess.lifetimes.pass_scratch,
+	)
+	testing.expect(t, t0_res.outcome == .Ok)
+	stdout := base.get_builder_string(&out_buf)
+	testing.expect(t, strings.contains(stdout, "285"))
+}
+
+@(test)
+test_build_and_stats_tier0 :: proc(t: ^testing.T) {
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	path := make_conformance_path(&sess, "p1_js_tier0_zero_runtime.exp")
+	opts := Compile_Options{
+		emit_js         = true,
+		emit_source_map = true,
+		emit_dts        = true,
+		need_core_ir    = true,
+		js_file_name    = "p1_js_tier0_zero_runtime.mjs",
+	}
+	res := compile_file(&sess, path, opts)
+	testing.expect(t, res.ok)
+	js_txt := string(res.js_bytes)
+	map_txt := string(res.map_bytes)
+	dts_txt := string(res.dts_bytes)
+	testing.expect(t, len(js_txt) > 0 && len(map_txt) > 0 && len(dts_txt) > 0)
+	testing.expect(t, strings.contains(js_txt, "export function main()"))
+	testing.expect(t, strings.contains(js_txt, "export function area("))
+	testing.expect(
+		t,
+		strings.contains(js_txt, "//# sourceMappingURL=p1_js_tier0_zero_runtime.mjs.map"),
+	)
+	testing.expect(t, !strings.contains(js_txt, "import "))
+	testing.expect(t, !strings.contains(js_txt, "__exp_rt"))
+	testing.expect(t, strings.contains(dts_txt, "export declare function area("))
+	testing.expect(t, strings.contains(dts_txt, "export type Shape"))
+
+	sb: base.Byte_Builder
+	base.builder_init(&sb, sess.lifetimes.pass_scratch)
+	testing.expect(t, format_stats_json(&res, &sb))
+	stats_txt := base.get_builder_string(&sb)
+	testing.expect(t, strings.contains(stats_txt, "\"counters\":"))
+	testing.expect(t, strings.contains(stats_txt, "\"memory\":"))
+	testing.expect(t, strings.contains(stats_txt, "\"committed_bytes\":"))
+}
+
+@(test)
+test_multi_module_compile_eval_and_build :: proc(t: ^testing.T) {
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	path := make_conformance_path(&sess, "p1_mod_import_export.exp")
+	opts := Compile_Options{
+		emit_js         = true,
+		emit_source_map = true,
+		emit_dts        = true,
+		need_core_ir    = true,
+		js_file_name    = "p1_mod_import_export.mjs",
+	}
+	res := compile_file(&sess, path, opts)
+	testing.expect(t, res.ok)
+	testing.expect(t, res.error_count == 0)
+	testing.expect(t, res.counters.modules_checked == 3)
+	testing.expect(t, res.root_func_start > 1)
+
+	main_fn, found := find_root_func_by_name(&res, "main")
+	testing.expect(t, found)
+	out_buf: base.Byte_Builder
+	base.builder_init(&out_buf, sess.lifetimes.workspace)
+	t0_res := t0.t0_eval_module(
+		&res.core_mod, main_fn, sess.lifetimes.workspace,
+		&out_buf, sess.lifetimes.pass_scratch,
+	)
+	testing.expect(t, t0_res.outcome == .Ok)
+	stdout := base.get_builder_string(&out_buf)
+	testing.expect(t, strings.contains(stdout, "#ff6b6b,#1e293b"))
+	testing.expect(t, strings.contains(stdout, "custom:42"))
+
+	js_txt := string(res.js_bytes)
+	dts_txt := string(res.dts_bytes)
+	testing.expect(t, strings.contains(js_txt, "export function area("))
+	testing.expect(t, strings.contains(js_txt, "export function boundsArea("))
+	testing.expect(t, strings.contains(js_txt, "export function main()"))
+	testing.expect(t, !strings.contains(js_txt, "import "))
+	testing.expect(t, !strings.contains(js_txt, "$ext_"))
+	testing.expect(t, strings.contains(dts_txt, "export interface Bounds"))
+}
+
+@(test)
+test_negative_json_and_explain_catalog :: proc(t: ^testing.T) {
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	path := make_conformance_path(&sess, "neg/p1_neg_import_invalid.exp")
+	res := compile_file(&sess, path, Compile_Options{})
+	testing.expect(t, !res.ok && res.error_count > 0)
+
+	jb: base.Byte_Builder
+	base.builder_init(&jb, sess.lifetimes.pass_scratch)
+	testing.expect(t, format_diags_json(res.diags, &jb))
+	jtxt := base.get_builder_string(&jb)
+	testing.expect(t, strings.contains(jtxt, "\"code\":\"E0020\""))
+	testing.expect(t, strings.contains(jtxt, "\"line\":"))
+	testing.expect(t, strings.contains(jtxt, "\"col\":"))
+	testing.expect(t, strings.contains(jtxt, "\"utf16_col\":"))
+	testing.expect(t, strings.contains(jtxt, "\"edits\":"))
+
+	c1, ok1 := find_diag_code_by_string("e0046")
+	testing.expect(t, ok1 && c1 == .E0046_Unhandled_Effect)
+	c2, ok2 := find_diag_code_by_string("W0010")
+	testing.expect(t, ok2 && c2 == .W0010_Foreign_Idiom_Rewrite)
+	_, ok3 := find_diag_code_by_string("E9999")
+	testing.expect(t, !ok3)
+
+	for code in base.Diag_Code {
+		testing.expect(t, len(get_diag_explanation(code)) > 0)
+	}
+}
+
+@(test)
+test_import_cycle_and_missing_file :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_cycle"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	a_path := "/tmp/exp_driver_test_cycle/a.exp"
+	b_path := "/tmp/exp_driver_test_cycle/b.exp"
+	testing.expect(t, os.write_entire_file(a_path, transmute([]u8)string(
+		"import \"b\"\nexport fn fa() -> Int\n    1\nend\n",
+	)) == nil)
+	testing.expect(t, os.write_entire_file(b_path, transmute([]u8)string(
+		"import \"a\"\nexport fn fb() -> Int\n    2\nend\n",
+	)) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	res := compile_file(&sess, a_path, Compile_Options{})
+	testing.expect(t, !res.ok && res.error_count > 0)
+	found_cycle := false
+	for md in res.diags {
+		if md.diag.code == .E0020_Invalid_Import_Declaration &&
+			strings.contains(md.diag.message, "cycle") {
+			found_cycle = true
+		}
+	}
+	testing.expect(t, found_cycle)
+
+	session_reset_compilation(&sess, true)
+	res2 := compile_file(&sess, "/tmp/exp_driver_test_cycle/missing.exp", Compile_Options{})
+	testing.expect(t, !res2.ok && res2.error_count > 0)
+	testing.expect(t, res2.diags[0].diag.code == .E0020_Invalid_Import_Declaration)
+}
+
+@(test)
+test_tests_entry_top_level_and_arena_reset :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_entries"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	t_path := "/tmp/exp_driver_test_entries/unit_tests.exp"
+	top_path := "/tmp/exp_driver_test_entries/top_level.exp"
+	testing.expect(t, os.write_entire_file(t_path, transmute([]u8)string(
+		"test(\"add\") do\n    assertEq(2 + 3, 5)\nend\n",
+	)) == nil)
+	testing.expect(t, os.write_entire_file(top_path, transmute([]u8)string(
+		"print(\"top_ok\")\n",
+	)) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	res1 := compile_file(&sess, t_path, Compile_Options{emit_js = true, need_core_ir = true})
+	testing.expect(t, res1.ok)
+	testing.expect(t, len(res1.core_mod.tests) == 1)
+	testing.expect(t, strings.contains(string(res1.js_bytes), "export function __exp_main()"))
+	t_out: base.Byte_Builder
+	base.builder_init(&t_out, sess.lifetimes.workspace)
+	tr := t0.t0_eval_module(
+		&res1.core_mod, res1.core_mod.tests[0].fn_id,
+		sess.lifetimes.workspace, &t_out, sess.lifetimes.pass_scratch,
+	)
+	testing.expect(t, tr.outcome == .Ok)
+
+	session_reset_compilation(&sess, true)
+	after_reset := snapshot_mem_stats(&sess)
+	testing.expect(t, after_reset.compilation.live_bytes == 0)
+	testing.expect(t, after_reset.pass_scratch.live_bytes == 0)
+
+	res2 := compile_file(&sess, top_path, Compile_Options{emit_js = true, need_core_ir = true})
+	testing.expect(t, res2.ok)
+	testing.expect(t, strings.contains(string(res2.js_bytes), "export function __exp_main()"))
+	top_fn, has_top := find_root_func_by_name(&res2, "__module_main")
+	testing.expect(t, has_top)
+	top_out: base.Byte_Builder
+	base.builder_init(&top_out, sess.lifetimes.workspace)
+	tr2 := t0.t0_eval_module(
+		&res2.core_mod, top_fn, sess.lifetimes.workspace, &top_out, sess.lifetimes.pass_scratch,
+	)
+	testing.expect(t, tr2.outcome == .Ok)
+	testing.expect(t, base.get_builder_string(&top_out) == "top_ok\n")
+}
+
+@(test)
+test_cli_end_to_end_build_and_test :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_cli_out"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	src_path := "/tmp/exp_driver_test_cli_out/sample.exp"
+	testing.expect(t, os.write_entire_file(src_path, transmute([]u8)string(
+		"export fn add(a: Int, b: Int) -> Int\n    a + b\nend\n" +
+		"test(\"sum\") do\n    assertEq(add(4, 6), 10)\nend\n",
+	)) == nil)
+
+	out_dir := "/tmp/exp_driver_test_cli_out/dist"
+	rc_b := run_cli([]string{"exp", "build", src_path, "--out-dir", out_dir})
+	testing.expect(t, rc_b == 0)
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_cli_out/dist/sample.mjs"))
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_cli_out/dist/sample.mjs.map"))
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_cli_out/dist/sample.d.ts"))
+
+	rc_c := run_cli([]string{"exp", "check", src_path})
+	testing.expect(t, rc_c == 0)
+
+	rc_t := run_cli([]string{"exp", "test", src_path})
+	testing.expect(t, rc_t == 0)
+}
+
+@(test)
+test_cli_phase4_arg_parsing :: proc(t: ^testing.T) {
+	f1 := parse_cli_args([]string{"exp", "fmt", "--check", "a.exp"})
+	testing.expect(t, f1.cmd == .Fmt && f1.check_only && f1.file_path == "a.exp")
+	f2 := parse_cli_args([]string{"exp", "fmt", "--write", "a.exp"})
+	testing.expect(t, f2.cmd == .Fmt && f2.write_in_place && len(f2.parse_error) == 0)
+	f3 := parse_cli_args([]string{"exp", "fmt", "--check", "--write", "a.exp"})
+	testing.expect(t, len(f3.parse_error) > 0)
+
+	x1 := parse_cli_args([]string{"exp", "fix", "--write", "a.exp"})
+	testing.expect(t, x1.cmd == .Fix && x1.write_in_place && len(x1.parse_error) == 0)
+	x2 := parse_cli_args([]string{"exp", "fix", "--check", "a.exp"})
+	testing.expect(t, x2.cmd == .Fix && x2.check_only && len(x2.parse_error) == 0)
+
+	d1 := parse_cli_args([]string{"exp", "diff", "--json", "old.exp", "new.exp"})
+	testing.expect(t, d1.cmd == .Diff && d1.json_output && d1.file_path == "old.exp")
+	testing.expect(t, d1.file_path_2 == "new.exp" && len(d1.parse_error) == 0)
+	d2 := parse_cli_args([]string{"exp", "diff", "only_one.exp"})
+	testing.expect(t, len(d2.parse_error) > 0)
+
+	l1 := parse_cli_args([]string{"exp", "lsp"})
+	testing.expect(t, l1.cmd == .Lsp && len(l1.parse_error) == 0)
+	l2 := parse_cli_args([]string{"exp", "lsp", "extra.exp"})
+	testing.expect(t, len(l2.parse_error) > 0)
+
+	m1 := parse_cli_args([]string{"exp", "mcp"})
+	testing.expect(t, m1.cmd == .Mcp && len(m1.parse_error) == 0)
+
+	b1 := parse_cli_args([]string{"exp", "build", "--no-cache", "a.exp"})
+	testing.expect(t, b1.cmd == .Build && b1.no_cache && len(b1.parse_error) == 0)
+
+	s1 := parse_cli_args([]string{"exp", "stats", "--incremental", "--out-dir", "/tmp/d", "a.exp"})
+	testing.expect(t, s1.cmd == .Stats && s1.incremental && s1.out_dir == "/tmp/d")
+}
+
+@(test)
+test_build_dce_prunes_unreachable_code :: proc(t: ^testing.T) {
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	path := make_conformance_path(&sess, "p4_inc_reachability_dce.exp")
+	opts := Compile_Options{
+		emit_js         = true,
+		emit_source_map = true,
+		emit_dts        = true,
+		need_core_ir    = true,
+		js_file_name    = "p4_inc_reachability_dce.mjs",
+	}
+	res := compile_file(&sess, path, opts)
+	testing.expect(t, res.ok && res.error_count == 0)
+	js_txt := string(res.js_bytes)
+	testing.expect(t, strings.contains(js_txt, "liveCompute"))
+	testing.expect(t, strings.contains(js_txt, "export function main()"))
+	testing.expect(t, !strings.contains(js_txt, "deadUnusedHelper"))
+	testing.expect(t, !strings.contains(js_txt, "deadSecondaryHelper"))
+	testing.expect(t, !strings.contains(js_txt, "DeadTelemetryHandler"))
+
+	main_fn, found := find_root_func_by_name(&res, "main")
+	testing.expect(t, found)
+	out_buf: base.Byte_Builder
+	base.builder_init(&out_buf, sess.lifetimes.workspace)
+	t0_res := t0.t0_eval_module(
+		&res.core_mod, main_fn, sess.lifetimes.workspace,
+		&out_buf, sess.lifetimes.pass_scratch,
+	)
+	testing.expect(t, t0_res.outcome == .Ok)
+	testing.expect(t, strings.contains(base.get_builder_string(&out_buf), "dce_live:45"))
+}
+
+@(test)
+test_check_json_foreign_idiom_and_unused_edits :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_check_edits"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	f_path := "/tmp/exp_driver_test_check_edits/foreign.exp"
+	testing.expect(t, os.write_entire_file(f_path, transmute([]u8)string(
+		"export fn main()\n    const x = 1;\n    console.log(x);\nend\n",
+	)) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	res := compile_file(&sess, f_path, Compile_Options{collect_edits = true})
+	testing.expect(t, !res.ok && res.error_count > 0)
+	jb: base.Byte_Builder
+	base.builder_init(&jb, sess.lifetimes.pass_scratch)
+	testing.expect(t, format_diags_json(res.diags, &jb))
+	jtxt := base.get_builder_string(&jb)
+	testing.expect(t, strings.contains(jtxt, "\"code\":\"W0010\""))
+	testing.expect(t, strings.contains(jtxt, "\"replacement\":\"print\""))
+
+	session_reset_compilation(&sess, true)
+	u_path := make_conformance_path(&sess, "neg/p1_neg_unused_var.exp")
+	res2 := compile_file(&sess, u_path, Compile_Options{collect_edits = true})
+	testing.expect(t, !res2.ok && res2.error_count > 0)
+	jb2: base.Byte_Builder
+	base.builder_init(&jb2, sess.lifetimes.pass_scratch)
+	testing.expect(t, format_diags_json(res2.diags, &jb2))
+	jtxt2 := base.get_builder_string(&jb2)
+	testing.expect(t, strings.contains(jtxt2, "\"code\":\"E0035\""))
+	testing.expect(t, strings.contains(jtxt2, "\"replacement\":\"_\""))
+}
+
+@(test)
+test_cli_fmt_fix_and_diff :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_fmt_fix_diff"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	messy_path := "/tmp/exp_driver_test_fmt_fix_diff/messy.exp"
+	testing.expect(t, os.write_entire_file(messy_path, transmute([]u8)string(
+		"export fn add(a:Int,b:Int)->Int\na+b\nend\n",
+	)) == nil)
+	testing.expect_value(t, run_cli([]string{"exp", "fmt", "--check", messy_path}), 1)
+	testing.expect_value(t, run_cli([]string{"exp", "fmt", "--write", messy_path}), 0)
+	testing.expect_value(t, run_cli([]string{"exp", "fmt", "--check", messy_path}), 0)
+
+	bad_path := "/tmp/exp_driver_test_fmt_fix_diff/bad.exp"
+	bad_src := "export fn broken(\n"
+	testing.expect(t, os.write_entire_file(bad_path, transmute([]u8)bad_src) == nil)
+	testing.expect_value(t, run_cli([]string{"exp", "fmt", "--write", bad_path}), 1)
+	raw_bad, err_b := os.read_entire_file(bad_path, context.allocator)
+	testing.expect(t, err_b == nil && string(raw_bad) == bad_src)
+	delete(raw_bad)
+
+	fix_path := "/tmp/exp_driver_test_fmt_fix_diff/fixme.exp"
+	fix_src := "export fn run() -> Int\n    const unused = 9;\n" +
+		"    const x = 1;\n    console.log(x);\n    x\nend\n"
+	testing.expect(t, os.write_entire_file(fix_path, transmute([]u8)fix_src) == nil)
+	testing.expect_value(t, run_cli([]string{"exp", "fix", "--write", fix_path}), 0)
+	testing.expect_value(t, run_cli([]string{"exp", "fix", "--check", fix_path}), 0)
+	testing.expect_value(t, run_cli([]string{"exp", "check", fix_path}), 0)
+
+	old_p := "/tmp/exp_driver_test_fmt_fix_diff/old.exp"
+	new_p := "/tmp/exp_driver_test_fmt_fix_diff/new.exp"
+	testing.expect(t, os.write_entire_file(old_p, transmute([]u8)string(
+		"export fn work() -> Int\n    1\nend\n",
+	)) == nil)
+	testing.expect(t, os.write_entire_file(new_p, transmute([]u8)string(
+		"export fn work() -> Int ! {Async}\n    Async.yield()\n    1\nend\n",
+	)) == nil)
+	testing.expect_value(t, run_cli([]string{"exp", "diff", old_p, new_p}), 0)
+	testing.expect_value(t, run_cli([]string{"exp", "diff", "--json", old_p, new_p}), 0)
+}
+
+@(test)
+test_cli_b10_cached_noop_rebuild :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_b10_cache"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	helper_p := "/tmp/exp_driver_test_b10_cache/helper.exp"
+	main_p := "/tmp/exp_driver_test_b10_cache/app.exp"
+	out_dir := "/tmp/exp_driver_test_b10_cache/dist"
+	testing.expect(t, os.write_entire_file(helper_p, transmute([]u8)string(
+		"export fn bump(x: Int) -> Int\n    x + 1\nend\n",
+	)) == nil)
+	testing.expect(t, os.write_entire_file(main_p, transmute([]u8)string(
+		"import \"helper\"\nexport fn main() -> Int\n    helper.bump(41)\nend\n",
+	)) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	args := Cli_Args{cmd = .Build, file_path = main_p, out_dir = out_dir}
+	res1, hit1, rc1 := build_with_cache(&sess, args)
+	testing.expect(t, rc1 == 0 && !hit1 && res1.counters.modules_checked == 2)
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_b10_cache/dist/.exp-build-cache"))
+
+	session_reset_compilation(&sess, true)
+	res2, hit2, rc2 := build_with_cache(&sess, args)
+	testing.expect(t, rc2 == 0 && hit2 && base.work_counters_is_zero(&res2.counters))
+
+	session_reset_compilation(&sess, true)
+	args_nc := Cli_Args{cmd = .Build, file_path = main_p, out_dir = out_dir, no_cache = true}
+	res3, hit3, rc3 := build_with_cache(&sess, args_nc)
+	testing.expect(t, rc3 == 0 && !hit3 && res3.counters.modules_checked == 2)
+
+	testing.expect(t, os.write_entire_file(helper_p, transmute([]u8)string(
+		"export fn bump(x: Int) -> Int\n    x + 2\nend\n",
+	)) == nil)
+	session_reset_compilation(&sess, true)
+	res4, hit4, rc4 := build_with_cache(&sess, args)
+	testing.expect(t, rc4 == 0 && !hit4 && res4.counters.modules_checked == 2)
+
+	session_reset_compilation(&sess, true)
+	res5, hit5, rc5 := build_with_cache(&sess, args)
+	testing.expect(t, rc5 == 0 && hit5 && base.work_counters_is_zero(&res5.counters))
+}
+
+@(test)
+test_cli_lsp_and_mcp_server_smoke :: proc(t: ^testing.T) {
+	lsp_srv: server.Lsp_Server
+	testing.expect(t, server.lsp_server_init(&lsp_srv, context.allocator, context.allocator))
+	defer server.lsp_server_destroy(&lsp_srv)
+	out_msgs: server.Rpc_Message_List
+	server.rpc_message_list_init(&out_msgs, context.allocator)
+	defer server.rpc_message_list_destroy(&out_msgs)
+	testing.expect(t, server.lsp_handle_message(
+		&lsp_srv, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, &out_msgs,
+	))
+	testing.expect_value(t, out_msgs.count, u32(1))
+	testing.expect(t, strings.contains(out_msgs.items[0], "exp-lsp"))
+
+	mcp_srv: server.Mcp_Server
+	testing.expect(t, server.mcp_server_init(&mcp_srv))
+	defer server.mcp_server_destroy(&mcp_srv)
+	mcp_out: base.Byte_Builder
+	base.builder_init(&mcp_out, context.allocator)
+	defer base.builder_destroy(&mcp_out)
+	mcp_req := `{"jsonrpc":"2.0","id":1,"method":"tools/call",` +
+		`"params":{"name":"exp_explain","arguments":{"code":"E0046"}}}`
+	testing.expect(t, server.mcp_handle_message(&mcp_srv, mcp_req, &mcp_out))
+	testing.expect(t, strings.contains(base.get_builder_string(&mcp_out), "E0046:"))
+}
+
+@(test)
+test_cli_build_target_c_dispatch :: proc(t: ^testing.T) {
+	p_def := parse_cli_args([]string{"exp", "build", "foo.exp"})
+	testing.expect(t, len(p_def.parse_error) == 0 && p_def.target == .Js)
+	p_js := parse_cli_args([]string{"exp", "build", "--target=js", "foo.exp"})
+	testing.expect(t, len(p_js.parse_error) == 0 && p_js.target == .Js)
+	p_c1 := parse_cli_args([]string{"exp", "build", "--target=c", "foo.exp"})
+	testing.expect(t, len(p_c1.parse_error) == 0 && p_c1.target == .C)
+	p_c2 := parse_cli_args([]string{"exp", "build", "--target", "c", "foo.exp"})
+	testing.expect(t, len(p_c2.parse_error) == 0 && p_c2.target == .C)
+	p_c3 := parse_cli_args([]string{"exp", "build", "--emit-c", "foo.exp"})
+	testing.expect(t, len(p_c3.parse_error) == 0 && p_c3.target == .C)
+	p_bad := parse_cli_args([]string{"exp", "build", "--target=bogus", "foo.exp"})
+	testing.expect(t, len(p_bad.parse_error) > 0)
+	p_miss := parse_cli_args([]string{"exp", "build", "--target"})
+	testing.expect(t, len(p_miss.parse_error) > 0)
+
+	tmp_dir := "/tmp/exp_driver_test_target_c"
+	_ = os.remove_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	testing.expect(t, os.make_directory_all(tmp_dir) == nil)
+
+	app_p := "/tmp/exp_driver_test_target_c/app.exp"
+	out_c := "/tmp/exp_driver_test_target_c/out_c"
+	out_js := "/tmp/exp_driver_test_target_c/out_js"
+	testing.expect(t, os.write_entire_file(app_p, transmute([]u8)string(
+		"export fn main()\n    print(\"{20 + 22}\")\nend\n",
+	)) == nil)
+	rc_c := run_cli([]string{"exp", "build", "--target=c", app_p, "--out-dir", out_c})
+	testing.expect_value(t, rc_c, 0)
+	c_path := "/tmp/exp_driver_test_target_c/out_c/app.c"
+	bin_path := "/tmp/exp_driver_test_target_c/out_c/app_bin"
+	testing.expect(t, os.is_file(c_path))
+	testing.expect(t, !os.is_file("/tmp/exp_driver_test_target_c/out_c/app.mjs"))
+
+	cc_cmd := [7]string{"/usr/bin/cc", "-std=c99", "-O1", c_path, "-o", bin_path, "-lm"}
+	cc_st, cc_out, cc_err, cc_e := os.process_exec(
+		os.Process_Desc{command = cc_cmd[:]}, context.allocator,
+	)
+	defer delete(cc_out)
+	defer delete(cc_err)
+	testing.expect(t, cc_e == nil && cc_st.exited && cc_st.exit_code == 0)
+	run_cmd := [1]string{bin_path}
+	r_st, r_out, r_err, r_e := os.process_exec(
+		os.Process_Desc{command = run_cmd[:]}, context.allocator,
+	)
+	defer delete(r_out)
+	defer delete(r_err)
+	testing.expect(t, r_e == nil && r_st.exited && r_st.exit_code == 0)
+	testing.expect_value(t, string(r_out), "42\n")
+
+	rc_js := run_cli([]string{"exp", "build", app_p, "--out-dir", out_js})
+	testing.expect_value(t, rc_js, 0)
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_target_c/out_js/app.mjs"))
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_target_c/out_js/app.mjs.map"))
+	testing.expect(t, os.is_file("/tmp/exp_driver_test_target_c/out_js/app.d.ts"))
+}

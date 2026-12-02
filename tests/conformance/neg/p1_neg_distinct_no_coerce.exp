@@ -1,0 +1,8 @@
+-- feature: p1.type.distinct
+-- expect-error: E0038
+
+type UserId = distinct Int
+
+export fn badCoerce(id: UserId) -> UserId
+    id + 1
+end

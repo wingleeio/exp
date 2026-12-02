@@ -1,0 +1,9 @@
+-- feature: p1.val.bindings_assign
+-- expect-error: E0036
+
+topConst: Int = 10
+
+export fn badReassign() -> Int
+    topConst = 20
+    topConst
+end

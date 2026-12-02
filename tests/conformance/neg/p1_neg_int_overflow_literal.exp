@@ -1,0 +1,6 @@
+-- feature: p1.lex.int_float_literals
+-- expect-error: E0007
+
+export fn badIntRange() -> Int
+    9223372036854775808
+end

@@ -1,0 +1,46 @@
+-- feature: p1.ctrl.if_expressions
+-- expect-stdout: neg,zero,small,big
+-- expect-stdout: 2
+-- expect-stdout: yes
+-- assert-js: zero_runtime_bytes
+
+export fn classify(n: Int) -> String
+    if n < 0 then
+        "neg"
+    else if n == 0 then
+        "zero"
+    else if n < 10 then
+        "small"
+    else
+        "big"
+    end
+end
+
+export fn main()
+    s1 = classify(-5)
+    s2 = classify(0)
+    s3 = classify(5)
+    s4 = classify(100)
+    print("{s1},{s2},{s3},{s4}")
+
+    -- Omitted else yields Unit
+    hits = 0
+    if s1 == "neg" then
+        hits = hits + 1
+    end
+    if s2 == "other" then
+        hits = hits + 10
+    end
+    if s4 == "big" then
+        hits = hits + 1
+    end
+    print("{hits}")
+
+    -- Nested if expression
+    nested = if hits == 2 then
+        if s3 == "small" then "yes" else "no" end
+    else
+        "bad"
+    end
+    print(nested)
+end

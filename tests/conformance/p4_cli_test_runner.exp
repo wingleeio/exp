@@ -1,0 +1,67 @@
+-- feature: p4.cli.test_runner
+-- expect-stdout: test_di:Ada:guest
+-- expect-stdout: test_vclock_timeout:none
+-- expect-stdout: test_vclock_deadline:a50,b120,c400
+
+export type UserLookupErr
+    UserMissing(Int)
+end
+
+export effect UserRepo
+    getById(id: Int) -> String ! {Fail<UserLookupErr[UserMissing]>}
+end
+
+export handler MockUserRepo: UserRepo
+    fn getById(id)
+        if id == 1 then
+            "Ada"
+        else
+            fail(UserMissing(id))
+        end
+    end
+end
+
+export fn lookupOrGuest(id: Int) -> String ! {UserRepo}
+    handle UserRepo.getById(id) with
+        fn Fail.raise(UserMissing(_)) "guest" end
+    end
+end
+
+test("swappable test handler resolves UserRepo deterministically") do
+    use handle MockUserRepo
+    u1 = lookupOrGuest(1)
+    u2 = lookupOrGuest(404)
+    assertEq(u1, "Ada")
+    assertEq(u2, "guest")
+    print("test_di:{u1}:{u2}")
+end
+
+test("virtual clock advances instantaneously past timeout") do
+    res = Async.timeout(100.ms(), =>
+        Async.sleep(2_000.ms())
+        "late"
+    )
+    assertEq(res, None)
+    print("test_vclock_timeout:none")
+end
+
+test("virtual clock executes concurrent timers in exact deadline order") do
+    events = Ref.new([])
+    Async.scope do
+        _ = Async.spawn do
+            Async.sleep(400.ms())
+            events.set(events.get() ++ ["c400"])
+        end
+        _ = Async.spawn do
+            Async.sleep(50.ms())
+            events.set(events.get() ++ ["a50"])
+        end
+        _ = Async.spawn do
+            Async.sleep(120.ms())
+            events.set(events.get() ++ ["b120"])
+        end
+    end
+    joined = events.get().join(",")
+    assertEq(joined, "a50,b120,c400")
+    print("test_vclock_deadline:{joined}")
+end

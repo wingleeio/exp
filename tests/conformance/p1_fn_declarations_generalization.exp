@@ -1,0 +1,59 @@
+-- feature: p1.fn.declarations_generalization
+-- expect-stdout: 42,hello,true
+-- expect-stdout: 10:ok
+-- expect-stdout: 0,10,20
+-- expect-stdout: 10
+-- expect-stdout: 4
+-- expect-stdout: 6
+-- assert-js: zero_runtime_bytes
+
+export fn id(x)
+    x
+end
+
+export fn makePair(a, b)
+    (a, b)
+end
+
+export fn clampNonNeg(n: Int) -> Int
+    if n < 0 then return 0 end
+    if n > 20 then return 20 end
+    n
+end
+
+export fn earlyUnit(flag: Bool, out: Ref<Int>) -> Unit
+    if not flag then return end
+    out.set(10)
+end
+
+-- Mutually recursive SCC generalized together
+export fn ping(n: Int) -> Int
+    if n <= 0 then 0 else 1 + pong(n - 1) end
+end
+
+export fn pong(n: Int) -> Int
+    if n <= 0 then 0 else 1 + ping(n - 1) end
+end
+
+export fn main()
+    a = id(42)
+    b = id("hello")
+    c = id(true)
+    print("{a},{b},{c}")
+
+    (p0, p1) = makePair(10, "ok")
+    print("{p0}:{p1}")
+
+    print("{clampNonNeg(-5)},{clampNonNeg(10)},{clampNonNeg(99)}")
+
+    cell = Ref.new(0)
+    earlyUnit(false, cell)
+    earlyUnit(true, cell)
+    print("{cell.get()}")
+
+    print("{ping(4)}")
+
+    -- Monomorphic local closure
+    inc = x => x + 1
+    print("{inc(5)}")
+end

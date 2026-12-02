@@ -1,0 +1,30 @@
+-- feature: p4.inc.noop_rebuild
+-- expect-stdout: noop_geo:12.57
+-- expect-stdout: noop_svc:cache_hit:42
+-- assert-js: no_async_promise, monomorphic_fields
+
+import geo = "lib/geometry"
+
+export effect KeyCache
+    lookup(key: String) -> Int
+end
+
+export handler StaticCache(defaultVal: Int): KeyCache
+    fn lookup(_key)
+        defaultVal
+    end
+end
+
+export fn circleArea(radius: Float) -> Float
+    geo.area(geo.Shape.Circle(radius: radius))
+end
+
+export fn readMetric(key: String) -> Int ! {KeyCache}
+    KeyCache.lookup(key)
+end
+
+export fn main()
+    print("noop_geo:{circleArea(2.0):.2}")
+    v = handle readMetric("hits") with StaticCache(42) end
+    print("noop_svc:cache_hit:{v}")
+end

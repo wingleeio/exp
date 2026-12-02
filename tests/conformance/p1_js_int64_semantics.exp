@@ -1,0 +1,67 @@
+-- feature: p1.js.int64_semantics
+-- expect-stdout: bounds:-9223372036854775808,9223372036854775807
+-- expect-stdout: safe:9007199254740991,9007199254740992,9007199254740993,9007199254740991,-9007199254740992
+-- expect-stdout: mul:9223372030926249001,9223372030926249001
+-- expect-stdout: div:3074457345618258602,1,-4611686018427387904,-3,-1,-3,1
+-- expect-stdout: wrap:-9223372036854775808,9223372036854775807,-9223372036854775808
+-- expect-stdout: bits:-1,-9223372036854775808,4611686018427387904,9223372036854775807,-1
+-- expect-stdout: loop:499500
+-- assert-js: native_loop, no_async_promise
+
+export fn add64(a: Int, b: Int) -> Int
+    a + b
+end
+
+export fn mul64(a: Int, b: Int) -> Int
+    a * b
+end
+
+export fn sumRange(n: Int) -> Int
+    acc = 0
+    for i in 0..n do
+        acc = acc + i
+    end
+    acc
+end
+
+export fn main()
+    minI = -9223372036854775808
+    maxI = 9223372036854775807
+    print("bounds:{minI},{maxI}")
+
+    -- Exact transitions across 2^53 - 1 <-> 2^53 without IEEE-754 rounding loss
+    s0 = 9007199254740991
+    s1 = add64(s0, 1)
+    s2 = add64(s1, 1)
+    sBack = s2 - 2
+    sNeg = -9007199254740991 - 1
+    print("safe:{s0},{s1},{s2},{sBack},{sNeg}")
+
+    -- Exact 64-bit multiplication near MAX_I64
+    p1 = mul64(3037000499, 3037000499)
+    p2 = mul64(-3037000499, -3037000499)
+    print("mul:{p1},{p2}")
+
+    -- Division & remainder near 64-bit bounds and with negative operands
+    q1 = maxI / 3
+    r1 = maxI % 3
+    q2 = minI / 2
+    print("div:{q1},{r1},{q2},{-7 / 2},{-7 % 2},{7 / -2},{7 % -2}")
+
+    -- Wrapping arithmetic at 64-bit limits
+    w1 = maxI +% 1
+    w2 = minI -% 1
+    w3 = minI *% -1
+    print("wrap:{w1},{w2},{w3}")
+
+    -- 64-bit hex patterns and arithmetic vs logical right shifts
+    hNeg1 = 0xffff_ffff_ffff_ffff
+    hMin = 0x8000_0000_0000_0000
+    shl62 = 1 << 62
+    lshr1 = (-1) >>> 1
+    ashr1 = (-1) >> 1
+    print("bits:{hNeg1},{hMin},{shl62},{lshr1},{ashr1}")
+
+    -- Proven-safe fast loop
+    print("loop:{sumRange(1000)}")
+end

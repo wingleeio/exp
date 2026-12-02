@@ -1,0 +1,20 @@
+-- feature: p2.eff.declarations_bidirectional, p2.eff.unhandled_rejected
+-- expect-error: E0046
+
+type UserError
+    NotFound(Int)
+end
+
+effect Users
+    find(id: Int) -> String ! {Fail<UserError[NotFound]>}
+end
+
+handler EmptyUsers: Users
+    fn find(id) fail(NotFound(id)) end
+end
+
+-- Handles Users but forgets bidirectional Fail<UserError[NotFound]>
+export fn main()
+    name = handle Users.find(1) with EmptyUsers end
+    print(name)
+end

@@ -1,0 +1,18 @@
+-- feature: p1.type.abilities
+-- expect-error: E0057
+
+type Printable
+    fn format(self) -> String
+end
+
+type Item
+    Item(id: Int)
+end
+
+fn Item.format(self: Item) -> String
+    "first:{self.id}"
+end
+
+fn Item.format(self: Item) -> String
+    "second:{self.id}"
+end

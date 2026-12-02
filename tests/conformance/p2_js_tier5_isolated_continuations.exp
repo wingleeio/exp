@@ -1,0 +1,50 @@
+-- feature: p2.js.tier5_isolated_continuations
+-- expect-stdout: pure:5050
+-- expect-stdout: service:42
+-- expect-stdout: cps:11,12,21,22
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields, native_loop
+
+effect BaseVal
+    base() -> Int
+end
+
+effect Choose
+    pick() -> Bool
+end
+
+handler FixedBase: BaseVal
+    fn base() 40 end
+end
+
+export fn pureTriangular(n: Int) -> Int
+    acc = 0
+    for i in 1..=n do
+        acc = acc + i
+    end
+    acc
+end
+
+export fn runService() -> Int
+    use handle FixedBase
+    BaseVal.base() + 2
+end
+
+export fn runChoices() -> List<Int>
+    handle
+        a = if Choose.pick() then 10 else 20 end
+        b = if Choose.pick() then 1 else 2 end
+        a + b
+    with
+        fn value(x) [x] end
+        fn Choose.pick() with resume
+            resume(true) ++ resume(false)
+        end
+    end
+end
+
+export fn main()
+    print("pure:{pureTriangular(100)}")
+    print("service:{runService()}")
+    cs = runChoices()
+    print("cps:{cs[0]},{cs[1]},{cs[2]},{cs[3]}")
+end

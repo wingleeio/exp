@@ -1,0 +1,6 @@
+-- feature: p1.lex.int_float_literals
+-- expect-error: E0008
+
+export fn badLeadingDot() -> Float
+    .5
+end

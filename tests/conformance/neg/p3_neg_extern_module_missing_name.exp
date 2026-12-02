@@ -1,0 +1,7 @@
+-- feature: p3.interop.extern_module_global
+-- expect-error: E0055
+
+-- module: binding requires name:
+#extern(js, module: "node:path")
+fn badExternModuleNoName(a: String, b: String) -> String
+end

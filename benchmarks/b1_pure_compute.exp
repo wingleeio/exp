@@ -1,0 +1,118 @@
+-- B1 / B2 Pure Compute Benchmark
+-- Pure module (empty effect row, no control effects, no Async):
+--   1. Shape area summation over 100,000 shapes (EXAMPLES.md §1)
+--   2. Iterative Fibonacci / numerical loop (20,000 calls over n = 30..45)
+--   3. Monomorphic record transformation loop (100,000 physics steps)
+
+export type Shape
+    Circle(radius: Float)
+    Rect(w: Float, h: Float)
+end
+
+export fn area(shape: Shape) -> Float
+    match shape with
+        Circle(r) then Float.pi * r * r
+        Rect(w, h) if w == h then w * w
+        Rect(w, h) then w * h
+    end
+end
+
+export fn totalArea(shapes: List<Shape>) -> Float
+    sum = 0.0
+    for s in shapes do
+        sum = sum + area(s)
+    end
+    sum
+end
+
+fn fibIter(n: Int) -> Int
+    a = 0
+    b = 1
+    for _ in 0..n do
+        next = a + b
+        a = b
+        b = next
+    end
+    a
+end
+
+fn fibSum(reps: Int) -> Float
+    acc = 0.0
+    for i in 0..reps do
+        n = 30 + (i % 16)
+        acc = acc + fibIter(n).toFloat()
+    end
+    acc
+end
+
+export fn stepParticle(
+    p: { x: Float, y: Float, vx: Float, vy: Float },
+    dt: Float,
+) -> { x: Float, y: Float, vx: Float, vy: Float }
+    {
+        x: p.x + p.vx * dt,
+        y: p.y + p.vy * dt,
+        vx: p.vx * 0.9999,
+        vy: p.vy * 0.9999 - 9.81 * dt,
+    }
+end
+
+fn transformRecords(steps: Int) -> Float
+    p = { x: 1.0, y: 2.0, vx: 3.5, vy: -1.25 }
+    acc = 0.0
+    for _ in 0..steps do
+        p = stepParticle(p, 0.016)
+        acc = acc + p.x - p.y
+    end
+    acc
+end
+
+export fn setup() -> List<Shape>
+    seed: List<Shape> = [
+        Circle(radius: 1.5),
+        Rect(w: 2.0, h: 2.0),
+        Rect(w: 3.0, h: 4.5),
+        Circle(radius: 2.25),
+        Rect(w: 5.0, h: 1.5),
+        Circle(radius: 0.75),
+        Rect(w: 4.0, h: 4.0),
+        Rect(w: 1.25, h: 6.5),
+        Circle(radius: 3.5),
+        Rect(w: 2.5, h: 3.5),
+        Circle(radius: 1.25),
+        Rect(w: 3.0, h: 3.0),
+        Rect(w: 4.25, h: 2.75),
+        Circle(radius: 2.75),
+        Rect(w: 6.0, h: 1.25),
+        Circle(radius: 0.5),
+        Rect(w: 5.5, h: 5.5),
+        Rect(w: 2.25, h: 7.0),
+        Circle(radius: 4.0),
+        Rect(w: 1.75, h: 3.25),
+        Circle(radius: 1.85),
+        Rect(w: 2.8, h: 2.8),
+        Rect(w: 3.6, h: 4.1),
+        Circle(radius: 2.1),
+        Rect(w: 4.5, h: 2.2),
+    ]
+    -- 25 -> 50 -> ... -> 51,200, then sum to exact 100,000 shapes
+    s50 = seed ++ seed
+    s100 = s50 ++ s50
+    s200 = s100 ++ s100
+    s400 = s200 ++ s200
+    s800 = s400 ++ s400
+    s1600 = s800 ++ s800
+    s3200 = s1600 ++ s1600
+    s6400 = s3200 ++ s3200
+    s12800 = s6400 ++ s6400
+    s25600 = s12800 ++ s12800
+    s51200 = s25600 ++ s25600
+    s51200 ++ s25600 ++ s12800 ++ s6400 ++ s3200 ++ s800
+end
+
+export fn bench(shapes: List<Shape>) -> Float
+    a = totalArea(shapes)
+    f = fibSum(20000) * 1e-6
+    r = transformRecords(100000) * 1e-4
+    a + f + r
+end

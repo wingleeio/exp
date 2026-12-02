@@ -1,0 +1,388 @@
+-- feature: p5.backend.effects_cleanup_lowering
+-- check-c-backend: true
+-- expect-stdout: service:100|150|2|deposit:100,deposit:50|firstclass:42
+-- expect-stdout: wired:reordered:150|use_handle:225:2
+-- expect-stdout: subtract:ok:100|invalid|notfound|frozen|unavail|zero|nonzero:-7
+-- expect-stdout: catchall:ok:42:tries=3|fail:nf:9:tries=2|multi:frozen:u2|unavail|pure:77:tries=1
+-- expect-stdout: escape:3,4|none|inner_defer|outer_val
+-- expect-stdout: lifo_normal:close:r2,d2,close:r1,d1
+-- expect-stdout: lifo_return:10:d2,close:r1,d1
+-- expect-stdout: lifo_break:close:r0,iter:0,close:r1,iter:1,outer
+-- expect-stdout: lifo_continue:body:0,c:0,c:1,body:2,c:2
+-- expect-stdout: lifo_fail:caught:boom|inner_defer_ok,close:r1,d1
+-- expect-stdout: lifo_escape:escaped|d2,close:r1,d1
+-- assert-js: no_async_promise, no_new_error, try_finally
+
+type AcctErr
+    InvalidAmt(Int)
+    NotFound(Int)
+    Frozen(String)
+end
+
+type GatewayErr
+    Unavailable
+end
+
+type CleanupErr
+    Boom
+    InnerErr
+end
+
+effect KVStore
+    get(key: String) -> Option<Int>
+    put(key: String, val: Int) -> Unit
+end
+
+effect Audit
+    record(msg: String) -> Unit
+end
+
+effect Accounts
+    deposit(id: Int, amt: Int) -> Int ! {Fail<AcctErr[InvalidAmt | NotFound | Frozen]>}
+end
+
+handler MemKV: KVStore
+    store = Ref.new([:])
+    fn get(key) store.get().get(key) end
+    fn put(key, val) store.set(store.get().set(key, val)) end
+end
+
+handler AuditLog(entries: Ref<List<String>>): Audit
+    fn record(msg)
+        entries.set(entries.get() ++ [msg])
+    end
+end
+
+handler LiveAccounts: Accounts
+    fn deposit(id, amt)
+        if amt <= 0 then fail(InvalidAmt(amt)) end
+        if id == 99 then fail(Frozen("u99")) end
+        if id <= 0 then fail(NotFound(id)) end
+        key = "acct:{id}"
+        prev = match KVStore.get(key) with
+            Some(v) then v
+            None then 0
+        end
+        next = prev + amt
+        KVStore.put(key, next)
+        Audit.record("deposit:{amt}")
+        next
+    end
+end
+
+fn runUseHandle() -> String
+    logs = Ref.new([])
+    use handle LiveAccounts, MemKV, AuditLog(logs)
+    res = handle
+        _ = Accounts.deposit(1, 100)
+        Accounts.deposit(1, 125)
+    with
+        fn Fail.raise(_) -1 end
+    end
+    "use_handle:{res}:{logs.get().len()}"
+end
+
+-- Multi-stage constructor subtraction across two error types
+fn multiOp(code: Int) -> String ! {Fail<AcctErr[InvalidAmt | NotFound | Frozen]>, Fail<GatewayErr[Unavailable]>}
+    if code == 1 then fail(InvalidAmt(-1)) end
+    if code == 2 then fail(NotFound(2)) end
+    if code == 3 then fail(Frozen("u3")) end
+    if code == 4 then fail(Unavailable) end
+    "ok:100"
+end
+
+fn minusInvalid(code: Int) -> String ! {Fail<AcctErr[NotFound | Frozen]>, Fail<GatewayErr[Unavailable]>}
+    handle multiOp(code) with
+        fn Fail.raise(InvalidAmt(_)) "invalid" end
+    end
+end
+
+fn minusAcct(code: Int) -> String ! {Fail<GatewayErr[Unavailable]>}
+    handle minusInvalid(code) with
+        fn Fail.raise(NotFound(_)) "notfound" end
+        fn Fail.raise(Frozen(_)) "frozen" end
+    end
+end
+
+fn runSubtracted(code: Int) -> String
+    handle minusAcct(code) with
+        fn Fail.raise(Unavailable) "unavail" end
+    end
+end
+
+fn refutableForward(amt: Int) -> String
+    handle
+        handle
+            fail(InvalidAmt(amt))
+        with
+            fn Fail.raise(InvalidAmt(0)) "zero" end
+        end
+    with
+        fn Fail.raise(InvalidAmt(v)) "nonzero:{v}" end
+    end
+end
+
+-- Error-polymorphic catch-all (Error<u>) re-raise combinator
+fn retrySync(maxAttempts: Int, tries: Ref<Int>, f)
+    attempt = 1
+    loop do
+        tries.set(attempt)
+        res = handle
+            Some(f())
+        with
+            fn Fail.raise(err)
+                if attempt >= maxAttempts then
+                    fail(err)
+                end
+                None
+            end
+        end
+        match res with
+            Some(v) then return v
+            None then attempt = attempt + 1
+        end
+    end
+    f()
+end
+
+fn flakyAcct(counter: Ref<Int>) -> Int ! {Fail<AcctErr[NotFound]>}
+    n = counter.get() + 1
+    counter.set(n)
+    if n < 3 then fail(NotFound(9)) end
+    42
+end
+
+fn dualFail(which: Int) -> Int ! {Fail<AcctErr[Frozen]>, Fail<GatewayErr[Unavailable]>}
+    if which == 1 then fail(Frozen("u2")) else fail(Unavailable) end
+end
+
+-- Escape across nested loops and nested escape with defer
+fn findPair(target: Int) -> String
+    escape do |exit|
+        for r in 1..=5 do
+            for c in 1..=5 do
+                if r * c == target then
+                    exit("{r},{c}")
+                end
+            end
+        end
+        "none"
+    end
+end
+
+fn nestedEscapeDefer() -> String
+    trace = Ref.new([])
+    out = escape do |exitOuter|
+        _ = escape do |exitInner|
+            defer trace.set(trace.get() ++ ["inner_defer"])
+            if false then exitInner("never") end
+            exitOuter("outer_val")
+        end
+        "unreachable"
+    end
+    "{trace.get()[0]}|{out}"
+end
+
+-- Affine resource + defer strict LIFO cleanup across all 6 exit paths
+type Handle
+    Handle(name: String, log: Ref<List<String>>)
+end
+
+fn Handle.close(h: Handle)
+    h.log.set(h.log.get() ++ ["close:{h.name}"])
+end
+
+fn pushLog(log: Ref<List<String>>, s: String)
+    log.set(log.get() ++ [s])
+end
+
+fn lifoNormal(log: Ref<List<String>>)
+    defer pushLog(log, "d1")
+    r1 = Handle("r1", log)
+    defer do
+        pushLog(log, "d2")
+    end
+    r2 = Handle("r2", log)
+    _ = r1.name
+    _ = r2.name
+end
+
+fn lifoReturn(log: Ref<List<String>>) -> Int
+    defer pushLog(log, "d1")
+    r1 = Handle("r1", log)
+    _ = r1.name
+    if true then
+        defer pushLog(log, "d2")
+        return 10
+    end
+    0
+end
+
+fn lifoBreak(log: Ref<List<String>>)
+    defer pushLog(log, "outer")
+    for i in 0..5 do
+        defer pushLog(log, "iter:{i}")
+        r = Handle("r{i}", log)
+        _ = r.name
+        if i == 1 then break end
+    end
+end
+
+fn lifoContinue(log: Ref<List<String>>)
+    for i in 0..3 do
+        defer pushLog(log, "c:{i}")
+        if i == 1 then continue end
+        pushLog(log, "body:{i}")
+    end
+end
+
+fn lifoFailBody(log: Ref<List<String>>) -> String ! {Fail<CleanupErr[Boom]>}
+    defer pushLog(log, "d1")
+    r1 = Handle("r1", log)
+    _ = r1.name
+    defer do
+        tag = handle
+            fail(InnerErr)
+        with
+            fn Fail.raise(InnerErr) "inner_defer_ok" end
+        end
+        pushLog(log, tag)
+    end
+    fail(Boom)
+end
+
+fn lifoEscape(log: Ref<List<String>>) -> String
+    escape do |exit|
+        defer pushLog(log, "d1")
+        r1 = Handle("r1", log)
+        _ = r1.name
+        defer pushLog(log, "d2")
+        exit("escaped")
+        "unreachable"
+    end
+end
+
+export fn main()
+    -- 1. Dependency-wired service handlers & first-class service value
+    logs1 = Ref.new([])
+    (b1, b2) = handle
+        handle
+            v1 = Accounts.deposit(1, 100)
+            v2 = Accounts.deposit(1, 50)
+            (v1, v2)
+        with
+            fn Fail.raise(_) (-1, -1) end
+        end
+    with
+        AuditLog(logs1)
+        LiveAccounts
+        MemKV
+    end
+    directKv = MemKV
+    directKv.put("k", 42)
+    fcVal = match directKv.get("k") with
+        Some(v) then v
+        None then -1
+    end
+    l1Joined = logs1.get().join(",")
+    print("service:{b1}|{b2}|{logs1.get().len()}|{l1Joined}|firstclass:{fcVal}")
+
+    -- Out-of-order wiring + use handle
+    logs2 = Ref.new([])
+    reord = handle
+        handle
+            _ = Accounts.deposit(2, 75)
+            Accounts.deposit(2, 75)
+        with
+            fn Fail.raise(_) -1 end
+        end
+    with
+        MemKV
+        AuditLog(logs2)
+        LiveAccounts
+    end
+    print("wired:reordered:{reord}|{runUseHandle()}")
+
+    -- 2. Constructor subtraction + refutable forwarding
+    s0 = runSubtracted(0)
+    s1 = runSubtracted(1)
+    s2 = runSubtracted(2)
+    s3 = runSubtracted(3)
+    s4 = runSubtracted(4)
+    print("subtract:{s0}|{s1}|{s2}|{s3}|{s4}|{refutableForward(0)}|{refutableForward(-7)}")
+
+    -- 3. Error<u> catch-all polymorphic re-raise
+    cOk = Ref.new(0)
+    tOk = Ref.new(0)
+    vOk = handle
+        retrySync(3, tOk, => flakyAcct(cOk))
+    with
+        fn Fail.raise(NotFound(_)) -1 end
+    end
+
+    cFail = Ref.new(0)
+    tFail = Ref.new(0)
+    vFail = handle
+        n = retrySync(2, tFail, => flakyAcct(cFail))
+        "ok:{n}"
+    with
+        fn Fail.raise(NotFound(id)) "nf:{id}" end
+    end
+
+    tM1 = Ref.new(0)
+    m1 = handle
+        _ = retrySync(2, tM1, => dualFail(1))
+        "ok"
+    with
+        fn Fail.raise(Frozen(u)) "frozen:{u}" end
+        fn Fail.raise(Unavailable) "unavail" end
+    end
+    tM2 = Ref.new(0)
+    m2 = handle
+        _ = retrySync(2, tM2, => dualFail(2))
+        "ok"
+    with
+        fn Fail.raise(Frozen(u)) "frozen:{u}" end
+        fn Fail.raise(Unavailable) "unavail" end
+    end
+
+    tPure = Ref.new(0)
+    vPure = retrySync(3, tPure, => 77)
+    print("catchall:ok:{vOk}:tries={tOk.get()}|fail:{vFail}:tries={tFail.get()}|multi:{m1}|{m2}|pure:{vPure}:tries={tPure.get()}")
+
+    -- 4. Escape
+    print("escape:{findPair(12)}|{findPair(99)}|{nestedEscapeDefer()}")
+
+    -- 5. Affine + defer LIFO across all 6 exit paths
+    lg1 = Ref.new([])
+    lifoNormal(lg1)
+    j1 = lg1.get().join(",")
+    print("lifo_normal:{j1}")
+
+    lg2 = Ref.new([])
+    rv = lifoReturn(lg2)
+    j2 = lg2.get().join(",")
+    print("lifo_return:{rv}:{j2}")
+
+    lg3 = Ref.new([])
+    lifoBreak(lg3)
+    j3 = lg3.get().join(",")
+    print("lifo_break:{j3}")
+
+    lg4 = Ref.new([])
+    lifoContinue(lg4)
+    j4 = lg4.get().join(",")
+    print("lifo_continue:{j4}")
+
+    lg5 = Ref.new([])
+    fres = handle lifoFailBody(lg5) with
+        fn Fail.raise(Boom) "caught:boom" end
+    end
+    j5 = lg5.get().join(",")
+    print("lifo_fail:{fres}|{j5}")
+
+    lg6 = Ref.new([])
+    eres = lifoEscape(lg6)
+    j6 = lg6.get().join(",")
+    print("lifo_escape:{eres}|{j6}")
+end

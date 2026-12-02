@@ -1,0 +1,94 @@
+-- feature: p2.eff.declarations_bidirectional
+-- expect-stdout: ok:1:Ada
+-- expect-stdout: invalid:0
+-- expect-stdout: missing:42
+-- expect-stdout: banned:spam
+-- expect-stdout: db:timeout
+-- expect-stdout: kv:10,25,none
+-- assert-js: no_async_promise, no_new_error, monomorphic_fields
+
+export type UserError
+    InvalidId(Int)
+    NotFound(Int)
+    Banned(String)
+end
+
+export type DbError
+    Timeout
+    Disconnected
+end
+
+export effect Users
+    find(id: Int) -> { id: Int, name: String } ! {Fail<UserError[NotFound | Banned]>, Fail<DbError>}
+end
+
+effect KvStore<v>
+    get(key: String) -> Option<v>
+    put(key: String, val: v) -> Unit
+end
+
+export fn loadProfile(id: Int) -> { id: Int, name: String } ! {Users, Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError>}
+    if id <= 0 then fail(InvalidId(id)) end
+    Users.find(id)
+end
+
+handler TestUsers: Users
+    fn find(id)
+        if id == 1 then
+            { id: 1, name: "Ada" }
+        else if id == 2 then
+            fail(Banned("spam"))
+        else if id == 9 then
+            fail(Timeout)
+        else
+            fail(NotFound(id))
+        end
+    end
+end
+
+handler MemIntStore: KvStore<Int>
+    store = Ref.new([:])
+    fn get(key) store.get().get(key) end
+    fn put(key, val) store.set(store.get().set(key, val)) end
+end
+
+export fn lookupSummary(id: Int) -> String
+    handle
+        u = loadProfile(id)
+        "ok:{u.id}:{u.name}"
+    with
+        TestUsers
+        fn Fail.raise(InvalidId(n)) "invalid:{n}" end
+        fn Fail.raise(NotFound(n)) "missing:{n}" end
+        fn Fail.raise(Banned(reason)) "banned:{reason}" end
+        fn Fail.raise(Timeout) "db:timeout" end
+        fn Fail.raise(Disconnected) "db:disc" end
+    end
+end
+
+fn showOptInt(o: Option<Int>) -> String
+    match o with
+        Some(n) then "{n}"
+        None then "none"
+    end
+end
+
+export fn main()
+    print(lookupSummary(1))
+    print(lookupSummary(0))
+    print(lookupSummary(42))
+    print(lookupSummary(2))
+    print(lookupSummary(9))
+
+    kvRes = handle
+        KvStore.put("a", 10)
+        KvStore.put("b", 25)
+        a = showOptInt(KvStore.get("a"))
+        b = showOptInt(KvStore.get("b"))
+        c = showOptInt(KvStore.get("c"))
+        "kv:{a},{b},{c}"
+    with
+        MemIntStore
+    end
+    print(kvRes)
+end

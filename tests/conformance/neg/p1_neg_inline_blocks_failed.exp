@@ -1,0 +1,7 @@
+-- feature: p1.ctrl.combinator_inlining, p1.lex.attributes
+-- expect-error: E0060
+
+#inline_blocks
+export fn badInline(xs: List<Int>, f: (Int) -> Int) -> List<Int>
+    xs.map(f)
+end

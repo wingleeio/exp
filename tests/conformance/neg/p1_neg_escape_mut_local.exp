@@ -1,0 +1,14 @@
+-- feature: p1.fn.escape_modes
+-- expect-error: E0048
+
+fn keepCallback(f: () -> Int) -> () -> Int
+    f
+end
+
+export fn badEscape() -> () -> Int
+    count = 0
+    keepCallback do
+        count = count + 1
+        count
+    end
+end

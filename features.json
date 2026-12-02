@@ -1,0 +1,1480 @@
+{
+  "generated_by": "tools/gen_features.py",
+  "summary": {
+    "total": 92,
+    "passing": 92,
+    "failing": 0,
+    "not_started": 0,
+    "excluded": 0,
+    "by_phase": {
+      "1": {
+        "total": 37,
+        "passing": 37,
+        "failing": 0,
+        "not_started": 0,
+        "excluded": 0
+      },
+      "2": {
+        "total": 20,
+        "passing": 20,
+        "failing": 0,
+        "not_started": 0,
+        "excluded": 0
+      },
+      "3": {
+        "total": 15,
+        "passing": 15,
+        "failing": 0,
+        "not_started": 0,
+        "excluded": 0
+      },
+      "4": {
+        "total": 16,
+        "passing": 16,
+        "failing": 0,
+        "not_started": 0,
+        "excluded": 0
+      },
+      "5": {
+        "total": 4,
+        "passing": 4,
+        "failing": 0,
+        "not_started": 0,
+        "excluded": 0
+      }
+    }
+  },
+  "features": [
+    {
+      "id": "p1.core.ir_verifier",
+      "phase": 1,
+      "area": "core_ir",
+      "title": "Verified typed Core IR checking symbol binding, types, capability slots, tail calls, uniqueness, and linearity invariants",
+      "spec_ref": "EXP_STYLE.md 11.1-11.4",
+      "required_checks": [
+        "unit_odin",
+        "differential_t0_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_core_ir_verifier.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.ctrl.combinator_inlining",
+      "phase": 1,
+      "area": "control_flow",
+      "title": "Literal-block inlining for each/map/filter/fold with #inline_blocks proof and zero closure allocation",
+      "spec_ref": "LANGUAGE.md §4, EXP_STYLE.md 12.1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_ctrl_combinator_inlining.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.ctrl.if_expressions",
+      "phase": 1,
+      "area": "control_flow",
+      "title": "if/then/else/end expressions, else if chains with single closing end, and omitted else yielding Unit",
+      "spec_ref": "LANGUAGE.md §4",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_ctrl_if_expressions.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.ctrl.loops_native",
+      "phase": 1,
+      "area": "control_flow",
+      "title": "Structured for/while/loop/break/continue lowering to native JS loops, irrefutable loop pattern vars, and loop-boundary rejection",
+      "spec_ref": "LANGUAGE.md §4, EXP_STYLE.md 12.1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_ctrl_loops_native.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.ctrl.match_maranget",
+      "phase": 1,
+      "area": "control_flow",
+      "title": "match/with/end with constructors, literals, records, tuples, list cons, or-patterns, guards, wildcards, and Maranget exhaustiveness",
+      "spec_ref": "LANGUAGE.md §4",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_ctrl_match_maranget.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.fn.declarations_generalization",
+      "phase": 1,
+      "area": "functions",
+      "title": "fn declarations, implicit block return, early return (disallowed in lambdas/do), rank-1 SCC generalization, monomorphic locals",
+      "spec_ref": "LANGUAGE.md §3",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_fn_declarations_generalization.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.fn.escape_modes",
+      "phase": 1,
+      "area": "functions",
+      "title": "Inferred second-class blocks vs first-class closures (enclosing local mutation allowed in blocks, rejected in escaping closures)",
+      "spec_ref": "LANGUAGE.md §3",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_fn_escape_modes.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.fn.lambdas_do_blocks",
+      "phase": 1,
+      "area": "functions",
+      "title": "Single-expression lambdas, zero-arg thunks, field accessors (.name), trailing do |x| ... end blocks, and function references",
+      "spec_ref": "LANGUAGE.md §3",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_fn_lambdas_do_blocks.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.fn.method_resolution",
+      "phase": 1,
+      "area": "functions",
+      "title": "Four-step method resolution (record field, nominal method, ability method, lexical UCS), static T.f, and bound method references",
+      "spec_ref": "LANGUAGE.md §3",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict"
+      ],
+      "tests": [
+        "tests/conformance/p1_fn_method_resolution.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.fn.proper_tail_calls",
+      "phase": 1,
+      "area": "functions",
+      "title": "Guaranteed proper tail calls (self and mutual) and #tail verification when defer/close prevents tail position",
+      "spec_ref": "LANGUAGE.md §3",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_fn_proper_tail_calls.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.fn.use_desugaring",
+      "phase": 1,
+      "area": "functions",
+      "title": "Callback flattening via use expr and use a, b = expr desugaring to trailing do blocks",
+      "spec_ref": "LANGUAGE.md §3",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_fn_use_desugaring.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.js.int64_semantics",
+      "phase": 1,
+      "area": "js_lowering",
+      "title": "Exact 64-bit signed Int semantics in JS (safe fast paths + range-checked BigInt fallback, overflow trapping at 2^53 and 2^63 bounds)",
+      "spec_ref": "EXP_STYLE.md 12.7",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_js_int64_semantics.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.js.monomorphic_shapes",
+      "phase": 1,
+      "area": "js_lowering",
+      "title": "Monomorphic JS object shapes: canonical field order, compact integer variant tags, erased distinct, no eval/with/Proxy/delete",
+      "spec_ref": "EXP_STYLE.md 12.5",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_js_monomorphic_shapes.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.js.sourcemaps_dts",
+      "phase": 1,
+      "area": "js_lowering",
+      "title": "Valid ES2022+ ESM output with accurate Source Map v3 and strict TypeScript .d.ts passing tsc --noEmit --strict",
+      "spec_ref": "EXP_STYLE.md 12.6",
+      "required_checks": [
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_js_sourcemaps_dts.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.js.tier0_zero_runtime",
+      "phase": 1,
+      "area": "js_lowering",
+      "title": "Tier 0 pure module lowering: 0 runtime bytes imported/inlined (B2) and near-handwritten pure JS speed (B1)",
+      "spec_ref": "EXP_STYLE.md 12.1 (B1, B2)",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p1_js_tier0_zero_runtime.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.attributes",
+      "phase": 1,
+      "area": "lexical",
+      "title": "Declaration attributes (#tail, #inline_blocks, #extern) parsing and compile-time guarantee verification",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_attributes.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.comments_shebang",
+      "phase": 1,
+      "area": "lexical",
+      "title": "Line comments (--), declaration doc comments (---), and byte-0 shebang (#!)",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_comments_shebang.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.identifiers_case",
+      "phase": 1,
+      "area": "lexical",
+      "title": "Lexical capitalization separating type and value namespaces, capitalized top-level fn, and symbol-free pattern parsing",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_identifiers_case.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.int_float_literals",
+      "phase": 1,
+      "area": "lexical",
+      "title": "Decimal/hex/binary/octal integer literals with underscores, 64-bit bounds, float syntax, and Int/Float literal polymorphism",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_int_float_literals.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.keywords",
+      "phase": 1,
+      "area": "lexical",
+      "title": "Reserved keywords (23), literal/operator words, contextual words, and keywords in record field positions",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_keywords.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.newline_rule",
+      "phase": 1,
+      "area": "lexical",
+      "title": "Free-form newline expression termination and continuation tokens (leading dot chaining, binary operators, delimiters)",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_newline_rule.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.operators_precedence",
+      "phase": 1,
+      "area": "lexical",
+      "title": "Full operator precedence and associativity (bitwise tighter than comparison, non-associative comparisons, wrapping ops, shifts, ranges)",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_operators_precedence.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.lex.strings_interpolation",
+      "phase": 1,
+      "area": "lexical",
+      "title": "String escapes, Unicode escapes, Show interpolation, compile-time format specs, literal brace heuristics, and dedented raw strings",
+      "spec_ref": "LANGUAGE.md §1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_lex_strings_interpolation.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.mod.import_export",
+      "phase": 1,
+      "area": "modules",
+      "title": "Static import/export directives, default alias derivation, pure top-level bindings, qualified access, and prelude shadowing",
+      "spec_ref": "LANGUAGE.md §10",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_mod_import_export.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.oracle.t0_differential",
+      "phase": 1,
+      "area": "oracle",
+      "title": "T0 definitional reference evaluator matching JS backend on values, stdout traces, and defects",
+      "spec_ref": "EXP_STYLE.md 11.6, 15.1",
+      "required_checks": [
+        "differential_t0_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_oracle_t0_differential.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.parse.full_grammar",
+      "phase": 1,
+      "area": "parser",
+      "title": "Flat index-addressed parser covering all LANGUAGE.md §12 EBNF productions with explicit bounded stack",
+      "spec_ref": "LANGUAGE.md §12",
+      "required_checks": [
+        "differential_t0_js",
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p1_parse_full_grammar.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.abilities",
+      "phase": 1,
+      "area": "types",
+      "title": "Single-parameter coherent abilities (orphan/no-overlap rules), structural Show/Eq/Ord derivation + overrides, split arithmetic abilities",
+      "spec_ref": "LANGUAGE.md §5",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_abilities.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.distinct",
+      "phase": 1,
+      "area": "types",
+      "title": "Zero-cost runtime-erased distinct types (UserId(5), .value(), pattern unwrap, preserved numeric arithmetic without implicit coercion)",
+      "spec_ref": "LANGUAGE.md §5, EXP_STYLE.md 12.5",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_distinct.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.named_records_defaults",
+      "phase": 1,
+      "area": "types",
+      "title": "Named structural record aliases, default field values, automatic Option<T> = None defaults, and trailing named arguments",
+      "spec_ref": "LANGUAGE.md §5",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_named_records_defaults.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.primitives_int_float",
+      "phase": 1,
+      "area": "types",
+      "title": "Primitives Unit, Never, Bool, 64-bit signed Int (trapping + wrapping ops), IEEE-754 Float (canonical NaN, -0.0), UTF-8 String, Bytes",
+      "spec_ref": "LANGUAGE.md §5",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_primitives_int_float.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.records_row_poly",
+      "phase": 1,
+      "area": "types",
+      "title": "Structural records with scoped-label row polymorphism ({ name: a | r }) and canonical field ordering",
+      "spec_ref": "LANGUAGE.md §5",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_records_row_poly.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.row_mapping",
+      "phase": 1,
+      "area": "types",
+      "title": "Decidable first-order Rose-style row mapping (Row.map, Row.fold) over records at each field's concrete type",
+      "spec_ref": "LANGUAGE.md §9",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_row_mapping.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.tuples_collections",
+      "phase": 1,
+      "area": "types",
+      "title": "Tuples (.0/.1), List<T>, Vector<T>, deterministic sorted Map<K, V>, and indexing contract (xs[i] defect vs xs.get(i) Option)",
+      "spec_ref": "LANGUAGE.md §5",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_tuples_collections.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.type.variants_nominal_records",
+      "phase": 1,
+      "area": "types",
+      "title": "Variant sum types, scoped constructor resolution (Type.Ctor vs bare unique/expected/local), and single-constructor nominal records",
+      "spec_ref": "LANGUAGE.md §5",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_type_variants_nominal_records.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.val.bindings_assign",
+      "phase": 1,
+      "area": "values",
+      "title": "Implicit declare-or-assign (x = expr), no shadowing, unused variable errors, _ discard, pure top-level constants, optional annotations",
+      "spec_ref": "LANGUAGE.md §2",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_val_bindings_assign.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.val.mutable_value_semantics",
+      "phase": 1,
+      "area": "values",
+      "title": "Field and index update value semantics (user.age = 37, scores[i] = 10) with uniqueness-based in-place lowering",
+      "spec_ref": "LANGUAGE.md §2, EXP_STYLE.md 12.4",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p1_val_mutable_value_semantics.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p1.val.pattern_bindings_refinement",
+      "phase": 1,
+      "area": "values",
+      "title": "Irrefutable pattern bindings on =, rejection of refutable = patterns, and match scrutinee variable refinement",
+      "spec_ref": "LANGUAGE.md §2",
+      "required_checks": [
+        "differential_t0_js",
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p1_val_pattern_bindings_refinement.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.ctrl.multishot_resume",
+      "phase": 2,
+      "area": "control_handlers",
+      "title": "Multi-shot with resume control handlers (deep continuations resumed multiple times with isolated state)",
+      "spec_ref": "LANGUAGE.md §6",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_ctrl_multishot_resume.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.ctrl.oneshot_resume",
+      "phase": 2,
+      "area": "control_handlers",
+      "title": "Non-tail one-shot with resume control handlers and fn value(x) return transformation clauses",
+      "spec_ref": "LANGUAGE.md §6",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_ctrl_oneshot_resume.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.eff.capability_classes",
+      "phase": 2,
+      "area": "effects",
+      "title": "Static capability classification (Service, Root control, Scoped control) rejecting escaping capture of scoped control capabilities",
+      "spec_ref": "LANGUAGE.md §6, EXP_STYLE.md 10.3",
+      "required_checks": [
+        "differential_t0_js",
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p2_eff_capability_classes.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.eff.declarations_bidirectional",
+      "phase": 2,
+      "area": "effects",
+      "title": "Effect declarations including bidirectional effect annotations on operations (op() -> T ! {Fail<...>})",
+      "spec_ref": "LANGUAGE.md §6",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict"
+      ],
+      "tests": [
+        "tests/conformance/p2_eff_declarations_bidirectional.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.eff.dependency_wiring",
+      "phase": 2,
+      "area": "effects",
+      "title": "Compile-time dependency-wired handle ... with H1, H2 and use handle ... (Effect-TS Context/Layer parity), cycles error, unused warn, ordering",
+      "spec_ref": "LANGUAGE.md §6, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_eff_dependency_wiring.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.eff.escape_effect",
+      "phase": 2,
+      "area": "effects",
+      "title": "Prelude escape do |exit| ... end structured non-local exit with a value across nested loops and callbacks",
+      "spec_ref": "LANGUAGE.md §4, EXP_STYLE.md 12.1",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_eff_escape_effect.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.eff.lexical_tunneling",
+      "phase": 2,
+      "area": "effects",
+      "title": "Lexical capability passing, opaque row-variable tunneling preventing accidental interception, latent callee effects, zero params for pure fn",
+      "spec_ref": "LANGUAGE.md §6",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_eff_lexical_tunneling.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.eff.service_handlers",
+      "phase": 2,
+      "area": "effects",
+      "title": "Tail-resumptive service handlers, handler init statements/locals, and first-class handler values with multiple instances",
+      "spec_ref": "LANGUAGE.md §6",
+      "required_checks": [
+        "differential_t0_js",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_eff_service_handlers.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.eff.unhandled_rejected",
+      "phase": 2,
+      "area": "effects",
+      "title": "Compile-time rejection of unhandled effects at entry points and sound effect-row checking",
+      "spec_ref": "EXP_STYLE.md 10.6",
+      "required_checks": [
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p2_eff_unhandled_rejected.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.err.catch_all_polymorphic",
+      "phase": 2,
+      "area": "typed_errors",
+      "title": "Catch-all handler receiving Error<U> and re-raising exact polymorphic error union U via fail(e)",
+      "spec_ref": "LANGUAGE.md §6",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_err_catch_all_polymorphic.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.err.constructor_subtraction",
+      "phase": 2,
+      "area": "typed_errors",
+      "title": "Constructor-level subtraction when handling Fail.raise patterns, full elimination of handled types, forwarding of unhandled constructors",
+      "spec_ref": "LANGUAGE.md §6",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_err_constructor_subtraction.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.err.defects_separation",
+      "phase": 2,
+      "area": "typed_errors",
+      "title": "Strict separation of defects (panic, assert, assertEq, overflow, OOB, missing key, unwrap) from Fail<E>; supervisor boundary trapping",
+      "spec_ref": "LANGUAGE.md §6, EXP_STYLE.md 10.4",
+      "required_checks": [
+        "differential_t0_js",
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p2_err_defects_separation.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.err.restrictable_fail",
+      "phase": 2,
+      "area": "typed_errors",
+      "title": "Restrictable typed error sets Fail<T[A | B]>, multi-type error rows, and exhaustiveness relative to restricted constructor sets",
+      "spec_ref": "LANGUAGE.md §6, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_err_restrictable_fail.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.js.tier1_service_inline",
+      "phase": 2,
+      "area": "js_lowering",
+      "title": "Tier 1 static handler specialization/devirtualization to direct calls and flat monomorphic records (B3, 0 allocs, no service container)",
+      "spec_ref": "EXP_STYLE.md 12.1-12.2 (B3)",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p2_js_tier1_service_inline.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.js.tier3_zero_error_alloc",
+      "phase": 2,
+      "area": "js_lowering",
+      "title": "Tier 3 synchronous Fail<E> lowering to monomorphic tagged-result/local flow with 0 new Error() allocations (B4)",
+      "spec_ref": "EXP_STYLE.md 12.1 (B4)",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p2_js_tier3_zero_error_alloc.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.js.tier5_isolated_continuations",
+      "phase": 2,
+      "area": "js_lowering",
+      "title": "Tier 5 continuation machinery emitted strictly for functions reachable under non-tail handlers; full runtime <= 8KB min / <= 3KB gz (B7)",
+      "spec_ref": "EXP_STYLE.md 12.1 (B7)",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p2_js_tier5_isolated_continuations.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.js.try_finally_cleanup",
+      "phase": 2,
+      "area": "js_lowering",
+      "title": "Deterministic lexical try/finally lowering for defer and affine closes without FinalizationRegistry or GC timing",
+      "spec_ref": "EXP_STYLE.md 12.3",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_js_try_finally_cleanup.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.lin.affine_resources",
+      "phase": 2,
+      "area": "linearity",
+      "title": "Affine resource classification (fn T.close / native handles & containers), lent vs sink SCC inference, rejecting use-after-move/double-close",
+      "spec_ref": "LANGUAGE.md §7, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_lin_affine_resources.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.lin.defer_lifo_cleanup",
+      "phase": 2,
+      "area": "linearity",
+      "title": "defer and affine close strict LIFO cleanup across normal exit, return, break, continue, Fail, escape, cancel, defects; Async forbidden in defer",
+      "spec_ref": "LANGUAGE.md §7, EXP_STYLE.md 12.3",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p2_lin_defer_lifo_cleanup.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p2.lin.multishot_safety",
+      "phase": 2,
+      "area": "linearity",
+      "title": "Inferred E¹ linearity qualifier across live affine resources rejecting multi-shot handlers at compile time",
+      "spec_ref": "LANGUAGE.md §7, EXP_STYLE.md 10.6",
+      "required_checks": [
+        "differential_t0_js",
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p2_lin_multishot_safety.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.all_list_record",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Async.all over lists and row-mapped records preserving per-field concrete types and exact error rows",
+      "spec_ref": "LANGUAGE.md §8, §9",
+      "required_checks": [
+        "differential_t0_js",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_all_list_record.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.channel",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Unbounded and bounded Channel with send, receive, close, each, and for x in ch iteration",
+      "spec_ref": "LANGUAGE.md §8, §4, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_channel.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.colorless_inference",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Colorless Async effect inference without async/await syntax, including native await inside for/while/loop bodies",
+      "spec_ref": "LANGUAGE.md §8, §4",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_colorless_inference.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.parallel_limit",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Async.parallel(items, limit: n) bounded concurrency preserving output order and fail-fast cancellation",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_parallel_limit.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.primitives",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Async.sleep, Async.now, Async.yield, duration helpers (500.ms()), fiber.cancel(), and fiber.status()",
+      "spec_ref": "LANGUAGE.md §8",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_primitives.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.race",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Async.race returning first completion, cancelling losing fibers deterministically, and propagating exact error rows",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_race.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.retry",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Async.retry error-polymorphic retry combinator preserving exact union Fail<U>",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_retry.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.scope_cancellation",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Async.scope with lexical Spawn<E>, merged error rows, fail-fast sibling cancellation, infallible join, root Spawn check, and LIFO cleanup",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "negative",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_scope_cancellation.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.semaphore",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Semaphore.new(n) and gate.hold do ... end with guaranteed permit release across failure and cancellation",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_semaphore.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.tier4_sync_specialization",
+      "phase": 3,
+      "area": "js_lowering",
+      "title": "Tier 4 sync/async specialization: synchronous instantiations emit plain sync JS with 0 Promise allocs and 0 microtasks (B6)",
+      "spec_ref": "EXP_STYLE.md 12.1 (B6)",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_tier4_sync_specialization.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.timeout",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Async.timeout(duration, thunk) -> Option<T> cancelling timed-out work cleanly",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_timeout.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.async.virtual_clock",
+      "phase": 3,
+      "area": "concurrency",
+      "title": "Deterministic virtual clock in exp test advancing instantaneously to timer deadlines (Effect-TS TestClock parity)",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_async_virtual_clock.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.interop.dts_esm_contract",
+      "phase": 3,
+      "area": "js_interop",
+      "title": "Exported Exp types/records/variants/functions emit tree-shakeable ES2022+ ESM and strict .d.ts verified by tsc --strict",
+      "spec_ref": "LANGUAGE.md §11, EXP_STYLE.md 12.6",
+      "required_checks": [
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_interop_dts_esm_contract.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.interop.extern_module_global",
+      "phase": 3,
+      "area": "js_interop",
+      "title": "#extern(js, module/global/method) typed foreign bindings for browser, Node, Bun, and Deno host APIs",
+      "spec_ref": "LANGUAGE.md §11, SCOPE.md",
+      "required_checks": [
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_interop_extern_module_global.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p3.interop.extern_promise_throws",
+      "phase": 3,
+      "area": "js_interop",
+      "title": "#extern async: true Promise-to-Async bridging and throws: E exception-to-Fail<E> boundary mapping vs untyped defects",
+      "spec_ref": "LANGUAGE.md §11, EXP_STYLE.md 12.8",
+      "required_checks": [
+        "negative",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p3_interop_extern_promise_throws.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.check_json_diagnostics",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp check --json with stable never-reused codes (E0001...), byte and UTF-16 spans, and structured machine-applicable edits",
+      "spec_ref": "EXP_STYLE.md 13.1, SCOPE.md",
+      "required_checks": [
+        "negative",
+        "cli"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_check_json_diagnostics.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.diff_authority",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp diff reporting public signature, error-set, and effect/authority changes between revisions",
+      "spec_ref": "EXP_STYLE.md 13.5",
+      "required_checks": [
+        "cli"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_diff_authority.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.explain_build",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp explain <code> diagnostic documentation and exp build multi-module output pipeline on shared compiler session",
+      "spec_ref": "EXP_STYLE.md 13.3",
+      "required_checks": [
+        "cli",
+        "dts_strict",
+        "emitted_js"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_explain_build.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.fix_semantics_preserving",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp fix applying machine edits (including JS/TS/Effect-TS foreign-idiom rewrites) while preserving program output",
+      "spec_ref": "EXP_STYLE.md 13.2, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "cli"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_fix_semantics_preserving.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.fmt_canonical",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp fmt single canonical layout with zero options, idempotence, and refusal to rewrite syntactically invalid source",
+      "spec_ref": "EXP_STYLE.md 13.4",
+      "required_checks": [
+        "cli",
+        "negative"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_fmt_canonical.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.lsp_server",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp lsp running on the shared compiler session (diagnostics, hover, completion, definition, fixes) meeting B12/B13",
+      "spec_ref": "EXP_STYLE.md 13.3 (B12, B13)",
+      "required_checks": [
+        "cli",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_lsp_server.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.mcp_server",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp mcp agent server running on the shared compiler session meeting B12/B13",
+      "spec_ref": "EXP_STYLE.md 13.3 (B12, B13)",
+      "required_checks": [
+        "cli",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_mcp_server.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.sig_roundtrip",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp sig emitting inferred signatures that parse and typecheck identically as explicit .exp annotations",
+      "spec_ref": "EXP_STYLE.md 10.5, 13.3",
+      "required_checks": [
+        "cli"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_sig_roundtrip.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.cli.test_runner",
+      "phase": 4,
+      "area": "toolchain",
+      "title": "exp test executing test(...) do ... end blocks with deterministic virtual clock and swappable test handlers",
+      "spec_ref": "LANGUAGE.md §8, SCOPE.md",
+      "required_checks": [
+        "differential_t0_js",
+        "cli"
+      ],
+      "tests": [
+        "tests/conformance/p4_cli_test_runner.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.inc.interface_hash_cutoff",
+      "phase": 4,
+      "area": "incremental",
+      "title": "Per-declaration interface hashes with early cutoff; identical work counters at N and 10N modules on body-only edit (B9)",
+      "spec_ref": "EXP_STYLE.md 3.3-3.4 (B9)",
+      "required_checks": [
+        "unit_odin",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p4_inc_interface_hash_cutoff.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.inc.memory_bounds_limits",
+      "phase": 4,
+      "area": "incremental",
+      "title": "Four-class explicit arenas, zero implicit hot-path allocations, bounded recursion/unification exhaustion diagnostics, and B11/B12 budgets",
+      "spec_ref": "EXP_STYLE.md §4, §5, §7 (B11, B12)",
+      "required_checks": [
+        "unit_odin",
+        "negative",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p4_inc_memory_bounds_limits.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.inc.noop_rebuild",
+      "phase": 4,
+      "area": "incremental",
+      "title": "No-op rebuild executes 0 lex/parse/infer/codegen work counters in <= 2 ms (B10)",
+      "spec_ref": "EXP_STYLE.md 3.2 (B10)",
+      "required_checks": [
+        "unit_odin",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p4_inc_noop_rebuild.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.inc.reachability_dce",
+      "phase": 4,
+      "area": "incremental",
+      "title": "Reachability pruning: unused stdlib/prelude declarations, dead handlers, and unreached helpers are never inferred or emitted",
+      "spec_ref": "EXP_STYLE.md 3.5, 3.9",
+      "required_checks": [
+        "emitted_js",
+        "unit_odin"
+      ],
+      "tests": [
+        "tests/conformance/p4_inc_reachability_dce.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.parity.effect_ts_benchmarks",
+      "phase": 4,
+      "area": "effect_ts_parity",
+      "title": "End-to-end Effect-TS parity workloads (DI layers, typed errors, structured concurrency, scopes, retry/timeout) meeting B5, B8, B14",
+      "spec_ref": "SCOPE.md, EXP_STYLE.md §2 (B5, B8, B14)",
+      "required_checks": [
+        "differential_t0_js",
+        "dts_strict",
+        "emitted_js",
+        "benchmark"
+      ],
+      "tests": [
+        "tests/conformance/p4_parity_effect_ts_benchmarks.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.verify.adversarial_fuzzer",
+      "phase": 4,
+      "area": "verification",
+      "title": "Adversarial malformed-input fuzzing of lexer, parser, checker, formatter, and emitter asserting structured diagnostics and zero crashes",
+      "spec_ref": "EXP_STYLE.md 7.2, 8.6, §18",
+      "required_checks": [
+        "negative",
+        "unit_odin"
+      ],
+      "tests": [
+        "tests/conformance/p4_verify_adversarial_fuzzer.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p4.verify.differential_fuzzer",
+      "phase": 4,
+      "area": "verification",
+      "title": "Type-directed random well-typed effectful program fuzzer comparing T0 vs JS on pinned V8 (Node) and JSC (Bun)",
+      "spec_ref": "EXP_STYLE.md §18",
+      "required_checks": [
+        "differential_t0_js"
+      ],
+      "tests": [
+        "tests/conformance/p4_verify_differential_fuzzer.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p5.backend.differential_parity",
+      "phase": 5,
+      "area": "second_backend",
+      "title": "Three-way differential parity across T0, JavaScript backend, and second backend (values, stdout, errors, LIFO cleanup, defects)",
+      "spec_ref": "SCOPE.md Phase 5, EXP_STYLE.md 11.6, 15.1",
+      "required_checks": [
+        "differential_t0_js",
+        "differential_t0_backend2"
+      ],
+      "tests": [
+        "tests/conformance/p5_backend_differential_parity.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p5.backend.effects_cleanup_lowering",
+      "phase": 5,
+      "area": "second_backend",
+      "title": "Second backend lowering for algebraic effects, Fail<E>, affine/defer LIFO cleanup, and exact 64-bit trapping Int semantics",
+      "spec_ref": "SCOPE.md Phase 5, EXP_STYLE.md 15.1-15.2",
+      "required_checks": [
+        "differential_t0_backend2"
+      ],
+      "tests": [
+        "tests/conformance/p5_backend_effects_cleanup_lowering.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p5.backend.interface_contract",
+      "phase": 5,
+      "area": "second_backend",
+      "title": "Second backend (target confirmed by owner) consuming unchanged verified Core IR through the explicit backend interface",
+      "spec_ref": "SCOPE.md Phase 5, EXP_STYLE.md 11.3, §15",
+      "required_checks": [
+        "differential_t0_backend2"
+      ],
+      "tests": [
+        "tests/conformance/p5_backend_interface_contract.exp"
+      ],
+      "status": "passing"
+    },
+    {
+      "id": "p5.backend.zero_js_leakage",
+      "phase": 5,
+      "area": "second_backend",
+      "title": "Proof that frontend and Core IR contain zero JavaScript-specific quirks or target leakage",
+      "spec_ref": "SCOPE.md Phase 5, EXP_STYLE.md 11.5, 15.5",
+      "required_checks": [
+        "unit_odin",
+        "differential_t0_backend2"
+      ],
+      "tests": [
+        "tests/conformance/p5_backend_zero_js_leakage.exp"
+      ],
+      "status": "passing"
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+-- B4: Synchronous Fail<E> Raise-and-Handle Benchmark
+-- Budget (EXP_STYLE.md §2): <= 1.15x wall time vs hand-written tagged-result JS,
+-- 0 Error objects allocated.
+-- Workload: 100,000 synchronous Fail<E> iterations exercising multi-layer
+-- constructor subtraction (ZeroVal | InvalidVal caught in recoverSoft,
+-- OverflowVal propagated and caught in bench).
+
+type StepError
+    ZeroVal
+    InvalidVal(Float)
+    OverflowVal(Float)
+end
+
+fn validateStep(x: Float) -> Float ! {Fail<StepError[ZeroVal | InvalidVal | OverflowVal]>}
+    if x == 0.0 then
+        fail(ZeroVal)
+    else if x < 0.0 then
+        fail(InvalidVal(x))
+    else if x > 1000.0 then
+        fail(OverflowVal(x))
+    else
+        x * 1.5 + 1.0
+    end
+end
+
+fn recoverSoft(x: Float) -> Float ! {Fail<StepError[OverflowVal]>}
+    handle validateStep(x) with
+        fn Fail.raise(ZeroVal) 1.0 end
+        fn Fail.raise(InvalidVal(v)) -v * 0.5 end
+    end
+end
+
+export fn setup() -> List<Float>
+    -- 25-element seed: 15 normal, 3 ZeroVal, 4 InvalidVal, 3 OverflowVal
+    seed: List<Float> = [
+        4.0,
+        0.0,
+        12.5,
+        -6.0,
+        25.0,
+        1200.0,
+        8.5,
+        -3.5,
+        0.0,
+        42.0,
+        19.25,
+        1500.0,
+        7.0,
+        -11.0,
+        33.5,
+        16.0,
+        0.0,
+        21.75,
+        2050.0,
+        5.25,
+        -8.0,
+        14.0,
+        29.5,
+        11.0,
+        9.75,
+    ]
+    -- 25 -> 50 -> ... -> 51,200, then sum to exact 100,000 inputs
+    s50 = seed ++ seed
+    s100 = s50 ++ s50
+    s200 = s100 ++ s100
+    s400 = s200 ++ s200
+    s800 = s400 ++ s400
+    s1600 = s800 ++ s800
+    s3200 = s1600 ++ s1600
+    s6400 = s3200 ++ s3200
+    s12800 = s6400 ++ s6400
+    s25600 = s12800 ++ s12800
+    s51200 = s25600 ++ s25600
+    s51200 ++ s25600 ++ s12800 ++ s6400 ++ s3200 ++ s800
+end
+
+export fn bench(inputs: List<Float>) -> Float
+    sum = 0.0
+    for x in inputs do
+        v = handle recoverSoft(x) with
+            fn Fail.raise(OverflowVal(o)) o * 0.01 end
+        end
+        sum = sum + v
+    end
+    sum
+end

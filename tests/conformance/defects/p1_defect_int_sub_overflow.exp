@@ -1,0 +1,12 @@
+-- feature: p1.js.int64_semantics
+-- expect-defect: true
+
+export fn subPair(a: Int, b: Int) -> Int
+    a - b
+end
+
+export fn main()
+    vals = [-9223372036854775808, 1]
+    res = subPair(vals[0], vals[1])
+    print("{res}")
+end

@@ -1,0 +1,76 @@
+-- feature: p2.eff.service_handlers
+-- expect-stdout: direct:primary:101:replica:201
+-- expect-stdout: handled:primary:106,107|replica:206,207
+-- expect-stdout: stores:7,none,2,1
+-- assert-js: no_async_promise, monomorphic_fields
+
+export effect Db
+    tag() -> String
+    query(id: Int) -> Int
+end
+
+export effect Store
+    get(key: String) -> Option<Int>
+    set(key: String, val: Int) -> Unit
+    hits() -> Int
+end
+
+export handler FixedDb(label: String, offset: Int): Db
+    seq = Ref.new(0)
+    fn tag() label end
+    fn query(id)
+        n = seq.get()
+        seq.set(n + 1)
+        offset + id + n
+    end
+end
+
+export handler MemStore: Store
+    data = Ref.new([:])
+    reads = Ref.new(0)
+    fn get(key)
+        reads.set(reads.get() + 1)
+        data.get().get(key)
+    end
+    fn set(key, val)
+        data.set(data.get().set(key, val))
+    end
+    fn hits()
+        reads.get()
+    end
+end
+
+export fn readTwice() -> String ! {Db}
+    t = Db.tag()
+    a = Db.query(5)
+    b = Db.query(5)
+    "{t}:{a},{b}"
+end
+
+fn showOpt(o: Option<Int>) -> String
+    match o with
+        Some(v) then "{v}"
+        None then "none"
+    end
+end
+
+export fn main()
+    primary = FixedDb("primary", 100)
+    replica = FixedDb("replica", 200)
+
+    d1 = primary.query(1)
+    d2 = replica.query(1)
+    print("direct:{primary.tag()}:{d1}:{replica.tag()}:{d2}")
+
+    h1 = handle readTwice() with primary end
+    h2 = handle readTwice() with replica end
+    print("handled:{h1}|{h2}")
+
+    s1 = MemStore
+    s2 = MemStore
+    s1.set("k", 7)
+    v1 = showOpt(s1.get("k"))
+    _ = s1.get("missing")
+    v2 = showOpt(s2.get("k"))
+    print("stores:{v1},{v2},{s1.hits()},{s2.hits()}")
+end

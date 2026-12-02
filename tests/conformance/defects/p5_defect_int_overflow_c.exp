@@ -1,0 +1,36 @@
+-- feature: p5.backend.effects_cleanup_lowering
+-- expect-defect: Int_Overflow
+-- check-c-backend: true
+-- expect-stdout: before_overflow
+-- expect-stdout: close:tx_guard
+-- expect-stdout: defer:inner_cleanup
+-- expect-stdout: defer:outer_cleanup
+
+type TxGuard
+    TxGuard(label: String)
+end
+
+fn TxGuard.close(g: TxGuard)
+    print("close:{g.label}")
+end
+
+fn addChecked(a: Int, b: Int) -> Int
+    a + b
+end
+
+export fn main()
+    defer print("defer:outer_cleanup")
+    _ = handle
+        defer print("defer:inner_cleanup")
+        g = TxGuard(label: "tx_guard")
+        _ = g.label
+        print("before_overflow")
+        vals = [9_223_372_036_854_775_807, 1]
+        _ = addChecked(vals[0], vals[1])
+    with
+        fn Fail.raise(_)
+            print("BUG_CAUGHT_OVERFLOW")
+            ()
+        end
+    end
+end

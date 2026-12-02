@@ -1,0 +1,104 @@
+-- feature: p3.async.scope_cancellation
+-- expect-stdout: join:30:completed
+-- expect-stdout: cancel:cancelled:defer:manual
+-- expect-stdout: failfast:boom:fail:a,defer:b,close:b
+-- assert-js: try_finally, monomorphic_fields
+
+type JobError
+    JobFailed(String)
+end
+
+type Lease
+    Lease(name: String, log: Ref<List<String>>)
+end
+
+fn Lease.close(l: Lease)
+    l.log.set(l.log.get() ++ ["close:{l.name}"])
+end
+
+fn push(log: Ref<List<String>>, msg: String)
+    log.set(log.get() ++ [msg])
+end
+
+fn statusName(st: FiberStatus) -> String
+    match st with
+        Running then "running"
+        Completed then "completed"
+        Cancelled then "cancelled"
+        Failed then "failed"
+    end
+end
+
+fn testJoinAndStatus() -> String ! {Async}
+    Async.scope do
+        f1 = Async.spawn do
+            Async.yield()
+            10
+        end
+        f2 = Async.spawn do
+            Async.yield()
+            20
+        end
+        sum = f1.join() + f2.join()
+        st = statusName(f1.status())
+        "join:{sum}:{st}"
+    end
+end
+
+fn testManualCancel() -> String ! {Async}
+    log = Ref.new([])
+    ready = Channel.new()
+    st = Async.scope do
+        fib = Async.spawn do
+            defer push(log, "defer:manual")
+            ready.send(true)
+            Async.sleep(500.ms())
+            1
+        end
+        _ = ready.receive()
+        fib.cancel()
+        Async.yield()
+        statusName(fib.status())
+    end
+    joined = log.get().join(",")
+    "cancel:{st}:{joined}"
+end
+
+fn testFailFastSiblings() -> String ! {Async}
+    log = Ref.new([])
+    ready = Channel.new()
+    res = handle
+        Async.scope do
+            _ = Async.spawn do
+                lease = Lease("b", log)
+                _ = lease.name
+                defer push(log, "defer:b")
+                ready.send(true)
+                handle
+                    Async.sleep(500.ms())
+                with
+                    fn Fail.raise(_)
+                        push(log, "BUG_SWALLOWED_CANCEL")
+                        ()
+                    end
+                end
+            end
+            _ = Async.spawn do
+                _ = ready.receive()
+                push(log, "fail:a")
+                fail(JobFailed("boom"))
+            end
+            "ok"
+        end
+    with
+        fn Fail.raise(JobFailed(msg)) msg end
+    end
+    joined = log.get().join(",")
+    "failfast:{res}:{joined}"
+end
+
+export fn main()
+    print(testJoinAndStatus())
+    print(testManualCancel())
+    print(testFailFastSiblings())
+end

@@ -1,0 +1,183 @@
+-- feature: p4.parity.effect_ts_benchmarks
+-- expect-stdout: parity_dash:Ada:posts=2:alerts=1:welcome:cache=1:logs=2
+-- expect-stdout: parity_cleanup:close:sess-1,defer:audit
+-- expect-stdout: parity_err:recovered_not_found:99
+-- expect-stdout: parity_parallel:20,40,60,80
+-- assert-js: monomorphic_fields
+
+export type User
+    id: Int
+    name: String
+end
+
+export type Post
+    id: Int
+    title: String
+end
+
+export type Alert
+    text: String
+end
+
+export type UserError
+    InvalidId(Int)
+    NotFound(Int)
+    RateLimited
+end
+
+export type PostError
+    PostTransient
+end
+
+export type AlertError
+    AlertDown
+end
+
+export type DbSession
+    DbSession(id: String, log: Ref<List<String>>)
+end
+
+export fn DbSession.close(s: DbSession)
+    s.log.set(s.log.get() ++ ["close:{s.id}"])
+end
+
+export effect Cache
+    get(key: String) -> Option<User>
+    put(key: String, user: User) -> Unit
+end
+
+export effect Logger
+    info(msg: String) -> Unit
+end
+
+export effect Users
+    find(id: Int) -> User ! {Async, Fail<UserError[InvalidId | NotFound | RateLimited]>}
+end
+
+export effect Posts
+    byUser(id: Int) -> List<Post> ! {Async, Fail<PostError[PostTransient]>}
+end
+
+export effect Alerts
+    unread(id: Int) -> List<Alert> ! {Async, Fail<AlertError[AlertDown]>}
+end
+
+export handler MemoryCache(hits: Ref<Int>): Cache
+    store = Ref.new([:])
+    fn get(key)
+        res = store.get().get(key)
+        match res with
+            Some(_) then hits.set(hits.get() + 1)
+            None then ()
+        end
+        res
+    end
+    fn put(key, user)
+        store.set(store.get().set(key, user))
+    end
+end
+
+export handler ListLogger(entries: Ref<List<String>>): Logger
+    fn info(msg)
+        entries.set(entries.get() ++ [msg])
+    end
+end
+
+export handler CachedLiveUsers: Users
+    fn find(id)
+        Async.yield()
+        if id <= 0 then
+            fail(InvalidId(id))
+        end
+        key = "u:{id}"
+        match Cache.get(key) with
+            Some(u) then u
+            None then
+                if id == 1 then
+                    u: User = { id: 1, name: "Ada" }
+                    Cache.put(key, u)
+                    Logger.info("loaded:{u.name}")
+                    u
+                else
+                    fail(NotFound(id))
+                end
+        end
+    end
+end
+
+export handler FlakyPosts: Posts
+    attempts = Ref.new(0)
+    fn byUser(_id)
+        Async.yield()
+        n = attempts.get() + 1
+        attempts.set(n)
+        if n == 1 then
+            fail(PostTransient)
+        end
+        [{ id: 1, title: "p1" }, { id: 2, title: "p2" }]
+    end
+end
+
+export handler LiveAlerts: Alerts
+    fn unread(_id)
+        Async.yield()
+        [{ text: "welcome" }]
+    end
+end
+
+export fn loadDashboard(userId: Int, cleanupLog: Ref<List<String>>)
+    defer cleanupLog.set(cleanupLog.get() ++ ["defer:audit"])
+    sess = DbSession(id: "sess-{userId}", log: cleanupLog)
+    _ = sess.id
+    Async.scope do
+        Async.all({
+            user: => Users.find(userId),
+            posts: => Async.retry(attempts: 3) do Posts.byUser(userId) end,
+            alerts: => Async.timeout(500.ms(), => Alerts.unread(userId)),
+        })
+    end
+end
+
+export fn loadDashboardSafe(userId: Int, cleanupLog: Ref<List<String>>) -> String ! {Async, Users, Posts, Alerts}
+    handle
+        d = loadDashboard(userId, cleanupLog)
+        -- Second lookup hits cache to verify DI service state sharing
+        _ = Users.find(userId)
+        alertStr = match d.alerts with
+            Some(xs) then "{xs.len()}:{xs[0].text}"
+            None then "0:none"
+        end
+        "{d.user.name}:posts={d.posts.len()}:alerts={alertStr}"
+    with
+        fn Fail.raise(InvalidId(id)) "recovered_invalid:{id}" end
+        fn Fail.raise(NotFound(id)) "recovered_not_found:{id}" end
+        fn Fail.raise(RateLimited) "recovered_rate_limited" end
+        fn Fail.raise(PostTransient) "recovered_posts" end
+        fn Fail.raise(AlertDown) "recovered_alerts" end
+    end
+end
+
+export fn main()
+    cacheHits = Ref.new(0)
+    logs = Ref.new([])
+    cleanupLog = Ref.new([])
+
+    use handle CachedLiveUsers, MemoryCache(cacheHits), ListLogger(logs), FlakyPosts, LiveAlerts
+
+    Logger.info("start")
+    dash = loadDashboardSafe(1, cleanupLog)
+    print("parity_dash:{dash}:cache={cacheHits.get()}:logs={logs.get().len()}")
+    cj = cleanupLog.get().join(",")
+    print("parity_cleanup:{cj}")
+
+    errCleanup = Ref.new([])
+    errOut = loadDashboardSafe(99, errCleanup)
+    print("parity_err:{errOut}")
+
+    par = Async.parallel([1, 2, 3, 4], limit: 2) do |x|
+        Async.yield()
+        x * 20
+    end
+    pj = par.map(n => "{n}").join(",")
+    print("parity_parallel:{pj}")
+end

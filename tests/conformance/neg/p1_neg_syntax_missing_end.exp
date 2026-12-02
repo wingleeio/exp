@@ -1,0 +1,9 @@
+-- feature: p1.parse.full_grammar
+-- expect-error: E0016
+
+export fn missingEnd(x: Int) -> Int
+    if x > 0 then
+        x
+    else
+        0
+end

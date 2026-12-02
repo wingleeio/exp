@@ -1,0 +1,7 @@
+-- feature: p3.interop.extern_module_global
+-- expect-error: E0055
+
+-- Missing binding kind (global / module / method) in #extern(js, ...)
+#extern(js)
+fn badExternMissingKind(x: String) -> String
+end

@@ -1,0 +1,93 @@
+-- feature: p4.inc.memory_bounds_limits
+-- expect-stdout: wide_rec:276
+-- expect-stdout: adt12:78
+-- expect-stdout: nested_expr:16
+-- assert-js: no_async_promise, monomorphic_fields
+
+export type WideMetrics
+    f00: Int
+    f01: Int
+    f02: Int
+    f03: Int
+    f04: Int
+    f05: Int
+    f06: Int
+    f07: Int
+    f08: Int
+    f09: Int
+    f10: Int
+    f11: Int
+    f12: Int
+    f13: Int
+    f14: Int
+    f15: Int
+    f16: Int
+    f17: Int
+    f18: Int
+    f19: Int
+    f20: Int
+    f21: Int
+    f22: Int
+    f23: Int
+end
+
+export type Opcode
+    Op00
+    Op01
+    Op02
+    Op03
+    Op04
+    Op05
+    Op06
+    Op07
+    Op08
+    Op09
+    Op10
+    Op11
+end
+
+export fn sumWide(m: WideMetrics) -> Int
+    m.f00 + m.f01 + m.f02 + m.f03 + m.f04 + m.f05 + m.f06 + m.f07 +
+    m.f08 + m.f09 + m.f10 + m.f11 + m.f12 + m.f13 + m.f14 + m.f15 +
+    m.f16 + m.f17 + m.f18 + m.f19 + m.f20 + m.f21 + m.f22 + m.f23
+end
+
+export fn opcodeWeight(op: Opcode) -> Int
+    match op with
+        Op00 then 1
+        Op01 then 2
+        Op02 then 3
+        Op03 then 4
+        Op04 then 5
+        Op05 then 6
+        Op06 then 7
+        Op07 then 8
+        Op08 then 9
+        Op09 then 10
+        Op10 then 11
+        Op11 then 12
+    end
+end
+
+export fn boundedNesting(x: Int) -> Int
+    ((((((((((((((((x + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1)
+end
+
+export fn main()
+    -- Non-alphabetical initialization order verifies canonical monomorphic field layout
+    m: WideMetrics = {
+        f23: 23, f22: 22, f21: 21, f20: 20, f19: 19, f18: 18,
+        f17: 17, f16: 16, f15: 15, f14: 14, f13: 13, f12: 12,
+        f11: 11, f10: 10, f09: 9, f08: 8, f07: 7, f06: 6,
+        f05: 5, f04: 4, f03: 3, f02: 2, f01: 1, f00: 0,
+    }
+    print("wide_rec:{sumWide(m)}")
+
+    ops = [Op00, Op01, Op02, Op03, Op04, Op05, Op06, Op07, Op08, Op09, Op10, Op11]
+    total = 0
+    for op in ops do
+        total = total + opcodeWeight(op)
+    end
+    print("adt12:{total}")
+    print("nested_expr:{boundedNesting(0)}")
+end

@@ -1,0 +1,64 @@
+-- feature: p1.type.tuples_collections
+-- expect-stdout: 10,ok,true
+-- expect-stdout: 20,20,none,none,99,20,3,false,true
+-- expect-stdout: 3,20,30,none,77,10
+-- expect-stdout: 2,1,none,a:1,b:2,c:3
+-- expect-stdout: 3,a:1,c:3,d:4
+-- assert-js: no_async_promise
+
+export fn swapPair(p: (Int, String)) -> (String, Int)
+    (p.1, p.0)
+end
+
+fn showOptInt(o: Option<Int>) -> String
+    match o with
+        Some(v) then "{v}"
+        None then "none"
+    end
+end
+
+export fn main()
+    -- Tuples (.0/.1/.2)
+    t = (10, "ok", true)
+    sw = swapPair((t.0, t.1))
+    assertEq(sw.0, "ok")
+    assertEq(sw.1, 10)
+    print("{t.0},{t.1},{t.2}")
+
+    -- List<T>: indexing, safe .get, persistent .set, .len, .isEmpty
+    xs = [10, 20, 30]
+    xs2 = xs.set(1, 99)
+    emptyList: List<Int> = []
+    print("{xs[1]},{showOptInt(xs.get(1))},{showOptInt(xs.get(9))},{showOptInt(xs.get(-1))},{xs2[1]},{xs[1]},{xs.len()},{xs.isEmpty()},{emptyList.isEmpty()}")
+
+    -- Vector<T>: persistent indexed sequence
+    v0: Vector<Int> = Vector.new()
+    v1 = v0.push(10).push(20).push(30)
+    v2 = v1.set(0, 77)
+    print("{v1.len()},{v1[1]},{showOptInt(v1.get(2))},{showOptInt(v1.get(5))},{v2[0]},{v1[0]}")
+
+    -- Map<K, V>: empty [:], literal, indexing, .get, .set, .delete, sorted iteration
+    emptyMap: Map<String, Int> = [:]
+    assertEq(emptyMap.len(), 0)
+
+    m = ["c": 3, "a": 1, "b": 2]
+    entries1 = []
+    for (k, v) in m do
+        entries1 = entries1 ++ ["{k}:{v}"]
+    end
+    mb = m["b"]
+    ma = showOptInt(m.get("a"))
+    mz = showOptInt(m.get("z"))
+    j1 = entries1.join(",")
+    print("{mb},{ma},{mz},{j1}")
+
+    m2 = m.set("d", 4).delete("b")
+    entries2 = []
+    for (k, v) in m2 do
+        entries2 = entries2 ++ ["{k}:{v}"]
+    end
+    -- Original map m unchanged
+    assertEq(m.len(), 3)
+    j2 = entries2.join(",")
+    print("{m2.len()},{j2}")
+end

@@ -1,0 +1,11 @@
+{
+  "name": "exp-bench-effect-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Real idiomatic Effect-TS baseline workload for Exp benchmark B5 (and esbuild for minified+gzipped B5/B7 bundle measurement).",
+  "dependencies": {
+    "effect": "^3.19.0",
+    "esbuild": "^0.25.0"
+  }
+}

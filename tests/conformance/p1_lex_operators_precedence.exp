@@ -1,0 +1,69 @@
+-- feature: p1.lex.operators_precedence
+-- expect-stdout: false,true,false
+-- expect-stdout: true,true
+-- expect-stdout: 3
+-- expect-stdout: 16,8,-4,15
+-- expect-stdout: 14,16,2
+-- expect-stdout: -1,0
+-- expect-stdout: -9223372036854775808,9223372036854775807,-9223372036854775808
+-- expect-stdout: exp,4
+-- expect-stdout: false,true
+-- assert-js: no_async_promise
+
+export fn checkMask(x: Int, mask: Int) -> Bool
+    x & mask == 0
+end
+
+export fn wrapOps(a: Int, b: Int) -> (Int, Int, Int)
+    (a +% b, a -% b, a *% b)
+end
+
+export fn main()
+    b1 = false or true and false
+    b2 = not false and true
+    b3 = not true or false
+    print("{b1},{b2},{b3}")
+
+    -- Bitwise binds tighter than comparison
+    m1 = checkMask(0b1010, 0b0100)
+    m2 = 0b1010 & 0b0010 == 2
+    print("{m1},{m2}")
+
+    -- Bitwise precedence: & tighter than ^ tighter than |
+    bw = 1 | 2 ^ 3 & 1
+    print("{bw}")
+
+    -- Shifts: <<, arithmetic >>, logical >>>
+    s1 = 1 << 4
+    s2 = 32 >> 2
+    s3 = (-8) >> 1
+    s4 = (-1) >>> 60
+    print("{s1},{s2},{s3},{s4}")
+
+    -- Arithmetic precedence
+    a1 = 2 + 3 * 4
+    a2 = 20 - 12 / 3
+    a3 = 17 % 5
+    print("{a1},{a2},{a3}")
+
+    -- Prefix bitwise not
+    n1 = ~0
+    n2 = ~(-1)
+    print("{n1},{n2}")
+
+    -- Wrapping arithmetic
+    w1 = 9223372036854775807 +% 1
+    w2 = -9223372036854775808 -% 1
+    w3 = 4611686018427387904 *% 2
+    print("{w1},{w2},{w3}")
+
+    -- Concatenation
+    cs = "ex" ++ "p"
+    cl = [1, 2] ++ [3, 4]
+    print("{cs},{cl.len()}")
+
+    -- Short-circuiting and/or
+    sc1 = false and panic("must not evaluate")
+    sc2 = true or panic("must not evaluate")
+    print("{sc1},{sc2}")
+end

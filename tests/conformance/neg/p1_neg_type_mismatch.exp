@@ -1,0 +1,6 @@
+-- feature: p1.type.primitives_int_float
+-- expect-error: E0038
+
+export fn badAdd() -> Int
+    1 + "two"
+end
