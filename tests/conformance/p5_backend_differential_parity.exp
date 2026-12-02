@@ -8,7 +8,6 @@
 -- expect-stdout: cleanup:close:s2,flush:s2,close:s1,flush:s1|ret=7:close:sr,ret_defer|esc=found:30:close:se,esc_defer
 -- expect-stdout: closures:final=4985|filtered=5400
 -- assert-js: no_async_promise, no_new_error, try_finally, monomorphic_fields
-
 export type Cents = distinct Int
 
 export type DiscountPolicy
@@ -40,10 +39,11 @@ end
 fn totalWeight(xs: List<LineItem>) -> Float
     w = 0.0
     for item in xs do
-        w = w + match item with
-            Physical(_, _, qty, kg) then kg * (if qty == 2 then 2.0 else 1.0 end)
-            Digital(_, _, _) then 0.0
-        end
+        w = w +
+            match item with
+                Physical(_, _, qty, kg) then kg * (if qty == 2 then 2.0 else 1.0 end)
+                Digital(_, _, _) then 0.0
+            end
     end
     w
 end
@@ -110,9 +110,7 @@ handler StaticCatalog(prices: Map<String, Int>): Catalog
 end
 
 handler MetricsRecorder(log: Ref<List<String>>): Metrics
-    fn track(event)
-        log.set(log.get() ++ [event])
-    end
+    fn track(event) => log.set(log.get() ++ [event])
 end
 
 handler LiveBilling: Billing
@@ -143,12 +141,9 @@ fn retryCall(maxAttempts: Int, tries: Ref<Int>, f)
         res = handle
             Some(f())
         with
-            fn Fail.raise(err)
-                if attempt >= maxAttempts then
-                    fail(err)
-                end
+            fail(err) =>
+                if attempt >= maxAttempts then fail(err) end
                 None
-            end
         end
         match res with
             Some(v) then return v
@@ -161,9 +156,7 @@ end
 fn flakyCharge(counter: Ref<Int>, failAlways: Bool) -> Int ! {Fail<OrderErr[OverLimit]>}
     n = counter.get() + 1
     counter.set(n)
-    if failAlways or n < 3 then
-        fail(OverLimit(9999))
-    end
+    if failAlways or n < 3 then fail(OverLimit(9999)) end
     88
 end
 
@@ -243,27 +236,27 @@ fn runOrderPipeline(prices: Map<String, Int>, metricsLog: Ref<List<String>>) -> 
         c3 = Billing.charge("mug", 1)
         c1 + c2 + c3
     with
-        fn Fail.raise(_) -1 end
+        fail(_) => -1
     end
     e1 = handle
         _ = Billing.charge("BAD", 1)
         "ok"
     with
-        fn Fail.raise(UnknownSku(s)) "unknown:{s}" end
-        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
+        fail(UnknownSku(s)) => "unknown:{s}"
+        fail(InvalidQty(q)) => "qty:{q}"
     end
     e2 = handle
         _ = Billing.charge("mug", -2)
         "ok"
     with
-        fn Fail.raise(UnknownSku(s)) "unknown:{s}" end
-        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
+        fail(UnknownSku(s)) => "unknown:{s}"
+        fail(InvalidQty(q)) => "qty:{q}"
     end
     e3 = handle
         if true then fail(Throttled) end
         "ok"
     with
-        fn Fail.raise(Throttled) "throttled" end
+        fail(Throttled) => "throttled"
     end
     "billed={b1}|metrics={metricsLog.get().len()}|err={e1}|{e2}|{e3}"
 end
@@ -286,7 +279,9 @@ export fn main()
         Some(v) then v
         None then "STD"
     end
-    print("invoice:{invId:08x}|{dept:>10}|gross={grossCents.value()}|net={netCents}|wt={wt:.2}|tag={tagStr:?}")
+    print(
+        "invoice:{invId:08x}|{dept:>10}|gross={grossCents.value()}|net={netCents}|wt={wt:.2}|tag={tagStr:?}",
+    )
 
     -- 2. Abilities (Show/Eq/Ord + split arithmetic)
     m1 = Money(amount: 1250)
@@ -294,7 +289,9 @@ export fn main()
     m3 = Money(amount: 1250)
     mDiff = m1 - m2
     mNeg = -m1
-    print("abilities:{show(m1)}|{m1 == m3}|{m2 < m1}|{show(mDiff)}|{show(mNeg)}|entries={items.len()}")
+    print(
+        "abilities:{show(m1)}|{m1 == m3}|{m2 < m1}|{show(mDiff)}|{show(mNeg)}|entries={items.len()}",
+    )
 
     -- 3. Persistent Vector, sorted Map, TCO
     v0: Vector<Int> = Vector.new()
@@ -318,7 +315,7 @@ export fn main()
     r1 = handle
         retryCall(3, t1, => flakyCharge(c1, false))
     with
-        fn Fail.raise(OverLimit(n)) -n end
+        fail(OverLimit(n)) => -n
     end
     c2 = Ref.new(0)
     t2 = Ref.new(0)
@@ -326,7 +323,7 @@ export fn main()
         v = retryCall(2, t2, => flakyCharge(c2, true))
         "ok:{v}"
     with
-        fn Fail.raise(OverLimit(n)) "over:{n}" end
+        fail(OverLimit(n)) => "over:{n}"
     end
     print("retry:ok={r1}:tries={t1.get()}|exhausted={r2}:tries={t2.get()}")
 

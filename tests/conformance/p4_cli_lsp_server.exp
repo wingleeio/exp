@@ -3,7 +3,6 @@
 -- expect-stdout: lsp_ability:wallet(Ada)=150
 -- expect-stdout: lsp_hover:42
 -- assert-js: no_async_promise, monomorphic_fields
-
 export type Summarizable
     fn summarize(self) -> String
 end
@@ -26,9 +25,7 @@ export effect Telemetry
 end
 
 export handler EchoTelemetry: Telemetry
-    fn metric(_name, val)
-        val
-    end
+    fn metric(_name, val) => val
 end
 
 --- Inferred generic helper exercising hover & go-to-definition targets.
@@ -46,6 +43,6 @@ export fn main()
     print("lsp_wallet:{w1.owner}:{w1.cents}")
     print("lsp_ability:{inspectItem(w1)}")
 
-    m = handle emitMetric(42) with EchoTelemetry end
+    m = handle emitMetric(42) with EchoTelemetry
     print("lsp_hover:{m}")
 end

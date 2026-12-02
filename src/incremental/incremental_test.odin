@@ -438,15 +438,15 @@ test_diff_sources_and_formatting :: proc(t: ^testing.T) {
 dce_test_source :: proc() -> string {
 	return "effect LiveEff\n    ping() -> Int\nend\n" +
 		"effect DeadEff\n    unusedOp() -> Int\nend\n" +
-		"handler LiveHdl: LiveEff\n    fn ping() 1 end\nend\n" +
-		"handler DeadHdl: DeadEff\n    fn unusedOp() 999 end\nend\n" +
+		"handler LiveHdl: LiveEff\n    fn ping() => 1\nend\n" +
+		"handler DeadHdl: DeadEff\n    fn unusedOp() => 999\nend\n" +
 		"liveGlobal: Int = 40\n" +
 		"deadGlobal: Int = 999\n" +
 		"fn liveHelper(x: Int) -> Int\n    x + liveGlobal\nend\n" +
 		"fn deadHelperB(x: Int) -> Int\n    x * 7\nend\n" +
 		"fn deadHelperA(x: Int) -> Int\n    deadHelperB(x) + deadGlobal\nend\n" +
 		"export fn main() -> Int\n" +
-		"    v = handle LiveEff.ping() with LiveHdl end\n" +
+		"    v = handle LiveEff.ping() with LiveHdl\n" +
 		"    liveHelper(v)\nend\n"
 }
 

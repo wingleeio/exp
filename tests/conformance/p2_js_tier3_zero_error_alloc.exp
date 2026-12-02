@@ -2,7 +2,6 @@
 -- expect-stdout: sum:3560
 -- expect-stdout: counts:ok=70,dz=10,neg=10,big=10
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields, native_loop
-
 type CalcError
     DivZero
     Negative(Int)
@@ -39,18 +38,17 @@ export fn main()
             okCount = okCount + 1
             n
         with
-            fn Fail.raise(DivZero)
+            fail(DivZero) =>
                 dzCount = dzCount + 1
                 1
-            end
-            fn Fail.raise(Negative(_))
+
+            fail(Negative(_)) =>
                 negCount = negCount + 1
                 2
-            end
-            fn Fail.raise(TooLarge(_))
+
+            fail(TooLarge(_)) =>
                 bigCount = bigCount + 1
                 3
-            end
         end
         total = total + v
     end

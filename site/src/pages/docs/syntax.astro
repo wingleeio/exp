@@ -58,17 +58,21 @@ fn main()
     print("sum={sumPositive([4, -2, 7, 0, 99])} compute={compute()}")
 end`;
 
-const ebnfSummary = `module       ::= item*
-item         ::= importDecl | attr* 'export'? (fnDecl | typeDecl | effectDecl | handlerDecl | binding) | expr
-fnDecl       ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
-typeDecl     ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
-effectDecl   ::= 'effect' Upper typeParams? opSig* 'end'
-handlerDecl  ::= 'handler' Upper ('(' params ')')? ':' type block? clause* 'end'
-handleExpr   ::= 'handle' (expr | NEWLINE block) 'with' (handlerRef | valueExpr | clause)* 'end'
-matchExpr    ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
-forExpr      ::= 'for' pattern 'in' expr 'do' block 'end'
-useStmt      ::= 'use' ( 'handle' handlerItem (','? handlerItem)* | (ident (',' ident)* '=')? expr )
-lambda       ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident`;
+const ebnfSummary = `module        ::= item*
+item          ::= importDecl | attr* 'export'? (fnDecl | typeDecl | effectDecl | handlerDecl | binding) | expr
+fnDecl        ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
+typeDecl      ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
+effectDecl    ::= 'effect' Upper typeParams? opSig* 'end'
+handlerDecl   ::= 'handler' Upper ('(' params ')')? ':' type block? handlerMethod* 'end'
+handlerMethod ::= 'fn' (ident | 'value') '(' patterns? ')' ('with' ident)? ( '=>' expr | block 'end' )
+clauseHead    ::= ( Upper '.' ident | 'fail' | 'value' ) '(' patterns? ')' ('if' expr)? ('with' ident)?
+handleClause  ::= clauseHead '=>' block
+handleItem    ::= handleClause | handlerRef | valueExpr
+handleExpr    ::= 'handle' (expr | NEWLINE block) 'with' ( clauseHead '=>' expr | handlerRef | valueExpr | NEWLINE handleItem* 'end' )
+matchExpr     ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
+forExpr       ::= 'for' pattern 'in' expr 'do' block 'end'
+useStmt       ::= 'use' ( 'handle' ( clauseHead '=>' expr | handleItem (',' handleItem)* | NEWLINE handleItem* 'end' ) | (ident (',' ident)* '=')? expr )
+lambda        ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident`;
 ---
 
 <DocsLayout
@@ -182,8 +186,8 @@ lambda       ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' id
       </tr>
       <tr>
         <td>Handler flattening</td>
-        <td><code>use handle H1, h2</code></td>
-        <td>Desugars to <code>handle &lt;rest&gt; with H1 h2 end</code></td>
+        <td><code>use handle H1, h2</code>, <code>use handle Logger.info(msg) =&gt; ...</code>, or multi-line <code>use handle ... end</code></td>
+        <td>Desugars to <code>handle &lt;rest&gt; with ... end</code>; accepts handler values and inline <code>=&gt;</code> clauses</td>
       </tr>
     </tbody>
   </table>
@@ -207,10 +211,13 @@ lambda       ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' id
 
   <h2 id="control-flow">Match, loops &amp; structured early exit</h2>
   <p>
-    <code>if/then/else/end</code> and <code>match/with/end</code> are expressions. Pattern matching
-    supports constructors, literals, records (<code>{"{ name, age: a }"}</code>), tuples, list
-    cons (<code>[head, ...tail]</code>), or-patterns (<code>A | B</code>), guards, and
-    <strong>refinement</strong> (unwrapping a local scrutinee by the same name inside an arm).
+    <code>if/then/else/end</code>, <code>match/with/end</code> (arms use <code>then</code>), and
+    <code>handle &lt;expr&gt; with</code> (single-line without <code>end</code> or multi-line
+    <code>handle ... with ... end</code> with <code>=&gt;</code> clause arms) are expressions.
+    Pattern matching supports constructors, literals, records (<code>{"{ name, age: a }"}</code>),
+    tuples, list cons (<code>[head, ...tail]</code>), or-patterns (<code>A | B</code>), guards
+    (<code>if cond</code>), and <strong>refinement</strong> (unwrapping a local scrutinee by the
+    same name inside an arm).
   </p>
   <p>
     <code>for</code>, <code>while</code>, <code>loop</code>, <code>break</code>,

@@ -4,7 +4,6 @@
 -- Workload: 100,000 synchronous Fail<E> iterations exercising multi-layer
 -- constructor subtraction (ZeroVal | InvalidVal caught in recoverSoft,
 -- OverflowVal propagated and caught in bench).
-
 type StepError
     ZeroVal
     InvalidVal(Float)
@@ -25,8 +24,8 @@ end
 
 fn recoverSoft(x: Float) -> Float ! {Fail<StepError[OverflowVal]>}
     handle validateStep(x) with
-        fn Fail.raise(ZeroVal) 1.0 end
-        fn Fail.raise(InvalidVal(v)) -v * 0.5 end
+        fail(ZeroVal) => 1.0
+        fail(InvalidVal(v)) => -v * 0.5
     end
 end
 
@@ -77,9 +76,7 @@ end
 export fn bench(inputs: List<Float>) -> Float
     sum = 0.0
     for x in inputs do
-        v = handle recoverSoft(x) with
-            fn Fail.raise(OverflowVal(o)) o * 0.01 end
-        end
+        v = handle recoverSoft(x) with fail(OverflowVal(o)) => o * 0.01
         sum = sum + v
     end
     sum

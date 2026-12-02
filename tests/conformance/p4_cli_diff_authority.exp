@@ -3,7 +3,6 @@
 -- expect-stdout: balance:1000|missing:99
 -- expect-stdout: transfer:ok:750:audit=2
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 export type LedgerError
     AccountNotFound(Int)
     InsufficientFunds(Int)
@@ -26,15 +25,11 @@ export handler MemoryLedger: Ledger
             None then fail(AccountNotFound(id))
         end
     end
-    fn setBalance(id, amount)
-        accounts.set(accounts.get().set("{id}", amount))
-    end
+    fn setBalance(id, amount) => accounts.set(accounts.get().set("{id}", amount))
 end
 
 export handler ListAudit(log: Ref<List<String>>): Audit
-    fn record(entry)
-        log.set(log.get() ++ [entry])
-    end
+    fn record(entry) => log.set(log.get() ++ [entry])
 end
 
 --- Pure public helper (empty effect authority).
@@ -48,11 +43,13 @@ export fn fetchBalance(id: Int) -> Int ! {Ledger, Fail<LedgerError[AccountNotFou
 end
 
 --- Write + Audit authority with widened error row.
-export fn transfer(fromId: Int, toId: Int, amount: Int) -> Int ! {Ledger, Audit, Fail<LedgerError[AccountNotFound | InsufficientFunds]>}
+export fn transfer(
+    fromId: Int,
+    toId: Int,
+    amount: Int,
+) -> Int ! {Ledger, Audit, Fail<LedgerError[AccountNotFound | InsufficientFunds]>}
     src = Ledger.balanceOf(fromId)
-    if src < amount then
-        fail(InsufficientFunds(src))
-    end
+    if src < amount then fail(InsufficientFunds(src)) end
     dst = Ledger.balanceOf(toId)
     nextSrc = src - amount
     Ledger.setBalance(fromId, nextSrc)
@@ -68,14 +65,12 @@ export fn main()
     auditLog = Ref.new([])
     use handle MemoryLedger, ListAudit(auditLog)
 
-    b1 = handle fetchBalance(1) with
-        fn Fail.raise(AccountNotFound(_)) -1 end
-    end
+    b1 = handle fetchBalance(1) with fail(AccountNotFound(_)) => -1
     bMiss = handle
         v = fetchBalance(99)
         "found:{v}"
     with
-        fn Fail.raise(AccountNotFound(id)) "missing:{id}" end
+        fail(AccountNotFound(id)) => "missing:{id}"
     end
     print("balance:{b1}|{bMiss}")
 
@@ -83,8 +78,8 @@ export fn main()
         rem = transfer(1, 2, 250)
         "ok:{rem}:audit={auditLog.get().len()}"
     with
-        fn Fail.raise(AccountNotFound(id)) "nf:{id}" end
-        fn Fail.raise(InsufficientFunds(have)) "low:{have}" end
+        fail(AccountNotFound(id)) => "nf:{id}"
+        fail(InsufficientFunds(have)) => "low:{have}"
     end
     print("transfer:{tRes}")
 end

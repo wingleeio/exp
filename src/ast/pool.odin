@@ -422,7 +422,7 @@ ast_kind_verify_shape :: proc(kind: Ast_Kind) -> Node_Verify_Shape {
 	case .Unary_Op:
 		return .Unary_Op_Node
 	case .Field_Access, .Return_Stmt, .Defer_Stmt, .Use_Expr, .Record_Spread, .Pat_List_Rest,
-		.Type_Alias, .Type_Distinct, .Ty_Effect_Entry, .Paren_Expr, .Loop_Expr, .Value_Clause:
+		.Type_Alias, .Type_Distinct, .Ty_Effect_Entry, .Paren_Expr, .Loop_Expr:
 		return .Child_A
 	case .Import_Decl, .Named_Arg, .Record_Field, .Pat_Record_Field, .Ty_Record_Field, .Param,
 		.Ty_Constraint:
@@ -430,7 +430,7 @@ ast_kind_verify_shape :: proc(kind: Ast_Kind) -> Node_Verify_Shape {
 	case .Format_Part:
 		return .Format_Part_Node
 	case .Assign, .Bind_Pattern, .Index_Access, .Map_Entry, .Range_Expr, .While_Expr, .Typed_Expr,
-		.Pat_Or:
+		.Pat_Or, .Value_Clause:
 		return .Child_AB
 	case .Module, .Block, .String_Interp, .Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit,
 		.Type_Ability, .Type_Record, .Type_Variant, .Pat_Record, .Pat_Tuple, .Pat_List, .Ty_Tuple,
@@ -586,7 +586,7 @@ ast_verify_node :: proc(mod: ^Ast_Module, idx: u32) -> bool {
 	case .Handler_Decl_Layout:
 		return ast_verify_structured_decl(mod, data.a, data.b, 1, 1, 4, idx)
 	case .Handler_Clause_Layout:
-		return ast_verify_structured_decl(mod, data.a, data.b, 3, 1, 0, idx)
+		return ast_verify_structured_decl(mod, data.a, data.b, 3, 2, 0, idx)
 	}
 	unreachable()
 }

@@ -1,6 +1,5 @@
 -- feature: p2.eff.unhandled_rejected
 -- expect-error: E0046
-
 effect Metrics
     record(name: String) -> Unit
 end

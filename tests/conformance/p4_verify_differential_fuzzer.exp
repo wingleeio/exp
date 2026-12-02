@@ -7,7 +7,6 @@
 -- expect-stdout: diff_cont:62:pre,pre,post,post|11:10,12:10,21:20,22:20
 -- expect-stdout: diff_async:10,20,30|left=4,right=ok
 -- assert-js: monomorphic_fields
-
 export type ExprTag
     TagA(Int)
     TagB(Int)
@@ -38,11 +37,11 @@ export effect BiasSvc
 end
 
 export handler ConstBias: BiasSvc
-    fn offset() 7 end
+    fn offset() => 7
 end
 
 export handler BiasedCalc: CalcSvc
-    fn scale(x) x * 2 + BiasSvc.offset() end
+    fn scale(x) => x * 2 + BiasSvc.offset()
 end
 
 effect StepAsk
@@ -76,9 +75,7 @@ fn raiseDiff(code: Int) -> String ! {Fail<DiffErr[BadArg | Forbidden]>}
 end
 
 fn stripBadArg(code: Int) -> String ! {Fail<DiffErr[Forbidden]>}
-    handle raiseDiff(code) with
-        fn Fail.raise(BadArg(n)) "sub:{n}" end
-    end
+    handle raiseDiff(code) with fail(BadArg(n)) => "sub:{n}"
 end
 
 fn deferAndRes(log: Ref<List<String>>) -> Unit
@@ -122,16 +119,15 @@ export fn runCollections() -> String
 end
 
 export fn runEffects() -> String
-    sv = handle CalcSvc.scale(10) with BiasedCalc, ConstBias end
-    fe = handle stripBadArg(1) with
-        fn Fail.raise(Forbidden) "forb" end
+    sv = handle CalcSvc.scale(10) with
+        BiasedCalc
+        ConstBias
     end
+    fe = handle stripBadArg(1) with fail(Forbidden) => "forb"
     esc = escape do |exit|
         for r in 1..=4 do
             for c in 1..=4 do
-                if r * c == 6 and r == 2 then
-                    exit("esc:{r}x{c}")
-                end
+                if r * c == 6 and r == 2 then exit("esc:{r}x{c}") end
             end
         end
         "none"
@@ -149,13 +145,12 @@ export fn runContinuations() -> String
         b = StepAsk.get()
         a + b
     with
-        fn value(v) v * 10 end
-        fn StepAsk.get() with resume
+        value(v) => v * 10
+        StepAsk.get() with resume =>
             olog.set(olog.get() ++ ["pre"])
             r = resume(3)
             olog.set(olog.get() ++ ["post"])
             r + 1
-        end
     end
     ms = handle
         st = { s: 0 }
@@ -167,17 +162,11 @@ export fn runContinuations() -> String
             st.s = 20
             arr[0] = 20
         end
-        if BranchChoose.pick() then
-            st.s = st.s + 1
-        else
-            st.s = st.s + 2
-        end
+        if BranchChoose.pick() then st.s = st.s + 1 else st.s = st.s + 2 end
         "{st.s}:{arr[0]}"
     with
-        fn value(v) [v] end
-        fn BranchChoose.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(v) => [v]
+        BranchChoose.pick() with resume => resume(true) ++ resume(false)
     end
     oj = olog.get().join(",")
     mj = ms.join(",")
@@ -186,29 +175,31 @@ end
 
 export fn runAsyncScope() -> String ! {Async}
     alist = Async.scope do
-        Async.all([
-            =>
-                Async.yield()
-                10
-            ,
-            => 20,
-            =>
-                Async.yield()
-                30
-            ,
-        ])
+        Async.all(
+            [
+                =>
+                    Async.yield()
+                    10
+                ,
+                => 20,
+                =>
+                    Async.yield()
+                    30
+            ],
+        )
     end
     arec = Async.scope do
-        Async.all({
-            left: =>
-                Async.yield()
-                4
-            ,
-            right: =>
-                Async.yield()
-                "ok"
-            ,
-        })
+        Async.all(
+            {
+                left: =>
+                    Async.yield()
+                    4
+                ,
+                right: =>
+                    Async.yield()
+                    "ok"
+            },
+        )
     end
     "diff_async:{alist[0]},{alist[1]},{alist[2]}|left={arec.left},right={arec.right}"
 end

@@ -3,7 +3,6 @@
 -- expect-stdout: close:ovf_guard
 -- expect-stdout: defer:ovf_defer
 -- expect-defect: true
-
 type OvfGuard
     OvfGuard(tag: String)
 end
@@ -21,9 +20,8 @@ export fn main()
         maxInt = 9_223_372_036_854_775_807
         _ = maxInt + 1
     with
-        fn Fail.raise(_)
+        fail(_) =>
             print("BUG_CAUGHT_OVERFLOW")
             ()
-        end
     end
 end

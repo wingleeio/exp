@@ -778,8 +778,8 @@ check_handler_clause_def :: proc(
 	cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
 	push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = cl.ast_node})
 	ps_start := s.fn_param_locals.count
-	for pi := u32(0); pi < u32(op.params_len) && int(4 + pi) < len(cex); pi += 1 {
-		pat := base.Node_Id(cex[4 + pi])
+	for pi := u32(0); pi < u32(op.params_len) && int(5 + pi) < len(cex); pi += 1 {
+		pat := base.Node_Id(cex[5 + pi])
 		pt := s.eff_op_params.items[op.params_start + pi]
 		if len(targs) > 0 {
 			pt = subst_gen_args(s, pt, targs)
@@ -802,6 +802,10 @@ check_handler_clause_def :: proc(
 	cl_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
 	saved_eff, saved_err, saved_ret := s.current_eff_row, s.current_err_row, s.current_ret_ty
 	s.current_eff_row, s.current_err_row, s.current_ret_ty = cl_eff, cl_err, want_ret
+	if cl.guard_node != base.INVALID_NODE {
+		gty := infer_expr(s, cl.guard_node, TY_BOOL)
+		emit_unify_diag(s, unify_types(&s.uc, gty, TY_BOOL), ast.ast_get_span(s.ast_mod, cl.guard_node))
+	}
 	bty := infer_block(s, cl.body_node, want_ret)
 	sp := ast.ast_get_span(s.ast_mod, cl.ast_node)
 	emit_unify_diag(s, unify_types(&s.uc, bty, want_ret), sp)
@@ -879,11 +883,11 @@ check_handler_body :: proc(s: ^Sema, hdl_id: Hdl_Def_Id) {
 		push_scope_frame(s, Scope_Frame{
 			is_handler_clause = true, closure_node = hd.value_clause_node,
 		})
-		vloc := declare_local(
-			s, map_ast_str(s, base.Str_Id(vd.b)), body_ret, hd.value_clause_node,
-			ast.ast_get_span(s.ast_mod, hd.value_clause_node), true,
-		)
-		s.hdl_defs.items[u32(hdl_id)].value_param_local = vloc
+		vpat := base.Node_Id(vd.b)
+		infer_pattern(s, vpat, body_ret, false)
+		if vpat != base.INVALID_NODE && s.node_res[u32(vpat)].kind == .Local {
+			s.hdl_defs.items[u32(hdl_id)].value_param_local = Local_Sym(s.node_res[u32(vpat)].id)
+		}
 		vty := infer_block(s, base.Node_Id(vd.a), out_ret)
 		emit_unify_diag(s, unify_types(&s.uc, vty, out_ret), hd.span)
 		pop_scope_frame(s, false)

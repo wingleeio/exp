@@ -302,11 +302,10 @@ test_control_flow_use_handle_and_patterns :: proc(t: ^testing.T) {
     with
         LiveUsers,
         MemoryCache
-        fn value(x) [x] end
-        fn Fail.raise(InvalidId(_) | NotFound(_)) []
-        fn Choose.pick() with resume
+        value(x) => [x]
+        fail(InvalidId(_) | NotFound(_)) => []
+        Choose.pick() with resume =>
             resume(true) ++ resume(false)
-        end
     end
     m = match r with
         -9223372036854775808 then 0
@@ -734,10 +733,9 @@ end
 
 fn allOutcomes() -> List<Int>
     handle pairs() with
-        fn value(x) [x] end
-        fn Choose.pick() with resume
+        value(x) => [x]
+        Choose.pick() with resume =>
             resume(true) ++ resume(false)
-        end
     end
 end
 
@@ -750,6 +748,51 @@ test("timeout returns None on virtual clock") do
 end
 `
 	testing.expect(t, run_parse_ok(t, src))
+}
+
+@(test)
+test_unified_koka_handler_syntax :: proc(t: ^testing.T) {
+	src := `handler QuietLogger: Logger
+    fn info(_) => ()
+    fn ask(n) with resume => resume(n + 1)
+    fn value((a, b)) => a + b
+end
+
+fn demo(db: Db)
+    first = handle Users.find(1) with fail(NotFound(_)) => { id: 0, name: "none" }
+    logged = handle work() with Logger.info(_) => ()
+    res = handle app() with TestDb
+    paired = foo(handle app() with TestDb, 42)
+    use handle Logger.info(msg) => print("[log] {msg}")
+    use handle fail(NotFound(_)) => 0
+    use handle
+        CachedUsers(db)
+        MemoryCache
+        Logger.info(msg) => print("[log] {msg}")
+    end
+    result = handle loadProfile(1) with
+        MemoryCache
+        Logger.info(msg) =>
+            Logger.info("nested")
+            fail(Inner)
+        fail(InvalidId(_) | NotFound(_)) => { id: 0, name: "guest" }
+        fail(Http(code)) if code >= 500 => { id: 0, name: "retry" }
+        Fail.raise(Banned(reason)) => { id: 0, name: "banned: {reason}" }
+        Choose.pick() with resume =>
+            a = resume(true)
+            b = resume(false)
+            a ++ b
+        value((x, y)) => [x + y]
+    end
+    _ = (first, logged, res, paired, result)
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+	run_parse_expect_code(
+		t,
+		"fn f()\n handle work() with\n  fn Fail.raise(_) 0 end\n end\nend\n",
+		.E0011_Unexpected_Token,
+	)
 }
 
 @(test)

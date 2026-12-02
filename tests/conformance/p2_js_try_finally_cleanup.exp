@@ -3,7 +3,6 @@
 -- expect-stdout: fail:open:f2,close:f2,defer:done
 -- assert-js: no_async_promise, no_new_error, try_finally
 -- assert-js-not-contains: FinalizationRegistry
-
 type IoErr
     WriteFailed
 end
@@ -24,24 +23,18 @@ end
 fn writeAll(name: String, shouldFail: Bool, log: Ref<List<String>>) -> Unit ! {Fail<IoErr>}
     defer log.set(log.get() ++ ["defer:done"])
     f = openFile(name, log)
-    if shouldFail then
-        fail(WriteFailed)
-    end
+    if shouldFail then fail(WriteFailed) end
     log.set(log.get() ++ ["write:{f.name}"])
 end
 
 export fn main()
     l1 = Ref.new([])
-    handle writeAll("f1", false, l1) with
-        fn Fail.raise(WriteFailed) () end
-    end
+    handle writeAll("f1", false, l1) with fail(WriteFailed) => ()
     j1 = l1.get().join(",")
     print("ok:{j1}")
 
     l2 = Ref.new([])
-    handle writeAll("f2", true, l2) with
-        fn Fail.raise(WriteFailed) () end
-    end
+    handle writeAll("f2", true, l2) with fail(WriteFailed) => ()
     j2 = l2.get().join(",")
     print("fail:{j2}")
 end

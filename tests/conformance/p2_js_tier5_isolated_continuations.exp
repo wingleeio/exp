@@ -3,7 +3,6 @@
 -- expect-stdout: service:42
 -- expect-stdout: cps:11,12,21,22
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields, native_loop
-
 effect BaseVal
     base() -> Int
 end
@@ -13,7 +12,7 @@ effect Choose
 end
 
 handler FixedBase: BaseVal
-    fn base() 40 end
+    fn base() => 40
 end
 
 export fn pureTriangular(n: Int) -> Int
@@ -35,10 +34,8 @@ export fn runChoices() -> List<Int>
         b = if Choose.pick() then 1 else 2 end
         a + b
     with
-        fn value(x) [x] end
-        fn Choose.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(x) => [x]
+        Choose.pick() with resume => resume(true) ++ resume(false)
     end
 end
 

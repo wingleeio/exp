@@ -5,7 +5,6 @@
 -- expect-stdout: sig_err:ok:10|sub:neg|outer:zero
 -- expect-stdout: sig_async:99
 -- assert-js: monomorphic_fields
-
 export type SigError
     NegValue(Int)
     ZeroValue
@@ -37,19 +36,13 @@ export fn logAndAdd(a, b)
 end
 
 export fn validateNum(n)
-    if n < 0 then
-        fail(NegValue(n))
-    end
-    if n == 0 then
-        fail(ZeroValue)
-    end
+    if n < 0 then fail(NegValue(n)) end
+    if n == 0 then fail(ZeroValue) end
     "ok:{n}"
 end
 
 export fn validateNonZero(n)
-    handle validateNum(n) with
-        fn Fail.raise(NegValue(_)) "sub:neg" end
-    end
+    handle validateNum(n) with fail(NegValue(_)) => "sub:neg"
 end
 
 export fn asyncDouble(n)
@@ -66,18 +59,12 @@ export fn main()
     print("sig_row:{getName(r)}")
 
     hits = Ref.new(0)
-    sum = handle logAndAdd(7, 8) with MemCounterLog(hits) end
+    sum = handle logAndAdd(7, 8) with MemCounterLog(hits)
     print("sig_eff:{sum}:log={hits.get()}")
 
-    e1 = handle validateNonZero(10) with
-        fn Fail.raise(ZeroValue) "outer:zero" end
-    end
-    e2 = handle validateNonZero(-3) with
-        fn Fail.raise(ZeroValue) "outer:zero" end
-    end
-    e3 = handle validateNonZero(0) with
-        fn Fail.raise(ZeroValue) "outer:zero" end
-    end
+    e1 = handle validateNonZero(10) with fail(ZeroValue) => "outer:zero"
+    e2 = handle validateNonZero(-3) with fail(ZeroValue) => "outer:zero"
+    e3 = handle validateNonZero(0) with fail(ZeroValue) => "outer:zero"
     print("sig_err:{e1}|{e2}|{e3}")
 
     av = asyncDouble(49)

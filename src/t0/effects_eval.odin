@@ -773,14 +773,14 @@ step_effect_op :: proc(
 		ev := f.vals[vb]
 		err_ty := base.Type_Id(d.b)
 		tag := u32(0)
-		if vr, v_ok := as_variant_val(ev); v_ok {
-			tag = vr.tag
-		}
 		payload := ev
 		if er, e_ok := as_error_val(ev); e_ok {
 			err_ty = er.err_type
 			tag = er.tag
 			payload = er.payload
+		}
+		if vr, v_ok := as_variant_val(payload); v_ok {
+			tag = vr.tag
 		}
 		f.val_len = vb
 		f.frame_len -= 1

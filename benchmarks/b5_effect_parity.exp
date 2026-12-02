@@ -10,7 +10,6 @@
 -- ---------------------------------------------------------------------------
 -- Domain types & typed errors
 -- ---------------------------------------------------------------------------
-
 export type User
     id: Int
     name: String
@@ -80,8 +79,8 @@ end
 
 handler MemoryCache: Cache
     store = Ref.new([:])
-    fn get(key) store.get().get(key) end
-    fn set(key, user) store.set(store.get().set(key, user)) end
+    fn get(key) => store.get().get(key)
+    fn set(key, user) => store.set(store.get().set(key, user))
 end
 
 handler TestDb: Database
@@ -105,9 +104,7 @@ handler TestDb: Database
 end
 
 handler CountingLogger(counter: Ref<Int>): Logger
-    fn info(_)
-        counter.set(counter.get() + 1)
-    end
+    fn info(_) => counter.set(counter.get() + 1)
 end
 
 handler CachedUsers(db: Handler<Database>): Users
@@ -130,9 +127,7 @@ handler FlakyPosts: Posts
         Async.yield()
         n = attempt.get() + 1
         attempt.set(n)
-        if n < 2 then
-            fail(PostTransient)
-        end
+        if n < 2 then fail(PostTransient) end
         [{ id: 1, title: "p1" }, { id: 2, title: "p2" }]
     end
 end
@@ -149,15 +144,17 @@ end
 -- Workload 1 & 2: DI Layers + Typed Error Handling & Narrowing (EXAMPLES.md §2)
 -- ---------------------------------------------------------------------------
 
-fn loadProfile(id: Int) -> User ! {Users, Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError>}
+fn loadProfile(
+    id: Int,
+) -> User ! {Users, Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError>}
     if id <= 0 then fail(InvalidId(id)) end
     Users.find(id)
 end
 
 fn loadOrGuest(id: Int) -> User ! {Users, Fail<DbError>}
     handle loadProfile(id) with
-        fn Fail.raise(InvalidId(_) | NotFound(_)) { id: 0, name: "guest", email: "" } end
-        fn Fail.raise(Banned(reason)) { id: 0, name: "banned:{reason}", email: "" } end
+        fail(InvalidId(_) | NotFound(_)) => { id: 0, name: "guest", email: "" }
+        fail(Banned(reason)) => { id: 0, name: "banned:{reason}", email: "" }
     end
 end
 
@@ -181,8 +178,8 @@ fn runDiAndErrors(logCount: Ref<Int>) -> Int ! {Users}
                 u = loadOrGuest(id)
                 scoreUser(u)
             with
-                fn Fail.raise(Timeout) 100 end
-                fn Fail.raise(Disconnected) 200 end
+                fail(Timeout) => 100
+                fail(Disconnected) => 200
             end
             score = score + step
         end
@@ -211,7 +208,11 @@ fn openConnection(url: String, trace: Ref<Int>) -> Connection
     Connection(url, Ref.new(true), trace)
 end
 
-fn importBatch(url: String, rows: List<String>, trace: Ref<Int>) -> Int ! {Logger, Fail<DbError[Disconnected]>}
+fn importBatch(
+    url: String,
+    rows: List<String>,
+    trace: Ref<Int>,
+) -> Int ! {Logger, Fail<DbError[Disconnected]>}
     if rows.isEmpty() then return 0 end
     defer do
         pushTrace(trace, 2)
@@ -236,15 +237,9 @@ fn runScopedResources(logCount: Ref<Int>) -> Int ! {Logger}
     total = 0
 
     for _ in 0..20 do
-        a = handle importBatch("db://main", goodRows, trace) with
-            fn Fail.raise(Disconnected) -1 end
-        end
-        b = handle importBatch("db://err", badRows, trace) with
-            fn Fail.raise(Disconnected) -1 end
-        end
-        c = handle importBatch("db://empty", emptyRows, trace) with
-            fn Fail.raise(Disconnected) -1 end
-        end
+        a = handle importBatch("db://main", goodRows, trace) with fail(Disconnected) => -1
+        b = handle importBatch("db://err", badRows, trace) with fail(Disconnected) => -1
+        c = handle importBatch("db://empty", emptyRows, trace) with fail(Disconnected) => -1
         total = total + a + b + c
     end
     total + trace.get() + logCount.get()
@@ -257,16 +252,16 @@ end
 fn fetchDashboard(userId: Int)
     postAttempt = Ref.new(0)
     Async.scope do
-        Async.all({
-            user: =>
-                Async.yield()
-                Users.find(userId)
-            ,
-            posts: => Async.retry(attempts: 3) do
-                Posts.byUser(userId, postAttempt)
-            end,
-            notifications: => Async.timeout(500.ms(), => Alerts.unread(userId)),
-        })
+        Async.all(
+            {
+                user: =>
+                    Async.yield()
+                    Users.find(userId)
+                ,
+                posts: => Async.retry(attempts: 3) do Posts.byUser(userId, postAttempt) end,
+                notifications: => Async.timeout(500.ms(), => Alerts.unread(userId)),
+            },
+        )
     end
 end
 
@@ -283,12 +278,12 @@ fn runStructuredConcurrency() -> Int ! {Users, Posts, Alerts, Async}
                 end
                 d.user.id * 100 + d.posts.len() * 10 + alertCount
             with
-                fn Fail.raise(NotFound(id)) id end
-                fn Fail.raise(Banned(_)) -1 end
-                fn Fail.raise(Timeout) -2 end
-                fn Fail.raise(Disconnected) -3 end
-                fn Fail.raise(PostTransient) -4 end
-                fn Fail.raise(AlertUnavailable) -5 end
+                fail(NotFound(id)) => id
+                fail(Banned(_)) => -1
+                fail(Timeout) => -2
+                fail(Disconnected) => -3
+                fail(PostTransient) => -4
+                fail(AlertUnavailable) => -5
             end
             score = score + step
         end

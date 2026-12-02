@@ -33,7 +33,8 @@ const affineCode = PLAYGROUND_PRESETS.find((p) => p.id === "affine-defer")!.code
   <ul>
     <li><code>fail(InvalidId(id))</code> contributes <code>Fail&lt;UserError[InvalidId]&gt;</code>.</li>
     <li>Different error types occupy distinct row entries (<code>Fail&lt;UserError[...]&gt;, Fail&lt;DbError[...]&gt;</code>).</li>
-    <li>Matching a constructor inside <code>handle ... with fn Fail.raise(...)</code> <strong>subtracts</strong> that constructor from the row. Handling every raised constructor eliminates the entry completely.</li>
+    <li>Matching a constructor inside <code>handle ... with fail(NotFound(_)) =&gt; ...</code> (canonical shorthand for <code>Fail.raise(...) =&gt; ...</code>, supporting pattern guards <code>if cond</code> and or-patterns <code>A | B</code>) <strong>subtracts</strong> that constructor from the row. Handling every raised constructor eliminates the entry completely.</li>
+    <li>Single-clause error recovery omits the closing <code>end</code> (<code>handle Users.find(1) with fail(NotFound(_)) =&gt; guest</code>), and inline error clauses also work directly in <code>use handle fail(NotFound(_)) =&gt; fallback</code>. Explicit <code>Fail.raise(pat) =&gt; body</code> is accepted and canonicalized by <code>exp fmt</code> to <code>fail(pat) =&gt; body</code>; <code>exp fix</code> migrates legacy <code>fn ... end</code> inline handler clauses.</li>
     <li>On the JavaScript backend (Tier 3), synchronous <code>Fail</code> lowers to a monomorphic tagged-result protocol with <strong>0 <code>new Error()</code> allocations</strong> and <strong>0 stack-trace captures</strong> (B4 ≤ 1.15×).</li>
   </ul>
 
@@ -62,7 +63,7 @@ const affineCode = PLAYGROUND_PRESETS.find((p) => p.id === "affine-defer")!.code
         <td><strong>Typed Errors</strong> (<code>Fail&lt;E&gt;</code>)</td>
         <td><code>fail(NotFound(id))</code>, <code>#extern(..., throws: NetErr)</code></td>
         <td><strong>Yes</strong> — exact constructor set</td>
-        <td>Handled lexically via <code>handle ... with fn Fail.raise(...)</code>; runs all LIFO cleanups on unwind.</td>
+        <td>Handled lexically via <code>handle ... with fail(...) =&gt; ...</code> (or <code>use handle fail(...) =&gt; ...</code>); runs all LIFO cleanups on unwind.</td>
       </tr>
       <tr>
         <td><strong>Defects</strong></td>

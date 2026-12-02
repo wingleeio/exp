@@ -6,7 +6,6 @@
 -- expect-stdout: async:7:AsyncCorp:sub=3350:tax=276
 -- assert-js: monomorphic_fields
 -- assert-js-contains: export
-
 export type Cents = distinct Int
 
 export type LineItem
@@ -16,15 +15,7 @@ export type LineItem
 end
 
 export type Invoice
-    Invoice(
-        id: Int,
-        customer: String,
-        subtotal: Cents,
-        tax: Int,
-        lines: List<LineItem>,
-        discount: Option<Int>,
-        meta: Map<String, Int>,
-    )
+    Invoice(id: Int, customer: String, subtotal: Cents, tax: Int, lines: List<LineItem>, discount: Option<Int>, meta: Map<String, Int>)
 end
 
 export type PricingPlan
@@ -61,9 +52,7 @@ export fn buildInvoice(
     linesTotal = 0
     totalUnits = 0
     for item in lines do
-        if item.qty <= 0 then
-            fail(InvalidQty(item.qty))
-        end
+        if item.qty <= 0 then fail(InvalidQty(item.qty)) end
         linesTotal = linesTotal + item.qty * item.unitPrice.value()
         totalUnits = totalUnits + item.qty
     end
@@ -81,9 +70,7 @@ export fn buildInvoice(
     end
 
     netSubtotal = subtotalRaw - discAmt
-    if netSubtotal < 0 then
-        fail(NegativeTotal(cents: netSubtotal))
-    end
+    if netSubtotal < 0 then fail(NegativeTotal(cents: netSubtotal)) end
 
     tax = netSubtotal * defaultTaxBps / 10000
     outMeta = meta.set("lineCount", lines.len())
@@ -123,9 +110,7 @@ end
 
 export fn computeInvoiceAsync(id: Int) -> Invoice ! {Async, Fail<BillingError>}
     Async.yield()
-    if id <= 0 then
-        fail(InvalidQty(id))
-    end
+    if id <= 0 then fail(InvalidQty(id)) end
     lines: List<LineItem> = [{ qty: 3, unitPrice: Cents(1000), sku: "PRO" }]
     meta = ["k": id]
     buildInvoice(id, "AsyncCorp", Tiered(base: 200, perUnit: 50), lines, meta)
@@ -151,19 +136,23 @@ export fn main()
             Some(v) then v
             None then -1
         end
-        "invoice:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}:disc={formatOpt(inv.discount)}:k={kVal}:lc={lcVal}"
+        "invoice:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}:disc={formatOpt(
+            inv.discount,
+        )}:k={kVal}:lc={lcVal}"
     with
-        fn Fail.raise(InvalidQty(q)) "err_qty:{q}" end
-        fn Fail.raise(NegativeTotal(c)) "err_neg:{c}" end
+        fail(InvalidQty(q)) => "err_qty:{q}"
+        fail(NegativeTotal(c)) => "err_neg:{c}"
     end
     print(inv1Msg)
 
     inv2Msg = handle
         inv = buildInvoice(102, "Beta", Free, lines, ["k": 5])
-        "free:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}:disc={formatOpt(inv.discount)}"
+        "free:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}:disc={formatOpt(
+            inv.discount,
+        )}"
     with
-        fn Fail.raise(InvalidQty(q)) "err_qty:{q}" end
-        fn Fail.raise(NegativeTotal(c)) "err_neg:{c}" end
+        fail(InvalidQty(q)) => "err_qty:{q}"
+        fail(NegativeTotal(c)) => "err_neg:{c}"
     end
     print(inv2Msg)
 
@@ -172,8 +161,8 @@ export fn main()
         _ = buildInvoice(103, "BadQty", Flat(cents: 0), badLines, [:])
         "unexpected_ok"
     with
-        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
-        fn Fail.raise(NegativeTotal(c)) "neg:{c}" end
+        fail(InvalidQty(q)) => "qty:{q}"
+        fail(NegativeTotal(c)) => "neg:{c}"
     end
 
     err2 = handle
@@ -181,8 +170,8 @@ export fn main()
         _ = buildInvoice(104, "NegTot", Flat(cents: -500), emptyLines, [:])
         "unexpected_ok"
     with
-        fn Fail.raise(InvalidQty(q)) "qty:{q}" end
-        fn Fail.raise(NegativeTotal(c)) "neg:{c}" end
+        fail(InvalidQty(q)) => "qty:{q}"
+        fail(NegativeTotal(c)) => "neg:{c}"
     end
     print("errors:{err1}|{err2}")
 
@@ -198,8 +187,8 @@ export fn main()
         inv = computeInvoiceAsync(7)
         "async:{inv.id}:{inv.customer}:sub={inv.subtotal.value()}:tax={inv.tax}"
     with
-        fn Fail.raise(InvalidQty(q)) "async_qty:{q}" end
-        fn Fail.raise(NegativeTotal(c)) "async_neg:{c}" end
+        fail(InvalidQty(q)) => "async_qty:{q}"
+        fail(NegativeTotal(c)) => "async_neg:{c}"
     end
     print(asyncMsg)
 end

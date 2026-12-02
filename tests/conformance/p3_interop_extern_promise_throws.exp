@@ -6,7 +6,6 @@
 -- expect-stdout: async_throws:caught_fs_err
 -- assert-js-contains: node:fs/promises
 -- assert-js-contains: await
-
 export type DecodeError
     DecodeFailed(String)
 end
@@ -32,9 +31,7 @@ fn jsStatsIsDir(st: JsStats) -> Bool
 end
 
 export fn decodeOrFallback(raw: String) -> String
-    handle jsDecodeUriSafe(raw) with
-        fn Fail.raise(_) "caught_decode_err" end
-    end
+    handle jsDecodeUriSafe(raw) with fail(_) => "caught_decode_err"
 end
 
 export fn checkDir(path: String) -> String ! {Async}
@@ -43,7 +40,7 @@ export fn checkDir(path: String) -> String ! {Async}
         _ = st.size
         "{jsStatsIsDir(st)}"
     with
-        fn Fail.raise(_) "caught_fs_err" end
+        fail(_) => "caught_fs_err"
     end
 end
 

@@ -12,7 +12,6 @@
 -- expect-stdout: lifo_fail:caught:boom|inner_defer_ok,close:r1,d1
 -- expect-stdout: lifo_escape:escaped|d2,close:r1,d1
 -- assert-js: no_async_promise, no_new_error, try_finally
-
 type AcctErr
     InvalidAmt(Int)
     NotFound(Int)
@@ -43,14 +42,12 @@ end
 
 handler MemKV: KVStore
     store = Ref.new([:])
-    fn get(key) store.get().get(key) end
-    fn put(key, val) store.set(store.get().set(key, val)) end
+    fn get(key) => store.get().get(key)
+    fn put(key, val) => store.set(store.get().set(key, val))
 end
 
 handler AuditLog(entries: Ref<List<String>>): Audit
-    fn record(msg)
-        entries.set(entries.get() ++ [msg])
-    end
+    fn record(msg) => entries.set(entries.get() ++ [msg])
 end
 
 handler LiveAccounts: Accounts
@@ -77,13 +74,15 @@ fn runUseHandle() -> String
         _ = Accounts.deposit(1, 100)
         Accounts.deposit(1, 125)
     with
-        fn Fail.raise(_) -1 end
+        fail(_) => -1
     end
     "use_handle:{res}:{logs.get().len()}"
 end
 
 -- Multi-stage constructor subtraction across two error types
-fn multiOp(code: Int) -> String ! {Fail<AcctErr[InvalidAmt | NotFound | Frozen]>, Fail<GatewayErr[Unavailable]>}
+fn multiOp(
+    code: Int,
+) -> String ! {Fail<AcctErr[InvalidAmt | NotFound | Frozen]>, Fail<GatewayErr[Unavailable]>}
     if code == 1 then fail(InvalidAmt(-1)) end
     if code == 2 then fail(NotFound(2)) end
     if code == 3 then fail(Frozen("u3")) end
@@ -91,23 +90,21 @@ fn multiOp(code: Int) -> String ! {Fail<AcctErr[InvalidAmt | NotFound | Frozen]>
     "ok:100"
 end
 
-fn minusInvalid(code: Int) -> String ! {Fail<AcctErr[NotFound | Frozen]>, Fail<GatewayErr[Unavailable]>}
-    handle multiOp(code) with
-        fn Fail.raise(InvalidAmt(_)) "invalid" end
-    end
+fn minusInvalid(
+    code: Int,
+) -> String ! {Fail<AcctErr[NotFound | Frozen]>, Fail<GatewayErr[Unavailable]>}
+    handle multiOp(code) with fail(InvalidAmt(_)) => "invalid"
 end
 
 fn minusAcct(code: Int) -> String ! {Fail<GatewayErr[Unavailable]>}
     handle minusInvalid(code) with
-        fn Fail.raise(NotFound(_)) "notfound" end
-        fn Fail.raise(Frozen(_)) "frozen" end
+        fail(NotFound(_)) => "notfound"
+        fail(Frozen(_)) => "frozen"
     end
 end
 
 fn runSubtracted(code: Int) -> String
-    handle minusAcct(code) with
-        fn Fail.raise(Unavailable) "unavail" end
-    end
+    handle minusAcct(code) with fail(Unavailable) => "unavail"
 end
 
 fn refutableForward(amt: Int) -> String
@@ -115,10 +112,10 @@ fn refutableForward(amt: Int) -> String
         handle
             fail(InvalidAmt(amt))
         with
-            fn Fail.raise(InvalidAmt(0)) "zero" end
+            fail(InvalidAmt(0)) => "zero"
         end
     with
-        fn Fail.raise(InvalidAmt(v)) "nonzero:{v}" end
+        fail(InvalidAmt(v)) => "nonzero:{v}"
     end
 end
 
@@ -130,12 +127,9 @@ fn retrySync(maxAttempts: Int, tries: Ref<Int>, f)
         res = handle
             Some(f())
         with
-            fn Fail.raise(err)
-                if attempt >= maxAttempts then
-                    fail(err)
-                end
+            fail(err) =>
+                if attempt >= maxAttempts then fail(err) end
                 None
-            end
         end
         match res with
             Some(v) then return v
@@ -161,9 +155,7 @@ fn findPair(target: Int) -> String
     escape do |exit|
         for r in 1..=5 do
             for c in 1..=5 do
-                if r * c == target then
-                    exit("{r},{c}")
-                end
+                if r * c == target then exit("{r},{c}") end
             end
         end
         "none"
@@ -244,7 +236,7 @@ fn lifoFailBody(log: Ref<List<String>>) -> String ! {Fail<CleanupErr[Boom]>}
         tag = handle
             fail(InnerErr)
         with
-            fn Fail.raise(InnerErr) "inner_defer_ok" end
+            fail(InnerErr) => "inner_defer_ok"
         end
         pushLog(log, tag)
     end
@@ -271,7 +263,7 @@ export fn main()
             v2 = Accounts.deposit(1, 50)
             (v1, v2)
         with
-            fn Fail.raise(_) (-1, -1) end
+            fail(_) => (-1, -1)
         end
     with
         AuditLog(logs1)
@@ -294,7 +286,7 @@ export fn main()
             _ = Accounts.deposit(2, 75)
             Accounts.deposit(2, 75)
         with
-            fn Fail.raise(_) -1 end
+            fail(_) => -1
         end
     with
         MemKV
@@ -317,7 +309,7 @@ export fn main()
     vOk = handle
         retrySync(3, tOk, => flakyAcct(cOk))
     with
-        fn Fail.raise(NotFound(_)) -1 end
+        fail(NotFound(_)) => -1
     end
 
     cFail = Ref.new(0)
@@ -326,7 +318,7 @@ export fn main()
         n = retrySync(2, tFail, => flakyAcct(cFail))
         "ok:{n}"
     with
-        fn Fail.raise(NotFound(id)) "nf:{id}" end
+        fail(NotFound(id)) => "nf:{id}"
     end
 
     tM1 = Ref.new(0)
@@ -334,21 +326,23 @@ export fn main()
         _ = retrySync(2, tM1, => dualFail(1))
         "ok"
     with
-        fn Fail.raise(Frozen(u)) "frozen:{u}" end
-        fn Fail.raise(Unavailable) "unavail" end
+        fail(Frozen(u)) => "frozen:{u}"
+        fail(Unavailable) => "unavail"
     end
     tM2 = Ref.new(0)
     m2 = handle
         _ = retrySync(2, tM2, => dualFail(2))
         "ok"
     with
-        fn Fail.raise(Frozen(u)) "frozen:{u}" end
-        fn Fail.raise(Unavailable) "unavail" end
+        fail(Frozen(u)) => "frozen:{u}"
+        fail(Unavailable) => "unavail"
     end
 
     tPure = Ref.new(0)
     vPure = retrySync(3, tPure, => 77)
-    print("catchall:ok:{vOk}:tries={tOk.get()}|fail:{vFail}:tries={tFail.get()}|multi:{m1}|{m2}|pure:{vPure}:tries={tPure.get()}")
+    print(
+        "catchall:ok:{vOk}:tries={tOk.get()}|fail:{vFail}:tries={tFail.get()}|multi:{m1}|{m2}|pure:{vPure}:tries={tPure.get()}",
+    )
 
     -- 4. Escape
     print("escape:{findPair(12)}|{findPair(99)}|{nestedEscapeDefer()}")
@@ -375,9 +369,7 @@ export fn main()
     print("lifo_continue:{j4}")
 
     lg5 = Ref.new([])
-    fres = handle lifoFailBody(lg5) with
-        fn Fail.raise(Boom) "caught:boom" end
-    end
+    fres = handle lifoFailBody(lg5) with fail(Boom) => "caught:boom"
     j5 = lg5.get().join(",")
     print("lifo_fail:{fres}|{j5}")
 

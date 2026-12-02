@@ -6,7 +6,6 @@
 -- expect-stdout: db:timeout
 -- expect-stdout: kv:10,25,none
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 export type UserError
     InvalidId(Int)
     NotFound(Int)
@@ -27,7 +26,9 @@ effect KvStore<v>
     put(key: String, val: v) -> Unit
 end
 
-export fn loadProfile(id: Int) -> { id: Int, name: String } ! {Users, Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError>}
+export fn loadProfile(
+    id: Int,
+) -> { id: Int, name: String } ! {Users, Fail<UserError[InvalidId | NotFound | Banned]>, Fail<DbError>}
     if id <= 0 then fail(InvalidId(id)) end
     Users.find(id)
 end
@@ -48,8 +49,8 @@ end
 
 handler MemIntStore: KvStore<Int>
     store = Ref.new([:])
-    fn get(key) store.get().get(key) end
-    fn put(key, val) store.set(store.get().set(key, val)) end
+    fn get(key) => store.get().get(key)
+    fn put(key, val) => store.set(store.get().set(key, val))
 end
 
 export fn lookupSummary(id: Int) -> String
@@ -58,11 +59,11 @@ export fn lookupSummary(id: Int) -> String
         "ok:{u.id}:{u.name}"
     with
         TestUsers
-        fn Fail.raise(InvalidId(n)) "invalid:{n}" end
-        fn Fail.raise(NotFound(n)) "missing:{n}" end
-        fn Fail.raise(Banned(reason)) "banned:{reason}" end
-        fn Fail.raise(Timeout) "db:timeout" end
-        fn Fail.raise(Disconnected) "db:disc" end
+        fail(InvalidId(n)) => "invalid:{n}"
+        fail(NotFound(n)) => "missing:{n}"
+        fail(Banned(reason)) => "banned:{reason}"
+        fail(Timeout) => "db:timeout"
+        fail(Disconnected) => "db:disc"
     end
 end
 

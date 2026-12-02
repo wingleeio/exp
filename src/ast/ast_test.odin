@@ -291,7 +291,7 @@ test_ast_module_trivia_and_structured_decls :: proc(t: ^testing.T) {
 		&mod, .Fn_Decl, {.Exported}, Ast_Data{a = fn_ex.start, b = fn_ex.end},
 		base.make_byte_span(0, 10), {n_param, n_body},
 	)
-	cl_ex, ok5 := ast_push_extra_slice(&mod, {2, 3, 4, u32(n_body)})
+	cl_ex, ok5 := ast_push_extra_slice(&mod, {2, 3, 4, u32(n_body), u32(base.INVALID_NODE)})
 	n_cl, ok6 := ast_push_node_checked(
 		&mod, .Handler_Clause, {.Has_Resume}, Ast_Data{a = cl_ex.start, b = cl_ex.end},
 		base.make_byte_span(11, 20), {n_body},

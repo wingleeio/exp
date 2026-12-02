@@ -3,7 +3,6 @@
 -- expect-stdout: cancel:cancelled:defer:manual
 -- expect-stdout: failfast:boom:fail:a,defer:b,close:b
 -- assert-js: try_finally, monomorphic_fields
-
 type JobError
     JobFailed(String)
 end
@@ -77,10 +76,9 @@ fn testFailFastSiblings() -> String ! {Async}
                 handle
                     Async.sleep(500.ms())
                 with
-                    fn Fail.raise(_)
+                    fail(_) =>
                         push(log, "BUG_SWALLOWED_CANCEL")
                         ()
-                    end
                 end
             end
             _ = Async.spawn do
@@ -91,7 +89,7 @@ fn testFailFastSiblings() -> String ! {Async}
             "ok"
         end
     with
-        fn Fail.raise(JobFailed(msg)) msg end
+        fail(JobFailed(msg)) => msg
     end
     joined = log.get().join(",")
     "failfast:{res}:{joined}"

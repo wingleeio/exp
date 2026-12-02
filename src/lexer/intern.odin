@@ -38,8 +38,11 @@ SYM_DISTINCT    :: base.Str_Id(30)
 SYM_SELF        :: base.Str_Id(31)
 SYM_WHERE       :: base.Str_Id(32)
 SYM_WILDCARD    :: base.Str_Id(33)
+SYM_FAIL        :: base.Str_Id(34)
+SYM_FAIL_EFF    :: base.Str_Id(35)
+SYM_RAISE       :: base.Str_Id(36)
 
-PERSISTENT_STR_COUNT :: u32(34)
+PERSISTENT_STR_COUNT :: u32(37)
 FIRST_LOCAL_STR_ID   :: base.Str_Id(PERSISTENT_STR_COUNT)
 
 @(rodata)
@@ -78,6 +81,9 @@ PERSISTENT_STRINGS := [PERSISTENT_STR_COUNT]string{
 	31 = "self",
 	32 = "where",
 	33 = "_",
+	34 = "fail",
+	35 = "Fail",
+	36 = "raise",
 }
 
 Local_Intern_Entry :: struct {
@@ -235,8 +241,16 @@ find_contextual_word :: proc(text: string) -> (base.Str_Id, bool) {
 	if n == 1 && text[0] == '_' {
 		return SYM_WILDCARD, true
 	}
-	if n == 4 && text == "self" {
-		return SYM_SELF, true
+	if n == 4 {
+		if text == "self" {
+			return SYM_SELF, true
+		}
+		if text == "fail" {
+			return SYM_FAIL, true
+		}
+		if text == "Fail" {
+			return SYM_FAIL_EFF, true
+		}
 	}
 	if n == 5 {
 		if text == "value" {
@@ -244,6 +258,9 @@ find_contextual_word :: proc(text: string) -> (base.Str_Id, bool) {
 		}
 		if text == "where" {
 			return SYM_WHERE, true
+		}
+		if text == "raise" {
+			return SYM_RAISE, true
 		}
 	}
 	if n == 8 && text == "distinct" {

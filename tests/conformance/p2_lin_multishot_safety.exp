@@ -4,7 +4,6 @@
 -- expect-stdout: multishot_disjoint:11,12,21,22:opens=6:closes=6
 -- expect-stdout: linear_ann:20:closes=1
 -- assert-js: no_async_promise, try_finally
-
 type Token
     Token(id: Int, closes: Ref<Int>)
 end
@@ -27,9 +26,7 @@ fn oneShotWithAffine(closes: Ref<Int>) -> Int
         v = Step.next()
         tok.id + v
     with
-        fn Step.next() with resume
-            resume(14)
-        end
+        Step.next() with resume => resume(14)
     end
 end
 
@@ -39,10 +36,9 @@ fn zeroShotWithAffine(closes: Ref<Int>) -> String
         _ = Step.next()
         "tok:{tok.id}"
     with
-        fn Step.next() with resume
+        Step.next() with resume =>
             _ = resume
             "aborted"
-        end
     end
 end
 
@@ -55,14 +51,20 @@ end
 fn multiShotDisjoint(opens: Ref<Int>, closes: Ref<Int>) -> List<Int>
     handle
         -- Each Token is strictly closed before/after Choose.pick(), never live across pick()
-        a = if Choose.pick() then scopedTokenSum(opens, closes, 10) else scopedTokenSum(opens, closes, 20) end
-        b = if Choose.pick() then scopedTokenSum(opens, closes, 1) else scopedTokenSum(opens, closes, 2) end
+        a = if Choose.pick() then
+            scopedTokenSum(opens, closes, 10)
+        else
+            scopedTokenSum(opens, closes, 20)
+        end
+        b = if Choose.pick() then
+            scopedTokenSum(opens, closes, 1)
+        else
+            scopedTokenSum(opens, closes, 2)
+        end
         a + b
     with
-        fn value(x) [x] end
-        fn Choose.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(x) => [x]
+        Choose.pick() with resume => resume(true) ++ resume(false)
     end
 end
 
@@ -91,9 +93,7 @@ export fn main()
             Step.next() + tok.id
         end
     with
-        fn Step.next() with resume
-            resume(15)
-        end
+        Step.next() with resume => resume(15)
     end
     print("linear_ann:{r4}:closes={c4.get()}")
 end

@@ -1,6 +1,5 @@
 -- feature: p2.lin.multishot_safety
 -- expect-error: E0049
-
 type Connection
     Connection(url: String)
 end
@@ -19,9 +18,7 @@ export fn badMultiShotAffine() -> List<String>
         suffix = if Choose.pick() then "a" else "b" end
         "{conn.url}:{suffix}"
     with
-        fn value(x) [x] end
-        fn Choose.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(x) => [x]
+        Choose.pick() with resume => resume(true) ++ resume(false)
     end
 end

@@ -27,14 +27,17 @@ const headings = [
     work counters and counting allocators.
   </p>
 
-  <Callout tone="pure" title="19/19 Budgets Passing · 92/92 Features · 179/179 Conformance Tests">
+  <Callout tone="pure" title="19/19 Budgets Passing · 92/92 Features · 192/192 Conformance Tests">
     <p>
       Every budget from <code>B1</code> through <code>B14</code> passes with wide headroom, along
-      with <strong>92/92 features</strong>, <strong>179/179 conformance tests</strong>, and strict
-      <code>NodeNext</code> TypeScript boundary checks. Pure <code>.exp</code> code runs at
-      <strong>0.992× (V8) / 1.006× (JSC)</strong> of hand-written JS with <strong>0 bytes</strong>
-      of runtime overhead, and full <code>effect@3.22.5</code> parity workloads run in
-      <strong>0.034× Node / 0.055× Bun wall time</strong> at <strong>4.2% of the gzipped bundle size</strong>.
+      with <strong>92/92 features</strong>, <strong>192/192 conformance tests</strong>, the
+      mandatory <code>[concurrency-audit]</code> state-machine oracle &amp; 10k-iteration retention
+      gate across Node &amp; Bun, and strict <code>NodeNext</code> TypeScript boundary checks. Pure
+      <code>.exp</code> code runs at <strong>0.992× (V8) / 1.006× (JSC)</strong> of hand-written JS
+      with <strong>0 bytes</strong> of runtime overhead, full <code>effect@3.22.5</code> parity
+      workloads run in <strong>0.052× Node / 0.050× Bun wall time</strong> at
+      <strong>4.7% of the gzipped bundle size</strong> (<code>0.047×</code>), and the full runtime
+      weighs <strong>6,884 B min / 3,023 B gz</strong> (vs <code>≤ 8 KB min / ≤ 3 KB gz</code> budget).
     </p>
   </Callout>
 
@@ -142,7 +145,7 @@ const headings = [
         <td class="font-mono font-semibold text-[var(--ink-primary)]">Phase 3</td>
         <td>Colorless <code>Async</code>, <code>Async.scope</code>, combinators, virtual clock, sync specialization, <code>#extern</code></td>
         <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">15 / 15</td>
-        <td>T0 vs JS, 0 Promise sync check (B6), <code>tsc --strict --moduleResolution NodeNext</code> <code>.d.mts</code> &amp; <code>bigint</code> boundary</td>
+        <td>T0 vs JS, mandatory <code>[concurrency-audit]</code> state-machine oracle &amp; 10k-iteration retention gate (Node &amp; Bun), 0 Promise sync check (B6), <code>tsc --strict --moduleResolution NodeNext</code> <code>.d.mts</code> &amp; <code>bigint</code> boundary</td>
       </tr>
       <tr>
         <td class="font-mono font-semibold text-[var(--ink-primary)]">Phase 4</td>

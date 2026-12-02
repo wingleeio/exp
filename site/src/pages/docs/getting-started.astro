@@ -152,11 +152,11 @@ exp diff old_api.exp new_api.exp`;
       </tr>
       <tr>
         <td><code>exp fmt --write &lt;file&gt;</code></td>
-        <td>Single canonical layout with zero style options; idempotent and refuses invalid syntax.</td>
+        <td>Single canonical layout with zero style options (canonicalizing explicit <code>Fail.raise(...) =&gt; ...</code> to <code>fail(...) =&gt; ...</code>); idempotent and refuses invalid syntax.</td>
       </tr>
       <tr>
         <td><code>exp fix --write &lt;file&gt;</code></td>
-        <td>Apply semantics-preserving machine edits (including JS/TS/Effect-TS foreign idiom rewrites).</td>
+        <td>Apply semantics-preserving machine edits (JS/TS/Effect-TS foreign idioms and legacy <code>fn ... end</code> inline handler clause migration).</td>
       </tr>
       <tr>
         <td><code>exp lsp</code> / <code>exp mcp</code></td>

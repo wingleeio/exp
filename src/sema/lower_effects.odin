@@ -223,6 +223,7 @@ reserve_all_handlers :: proc(lc: ^Lower_Ctx) {
 		ceff := lc.eff_def_to_core[u32(hd.target_eff)]
 		hid, _ := core_ir.add_handler(lc.b, hd.name, ceff, hd.shape, buf_slice(&cls), ret_fn, hd.span)
 		lc.hdl_def_to_core[i] = hid
+		s.hdl_defs.items[i].core_ret_fn = ret_fn
 	}
 }
 
@@ -340,7 +341,7 @@ lower_pending_hdl_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		buf_destroy(&stmts, lc.scratch)
 		buf_destroy(&p_locs, lc.scratch)
 	}
-	for pi := u32(0); pi < u32(op.params_len) && int(4 + pi) < len(cex); pi += 1 {
+	for pi := u32(0); pi < u32(op.params_len) && int(5 + pi) < len(cex); pi += 1 {
 		pt := s.eff_op_params.items[op.params_start + pi]
 		if len(targs) > 0 {
 			pt = subst_gen_args(s, pt, targs)
@@ -363,7 +364,7 @@ lower_pending_hdl_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	for pi := u32(0); pi < p_locs.count; pi += 1 {
 		pl := p_locs.items[pi]
 		g, _ := core_ir.emit_local_get(lc.b, pl, lc.b.locals.items[u32(pl)].type_id, sp)
-		lower_irrefutable_pat_bind(lc, base.Node_Id(cex[4 + pi]), g, &stmts)
+		lower_irrefutable_pat_bind(lc, base.Node_Id(cex[5 + pi]), g, &stmts)
 	}
 	body := lower_block(lc, cl.body_node)
 	if stmts.count > 0 {
@@ -380,12 +381,19 @@ lower_pending_hdl_value_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	vloc, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
 		name = make_synth_sym(lc, "__v"), type_id = vty, ownership = .Lent,
 	})
-	if hd.value_param_local != INVALID_LOCAL {
-		lc_set_local(lc, u32(hd.value_param_local), vloc)
-	}
 	bind_hdl_state_cap_params(lc, pc.core_fn, hd)
 	vd := ast.ast_get_data(s.ast_mod, hd.value_clause_node)
+	sp := ast.ast_get_span(s.ast_mod, hd.value_clause_node)
+	stmts: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts)
+	defer buf_destroy(&stmts, lc.scratch)
+	vg, _ := core_ir.emit_local_get(lc.b, vloc, vty, sp)
+	lower_irrefutable_pat_bind(lc, base.Node_Id(vd.b), vg, &stmts)
 	body := lower_block(lc, base.Node_Id(vd.a))
+	if stmts.count > 0 {
+		_, _ = buf_push(&stmts, lc.scratch, body)
+		body, _ = core_ir.emit_seq(lc.b, buf_slice(&stmts), lc.b.types[u32(body)], sp)
+	}
 	core_ir.set_func_body(lc.b, pc.core_fn, body)
 }
 

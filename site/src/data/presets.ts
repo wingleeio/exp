@@ -69,8 +69,8 @@ end
 
 fn loadOrGuest(id)
     handle loadProfile(id) with
-        fn Fail.raise(InvalidId(_) | NotFound(_)) { id: 0, name: "guest" } end
-        fn Fail.raise(Banned(reason)) { id: 0, name: "banned: {reason}" } end
+        fail(InvalidId(_) | NotFound(_)) => { id: 0, name: "guest" }
+        fail(Banned(reason))             => { id: 0, name: "banned: {reason}" }
     end
 end
 
@@ -86,9 +86,7 @@ end
 fn main()
     use handle MockUsers
     for id in [1, -3, 4, 99] do
-        p = handle loadOrGuest(id) with
-            fn Fail.raise(_) { id: -1, name: "db offline" } end
-        end
+        p = handle loadOrGuest(id) with fail(_) => { id: -1, name: "db offline" }
         print("id={id} -> {p.name}")
     end
 end`,
@@ -127,8 +125,8 @@ end
 
 handler MemoryCache: Cache
     store = Ref.new([:])
-    fn get(key) store.get().get(key) end
-    fn set(key, user) store.set(store.get().set(key, user)) end
+    fn get(key) => store.get().get(key)
+    fn set(key, user) => store.set(store.get().set(key, user))
 end
 
 handler CachedUsers(db: Handler<Database>): Users
@@ -152,14 +150,14 @@ handler TestDb: Database
 end
 
 handler StdoutLogger: Logger
-    fn info(msg) print("[log] {msg}") end
+    fn info(msg) => print("[log] {msg}")
 end
 
 fn main()
     db = TestDb
     use handle CachedUsers(db), MemoryCache, StdoutLogger
-    first = handle Users.find(1) with fn Fail.raise(NotFound(_)) { id: 0, name: "none" } end end
-    second = handle Users.find(1) with fn Fail.raise(NotFound(_)) { id: 0, name: "none" } end end
+    first = handle Users.find(1) with fail(NotFound(_)) => { id: 0, name: "none" }
+    second = handle Users.find(1) with fail(NotFound(_)) => { id: 0, name: "none" }
     print("1st={first.name}, 2nd={second.name} (cache hit)")
 end`,
   },
@@ -196,7 +194,7 @@ end
 
 fn main()
     res = handle fetchDashboard() with
-        fn Fail.raise(Transient) { user: { id: 0, name: "err" }, posts: [], alerts: None } end
+        fail(Transient) => { user: { id: 0, name: "err" }, posts: [], alerts: None }
     end
     alertLabel = match res.alerts with
         Some(xs) then "{xs.len()}"
@@ -249,10 +247,9 @@ end
 
 fn main()
     n = handle importBatch("pg://local", ["ada", "", "grace"]) with
-        fn Fail.raise(EmptyRow)
+        fail(EmptyRow) =>
             print("recovered EmptyRow")
             -1
-        end
     end
     print("result = {n}")
 end`,
@@ -275,10 +272,11 @@ end
 
 fn allOutcomes() -> List<Int>
     handle pairs() with
-        fn value(x) [x] end
-        fn Choose.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(x)                  => [x]
+        Choose.pick() with resume =>
+            a = resume(true)
+            b = resume(false)
+            a ++ b
     end
 end
 

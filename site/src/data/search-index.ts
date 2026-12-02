@@ -57,9 +57,9 @@ const CONCEPT_ENTRIES: SearchEntry[] = [
     id: "concept-colorless-async",
     group: "Language Concepts",
     title: "Colorless Structured Concurrency (Async.scope)",
-    subtitle: "No async/await syntax, fail-fast cancellation, virtual clock in exp test",
+    subtitle: "No async/await syntax, Interrupt-Until-Resume cancellation, Channel/Semaphore invariants, virtual clock",
     href: "/docs/concurrency#async-scope",
-    keywords: ["async", "await", "scope", "fiber", "cancel", "virtual clock", "timeout", "retry"],
+    keywords: ["async", "await", "scope", "fiber", "join", "cancel", "channel", "semaphore", "virtual clock", "timeout", "retry", "invariants", "audit"],
   },
   {
     id: "concept-row-map",

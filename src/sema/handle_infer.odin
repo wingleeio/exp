@@ -140,7 +140,7 @@ collect_handle_with_items :: proc(
 		if ik == .Handler_Clause {
 			cd := ast.ast_get_data(s.ast_mod, item)
 			cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
-			if len(cex) < 4 {
+			if len(cex) < 5 {
 				continue
 			}
 			esym := map_ast_str(s, base.Str_Id(cex[0]))
@@ -266,6 +266,7 @@ collect_inline_clauses_for_eff :: proc(
 			op_index   = op_idx,
 			has_resume = has_res,
 			body_node  = base.Node_Id(cex2[3]),
+			guard_node = base.Node_Id(cex2[4]),
 		})
 	}
 	return cl_start, u16(s.inline_clauses.count - cl_start), shape, cap_cls
@@ -347,12 +348,12 @@ infer_inline_eff_bind_clauses :: proc(
 		cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
 		op := s.eff_ops.items[ed.ops_start + u32(ic.op_index)]
 		push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = ic.ast_node})
-		for pi := u32(0); pi < u32(op.params_len) && int(4 + pi) < len(cex); pi += 1 {
+		for pi := u32(0); pi < u32(op.params_len) && int(5 + pi) < len(cex); pi += 1 {
 			pt := s.eff_op_params.items[op.params_start + pi]
 			if len(targs) > 0 {
 				pt = subst_gen_args(s, pt, targs)
 			}
-			infer_pattern(s, base.Node_Id(cex[4 + pi]), pt, false)
+			infer_pattern(s, base.Node_Id(cex[5 + pi]), pt, false)
 		}
 		op_ret := subst_gen_args(s, op.ret_type, targs) if len(targs) > 0 else op.ret_type
 		want_ret := op_ret
@@ -374,6 +375,10 @@ infer_inline_eff_bind_clauses :: proc(
 		cl_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
 		saved_eff, saved_err := s.current_eff_row, s.current_err_row
 		s.current_eff_row, s.current_err_row = cl_eff, cl_err
+		if ic.guard_node != base.INVALID_NODE {
+			gty := infer_expr(s, ic.guard_node, TY_BOOL)
+			emit_unify_diag(s, unify_types(&s.uc, gty, TY_BOOL), ast.ast_get_span(s.ast_mod, ic.guard_node))
+		}
 		bty := infer_block(s, ic.body_node, want_ret)
 		sp := ast.ast_get_span(s.ast_mod, ic.ast_node)
 		emit_unify_diag(s, unify_types(&s.uc, bty, want_ret), sp)
@@ -412,6 +417,77 @@ row_has_any_error :: proc(s: ^Sema, raw_row: base.Row_Id) -> bool {
 }
 
 @(private = "file")
+infer_single_fail_clause :: proc(
+	s: ^Sema,
+	cn: base.Node_Id,
+	body_err: base.Row_Id,
+	out_ty: base.Type_Id,
+	subs: ^Dyn_Buf(Fail_Sub_Entry),
+	has_catch_all: ^bool,
+	clause_has_fail: ^bool,
+) {
+	cd := ast.ast_get_data(s.ast_mod, cn)
+	cf := ast.ast_get_flags(s.ast_mod, cn)
+	cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
+	sp := ast.ast_get_span(s.ast_mod, cn)
+	if len(cex) < 6 {
+		return
+	}
+	pat, guard, body := base.Node_Id(cex[5]), base.Node_Id(cex[4]), base.Node_Id(cex[3])
+	pk := ast.ast_get_kind(s.ast_mod, pat)
+	push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = cn})
+	err_td, err_ty, tag_mask := INVALID_TYPE_DEF, base.INVALID_TYPE, u64(0)
+	catch_all := pk == .Pat_Wildcard || pk == .Pat_Ident
+	irrefut := false
+	if catch_all {
+		if guard == base.INVALID_NODE {
+			has_catch_all^ = true; irrefut = true
+		}
+		err_ty, _ = tp_new_error_union(&s.tp, body_err)
+		infer_pattern(s, pat, err_ty, false)
+	} else {
+		collect_fail_pat_ctors(s, pat, &err_td, &tag_mask, sp)
+		err_ty = instantiate_type_def(s, err_td, nil, sp) if err_td != INVALID_TYPE_DEF else TY_UNIT
+		if err_td == INVALID_TYPE_DEF {
+			err_ty, _ = tp_new_var(&s.tp, s.current_level)
+		}
+		infer_pattern(s, pat, err_ty, false)
+		irrefut = guard == base.INVALID_NODE && is_fail_pat_irrefutable(s, pat)
+		if irrefut {
+			add_fail_sub_mask(s, subs, err_td, tag_mask)
+		}
+	}
+	res_loc := INVALID_LOCAL
+	if .Has_Resume in cf {
+		rp := [1]base.Type_Id{TY_NEVER}
+		rty, _ := tp_new_fn(&s.tp, rp[:], out_ty, ROW_EMPTY_EFF, ROW_EMPTY_ERR)
+		res_loc = declare_local(s, map_ast_str(s, base.Str_Id(cex[2])), rty, cn, sp, true)
+		if res_loc != INVALID_LOCAL {
+			s.locals.items[u32(res_loc)].is_resume_param = true
+			s.locals.items[u32(res_loc)].is_scoped_cap = true
+		}
+	}
+	cl_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
+	saved_err := s.current_err_row; s.current_err_row = cl_err
+	if guard != base.INVALID_NODE {
+		gty := infer_expr(s, guard, TY_BOOL)
+		emit_unify_diag(s, unify_types(&s.uc, gty, TY_BOOL), ast.ast_get_span(s.ast_mod, guard))
+	}
+	bty := infer_block(s, body, out_ty)
+	emit_unify_diag(s, unify_types(&s.uc, bty, out_ty), sp)
+	s.current_err_row = saved_err; pop_scope_frame(s, false)
+	if row_has_any_error(s, cl_err) {
+		clause_has_fail^ = true; merge_err_row_into(s, s.current_err_row, cl_err, sp)
+	}
+	_, _ = buf_push(&s.inline_clauses, s.comp_alloc, Inline_Clause_Plan{
+		ast_node = cn, eff_def = s.eff_fail_id, has_resume = .Has_Resume in cf,
+		resume_local = res_loc, body_node = body, guard_node = guard, fail_err_td = err_td,
+		fail_err_ty = resolve_type_root(&s.tp, err_ty), fail_tag_mask = tag_mask,
+		fail_catch_all = catch_all, fail_irrefut = irrefut, fail_pat_node = pat,
+	})
+}
+
+@(private = "file")
 infer_inline_fail_clauses :: proc(
 	s: ^Sema,
 	fail_cls: []base.Node_Id,
@@ -423,61 +499,7 @@ infer_inline_fail_clauses :: proc(
 	has_catch_all := false
 	clause_has_fail := false
 	for cn in fail_cls {
-		cd := ast.ast_get_data(s.ast_mod, cn)
-		cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
-		sp := ast.ast_get_span(s.ast_mod, cn)
-		if len(cex) < 5 {
-			continue
-		}
-		pat := base.Node_Id(cex[4])
-		body := base.Node_Id(cex[3])
-		pk := ast.ast_get_kind(s.ast_mod, pat)
-		push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = cn})
-		err_td := INVALID_TYPE_DEF
-		err_ty := base.INVALID_TYPE
-		tag_mask: u64 = 0
-		catch_all := pk == .Pat_Wildcard || pk == .Pat_Ident
-		irrefut := false
-		if catch_all {
-			has_catch_all = true
-			irrefut = true
-			err_ty, _ = tp_new_error_union(&s.tp, body_err)
-			infer_pattern(s, pat, err_ty, false)
-		} else {
-			collect_fail_pat_ctors(s, pat, &err_td, &tag_mask, sp)
-			if err_td != INVALID_TYPE_DEF {
-				err_ty = instantiate_type_def(s, err_td, nil, sp)
-			} else {
-				err_ty, _ = tp_new_var(&s.tp, s.current_level)
-			}
-			infer_pattern(s, pat, err_ty, false)
-			irrefut = is_fail_pat_irrefutable(s, pat)
-			if irrefut {
-				add_fail_sub_mask(s, subs, err_td, tag_mask)
-			}
-		}
-		cl_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
-		saved_err := s.current_err_row
-		s.current_err_row = cl_err
-		bty := infer_block(s, body, out_ty)
-		emit_unify_diag(s, unify_types(&s.uc, bty, out_ty), sp)
-		s.current_err_row = saved_err
-		pop_scope_frame(s, false)
-		if row_has_any_error(s, cl_err) {
-			clause_has_fail = true
-			merge_err_row_into(s, s.current_err_row, cl_err, sp)
-		}
-		_, _ = buf_push(&s.inline_clauses, s.comp_alloc, Inline_Clause_Plan{
-			ast_node       = cn,
-			eff_def        = s.eff_fail_id,
-			body_node      = body,
-			fail_err_td    = err_td,
-			fail_err_ty    = resolve_type_root(&s.tp, err_ty),
-			fail_tag_mask  = tag_mask,
-			fail_catch_all = catch_all,
-			fail_irrefut   = irrefut,
-			fail_pat_node  = pat,
-		})
+		infer_single_fail_clause(s, cn, body_err, out_ty, subs, &has_catch_all, &clause_has_fail)
 	}
 	return cl_start, u16(s.inline_clauses.count - cl_start), has_catch_all, clause_has_fail
 }
@@ -927,6 +949,26 @@ pre_register_handle_plan :: proc(
 }
 
 @(private = "file")
+resolve_named_handler_value_ret :: proc(
+	s: ^Sema,
+	items: []Raw_Handle_Item,
+	body_ty: base.Type_Id,
+	span: base.Byte_Span,
+) -> base.Type_Id {
+	for it in items {
+		if (it.kind == .Hdl_Ref || it.kind == .Hdl_Call) && it.hdl_def != INVALID_HDL_DEF {
+			hd := s.hdl_defs.items[u32(it.hdl_def)]
+			if hd.has_value_clause && hd.body_ret_ty != base.INVALID_TYPE &&
+			   hd.out_ret_ty != base.INVALID_TYPE {
+				emit_unify_diag(s, unify_types(&s.uc, body_ty, hd.body_ret_ty), span)
+				return hd.out_ret_ty
+			}
+		}
+	}
+	return body_ty
+}
+
+@(private = "file")
 infer_handle_common :: proc(
 	s: ^Sema,
 	handle_node: base.Node_Id,
@@ -940,10 +982,8 @@ infer_handle_common :: proc(
 	raw_items: Dyn_Buf(Raw_Handle_Item)
 	inline_eff_cls, fail_cls: Dyn_Buf(base.Node_Id)
 	subs: Dyn_Buf(Fail_Sub_Entry)
-	buf_init(&raw_items, 16)
-	buf_init(&inline_eff_cls, 16)
-	buf_init(&fail_cls, 16)
-	buf_init(&subs, 8)
+	buf_init(&raw_items, 16); buf_init(&inline_eff_cls, 16)
+	buf_init(&fail_cls, 16); buf_init(&subs, 8)
 	defer {
 		buf_destroy(&raw_items, s.scratch_alloc)
 		buf_destroy(&inline_eff_cls, s.scratch_alloc)
@@ -976,17 +1016,21 @@ infer_handle_common :: proc(
 	if val_clause != base.INVALID_NODE {
 		vd := ast.ast_get_data(s.ast_mod, val_clause)
 		push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = val_clause})
-		val_param = declare_local(
-			s, map_ast_str(s, base.Str_Id(vd.b)), body_ty, val_clause,
-			ast.ast_get_span(s.ast_mod, val_clause), true,
-		)
+		vpat := base.Node_Id(vd.b)
+		infer_pattern(s, vpat, body_ty, false)
+		if vpat != base.INVALID_NODE && s.node_res[u32(vpat)].kind == .Local {
+			val_param = Local_Sym(s.node_res[u32(vpat)].id)
+		}
 		out_ty = infer_block(s, base.Node_Id(vd.a), expected)
 		connect_block_tail_esc(s, base.Node_Id(vd.a), esc)
 		pop_scope_frame(s, false)
-	} else if !is_use_handle {
-		connect_block_tail_esc(s, body_node, esc)
-	} else if len(body_stmts) > 0 {
-		connect_block_tail_esc(s, base.Node_Id(body_stmts[len(body_stmts) - 1]), esc)
+	} else {
+		out_ty = resolve_named_handler_value_ret(s, buf_slice(&raw_items), body_ty, span)
+		if !is_use_handle {
+			connect_block_tail_esc(s, body_node, esc)
+		} else if len(body_stmts) > 0 {
+			connect_block_tail_esc(s, base.Node_Id(body_stmts[len(body_stmts) - 1]), esc)
+		}
 	}
 	return finish_handle_plan(
 		s, handle_node, plan_idx, &raw_items, buf_slice(&fail_cls), &subs,

@@ -1,0 +1,13 @@
+-- feature: p2.eff.service_handlers
+-- expect-error: E0011
+
+type Err
+    Boom
+end
+
+export fn main()
+    n = handle fail(Boom) with
+        fn Fail.raise(_) 0 end
+    end
+    print("{n}")
+end

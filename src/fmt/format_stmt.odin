@@ -2,6 +2,7 @@ package exp_fmt
 
 import "exp:ast"
 import "exp:base"
+import "exp:lexer"
 
 is_simple_rvalue_expr :: proc(mod: ^ast.Ast_Module, id: base.Node_Id) -> bool {
 	if id == base.INVALID_NODE {
@@ -176,7 +177,7 @@ compute_do_flat_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 compute_handle_flat_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 	d := ast.ast_get_data(f.ast_mod, id)
 	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
-	if len(items) < 2 {
+	if len(items) != 2 {
 		return FLAT_MULTILINE
 	}
 	body := base.Node_Id(items[0])
@@ -185,66 +186,61 @@ compute_handle_flat_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 	}
 	w := add_width(7, get_flat_width(f, body))
 	w = add_width(w, 6)
-	for raw_h, i in items[1:] {
-		h := base.Node_Id(raw_h)
-		hk := ast.ast_get_kind(f.ast_mod, h)
-		if hk == .Handler_Clause || hk == .Value_Clause {
-			return FLAT_MULTILINE
-		}
-		if i > 0 {
-			w = add_width(w, 2)
-		}
-		w = add_width(w, get_flat_width(f, h))
-	}
-	return add_width(w, 4)
+	return add_width(w, get_flat_width(f, base.Node_Id(items[1])))
 }
 
 @(private = "file")
 compute_handler_clause_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 	flags := ast.ast_get_flags(f.ast_mod, id)
-	if .Has_Resume in flags {
-		return FLAT_MULTILINE
-	}
 	d := ast.ast_get_data(f.ast_mod, id)
 	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
-	if len(items) < 4 {
+	if len(items) < 5 {
 		return FLAT_MULTILINE
 	}
 	eff_sym := base.Str_Id(items[0])
 	op_sym := base.Str_Id(items[1])
+	res_sym := base.Str_Id(items[2])
 	body := base.Node_Id(items[3])
-	pats := items[4:]
+	guard := base.Node_Id(items[4])
+	pats := items[5:]
 	st, ok := get_single_block_stmt(f.ast_mod, body)
 	if !ok || !is_simple_rvalue_expr(f.ast_mod, st) {
 		return FLAT_MULTILINE
 	}
-	w := u32(3)
-	if eff_sym != base.INVALID_STR {
-		w = add_width(w, u32(len(get_sym_text(f, eff_sym))) + 1)
+	w := u32(2)
+	if eff_sym == base.INVALID_STR {
+		w = add_width(w, 3 + u32(len(get_sym_text(f, op_sym))))
+	} else if eff_sym == lexer.SYM_FAIL_EFF && op_sym == lexer.SYM_RAISE {
+		w = add_width(w, 4)
+	} else {
+		w = add_width(w, u32(len(get_sym_text(f, eff_sym))) + 1 + u32(len(get_sym_text(f, op_sym))))
 	}
-	w = add_width(w, u32(len(get_sym_text(f, op_sym))) + 2)
 	for raw_p, i in pats {
 		if i > 0 {
 			w = add_width(w, 2)
 		}
 		w = add_width(w, get_flat_width(f, base.Node_Id(raw_p)))
 	}
-	w = add_width(w, add_width(1, get_flat_width(f, st)))
-	return add_width(w, 4)
+	if guard != base.INVALID_NODE {
+		w = add_width(w, add_width(4, get_flat_width(f, guard)))
+	}
+	if .Has_Resume in flags && res_sym != base.INVALID_STR {
+		w = add_width(w, 6 + u32(len(get_sym_text(f, res_sym))))
+	}
+	return add_width(w, add_width(4, get_flat_width(f, st)))
 }
 
 @(private = "file")
 compute_value_clause_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 	d := ast.ast_get_data(f.ast_mod, id)
 	body := base.Node_Id(d.a)
-	param_sym := base.Str_Id(d.b)
+	pat := base.Node_Id(d.b)
 	st, ok := get_single_block_stmt(f.ast_mod, body)
 	if !ok || !is_simple_rvalue_expr(f.ast_mod, st) {
 		return FLAT_MULTILINE
 	}
-	w := u32(10) + u32(len(get_sym_text(f, param_sym)))
-	w = add_width(w, add_width(1, get_flat_width(f, st)))
-	return add_width(w, 4)
+	w := add_width(14, get_flat_width(f, pat))
+	return add_width(w, get_flat_width(f, st))
 }
 
 @(private = "file")
@@ -252,6 +248,19 @@ compute_use_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_Ki
 	d := ast.ast_get_data(f.ast_mod, id)
 	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
 	if kind == .Use_Handle {
+		if len(items) == 0 {
+			return FLAT_MULTILINE
+		}
+		has_clause := false
+		for raw_h in items {
+			hk := ast.ast_get_kind(f.ast_mod, base.Node_Id(raw_h))
+			if hk == .Handler_Clause || hk == .Value_Clause {
+				has_clause = true
+			}
+		}
+		if has_clause && len(items) > 1 {
+			return FLAT_MULTILINE
+		}
 		w := u32(11)
 		for raw_h, i in items {
 			if i > 0 {
@@ -395,13 +404,41 @@ format_use_stmt :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_Kind) {
 	}
 	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
 	if kind == .Use_Handle {
-		emit_str(f, "use handle ")
-		for raw_h, i in items {
-			if i > 0 {
-				emit_str(f, ", ")
+		if fits_on_line(f, id) {
+			emit_str(f, "use handle ")
+			for raw_h, i in items {
+				if i > 0 {
+					emit_str(f, ", ")
+				}
+				format_stmt(f, base.Node_Id(raw_h))
 			}
-			format_expr(f, base.Node_Id(raw_h))
+			return
 		}
+		sp := ast.ast_get_span(f.ast_mod, id)
+		flags := ast.ast_get_flags(f.ast_mod, id)
+		end_kw := sp.end_bytes if .Is_Single_Line in flags else get_end_kw_offset(f, sp)
+		emit_str(f, "use handle")
+		emit_trailing_comment(f, sp.start_bytes + 10)
+		emit_newline(f)
+		f.indent += 1
+		for raw_h, i in items {
+			h := base.Node_Id(raw_h)
+			hsp := ast.ast_get_span(f.ast_mod, h)
+			want_blank := emit_comments_before(f, hsp.start_bytes, i > 0, false)
+			if want_blank {
+				emit_newline(f)
+			}
+			emit_indent(f)
+			format_stmt(f, h)
+			if f.col > 0 {
+				emit_trailing_comment(f, hsp.end_bytes)
+				emit_newline(f)
+			}
+		}
+		_ = emit_comments_before(f, end_kw, len(items) > 0, false)
+		f.indent -= 1
+		emit_indent(f)
+		emit_str(f, "end")
 		return
 	}
 	if len(items) == 0 {
@@ -658,21 +695,16 @@ format_handle_expr :: proc(f: ^Formatter, id: base.Node_Id) {
 	}
 	body := base.Node_Id(items[0])
 	handlers := items[1:]
-	if fits_on_line(f, id) {
+	if len(handlers) == 1 && fits_on_line(f, id) {
 		emit_str(f, "handle ")
 		format_expr(f, body)
 		emit_str(f, " with ")
-		for raw_h, i in handlers {
-			if i > 0 {
-				emit_str(f, ", ")
-			}
-			format_expr(f, base.Node_Id(raw_h))
-		}
-		emit_str(f, " end")
+		format_stmt(f, base.Node_Id(handlers[0]))
 		return
 	}
 	sp := ast.ast_get_span(f.ast_mod, id)
-	end_kw := get_end_kw_offset(f, sp)
+	flags := ast.ast_get_flags(f.ast_mod, id)
+	end_kw := sp.end_bytes if .Is_Single_Line in flags else get_end_kw_offset(f, sp)
 	if body != base.INVALID_NODE && ast.ast_get_kind(f.ast_mod, body) == .Block {
 		emit_str(f, "handle")
 		emit_trailing_comment(f, sp.start_bytes + 6)
@@ -707,8 +739,10 @@ format_handle_expr :: proc(f: ^Formatter, id: base.Node_Id) {
 		}
 		emit_indent(f)
 		format_stmt(f, h)
-		emit_trailing_comment(f, hsp.end_bytes)
-		emit_newline(f)
+		if f.col > 0 {
+			emit_trailing_comment(f, hsp.end_bytes)
+			emit_newline(f)
+		}
 	}
 	_ = emit_comments_before(f, end_kw, len(handlers) > 0, false)
 	f.indent -= 1
@@ -716,25 +750,37 @@ format_handle_expr :: proc(f: ^Formatter, id: base.Node_Id) {
 	emit_str(f, "end")
 }
 
-format_handler_clause :: proc(f: ^Formatter, id: base.Node_Id) {
+@(private = "file")
+format_handler_clause_head :: proc(
+	f: ^Formatter,
+	id: base.Node_Id,
+	is_named: bool,
+) -> (base.Node_Id, u32) {
 	flags := ast.ast_get_flags(f.ast_mod, id)
 	d := ast.ast_get_data(f.ast_mod, id)
 	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
-	if len(items) < 4 {
-		return
-	}
-	start_col := f.col
 	eff_sym := base.Str_Id(items[0])
 	op_sym := base.Str_Id(items[1])
 	res_sym := base.Str_Id(items[2])
 	body := base.Node_Id(items[3])
-	pats := items[4:]
-	emit_str(f, "fn ")
-	if eff_sym != base.INVALID_STR {
-		emit_sym(f, eff_sym)
-		emit_byte(f, '.')
+	guard := base.Node_Id(items[4])
+	pats := items[5:]
+	if is_named {
+		emit_str(f, "fn ")
+		if eff_sym != base.INVALID_STR {
+			emit_sym(f, eff_sym)
+			emit_byte(f, '.')
+		}
+		emit_sym(f, op_sym)
+	} else if eff_sym == lexer.SYM_FAIL_EFF && op_sym == lexer.SYM_RAISE {
+		emit_str(f, "fail")
+	} else {
+		if eff_sym != base.INVALID_STR {
+			emit_sym(f, eff_sym)
+			emit_byte(f, '.')
+		}
+		emit_sym(f, op_sym)
 	}
-	emit_sym(f, op_sym)
 	emit_byte(f, '(')
 	for raw_p, i in pats {
 		if i > 0 {
@@ -743,52 +789,103 @@ format_handler_clause :: proc(f: ^Formatter, id: base.Node_Id) {
 		format_pattern(f, base.Node_Id(raw_p))
 	}
 	emit_byte(f, ')')
+	if guard != base.INVALID_NODE {
+		emit_str(f, " if ")
+		format_expr(f, guard)
+	}
 	if .Has_Resume in flags && res_sym != base.INVALID_STR {
 		emit_str(f, " with ")
 		emit_sym(f, res_sym)
 	}
+	header_end := ast.ast_get_span(f.ast_mod, id).start_bytes
+	if guard != base.INVALID_NODE {
+		header_end = ast.ast_get_span(f.ast_mod, guard).end_bytes
+	} else if len(pats) > 0 {
+		header_end = ast.ast_get_span(f.ast_mod, base.Node_Id(pats[len(pats) - 1])).end_bytes
+	}
+	return body, header_end
+}
+
+format_named_decl_clause :: proc(f: ^Formatter, id: base.Node_Id) {
+	kind := ast.ast_get_kind(f.ast_mod, id)
+	if kind == .Value_Clause {
+		format_value_clause_impl(f, id, true)
+		return
+	}
+	format_handler_clause_impl(f, id, true)
+}
+
+format_handler_clause :: proc(f: ^Formatter, id: base.Node_Id) {
+	format_handler_clause_impl(f, id, false)
+}
+
+@(private = "file")
+format_handler_clause_impl :: proc(f: ^Formatter, id: base.Node_Id, is_named: bool) {
+	d := ast.ast_get_data(f.ast_mod, id)
+	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
+	if len(items) < 5 {
+		return
+	}
+	start_col := f.col
+	body, header_end := format_handler_clause_head(f, id, is_named)
 	if fits_from_col(f, id, start_col) {
 		st, _ := get_single_block_stmt(f.ast_mod, body)
-		emit_byte(f, ' ')
+		emit_str(f, " => ")
 		format_expr(f, st)
-		emit_str(f, " end")
 		return
 	}
 	sp := ast.ast_get_span(f.ast_mod, id)
-	header_end := sp.start_bytes
-	if len(pats) > 0 {
-		header_end = ast.ast_get_span(f.ast_mod, base.Node_Id(pats[len(pats) - 1])).end_bytes
+	flags := ast.ast_get_flags(f.ast_mod, id)
+	if !is_named {
+		emit_str(f, " =>")
 	}
 	emit_trailing_comment(f, header_end)
 	emit_newline(f)
 	f.indent += 1
-	format_block_lines(f, body, get_end_kw_offset(f, sp))
+	end_lim := sp.end_bytes if (!is_named || .Is_Single_Line in flags) else get_end_kw_offset(f, sp)
+	format_block_lines(f, body, end_lim)
 	f.indent -= 1
-	emit_indent(f)
-	emit_str(f, "end")
+	if is_named {
+		emit_indent(f)
+		emit_str(f, "end")
+	}
 }
 
 format_value_clause :: proc(f: ^Formatter, id: base.Node_Id) {
+	format_value_clause_impl(f, id, false)
+}
+
+@(private = "file")
+format_value_clause_impl :: proc(f: ^Formatter, id: base.Node_Id, is_named: bool) {
 	d := ast.ast_get_data(f.ast_mod, id)
 	body := base.Node_Id(d.a)
-	param_sym := base.Str_Id(d.b)
+	pat := base.Node_Id(d.b)
 	start_col := f.col
-	emit_str(f, "fn value(")
-	emit_sym(f, param_sym)
+	if is_named {
+		emit_str(f, "fn ")
+	}
+	emit_str(f, "value(")
+	format_pattern(f, pat)
 	emit_byte(f, ')')
 	if fits_from_col(f, id, start_col) {
 		st, _ := get_single_block_stmt(f.ast_mod, body)
-		emit_byte(f, ' ')
+		emit_str(f, " => ")
 		format_expr(f, st)
-		emit_str(f, " end")
 		return
 	}
 	sp := ast.ast_get_span(f.ast_mod, id)
-	emit_trailing_comment(f, sp.start_bytes)
+	flags := ast.ast_get_flags(f.ast_mod, id)
+	if !is_named {
+		emit_str(f, " =>")
+	}
+	emit_trailing_comment(f, ast.ast_get_span(f.ast_mod, pat).end_bytes)
 	emit_newline(f)
 	f.indent += 1
-	format_block_lines(f, body, get_end_kw_offset(f, sp))
+	end_lim := sp.end_bytes if (!is_named || .Is_Single_Line in flags) else get_end_kw_offset(f, sp)
+	format_block_lines(f, body, end_lim)
 	f.indent -= 1
-	emit_indent(f)
-	emit_str(f, "end")
+	if is_named {
+		emit_indent(f)
+		emit_str(f, "end")
+	}
 }

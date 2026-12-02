@@ -3,13 +3,12 @@
 -- Workload: Effect-polymorphic higher-order helpers (applyTwice, foldPoly,
 -- mapSumPoly) instantiated synchronously (no concrete Async in the effect row),
 -- both with pure callbacks and with a synchronous service handler.
-
 effect Weight
     scale() -> Float
 end
 
 handler FixedWeight: Weight
-    fn scale() 1.25 end
+    fn scale() => 1.25
 end
 
 fn applyTwice(x, f)
@@ -30,11 +29,31 @@ end
 
 export fn setup() -> List<Float>
     seed: List<Float> = [
-        1.0, 2.5, 3.25, 4.75, 5.5,
-        6.125, 7.375, 8.0, 9.5, 10.25,
-        11.5, 12.75, 13.0, 14.25, 15.5,
-        16.0, 17.25, 18.5, 19.75, 20.0,
-        21.25, 22.5, 23.75, 24.0, 25.5,
+        1.0,
+        2.5,
+        3.25,
+        4.75,
+        5.5,
+        6.125,
+        7.375,
+        8.0,
+        9.5,
+        10.25,
+        11.5,
+        12.75,
+        13.0,
+        14.25,
+        15.5,
+        16.0,
+        17.25,
+        18.5,
+        19.75,
+        20.0,
+        21.25,
+        22.5,
+        23.75,
+        24.0,
+        25.5,
     ]
     s50 = seed ++ seed
     s100 = s50 ++ s50

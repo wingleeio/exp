@@ -3,7 +3,6 @@
 -- expect-stdout: bracket:62:pre,pre,post,post
 -- expect-stdout: abort:aborted:cleanup_ran
 -- assert-js: no_async_promise
-
 effect Yield
     emit(n: Int) -> Unit
 end
@@ -25,10 +24,8 @@ end
 
 fn collectYielded() -> List<String>
     handle emitThree() with
-        fn value(x) [x] end
-        fn Yield.emit(n) with resume
-            ["v:{n}"] ++ resume(())
-        end
+        value(x) => [x]
+        Yield.emit(n) with resume => ["v:{n}"] ++ resume(())
     end
 end
 
@@ -38,13 +35,12 @@ fn bracketResume(log: Ref<List<String>>) -> Int
         b = Ask.get()
         a + b
     with
-        fn value(v) v * 10 end
-        fn Ask.get() with resume
+        value(v) => v * 10
+        Ask.get() with resume =>
             push(log, "pre")
             r = resume(3)
             push(log, "post")
             r + 1
-        end
     end
 end
 
@@ -54,10 +50,9 @@ fn abortWithDefer(log: Ref<List<String>>) -> String
         n = Ask.get()
         "got:{n}"
     with
-        fn Ask.get() with resume
+        Ask.get() with resume =>
             _ = resume
             "aborted"
-        end
     end
 end
 

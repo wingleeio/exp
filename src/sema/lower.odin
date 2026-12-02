@@ -18,7 +18,9 @@ Pending_Closure_Kind :: enum u8 {
 	Hdl_Clause,
 	Hdl_Value_Clause,
 	Inline_Eff_Clause,
+	Inline_Eff_Group,
 	Inline_Fail_Clause,
+	Inline_Fail_Group,
 	Inline_Value_Clause,
 	Cps_Body_Lift,
 	Escape_Abort_Clause,
@@ -825,8 +827,12 @@ drain_pending_closures :: proc(lc: ^Lower_Ctx) {
 			lower_pending_hdl_value_clause(lc, pc)
 		case .Inline_Eff_Clause:
 			lower_pending_inline_eff_clause(lc, pc)
+		case .Inline_Eff_Group:
+			lower_pending_inline_eff_group(lc, pc)
 		case .Inline_Fail_Clause:
 			lower_pending_inline_fail_clause(lc, pc)
+		case .Inline_Fail_Group:
+			lower_pending_inline_fail_group(lc, pc)
 		case .Inline_Value_Clause:
 			lower_pending_inline_value_clause(lc, pc)
 		case .Cps_Body_Lift:

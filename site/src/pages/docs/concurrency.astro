@@ -7,6 +7,7 @@ import { HERO_TABS } from "../../data/presets";
 const headings = [
   { id: "colorless-async", text: "Concurrency without function coloring", depth: 2 as const },
   { id: "async-scope", text: "Async.scope & fail-fast sibling cancellation", depth: 2 as const },
+  { id: "formal-invariants", text: "Formal concurrency invariants", depth: 2 as const },
   { id: "combinators", text: "Error-polymorphic concurrency combinators", depth: 2 as const },
   { id: "sync-specialization", text: "Tier 4 sync/async specialization (B6)", depth: 2 as const },
   { id: "virtual-clock", text: "Deterministic virtual clock in exp test", depth: 2 as const },
@@ -70,12 +71,74 @@ end`;
   </p>
   <ul>
     <li>Every spawned fiber's error row merges into <code>E</code>.</li>
-    <li>If any child fiber or the scope body fails, all sibling fibers are immediately cancelled and run their LIFO <code>defer</code> and affine cleanups.</li>
-    <li><code>fiber.join()</code> never fails directly — errors surface deterministically at the scope boundary with their exact typed error union.</li>
+    <li>If any child fiber or the scope body fails or defects, all sibling fibers are immediately cancelled and drained (running their LIFO <code>defer</code> and affine cleanups), and descendant failures/defects are reconciled transitively and deterministically before the scope exits.</li>
+    <li><code>Fiber&lt;T&gt;.join()</code> is strictly type-sound: joining a completed fiber returns <code>T</code>; joining a cancelled fiber interrupts the joiner with <code>Cancelled</code> (never fabricating <code>undefined</code>); and joining a failed or defected fiber propagates the typed failure/defect while the enclosing scope cancels siblings and reconciles descendant failures/defects.</li>
     <li>Nothing outlives its enclosing scope; spawning a fallible fiber outside an <code>Async.scope</code> is a compile error.</li>
   </ul>
 
   <CodeShowcase code={asyncCode} title="dashboard_async.exp" />
+
+  <h2 id="formal-invariants">Formal concurrency invariants</h2>
+  <p>
+    All execution backends (the <code>T0</code> reference evaluator and the ES2022+ JavaScript
+    runtime) conform to the operational semantics specified in
+    <code>docs/design/04-concurrency-semantics.md</code>, verified continuously by the mandatory
+    <code>[concurrency-audit]</code> state-machine oracle and 10,000-iteration memory-retention gate
+    across Node and Bun:
+  </p>
+  <ul>
+    <li>
+      <strong>Disjoint terminal outcomes &amp; transitive causality:</strong> every fiber and scope
+      terminates in exactly one of <code>Completed(v: T)</code>, <code>Failed(e: E)</code>,
+      <code>Defected(cause)</code>, or <code>Cancelled</code>. Cancellation triggered by a failing
+      or defecting child is a control mechanism to stop siblings, never the final outcome — scopes
+      drain every owned descendant (including LIFO <code>defer</code> and affine
+      <code>Resource.close()</code>) and deterministically reconcile body and descendant causes
+      transitively at arbitrary nesting depth.
+    </li>
+    <li>
+      <strong>Interrupt-Until-Resume cancellation boundary:</strong> every suspending primitive
+      (<code>join</code>, <code>channel.receive</code>, <code>channel.send</code>,
+      <code>semaphore.hold</code>, <code>Async.sleep</code>/<code>Async.yield</code>,
+      <code>Async.race</code>, <code>Async.timeout</code>, and <code>#extern(..., async: true)</code>
+      promises) progresses through <code>NotStarted → Waiting → Reserved/Settled → Committed</code>.
+      Cancellation wins at every transition strictly before <code>Committed</code>, atomically
+      rolling back any reserved channel delivery or semaphore permit and unwinding lexical cleanups.
+    </li>
+    <li>
+      <strong>Type-sound <code>Fiber&lt;T&gt;.join()</code>:</strong> always re-checks caller
+      cancellation upon resumption (even when the target is already terminal), detaches cancelled
+      waiters in <code>O(1)</code>, returns <code>T</code> for <code>Completed(v)</code>, interrupts
+      the joiner with <code>Cancelled</code> if the target was <code>Cancelled</code> (never
+      returning <code>undefined</code>), and propagates <code>Failed(e)</code> /
+      <code>Defected(cause)</code>.
+    </li>
+    <li>
+      <strong><code>Async.race</code> outer cancellation precedence:</strong> the first branch to
+      reach <code>Completed</code>, <code>Failed</code>, or <code>Defected</code> claims the winner
+      synchronously and cancels all losers. Losing branches cannot overwrite the winner and always
+      finish their <code>defer</code> cleanups before exit, while outer cancellation arriving during
+      losing-branch teardown takes precedence over the selected winner.
+    </li>
+    <li>
+      <strong><code>Channel</code> lifecycle (<code>OPEN → CLOSING → CLOSED/EOF</code>) &amp; FIFO rollback:</strong>
+      bounded channels enforce capacity conservation (<code>buffered + in_flight_pending &lt;= capacity</code>).
+      In-flight deliveries preserve exact send order so a receiver cancelled before committing rolls
+      its item back <em>in place</em> without breaking strict FIFO ordering (no lost or duplicated
+      messages). While <code>CLOSING</code> (<code>pending &gt; 0</code>), <code>receive()</code>
+      waits rather than reporting premature EOF; once empty, <code>CLOSED/EOF</code> is terminal and
+      never resurrects.
+    </li>
+    <li>
+      <strong>Retry backoff, permit conservation &amp; <code>O(1)</code> retention:</strong>
+      <code>Async.retry(attempts, [delay,] thunk)</code> clamps <code>attempts &gt;= 1</code> and
+      <code>delay &gt;= 0</code>, retries only typed <code>Fail</code> (never defects or
+      cancellation), skips sleeping after the final failed attempt, and aborts immediately if
+      cancelled during backoff sleep. <code>Semaphore</code> conserves
+      <code>available + held + reserved == total</code> across every transition, and all wait sets
+      and active child registries reclaim cancelled/completed entries in <code>O(1)</code>.
+    </li>
+  </ul>
 
   <h2 id="combinators">Error-polymorphic concurrency combinators</h2>
   <table>
@@ -96,15 +159,15 @@ end`;
       </tr>
       <tr>
         <td><code>Async.race([=&gt; primary(), =&gt; backup()])</code></td>
-        <td>Returns first completion and deterministically cancels all losing fibers.</td>
+        <td>First <code>Completed</code>/<code>Failed</code>/<code>Defected</code> branch wins and drains losing cleanups; outer cancellation during teardown overrides the winner.</td>
       </tr>
       <tr>
         <td><code>Async.timeout(500.ms(), =&gt; work())</code></td>
-        <td>Returns <code>Option&lt;T&gt;</code> (<code>None</code> on deadline) while cancelling timed-out work cleanly.</td>
+        <td>Returns <code>Some(v)</code> or <code>None</code> iff the timeout timer cancelled <code>work()</code>; propagates typed failures, defects, and outer cancellation faithfully.</td>
       </tr>
       <tr>
-        <td><code>Async.retry(attempts: 3) do ... end</code></td>
-        <td>Error-polymorphic retry preserving the exact union <code>Fail&lt;U&gt;</code>.</td>
+        <td><code>Async.retry(attempts: 3) do ... end</code><br /><code>Async.retry(3, 100.ms()) do ... end</code></td>
+        <td>Error-polymorphic retry (with optional retry delay) preserving <code>Fail&lt;U&gt;</code>; retries only typed failures and aborts immediately on cancellation during backoff sleep.</td>
       </tr>
       <tr>
         <td><code>Async.parallel(items, limit: 4) do |x| ... end</code></td>
@@ -112,11 +175,11 @@ end`;
       </tr>
       <tr>
         <td><code>Semaphore.new(n)</code> / <code>gate.hold do ... end</code></td>
-        <td>Scoped permit acquisition guaranteeing release on failure or cancellation.</td>
+        <td>Scoped permit acquisition conserving <code>available + held + reserved == total</code> on normal exit, failure, or cancellation.</td>
       </tr>
       <tr>
         <td><code>Channel.new()</code> / <code>Channel.bounded(n)</code></td>
-        <td>Typed concurrent channels supporting <code>send</code>, <code>receive</code>, <code>close</code>, and <code>for msg in ch do</code>.</td>
+        <td>Typed channels (<code>OPEN → CLOSING → CLOSED/EOF</code>) with capacity conservation, strict FIFO cancellation rollback, terminal EOF, and <code>for msg in ch do</code>.</td>
       </tr>
     </tbody>
   </table>

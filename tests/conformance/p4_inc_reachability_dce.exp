@@ -5,15 +5,12 @@
 -- assert-js-not-contains: deadUnusedHelper
 -- assert-js-not-contains: deadSecondaryHelper
 -- assert-js-not-contains: DeadTelemetryHandler
-
 effect DeadTelemetry
     send(tag: String) -> Unit
 end
 
 handler DeadTelemetryHandler: DeadTelemetry
-    fn send(_tag)
-        ()
-    end
+    fn send(_tag) => ()
 end
 
 fn deadUnusedHelper(x: Int) -> Int
@@ -29,9 +26,7 @@ export effect ActiveService
 end
 
 export handler LiveActiveService: ActiveService
-    fn status()
-        "active:ok"
-    end
+    fn status() => "active:ok"
 end
 
 export fn liveCompute(n: Int) -> Int
@@ -44,6 +39,6 @@ end
 
 export fn main()
     print("dce_live:{liveCompute(10)}")
-    st = handle ActiveService.status() with LiveActiveService end
+    st = handle ActiveService.status() with LiveActiveService
     print("dce_active:{st}")
 end

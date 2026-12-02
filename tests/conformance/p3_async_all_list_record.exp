@@ -3,7 +3,6 @@
 -- expect-stdout: dash:Ada:2:1:welcome
 -- expect-stdout: dash_err:user_nf:99
 -- assert-js: monomorphic_fields
-
 export type User
     id: Int
     name: String
@@ -44,22 +43,20 @@ end
 
 export fn fetchDashboard(userId: Int)
     Async.scope do
-        Async.all({
-            user: => Users.find(userId),
-            posts: => Async.retry(attempts: 3) do Posts.byUser(userId) end,
-            notifications: => Async.timeout(500.ms(), => Alerts.unread(userId)),
-        })
+        Async.all(
+            {
+                user: => Users.find(userId),
+                posts: => Async.retry(attempts: 3) do Posts.byUser(userId) end,
+                notifications: => Async.timeout(500.ms(), => Alerts.unread(userId)),
+            },
+        )
     end
 end
 
 handler LiveUsers: Users
     fn find(id)
         Async.yield()
-        if id == 1 then
-            { id: 1, name: "Ada" }
-        else
-            fail(UserNotFound(id))
-        end
+        if id == 1 then { id: 1, name: "Ada" } else fail(UserNotFound(id)) end
     end
 end
 
@@ -70,9 +67,7 @@ handler FlakyPosts: Posts
         Async.yield()
         n = tries.get() + 1
         tries.set(n)
-        if n == 1 then
-            fail(PostTransient)
-        end
+        if n == 1 then fail(PostTransient) end
         [{ id: 1, title: "p1" }, { id: 2, title: "p2" }]
     end
 end
@@ -93,11 +88,7 @@ fn yieldN(val: Int, count: Int) -> Int ! {Async}
 end
 
 export fn main()
-    xs = Async.all([
-        => yieldN(10, 2),
-        => yieldN(20, 0),
-        => yieldN(30, 1),
-    ])
+    xs = Async.all([=> yieldN(10, 2), => yieldN(20, 0), => yieldN(30, 1)])
     print("list:{xs[0]},{xs[1]},{xs[2]}")
 
     dashOut = handle
@@ -111,9 +102,9 @@ export fn main()
         LiveUsers
         FlakyPosts
         LiveAlerts
-        fn Fail.raise(UserNotFound(id)) "err:u:{id}" end
-        fn Fail.raise(PostTransient) "err:p" end
-        fn Fail.raise(AlertUnavailable) "err:a" end
+        fail(UserNotFound(id)) => "err:u:{id}"
+        fail(PostTransient) => "err:p"
+        fail(AlertUnavailable) => "err:a"
     end
     print(dashOut)
 
@@ -124,9 +115,9 @@ export fn main()
         LiveUsers
         FlakyPosts
         LiveAlerts
-        fn Fail.raise(UserNotFound(id)) "user_nf:{id}" end
-        fn Fail.raise(PostTransient) "post_err" end
-        fn Fail.raise(AlertUnavailable) "alert_err" end
+        fail(UserNotFound(id)) => "user_nf:{id}"
+        fail(PostTransient) => "post_err"
+        fail(AlertUnavailable) => "alert_err"
     end
     print("dash_err:{errOut}")
 end

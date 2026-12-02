@@ -3,7 +3,6 @@
 -- expect-stdout: handled:primary:106,107|replica:206,207
 -- expect-stdout: stores:7,none,2,1
 -- assert-js: no_async_promise, monomorphic_fields
-
 export effect Db
     tag() -> String
     query(id: Int) -> Int
@@ -17,7 +16,7 @@ end
 
 export handler FixedDb(label: String, offset: Int): Db
     seq = Ref.new(0)
-    fn tag() label end
+    fn tag() => label
     fn query(id)
         n = seq.get()
         seq.set(n + 1)
@@ -32,12 +31,8 @@ export handler MemStore: Store
         reads.set(reads.get() + 1)
         data.get().get(key)
     end
-    fn set(key, val)
-        data.set(data.get().set(key, val))
-    end
-    fn hits()
-        reads.get()
-    end
+    fn set(key, val) => data.set(data.get().set(key, val))
+    fn hits() => reads.get()
 end
 
 export fn readTwice() -> String ! {Db}
@@ -62,8 +57,8 @@ export fn main()
     d2 = replica.query(1)
     print("direct:{primary.tag()}:{d1}:{replica.tag()}:{d2}")
 
-    h1 = handle readTwice() with primary end
-    h2 = handle readTwice() with replica end
+    h1 = handle readTwice() with primary
+    h2 = handle readTwice() with replica
     print("handled:{h1}|{h2}")
 
     s1 = MemStore

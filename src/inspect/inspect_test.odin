@@ -233,19 +233,19 @@ test_inspect_effects_and_fail_subtraction_hovers :: proc(t: ^testing.T) {
 		"    Fail<DbError[Timeout | Disconnected]>\n" +
 		"}\n" +
 		"    handle stageAll(code) with\n" +
-		"        fn Fail.raise(InvalidId(_)) \"id\" end\n" +
+		"        fail(InvalidId(_)) => \"id\"\n" +
 		"    end\n" +
 		"end\n" +
 		"fn stageMinusUser(code: Int) -> String ! {Fail<DbError[Timeout | Disconnected]>}\n" +
 		"    handle stageMinusInvalid(code) with\n" +
-		"        fn Fail.raise(NotFound(_)) \"nf\" end\n" +
-		"        fn Fail.raise(Banned(_)) \"ban\" end\n" +
+		"        fail(NotFound(_)) => \"nf\"\n" +
+		"        fail(Banned(_)) => \"ban\"\n" +
 		"    end\n" +
 		"end\n" +
 		"fn stagePure(code: Int) -> String\n" +
 		"    handle stageMinusUser(code) with\n" +
-		"        fn Fail.raise(Timeout) \"to\" end\n" +
-		"        fn Fail.raise(Disconnected) \"disc\" end\n" +
+		"        fail(Timeout) => \"to\"\n" +
+		"        fail(Disconnected) => \"disc\"\n" +
 		"    end\n" +
 		"end\n" +
 		"export fn main()\n" +

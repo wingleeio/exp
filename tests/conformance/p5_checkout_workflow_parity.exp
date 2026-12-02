@@ -6,7 +6,6 @@
 -- expect-stdout: case4_oos:oos:book:9>5|log=defer_outer:ord4
 -- expect-stdout: case5_invalid:empty|log=defer_outer:ord5a||qty:pen:-1|log=defer_outer:ord5b
 -- assert-js: no_async_promise, no_new_error, try_finally, monomorphic_fields
-
 type Cents = distinct Int
 
 type CartItem
@@ -16,13 +15,7 @@ type CartItem
 end
 
 type Receipt
-    Receipt(
-        orderId: String,
-        subtotal: Cents,
-        discount: Cents,
-        total: Cents,
-        authCode: String,
-    )
+    Receipt(orderId: String, subtotal: Cents, discount: Cents, total: Cents, authCode: String)
 end
 
 type CheckoutError
@@ -81,26 +74,20 @@ handler MemoryInventory(stock: Map<String, Int>, log: Ref<List<String>>): Invent
             Some(n) then n
             None then 0
         end
-        if qty > avail then
-            fail(OutOfStock(sku: sku, requested: qty, available: avail))
-        end
+        if qty > avail then fail(OutOfStock(sku: sku, requested: qty, available: avail)) end
         Reservation(sku: sku, qty: qty, log: log)
     end
 end
 
 handler MockPayments(maxCents: Int): Payments
     fn authorize(orderId, amount)
-        if amount > maxCents then
-            fail(PaymentDeclined(reason: "limit_exceeded"))
-        end
+        if amount > maxCents then fail(PaymentDeclined(reason: "limit_exceeded")) end
         "AUTH-{orderId}"
     end
 end
 
 handler AuditRecorder(log: Ref<List<String>>): Audit
-    fn record(entry)
-        log.set(log.get() ++ [entry])
-    end
+    fn record(entry) => log.set(log.get() ++ [entry])
 end
 
 fn checkout(
@@ -109,16 +96,12 @@ fn checkout(
 ) -> Receipt ! {Pricing, Inventory, Payments, Audit, Fail<CheckoutError>}
     defer Audit.record("defer_outer:{orderId}")
 
-    if items.isEmpty() then
-        fail(EmptyCart)
-    end
+    if items.isEmpty() then fail(EmptyCart) end
 
     subtotal = 0
     totalUnits = 0
     for item in items do
-        if item.qty <= 0 then
-            fail(InvalidQty(sku: item.sku, qty: item.qty))
-        end
+        if item.qty <= 0 then fail(InvalidQty(sku: item.sku, qty: item.qty)) end
         subtotal = subtotal + item.qty * item.unitCents
         totalUnits = totalUnits + item.qty
     end
@@ -159,10 +142,10 @@ fn formatCheckoutResult(
             MemoryInventory(stock, log)
             MockPayments(maxCents)
             AuditRecorder(log)
-            fn Fail.raise(EmptyCart) "empty" end
-            fn Fail.raise(InvalidQty(sku, q)) "qty:{sku}:{q}" end
-            fn Fail.raise(OutOfStock(sku, req, avail)) "oos:{sku}:{req}>{avail}" end
-            fn Fail.raise(PaymentDeclined(reason)) "declined:{reason}" end
+            fail(EmptyCart) => "empty"
+            fail(InvalidQty(sku, q)) => "qty:{sku}:{q}"
+            fail(OutOfStock(sku, req, avail)) => "oos:{sku}:{req}>{avail}"
+            fail(PaymentDeclined(reason)) => "declined:{reason}"
         end
     else
         handle
@@ -173,10 +156,10 @@ fn formatCheckoutResult(
             MemoryInventory(stock, log)
             MockPayments(maxCents)
             AuditRecorder(log)
-            fn Fail.raise(EmptyCart) "empty" end
-            fn Fail.raise(InvalidQty(sku, q)) "qty:{sku}:{q}" end
-            fn Fail.raise(OutOfStock(sku, req, avail)) "oos:{sku}:{req}>{avail}" end
-            fn Fail.raise(PaymentDeclined(reason)) "declined:{reason}" end
+            fail(EmptyCart) => "empty"
+            fail(InvalidQty(sku, q)) => "qty:{sku}:{q}"
+            fail(OutOfStock(sku, req, avail)) => "oos:{sku}:{req}>{avail}"
+            fail(PaymentDeclined(reason)) => "declined:{reason}"
         end
     end
     events = log.get().join(",")

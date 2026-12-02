@@ -631,14 +631,20 @@ annotate_field_access_node :: proc(tc: ^Token_Ctx, nid: base.Node_Id) {
 @(private = "file")
 annotate_handler_clause_node :: proc(tc: ^Token_Ctx, nid: base.Node_Id) {
 	sp := ast.ast_get_span(tc.ast_mod, nid)
-	fk, ok := find_kind_in_span(tc.raw_toks, sp, .Kw_Fn)
-	if !ok || int(fk + 1) >= len(tc.raw_toks) {
+	head_i, ok := find_first_tok_in_span(tc.raw_toks, sp)
+	if !ok {
 		return
 	}
-	if tc.raw_toks[fk + 1].kind == .Ident_Upper && int(fk + 3) < len(tc.raw_toks) &&
-	   tc.raw_toks[fk + 2].kind == .Dot {
-		ename := raw_tok_text(tc.source, tc.raw_toks[fk + 1])
-		oname := raw_tok_text(tc.source, tc.raw_toks[fk + 3])
+	if tc.raw_toks[head_i].kind == .Kw_Fn {
+		if int(head_i + 1) >= len(tc.raw_toks) {
+			return
+		}
+		head_i += 1
+	}
+	if tc.raw_toks[head_i].kind == .Ident_Upper && int(head_i + 2) < len(tc.raw_toks) &&
+	   tc.raw_toks[head_i + 1].kind == .Dot {
+		ename := raw_tok_text(tc.source, tc.raw_toks[head_i])
+		oname := raw_tok_text(tc.source, tc.raw_toks[head_i + 2])
 		ehid := intern_hover_builtin(tc.ht, ename)
 		ohid := i32(-1)
 		if ename == "Fail" && oname == "raise" {
@@ -655,10 +661,12 @@ annotate_handler_clause_node :: proc(tc: ^Token_Ctx, nid: base.Node_Id) {
 				}
 			}
 		}
-		set_tok_annot(tc.annots, fk + 1, .Effect, ehid, 7)
-		set_tok_annot(tc.annots, fk + 3, .Method, ohid, 7)
+		set_tok_annot(tc.annots, head_i, .Effect, ehid, 7)
+		set_tok_annot(tc.annots, head_i + 2, .Method, ohid, 7)
+	} else if raw_tok_text(tc.source, tc.raw_toks[head_i]) == "fail" {
+		set_tok_annot(tc.annots, head_i, .Method, intern_hover_builtin(tc.ht, "Fail.raise"), 7)
 	} else {
-		set_tok_annot(tc.annots, fk + 1, .Method, -1, 5)
+		set_tok_annot(tc.annots, head_i, .Method, -1, 5)
 	}
 	flags := ast.ast_get_flags(tc.ast_mod, nid)
 	if .Has_Resume in flags {
@@ -909,9 +917,11 @@ annotate_single_ast_node :: proc(tc: ^Token_Ctx, nid: base.Node_Id) {
 	case .Handler_Clause:
 		annotate_handler_clause_node(tc, nid)
 	case .Value_Clause:
-		if fk, fok := find_kind_in_span(tc.raw_toks, sp, .Kw_Fn); fok &&
-		   int(fk + 1) < len(tc.raw_toks) && raw_tok_text(tc.source, tc.raw_toks[fk + 1]) == "value" {
-			set_tok_annot(tc.annots, fk + 1, .Kw, -1, 7)
+		if fi, fok := find_first_tok_in_span(tc.raw_toks, sp); fok {
+			vi := fi + 1 if tc.raw_toks[fi].kind == .Kw_Fn else fi
+			if int(vi) < len(tc.raw_toks) && raw_tok_text(tc.source, tc.raw_toks[vi]) == "value" {
+				set_tok_annot(tc.annots, vi, .Kw, -1, 7)
+			}
 		}
 	case .Type_Distinct:
 		if ti, ok := find_first_tok_in_span(tc.raw_toks, sp); ok &&

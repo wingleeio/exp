@@ -1,5 +1,6 @@
 package sema
 
+import "core:mem"
 import "exp:ast"
 import "exp:base"
 import "exp:core_ir"
@@ -136,6 +137,52 @@ restore_pending_caps_and_effs :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 }
 
 @(private = "file")
+clause_pats_all_simple :: proc(s: ^Sema, ast_node: base.Node_Id) -> bool {
+	cd := ast.ast_get_data(s.ast_mod, ast_node)
+	cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
+	if len(cex) <= 5 {
+		return true
+	}
+	for raw in cex[5:] {
+		pk := ast.ast_get_kind(s.ast_mod, base.Node_Id(raw))
+		if pk != .Pat_Wildcard && pk != .Pat_Ident && pk != .Pat_Unit {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+analyze_eff_op_group :: proc(
+	s: ^Sema,
+	start: u32,
+	len_c: u16,
+	ci: u32,
+	op_index: u16,
+) -> (bool, bool, bool) {
+	for prev := u32(0); prev < ci; prev += 1 {
+		if s.inline_clauses.items[start + prev].op_index == op_index {
+			return true, false, false
+		}
+	}
+	cnt := u32(0)
+	any_res := false
+	needs_grp := false
+	for cj := ci; cj < u32(len_c); cj += 1 {
+		jc := s.inline_clauses.items[start + cj]
+		if jc.op_index != op_index {
+			continue
+		}
+		cnt += 1
+		any_res = any_res || jc.has_resume
+		if jc.guard_node != base.INVALID_NODE || !clause_pats_all_simple(s, jc.ast_node) {
+			needs_grp = true
+		}
+	}
+	return false, any_res, needs_grp || cnt > 1
+}
+
+@(private = "file")
 lower_inline_eff_bind_new :: proc(
 	lc: ^Lower_Ctx,
 	bp: Handle_Bind_Plan,
@@ -158,32 +205,33 @@ lower_inline_eff_bind_new :: proc(
 	)
 	ed := s.eff_defs.items[u32(bp.eff_def)]
 	targs := get_handler_args(&s.tp, bp.eff_type)
+	is_ms := bp.shape == .Multi_Shot_Control
 	for ci := u32(0); ci < u32(bp.clauses_len); ci += 1 {
 		ic := s.inline_clauses.items[bp.clauses_start + ci]
+		seen, any_res, needs_grp := analyze_eff_op_group(
+			s, bp.clauses_start, bp.clauses_len, ci, ic.op_index,
+		)
+		if seen {
+			continue
+		}
 		op := s.eff_ops.items[ed.ops_start + u32(ic.op_index)]
 		op_ret := subst_gen_args(s, op.ret_type, targs) if len(targs) > 0 else op.ret_type
-		ret_ty := lower_type(lc, hp.result_ty) if ic.has_resume else lower_type(lc, op_ret)
-		is_ms := bp.shape == .Multi_Shot_Control
-		cfl: core_ir.Effect_Flags = {}
-		if row_has_effect_sym(s, op.effect_row, s.prelude.s_async_eff) {
-			cfl += {.Async}
-		}
-		if ic.has_resume {
-			cfl += {.Multi_Shot} if is_ms else {.One_Shot}
-		}
-		if row_has_fail_flag(s, op.error_row) {
-			cfl += {.Fail}
-		}
-		cabi := core_ir.compute_abi_mode(cfl)
-		cfn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__icl_"), ret_ty, cfl, cabi, {}, sp)
+		ret_ty := lower_type(lc, hp.result_ty) if any_res else lower_type(lc, op_ret)
+		cfl := clause_eff_flags_from_op(s, op, any_res, is_ms)
+		cfn, _ := core_ir.reserve_func(
+			lc.b, make_synth_sym(lc, "__icl_"), ret_ty, cfl, core_ir.compute_abi_mode(cfl), {}, sp,
+		)
+		pk := Pending_Closure_Kind.Inline_Eff_Group if needs_grp else .Inline_Eff_Clause
 		_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
-			kind = .Inline_Eff_Clause, core_fn = cfn, clause_idx = bp.clauses_start + ci,
-			fn_type = bp.eff_type, caps_start = cs, caps_len = cl, dicts_start = ds, dicts_len = dl,
-			eff_caps_start = es, eff_caps_len = el, is_multi_shot = is_ms,
+			kind = pk, core_fn = cfn, clause_idx = bp.clauses_start + ci,
+			stmts_idx = bp.clauses_start, stmts_end = bp.clauses_start + u32(bp.clauses_len),
+			aux_id = u32(ic.op_index), fn_type = bp.eff_type, body_ty = hp.result_ty,
+			caps_start = cs, caps_len = cl, dicts_start = ds, dicts_len = dl,
+			eff_caps_start = es, eff_caps_len = el, is_multi_shot = is_ms, is_use_handle = any_res,
 		})
 		_, _ = buf_push(&cls, lc.scratch, core_ir.Core_Handler_Clause{
-			op_index = ic.op_index, clause_fn = cfn, is_tail_resumptive = !ic.has_resume,
-			uses_resume = ic.has_resume, is_multi_shot = is_ms && ic.has_resume,
+			op_index = ic.op_index, clause_fn = cfn, is_tail_resumptive = !any_res,
+			uses_resume = any_res, is_multi_shot = is_ms && any_res,
 		})
 	}
 	ceff := lc.eff_def_to_core[u32(bp.eff_def)]
@@ -193,6 +241,115 @@ lower_inline_eff_bind_new :: proc(
 	hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{kind = .Handler, handler_effect_id = ceff})
 	hnew, _ := core_ir.emit_handler_new(lc.b, hid, buf_slice(&state_inits), hty, sp)
 	return hnew
+}
+
+@(private = "file")
+clause_eff_flags_from_op :: proc(
+	s: ^Sema,
+	op: Eff_Op_Def,
+	any_res: bool,
+	is_ms: bool,
+) -> core_ir.Effect_Flags {
+	cfl: core_ir.Effect_Flags = {}
+	if row_has_effect_sym(s, op.effect_row, s.prelude.s_async_eff) {
+		cfl += {.Async}
+	}
+	if any_res {
+		cfl += {.Multi_Shot} if is_ms else {.One_Shot}
+	}
+	if row_has_fail_flag(s, op.error_row) {
+		cfl += {.Fail}
+	}
+	return cfl
+}
+
+@(private = "file")
+Fail_Tag_Key :: struct {
+	td:     Type_Def_Id,
+	tag:    u16,
+	err_ty: base.Type_Id,
+}
+
+@(private = "file")
+add_unique_fail_tag :: proc(
+	keys: ^Dyn_Buf(Fail_Tag_Key),
+	scratch: mem.Allocator,
+	td: Type_Def_Id,
+	tag: u16,
+	err_ty: base.Type_Id,
+) {
+	for k in buf_slice(keys) {
+		if k.td == td && k.tag == tag {
+			return
+		}
+	}
+	_, _ = buf_push(keys, scratch, Fail_Tag_Key{td = td, tag = tag, err_ty = err_ty})
+}
+
+@(private = "file")
+analyze_fail_tag_group :: proc(
+	s: ^Sema,
+	start: u32,
+	end: u32,
+	td: Type_Def_Id,
+	tag: u16,
+) -> (u32, u32, bool) {
+	first := start
+	cnt := u32(0)
+	needs_grp := false
+	for ci := start; ci < end; ci += 1 {
+		ic := s.inline_clauses.items[ci]
+		matches := ic.fail_catch_all ||
+			(ic.fail_err_td == td && (ic.fail_tag_mask & (u64(1) << tag)) != 0)
+		if !matches {
+			continue
+		}
+		if cnt == 0 {
+			first = ci
+		}
+		cnt += 1
+		if ic.fail_catch_all || ic.guard_node != base.INVALID_NODE || !ic.fail_irrefut ||
+		   (ic.fail_pat_node != base.INVALID_NODE &&
+		    ast.ast_get_kind(s.ast_mod, ic.fail_pat_node) == .Pat_Or) {
+			needs_grp = true
+		}
+		if ic.fail_irrefut && ic.guard_node == base.INVALID_NODE {
+			break
+		}
+	}
+	return first, cnt, needs_grp || cnt > 1
+}
+
+@(private = "file")
+collect_fail_bind_keys :: proc(
+	s: ^Sema,
+	c_start: u32,
+	c_end: u32,
+	scratch: mem.Allocator,
+	tag_keys: ^Dyn_Buf(Fail_Tag_Key),
+) -> (u32, u32, bool) {
+	ca_cnt := u32(0)
+	ca_first := c_start
+	ca_guarded := false
+	for ci := c_start; ci < c_end; ci += 1 {
+		ic := s.inline_clauses.items[ci]
+		if ic.fail_catch_all {
+			if ca_cnt == 0 {
+				ca_first = ci
+			}
+			ca_cnt += 1
+			if ic.guard_node != base.INVALID_NODE {
+				ca_guarded = true
+			}
+		} else {
+			for tag := u16(0); tag < 64; tag += 1 {
+				if (ic.fail_tag_mask & (u64(1) << tag)) != 0 {
+					add_unique_fail_tag(tag_keys, scratch, ic.fail_err_td, tag, ic.fail_err_ty)
+				}
+			}
+		}
+	}
+	return ca_cnt, ca_first, ca_guarded
 }
 
 @(private = "file")
@@ -206,45 +363,54 @@ lower_inline_fail_bind_new :: proc(
 	s := lc.s
 	state_inits: Dyn_Buf(base.Core_Id)
 	cls: Dyn_Buf(core_ir.Core_Handler_Clause)
-	buf_init(&state_inits)
-	buf_init(&cls)
+	tag_keys: Dyn_Buf(Fail_Tag_Key)
+	buf_init(&state_inits); buf_init(&cls); buf_init(&tag_keys)
 	defer {
 		buf_destroy(&state_inits, lc.scratch)
 		buf_destroy(&cls, lc.scratch)
+		buf_destroy(&tag_keys, lc.scratch)
 	}
 	cs, cl, ds, dl, es, el := collect_clauses_captures(
 		lc, bp.clauses_start, bp.clauses_len, nil, layer_caps, &state_inits, sp,
 	)
 	ret_ty := lower_type(lc, hp.result_ty)
-	for ci := u32(0); ci < u32(bp.clauses_len); ci += 1 {
-		ic := s.inline_clauses.items[bp.clauses_start + ci]
-		cfl: core_ir.Effect_Flags = {.Fail}
-		if .Async in lc.cur_fn_eff_flags {
-			cfl += {.Async}
-		}
-		if lc.cur_fn_is_cps {
-			cfl |= lc.cur_fn_eff_flags
-		}
-		cabi := core_ir.compute_abi_mode(cfl)
+	cfl: core_ir.Effect_Flags = {.Fail}
+	if .Async in lc.cur_fn_eff_flags {
+		cfl += {.Async}
+	}
+	if lc.cur_fn_is_cps {
+		cfl |= lc.cur_fn_eff_flags
+	}
+	cabi := core_ir.compute_abi_mode(cfl)
+	c_start, c_end := bp.clauses_start, bp.clauses_start + u32(bp.clauses_len)
+	ca_cnt, ca_first, ca_guarded := collect_fail_bind_keys(s, c_start, c_end, lc.scratch, &tag_keys)
+	for tk in buf_slice(&tag_keys) {
+		first, _, needs_grp := analyze_fail_tag_group(s, c_start, c_end, tk.td, tk.tag)
 		cfn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__fcl_"), ret_ty, cfl, cabi, {}, sp)
+		pk := Pending_Closure_Kind.Inline_Fail_Group if needs_grp else .Inline_Fail_Clause
 		_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
-			kind = .Inline_Fail_Clause, core_fn = cfn, clause_idx = bp.clauses_start + ci,
+			kind = pk, core_fn = cfn, clause_idx = u32(tk.td) if needs_grp else first,
+			stmts_idx = c_start, stmts_end = c_end, aux_id = u32(tk.tag), body_ty = tk.err_ty,
 			caps_start = cs, caps_len = cl, dicts_start = ds, dicts_len = dl,
 			eff_caps_start = es, eff_caps_len = el,
 		})
-		if ic.fail_catch_all {
-			_, _ = buf_push(&cls, lc.scratch, core_ir.Core_Handler_Clause{
-				op_index = 0xffff, clause_fn = cfn, is_tail_resumptive = true,
-			})
-		} else {
-			for tag := u16(0); tag < 64; tag += 1 {
-				if (ic.fail_tag_mask & (u64(1) << tag)) != 0 {
-					_, _ = buf_push(&cls, lc.scratch, core_ir.Core_Handler_Clause{
-						op_index = tag, clause_fn = cfn, is_tail_resumptive = true,
-					})
-				}
-			}
-		}
+		_, _ = buf_push(&cls, lc.scratch, core_ir.Core_Handler_Clause{
+			op_index = tk.tag, clause_fn = cfn, is_tail_resumptive = true,
+		})
+	}
+	if ca_cnt > 0 {
+		needs_grp := ca_cnt > 1 || ca_guarded
+		cfn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__fcl_"), ret_ty, cfl, cabi, {}, sp)
+		pk := Pending_Closure_Kind.Inline_Fail_Group if needs_grp else .Inline_Fail_Clause
+		_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
+			kind = pk, core_fn = cfn, clause_idx = 0 if needs_grp else ca_first,
+			stmts_idx = c_start, stmts_end = c_end, aux_id = 0xffff,
+			caps_start = cs, caps_len = cl, dicts_start = ds, dicts_len = dl,
+			eff_caps_start = es, eff_caps_len = el,
+		})
+		_, _ = buf_push(&cls, lc.scratch, core_ir.Core_Handler_Clause{
+			op_index = 0xffff, clause_fn = cfn, is_tail_resumptive = true,
+		})
 	}
 	ceff := lc.eff_def_to_core[u32(s.eff_fail_id)]
 	hid, _ := core_ir.add_handler(
@@ -272,7 +438,7 @@ lower_pending_inline_eff_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		buf_destroy(&stmts, lc.scratch)
 		buf_destroy(&p_locs, lc.scratch)
 	}
-	for pi := u32(0); pi < u32(op.params_len) && int(4 + pi) < len(cex); pi += 1 {
+	for pi := u32(0); pi < u32(op.params_len) && int(5 + pi) < len(cex); pi += 1 {
 		pt := s.eff_op_params.items[op.params_start + pi]
 		if len(targs) > 0 {
 			pt = subst_gen_args(s, pt, targs)
@@ -294,7 +460,7 @@ lower_pending_inline_eff_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	for pi := u32(0); pi < p_locs.count; pi += 1 {
 		pl := p_locs.items[pi]
 		g, _ := core_ir.emit_local_get(lc.b, pl, lc.b.locals.items[u32(pl)].type_id, sp)
-		lower_irrefutable_pat_bind(lc, base.Node_Id(cex[4 + pi]), g, &stmts)
+		lower_irrefutable_pat_bind(lc, base.Node_Id(cex[5 + pi]), g, &stmts)
 	}
 	body := lower_block(lc, ic.body_node)
 	if stmts.count > 0 {
@@ -302,6 +468,120 @@ lower_pending_inline_eff_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		body, _ = core_ir.emit_seq(lc.b, buf_slice(&stmts), lc.b.types[u32(body)], sp)
 	}
 	core_ir.set_func_body(lc.b, pc.core_fn, body)
+}
+
+@(private = "file")
+lower_eff_clause_arm :: proc(
+	lc: ^Lower_Ctx,
+	ic: Inline_Clause_Plan,
+	p_locs: []core_ir.Local_Id,
+	rloc: core_ir.Local_Id,
+	lbl: core_ir.Label_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
+	cd := ast.ast_get_data(s.ast_mod, ic.ast_node)
+	cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
+	if ic.has_resume && ic.resume_local != INVALID_LOCAL && rloc != core_ir.INVALID_LOCAL {
+		lc_set_local(lc, u32(ic.resume_local), rloc)
+	}
+	cond := base.INVALID_CORE
+	for pi := u32(0); pi < u32(len(p_locs)) && int(5 + pi) < len(cex); pi += 1 {
+		pl := p_locs[pi]
+		c := build_pat_cond(lc, base.Node_Id(cex[5 + pi]), pl, lc.b.locals.items[u32(pl)].type_id, sp)
+		if c != base.INVALID_CORE {
+			if cond == base.INVALID_CORE {
+				cond = c
+			} else {
+				f_lit, _ := core_ir.emit_const_bool(lc.b, lc.cty_bool, false, sp)
+				cond, _ = core_ir.emit_if(lc.b, cond, c, f_lit, lc.cty_bool, sp)
+			}
+		}
+	}
+	inner: Dyn_Buf(base.Core_Id)
+	buf_init(&inner, 8)
+	defer buf_destroy(&inner, lc.scratch)
+	for pi := u32(0); pi < u32(len(p_locs)) && int(5 + pi) < len(cex); pi += 1 {
+		pl := p_locs[pi]
+		g, _ := core_ir.emit_local_get(lc.b, pl, lc.b.locals.items[u32(pl)].type_id, sp)
+		lower_irrefutable_pat_bind(lc, base.Node_Id(cex[5 + pi]), g, &inner)
+	}
+	bc := lower_block(lc, ic.body_node)
+	brk, _ := core_ir.emit_node(
+		lc.b, .Labeled_Break, lc.cty_never,
+		core_ir.Core_Node_Data{a = u32(lbl), b = u32(bc)}, {}, {}, .Pure, sp,
+	)
+	if ic.guard_node != base.INVALID_NODE {
+		gc := lower_expr(lc, ic.guard_node)
+		nop, _ := core_ir.emit_const_unit(lc.b, lc.cty_unit, sp)
+		gb, _ := core_ir.emit_if(lc.b, gc, brk, nop, lc.cty_unit, sp)
+		_, _ = buf_push(&inner, lc.scratch, gb)
+	} else {
+		_, _ = buf_push(&inner, lc.scratch, brk)
+	}
+	then_c, _ := core_ir.emit_seq(lc.b, buf_slice(&inner), lc.cty_unit, sp)
+	if cond == base.INVALID_CORE {
+		return then_c
+	}
+	nop, _ := core_ir.emit_const_unit(lc.b, lc.cty_unit, sp)
+	res, _ := core_ir.emit_if(lc.b, cond, then_c, nop, lc.cty_unit, sp)
+	return res
+}
+
+lower_pending_inline_eff_group :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
+	s := lc.s
+	first_ic := s.inline_clauses.items[pc.clause_idx]
+	ed := s.eff_defs.items[u32(first_ic.eff_def)]
+	op := s.eff_ops.items[ed.ops_start + pc.aux_id]
+	sp := ast.ast_get_span(s.ast_mod, first_ic.ast_node)
+	targs := get_handler_args(&s.tp, pc.fn_type)
+	p_locs: Dyn_Buf(core_ir.Local_Id)
+	stmts: Dyn_Buf(base.Core_Id)
+	buf_init(&p_locs)
+	buf_init(&stmts)
+	defer {
+		buf_destroy(&p_locs, lc.scratch)
+		buf_destroy(&stmts, lc.scratch)
+	}
+	for pi := u32(0); pi < u32(op.params_len); pi += 1 {
+		pt := s.eff_op_params.items[op.params_start + pi]
+		if len(targs) > 0 {
+			pt = subst_gen_args(s, pt, targs)
+		}
+		pl, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
+			name = make_synth_sym(lc, "__op"), type_id = lower_type(lc, pt), ownership = .Lent,
+		})
+		_, _ = buf_push(&p_locs, lc.scratch, pl)
+	}
+	rloc := core_ir.INVALID_LOCAL
+	if pc.is_use_handle {
+		rloc, _ = core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
+			name = make_synth_sym(lc, "__res"), type_id = lc.cty_poly, ownership = .Lent,
+		})
+	}
+	restore_pending_caps_and_effs(lc, pc)
+	lbl := core_ir.Label_Id(lc.synth_idx + 1)
+	lc.synth_idx += 1
+	for ci := pc.stmts_idx; ci < pc.stmts_end; ci += 1 {
+		ic := s.inline_clauses.items[ci]
+		if u32(ic.op_index) != pc.aux_id {
+			continue
+		}
+		arm := lower_eff_clause_arm(lc, ic, buf_slice(&p_locs), rloc, lbl, sp)
+		_, _ = buf_push(&stmts, lc.scratch, arm)
+	}
+	trap, _ := core_ir.emit_node(
+		lc.b, .Defect_Trap, lc.cty_never,
+		core_ir.Core_Node_Data{a = u32(core_ir.Defect_Kind.Unreachable)}, {}, {}, .Pure, sp,
+	)
+	_, _ = buf_push(&stmts, lc.scratch, trap)
+	ret_ty := lc.b.funcs.items[u32(pc.core_fn)].ret_type
+	seq, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), ret_ty, sp)
+	blk, _ := core_ir.emit_node(
+		lc.b, .Labeled_Block, ret_ty,
+		core_ir.Core_Node_Data{a = u32(lbl), b = u32(seq)}, {}, {}, .Pure, sp,
+	)
+	core_ir.set_func_body(lc.b, pc.core_fn, blk)
 }
 
 lower_pending_inline_fail_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
@@ -334,6 +614,68 @@ lower_pending_inline_fail_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	core_ir.set_func_body(lc.b, pc.core_fn, body)
 }
 
+lower_pending_inline_fail_group :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
+	s := lc.s
+	is_ca := pc.aux_id == 0xffff
+	err_cty := lc.cty_error_union if is_ca else lower_type(lc, pc.body_ty)
+	first_sp := ast.ast_get_span(s.ast_mod, s.inline_clauses.items[pc.stmts_idx].ast_node)
+	eloc, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
+		name = make_synth_sym(lc, "__err"), type_id = err_cty, ownership = .Lent,
+	})
+	restore_pending_caps_and_effs(lc, pc)
+	lbl := core_ir.Label_Id(lc.synth_idx + 1)
+	lc.synth_idx += 1
+	stmts: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts)
+	defer buf_destroy(&stmts, lc.scratch)
+	target_td := Type_Def_Id(pc.clause_idx)
+	target_tag := u16(pc.aux_id)
+	for ci := pc.stmts_idx; ci < pc.stmts_end; ci += 1 {
+		ic := s.inline_clauses.items[ci]
+		if is_ca {
+			if !ic.fail_catch_all {
+				continue
+			}
+			arm := lower_match_arm_step(
+				lc, ic.fail_pat_node, ic.guard_node, ic.body_node, eloc, err_cty, lbl, first_sp,
+			)
+			_, _ = buf_push(&stmts, lc.scratch, arm)
+		} else if ic.fail_catch_all {
+			w_eg, _ := core_ir.emit_local_get(lc.b, eloc, err_cty, first_sp)
+			wrapped, _ := core_ir.emit_node(
+				lc.b, .Error_Wrap, lc.cty_error_union,
+				core_ir.Core_Node_Data{a = u32(w_eg), b = u32(err_cty)}, {}, {}, .Pure, first_sp,
+			)
+			wloc := make_temp_local(lc, lc.cty_error_union, wrapped, first_sp, &stmts)
+			arm := lower_match_arm_step(
+				lc, ic.fail_pat_node, ic.guard_node, ic.body_node,
+				wloc, lc.cty_error_union, lbl, first_sp,
+			)
+			_, _ = buf_push(&stmts, lc.scratch, arm)
+		} else if ic.fail_err_td == target_td && (ic.fail_tag_mask & (u64(1) << target_tag)) != 0 {
+			arm := lower_match_arm_step(
+				lc, ic.fail_pat_node, ic.guard_node, ic.body_node, eloc, err_cty, lbl, first_sp,
+			)
+			_, _ = buf_push(&stmts, lc.scratch, arm)
+		}
+		if ic.fail_irrefut && ic.guard_node == base.INVALID_NODE &&
+		   (ic.fail_catch_all || (!is_ca && ic.fail_err_td == target_td &&
+		    (ic.fail_tag_mask & (u64(1) << target_tag)) != 0)) {
+			break
+		}
+	}
+	eg2, _ := core_ir.emit_local_get(lc.b, eloc, err_cty, first_sp)
+	reraise, _ := core_ir.emit_perform_fail(lc.b, eg2, err_cty, lc.cty_never, first_sp)
+	_, _ = buf_push(&stmts, lc.scratch, reraise)
+	ret_ty := lc.b.funcs.items[u32(pc.core_fn)].ret_type
+	seq, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), ret_ty, first_sp)
+	blk, _ := core_ir.emit_node(
+		lc.b, .Labeled_Block, ret_ty,
+		core_ir.Core_Node_Data{a = u32(lbl), b = u32(seq)}, {}, {}, .Pure, first_sp,
+	)
+	core_ir.set_func_body(lc.b, pc.core_fn, blk)
+}
+
 lower_pending_inline_value_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	s := lc.s
 	hp := s.handle_plans.items[pc.plan_idx]
@@ -341,12 +683,19 @@ lower_pending_inline_value_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	vloc, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
 		name = make_synth_sym(lc, "__v"), type_id = vty, ownership = .Lent,
 	})
-	if hp.value_param_local != INVALID_LOCAL {
-		lc_set_local(lc, u32(hp.value_param_local), vloc)
-	}
 	restore_pending_caps_and_effs(lc, pc)
 	vd := ast.ast_get_data(s.ast_mod, hp.value_clause_node)
+	sp := ast.ast_get_span(s.ast_mod, hp.value_clause_node)
+	stmts: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts)
+	defer buf_destroy(&stmts, lc.scratch)
+	vg, _ := core_ir.emit_local_get(lc.b, vloc, vty, sp)
+	lower_irrefutable_pat_bind(lc, base.Node_Id(vd.b), vg, &stmts)
 	body := lower_block(lc, base.Node_Id(vd.a))
+	if stmts.count > 0 {
+		_, _ = buf_push(&stmts, lc.scratch, body)
+		body, _ = core_ir.emit_seq(lc.b, buf_slice(&stmts), lc.b.types[u32(body)], sp)
+	}
 	core_ir.set_func_body(lc.b, pc.core_fn, body)
 }
 
@@ -476,6 +825,17 @@ lower_handle_innermost_body :: proc(
 		_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
 			kind = .Inline_Value_Clause, core_fn = ret_fn, plan_idx = plan_idx,
 		})
+	} else {
+		for bi := u32(0); bi < u32(hp.binds_len); bi += 1 {
+			bp := lc.s.handle_binds.items[hp.binds_start + bi]
+			if (bp.kind == .Hdl_Ref || bp.kind == .Hdl_Call) && bp.hdl_def != INVALID_HDL_DEF {
+				hd := lc.s.hdl_defs.items[u32(bp.hdl_def)]
+				if hd.has_value_clause && hd.core_ret_fn != base.INVALID_FUNC {
+					ret_fn = hd.core_ret_fn
+					break
+				}
+			}
+		}
 	}
 	is_ctrl := layer_shape == .One_Shot_Control || layer_shape == .Multi_Shot_Control
 	if is_ctrl && !lc.cur_fn_is_cps {
@@ -590,10 +950,19 @@ lower_handle_plan :: proc(
 	}
 	hp := s.handle_plans.items[plan_idx]
 	if hp.binds_len == 0 {
-		if is_use_handle {
-			return lower_stmt_slice(lc, rest_start, rest_end, sp)
+		body := lower_stmt_slice(lc, rest_start, rest_end, sp) if is_use_handle else
+			lower_block(lc, body_node)
+		if !hp.has_value_clause {
+			return body
 		}
-		return lower_block(lc, body_node)
+		rty := lower_type(lc, hp.result_ty)
+		ret_fn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__val_"), rty, {}, .Pure, {}, sp)
+		_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
+			kind = .Inline_Value_Clause, core_fn = ret_fn, plan_idx = plan_idx,
+		})
+		args := [1]base.Core_Id{body}
+		call, _ := core_ir.emit_call_direct(lc.b, ret_fn, args[:], nil, rty, {}, {}, .Pure, sp)
+		return call
 	}
 	layer_caps, _ := alloc_zero_slice(lc.scratch, core_ir.Local_Id, u32(hp.binds_len))
 	defer free_typed_slice(lc.scratch, layer_caps)

@@ -55,9 +55,11 @@ exp mcp`;
       machine-applicable text edits.
     </li>
     <li>
-      <strong><code>exp fix</code>:</strong> applies safe edits (including rewrites for common
-      foreign JS/TS/Effect-TS idioms like <code>let</code>/<code>const</code> or <code>async fn</code>)
-      and verifies output preservation.
+      <strong><code>exp fix</code> &amp; <code>exp fmt</code>:</strong> <code>exp fix</code> applies
+      safe machine edits — rewriting common foreign JS/TS/Effect-TS idioms (<code>let</code>/<code>const</code>,
+      <code>async fn</code>) and migrating legacy <code>fn ... end</code> inline handler clauses to
+      <code>fail(...) =&gt; ...</code> — while <code>exp fmt</code> enforces one canonical layout
+      (including canonicalizing explicit <code>Fail.raise(pat) =&gt; ...</code> to <code>fail(pat) =&gt; ...</code>).
     </li>
     <li>
       <strong><code>exp diff</code>:</strong> reports public signature, error constructor, and
@@ -92,7 +94,7 @@ exp mcp`;
   </p>
   <ol>
     <li><strong><code>T0</code> reference evaluator:</strong> simple, independent CESK oracle over Core IR.</li>
-    <li><strong>JavaScript backend (<code>--target=js</code>):</strong> Tier 0–5 ES2022+ ESM + Source Map v3 + strict <code>.d.ts</code>, verified on pinned V8 (Node 24) and JSC (Bun 1.3).</li>
+    <li><strong>JavaScript backend (<code>--target=js</code>):</strong> Tier 0–5 ES2022+ ESM + Source Map v3 + strict <code>.d.ts</code>, verified on pinned V8 (Node 24) and JSC (Bun 1.3) including the mandatory <code>[concurrency-audit]</code> state-machine oracle &amp; 10k-iteration retention gate.</li>
     <li><strong>Standalone C99 backend (<code>--target=c</code>):</strong> consumes the unchanged Core IR with zero JS leakage, passing three-way differential parity (values, stdout, errors, LIFO cleanup, defects).</li>
   </ol>
 

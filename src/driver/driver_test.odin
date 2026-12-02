@@ -783,8 +783,8 @@ fn runCharge(amount: Int) -> String
         ok = errors.charge(amount)
         "ok:{ok}"
     with
-        fn Fail.raise(errors.BillingError.Declined(reason)) "declined:{reason}" end
-        fn Fail.raise(errors.BillingError.Timeout) "timeout" end
+        fail(errors.BillingError.Declined(reason)) => "declined:{reason}"
+        fail(errors.BillingError.Timeout) => "timeout"
     end
 end
 export fn main()

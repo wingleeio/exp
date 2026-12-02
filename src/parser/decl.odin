@@ -490,7 +490,7 @@ parse_handler_decl :: proc(
 	}
 	clause_count: u32 = 0
 	for at(p, .Kw_Fn) && !p.depth_exceeded {
-		cl := parse_handler_clause(p, false)
+		cl := parse_handler_clause(p)
 		if cl != base.INVALID_NODE && scratch_push(p, u32(cl)) {
 			clause_count += 1
 		}

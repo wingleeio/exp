@@ -5,7 +5,6 @@
 -- expect-stdout: json:ok:v1:8|err=true
 -- assert-js-contains: node:fs/promises
 -- assert-js-contains: await
-
 export type FsError
     MissingFile(String)
 end
@@ -82,16 +81,10 @@ end
 fn jsJsonParse(raw: String) -> ManifestMeta ! {Fail<ParseErr>}
 end
 
-fn readEntrySafe(
-    entry: ManifestEntry,
-    active: Ref<Int>,
-    peak: Ref<Int>,
-) -> String ! {Async}
+fn readEntrySafe(entry: ManifestEntry, active: Ref<Int>, peak: Ref<Int>) -> String ! {Async}
     cur = active.get() + 1
     active.set(cur)
-    if cur > peak.get() then
-        peak.set(cur)
-    end
+    if cur > peak.get() then peak.set(cur) end
     defer active.set(active.get() - 1)
 
     handle
@@ -103,20 +96,13 @@ fn readEntrySafe(
         doubled = stNum.size + stBig.size
         "{entry.label}:ok:{text.len()}:{doubled}"
     with
-        fn Fail.raise(MissingFile(msg))
-            if msg.len() > 0 then
-                "{entry.label}:missing"
-            else
-                "{entry.label}:empty_msg"
-            end
-        end
+        fail(MissingFile(msg)) =>
+            if msg.len() > 0 then "{entry.label}:missing" else "{entry.label}:empty_msg" end
     end
 end
 
 fn loadWithMultiErr(path: String, triggerCode: Bool) -> String ! {Async, Fail<MultiErr>}
-    if triggerCode then
-        fail(BadCode(503))
-    end
+    if triggerCode then fail(BadCode(503)) end
     fsReadFileMulti(path, "utf8")
 end
 
@@ -125,8 +111,8 @@ fn checkMultiErr(path: String, triggerCode: Bool) -> String ! {Async}
         _ = loadWithMultiErr(path, triggerCode)
         "unexpected_ok"
     with
-        fn Fail.raise(NetFail(msg)) "net={msg.len() > 0}" end
-        fn Fail.raise(BadCode(code)) "code={code}" end
+        fail(NetFail(msg)) => "net={msg.len() > 0}"
+        fail(BadCode(code)) => "code={code}"
     end
 end
 
@@ -136,7 +122,7 @@ fn parseMetaSafe(raw: String) -> String
         nextCount = meta.count + 1
         "ok:{meta.tag}:{nextCount}"
     with
-        fn Fail.raise(BadJson(msg)) "err={msg.len() > 0}" end
+        fail(BadJson(msg)) => "err={msg.len() > 0}"
     end
 end
 
@@ -167,9 +153,7 @@ export fn main()
     active = Ref.new(0)
     peak = Ref.new(0)
     manifestLines = Async.scope do
-        Async.parallel(entries, limit: 2) do |entry|
-            readEntrySafe(entry, active, peak)
-        end
+        Async.parallel(entries, limit: 2) do |entry| readEntrySafe(entry, active, peak) end
     end
     bounded = peak.get() <= 2 and peak.get() >= 1 and active.get() == 0
     joined = manifestLines.join("|")

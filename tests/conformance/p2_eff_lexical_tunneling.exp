@@ -4,7 +4,6 @@
 -- expect-stdout: poly_map:11,22,33
 -- expect-stdout: pure:7
 -- assert-js: no_async_promise, monomorphic_fields
-
 effect Reader
     ask() -> String
 end
@@ -32,7 +31,7 @@ fn runWithInner(f)
         after = Reader.ask()
         "{before}|{fromCaller}|{after}"
     with
-        fn Reader.ask() "inner" end
+        Reader.ask() => "inner"
     end
 end
 
@@ -43,7 +42,7 @@ fn mapUnderShadow(xs, f)
         joined = mapped.join(",")
         "{tag}:{joined}"
     with
-        fn Reader.ask() "shadow" end
+        Reader.ask() => "shadow"
     end
 end
 
@@ -61,14 +60,14 @@ export fn main()
         readOuter = => Reader.ask()
         runWithInner(readOuter)
     with
-        fn Reader.ask() "outer" end
+        Reader.ask() => "outer"
     end
     print("tunnel:{t1}")
 
     t2 = handle
         mapUnderShadow([1, 2], n => "{Reader.ask()}:{n}")
     with
-        fn Reader.ask() "outer" end
+        Reader.ask() => "outer"
     end
     print("map_tunnel:{t2}")
 

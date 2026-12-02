@@ -4,7 +4,6 @@
 -- expect-stdout: parity_err:recovered_not_found:99
 -- expect-stdout: parity_parallel:20,40,60,80
 -- assert-js: monomorphic_fields
-
 export type User
     id: Int
     name: String
@@ -72,23 +71,17 @@ export handler MemoryCache(hits: Ref<Int>): Cache
         end
         res
     end
-    fn put(key, user)
-        store.set(store.get().set(key, user))
-    end
+    fn put(key, user) => store.set(store.get().set(key, user))
 end
 
 export handler ListLogger(entries: Ref<List<String>>): Logger
-    fn info(msg)
-        entries.set(entries.get() ++ [msg])
-    end
+    fn info(msg) => entries.set(entries.get() ++ [msg])
 end
 
 export handler CachedLiveUsers: Users
     fn find(id)
         Async.yield()
-        if id <= 0 then
-            fail(InvalidId(id))
-        end
+        if id <= 0 then fail(InvalidId(id)) end
         key = "u:{id}"
         match Cache.get(key) with
             Some(u) then u
@@ -111,9 +104,7 @@ export handler FlakyPosts: Posts
         Async.yield()
         n = attempts.get() + 1
         attempts.set(n)
-        if n == 1 then
-            fail(PostTransient)
-        end
+        if n == 1 then fail(PostTransient) end
         [{ id: 1, title: "p1" }, { id: 2, title: "p2" }]
     end
 end
@@ -130,15 +121,20 @@ export fn loadDashboard(userId: Int, cleanupLog: Ref<List<String>>)
     sess = DbSession(id: "sess-{userId}", log: cleanupLog)
     _ = sess.id
     Async.scope do
-        Async.all({
-            user: => Users.find(userId),
-            posts: => Async.retry(attempts: 3) do Posts.byUser(userId) end,
-            alerts: => Async.timeout(500.ms(), => Alerts.unread(userId)),
-        })
+        Async.all(
+            {
+                user: => Users.find(userId),
+                posts: => Async.retry(attempts: 3) do Posts.byUser(userId) end,
+                alerts: => Async.timeout(500.ms(), => Alerts.unread(userId)),
+            },
+        )
     end
 end
 
-export fn loadDashboardSafe(userId: Int, cleanupLog: Ref<List<String>>) -> String ! {Async, Users, Posts, Alerts}
+export fn loadDashboardSafe(
+    userId: Int,
+    cleanupLog: Ref<List<String>>,
+) -> String ! {Async, Users, Posts, Alerts}
     handle
         d = loadDashboard(userId, cleanupLog)
         -- Second lookup hits cache to verify DI service state sharing
@@ -149,11 +145,11 @@ export fn loadDashboardSafe(userId: Int, cleanupLog: Ref<List<String>>) -> Strin
         end
         "{d.user.name}:posts={d.posts.len()}:alerts={alertStr}"
     with
-        fn Fail.raise(InvalidId(id)) "recovered_invalid:{id}" end
-        fn Fail.raise(NotFound(id)) "recovered_not_found:{id}" end
-        fn Fail.raise(RateLimited) "recovered_rate_limited" end
-        fn Fail.raise(PostTransient) "recovered_posts" end
-        fn Fail.raise(AlertDown) "recovered_alerts" end
+        fail(InvalidId(id)) => "recovered_invalid:{id}"
+        fail(NotFound(id)) => "recovered_not_found:{id}"
+        fail(RateLimited) => "recovered_rate_limited"
+        fail(PostTransient) => "recovered_posts"
+        fail(AlertDown) => "recovered_alerts"
     end
 end
 

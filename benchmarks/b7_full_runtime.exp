@@ -1,7 +1,6 @@
 -- B7: Full JS Runtime Footprint Benchmark
 -- Budget (EXP_STYLE.md §2): <= 8 KB minified, <= 3 KB gzipped when every feature
 -- (supervision, cancellation, resource scopes, multi-shot continuations) is used.
-
 type RuntimeErr
     Transient(Int)
     Fatal(String)
@@ -28,7 +27,7 @@ fn Lease.close(l: Lease)
 end
 
 handler QuietLogger: Logger
-    fn log(_) () end
+    fn log(_) => ()
 end
 
 fn scopedCleanup(closed: Ref<Int>, shouldFail: Bool) -> Int ! {Logger, Fail<RuntimeErr>}
@@ -45,10 +44,8 @@ fn multiShotOutcomes() -> List<Int>
         b = if Choose.pick() then 1 else 2 end
         a + b
     with
-        fn value(x) [x] end
-        fn Choose.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(x) => [x]
+        Choose.pick() with resume => resume(true) ++ resume(false)
     end
 end
 
@@ -57,7 +54,7 @@ fn abortEarly(flag: Bool) -> Int
         if flag then Abort.stop() end
         7
     with
-        fn Abort.stop() 99 end
+        Abort.stop() => 99
     end
 end
 
@@ -87,27 +84,32 @@ export fn runAllFeatures() -> Int ! {Async}
             ch.close()
             _ = ch.receive()
 
-            rec = Async.all({
-                a: => Async.retry(attempts: 3) do
-                    n = attempts.get() + 1
-                    attempts.set(n)
-                    if n == 1 then fail(Transient(n)) end
-                    scopedCleanup(closed, false)
-                end,
-                b: => Async.timeout(200.ms(), =>
-                    Async.yield()
-                    Async.race([
+            rec = Async.all(
+                {
+                    a: => Async.retry(attempts: 3) do
+                        n = attempts.get() + 1
+                        attempts.set(n)
+                        if n == 1 then fail(Transient(n)) end
+                        scopedCleanup(closed, false)
+                    end,
+                    b: => Async.timeout(
+                        200.ms(),
                         =>
                             Async.yield()
-                            5
-                        ,
-                        =>
-                            Async.sleep(100.ms())
-                            6
-                        ,
-                    ])
-                ),
-            })
+                            Async.race(
+                                [
+                                    =>
+                                        Async.yield()
+                                        5
+                                    ,
+                                    =>
+                                        Async.sleep(100.ms())
+                                        6
+                                ],
+                            )
+                    ),
+                },
+            )
 
             par = Async.parallel([1, 2, 3], limit: 2) do |x|
                 Async.yield()
@@ -121,8 +123,8 @@ export fn runAllFeatures() -> Int ! {Async}
             v1 + rec.a + bVal + par.len()
         end
     with
-        fn Fail.raise(Transient(n)) n end
-        fn Fail.raise(Fatal(_)) -1 end
+        fail(Transient(n)) => n
+        fail(Fatal(_)) => -1
     end
 
     outs = multiShotOutcomes()

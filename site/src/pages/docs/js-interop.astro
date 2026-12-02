@@ -44,9 +44,7 @@ fn readFileUtf8(path: String, encoding: String) -> String ! {Async, Fail<FsError
 end
 
 export fn loadConfigOrDefault(path: String) -> String ! {Async}
-    handle readFileUtf8(path, "utf8") with
-        fn Fail.raise(MissingFile(_)) "{}" end
-    end
+    handle readFileUtf8(path, "utf8") with fail(MissingFile(_)) => "{}"
 end`;
 
 const tsConsume = `// Consuming an Exp .mjs + .d.mts module under strict TypeScript NodeNext
@@ -100,12 +98,15 @@ if (res.$ok) {
   <ul>
     <li>
       <strong><code>async: true</code>:</strong> bridges a returned JS <code>Promise&lt;T&gt;</code>
-      into Exp's <code>Async</code> effect, emitting a direct <code>await</code> in async JS output.
+      into Exp's <code>Async</code> effect, emitting a direct <code>await</code> in async JS output
+      and enforcing Exp's Interrupt-Until-Resume cancellation check upon resumption before delivering
+      values to user code.
     </li>
     <li>
       <strong><code>throws: E</code>:</strong> wraps the foreign call in a boundary
       <code>try/catch</code> converting thrown JS exceptions into typed <code>Fail&lt;E&gt;</code>
-      values that match directly inside named <code>fn Fail.raise(Ctor(msg))</code> handlers
+      values that match directly inside <code>fail(Ctor(msg)) =&gt; ...</code> (or explicit
+      <code>Fail.raise(Ctor(msg)) =&gt; ...</code>) handler clauses
       (preserving constructor tags for single- and multi-variant error types). Without
       <code>throws</code>, unexpected JS exceptions surface cleanly as defects and run all lexical
       LIFO cleanups.

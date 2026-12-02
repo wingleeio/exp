@@ -1041,8 +1041,10 @@ push_ast_children_for_scan :: proc(
 	case .Handler_Clause:
 		items := ast.ast_get_extra_slice(mod, d.a, d.b)
 		if len(items) >= 4 && sp^ < cap_n {
-			stack[sp^] = base.Node_Id(items[3])
-			sp^ += 1
+			stack[sp^] = base.Node_Id(items[3]); sp^ += 1
+		}
+		if len(items) >= 5 && base.Node_Id(items[4]) != base.INVALID_NODE && sp^ < cap_n {
+			stack[sp^] = base.Node_Id(items[4]); sp^ += 1
 		}
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
@@ -1282,7 +1284,7 @@ populate_handler_clauses :: proc(
 		cd := ast.ast_get_data(s.ast_mod, cn)
 		cf := ast.ast_get_flags(s.ast_mod, cn)
 		cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
-		if len(cex) < 4 {
+		if len(cex) < 5 {
 			continue
 		}
 		op_sym := map_ast_str(s, base.Str_Id(cex[1]))
@@ -1296,6 +1298,7 @@ populate_handler_clauses :: proc(
 			op_index   = op_idx,
 			has_resume = .Has_Resume in cf,
 			body_node  = base.Node_Id(cex[3]),
+			guard_node = base.Node_Id(cex[4]),
 		})
 	}
 	hd := &s.hdl_defs.items[u32(hdl_id)]

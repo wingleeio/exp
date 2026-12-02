@@ -1,6 +1,7 @@
 ---
 import DocsLayout from "../../layouts/DocsLayout.astro";
 import CodeShowcase from "../../components/CodeShowcase.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
 import { HERO_TABS, PLAYGROUND_PRESETS } from "../../data/presets";
 
@@ -8,12 +9,45 @@ const headings = [
   { id: "effect-decls", text: "Declaring effects & bidirectional rows", depth: 2 as const },
   { id: "lexical-capabilities", text: "Lexical capability passing & tunneling", depth: 2 as const },
   { id: "capability-classes", text: "Three static capability classes", depth: 2 as const },
+  { id: "handle-syntax", text: "Unified handle, use handle & handler syntax", depth: 2 as const },
   { id: "dependency-wiring", text: "Compile-time dependency wiring (handle ... with)", depth: 2 as const },
   { id: "control-handlers", text: "Control handlers (with resume) & Tier 5 isolation", depth: 2 as const },
 ];
 
 const diCode = HERO_TABS.find((t) => t.id === "compile-time-di")!.code;
 const chooseCode = PLAYGROUND_PRESETS.find((p) => p.id === "multi-shot-choose")!.code;
+
+const handleSyntaxCode = `-- Single-expression shorthand in named handlers (multi-line methods keep fn ... end)
+handler QuietLogger: Logger
+    fn info(_) => ()
+end
+
+-- Single-line handle (no closing end): one inline clause or one handler value
+first = handle Users.find(1) with fail(NotFound(_)) => { id: 0, name: "none" }
+logged = handle work() with Logger.info(_) => ()
+res = handle app() with TestDb
+foo(handle app() with TestDb, 42)
+
+-- Multi-line / multi-item handle ... with ... end (one closing end)
+result = handle loadProfile(id) with
+    MemoryCache
+    Logger.info(msg)                 => print("[log] {msg}")
+    fail(InvalidId(_) | NotFound(_)) => { id: 0, name: "guest" }
+    fail(Banned(reason))             => { id: 0, name: "banned: {reason}" }
+    Choose.pick() with resume        =>
+        a = resume(true)
+        b = resume(false)
+        a ++ b
+    value(x)                         => [x]
+end
+
+-- Inline => clauses inside use handle (single-line or multi-line block with one end)
+use handle Logger.info(msg) => print("[log] {msg}")
+use handle
+    CachedUsers(db)
+    MemoryCache
+    Logger.info(msg) => print("[log] {msg}")
+end`;
 ---
 
 <DocsLayout
@@ -82,11 +116,29 @@ const chooseCode = PLAYGROUND_PRESETS.find((p) => p.id === "multi-shot-choose")!
     </tbody>
   </table>
 
+  <h2 id="handle-syntax">Unified <code>handle</code>, <code>use handle</code> &amp; <code>handler</code> syntax</h2>
+  <p>
+    Inline <code>handle</code> clauses use uniform <code>=&gt;</code> arms with no per-clause
+    <code>fn</code> or <code>end</code>:
+  </p>
+  <ul>
+    <li><strong>Service / abort clause:</strong> <code>Effect.op(pat1, pat2) =&gt; body</code></li>
+    <li><strong>Control continuation clause:</strong> <code>Effect.op(pat1, pat2) with resume =&gt; body</code></li>
+    <li><strong>Return value clause:</strong> <code>value(pat) =&gt; body</code></li>
+    <li><strong>Typed error shorthand:</strong> <code>fail(pat) =&gt; body</code> (canonical shorthand for <code>Fail.raise(pat) =&gt; body</code>; <code>exp fmt</code> canonicalizes explicit <code>Fail.raise(...) =&gt; ...</code> to <code>fail(...) =&gt; ...</code>, and <code>exp fix</code> migrates legacy <code>fn ... end</code> inline handler clauses)</li>
+    <li>Clause patterns support guards (<code>if cond</code>) and or-patterns (<code>A | B</code>), identical to <code>match</code> (which stays on <code>then</code>). Multi-statement bodies run until the next clause head or outer <code>end</code>.</li>
+    <li><strong>Single-line vs block:</strong> a single-line <code>handle expr with ...</code> accepts one inline clause or one handler value with no closing <code>end</code> (terminating at newline or an enclosing delimiter); multi-line / multi-item blocks close with a single <code>end</code>. Inline <code>=&gt;</code> clauses work identically inside single-line and multi-line <code>use handle</code>.</li>
+    <li><strong>Named <code>handler</code> declarations:</strong> single-expression methods support <code>fn op(args) =&gt; expr</code> (and <code>fn op(args) with resume =&gt; expr</code>, <code>fn value(pat) =&gt; expr</code>) without per-method <code>end</code>, while multi-line methods keep <code>fn find(id) ... end</code>.</li>
+  </ul>
+
+  <CodeBlock lang="exp" title="handle_syntax.exp" code={handleSyntaxCode} />
+
   <h2 id="dependency-wiring">Compile-time dependency wiring (<code>handle ... with</code>)</h2>
   <p>
     Handlers declare their own dependencies simply by performing other effects in their bodies or
-    initialization statements. When you install a set of handlers with
-    <code>handle expr with H1, H2, ... end</code> (or flattened with <code>use handle H1, H2</code>),
+    initialization statements. When you install handlers with
+    <code>handle expr with ... end</code> (or a single handler <code>handle app() with TestDb</code>,
+    or flattened with <code>use handle H1, H2</code> / multi-line <code>use handle ... end</code>),
     the compiler runs Kahn's topological sort at compile time to wire every service directly:
   </p>
   <ul>
@@ -101,8 +153,10 @@ const chooseCode = PLAYGROUND_PRESETS.find((p) => p.id === "multi-shot-choose")!
   <h2 id="control-handlers">Control handlers (<code>with resume</code>) &amp; Tier 5 isolation</h2>
   <p>
     Handlers that need non-local control flow, backtracking, generators, or probabilistic search
-    capture the deep continuation via <code>with resume</code>, plus an optional
-    <code>fn value(x) ... end</code> return-value transformer.
+    capture the deep continuation via <code>Effect.op(...) with resume =&gt; ...</code>, plus an
+    optional <code>value(x) =&gt; ...</code> return-value transformer (or
+    <code>fn value(x) =&gt; expr</code> / <code>fn value(x) ... end</code> inside a named
+    <code>handler</code> declaration).
   </p>
   <p>
     Crucially, Exp enforces <strong>Tier 5 isolation</strong>: continuation machinery is emitted

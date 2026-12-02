@@ -5,7 +5,6 @@
 -- expect-stdout: refutable:exact_zero|other_low:500
 -- expect-stdout: fullqual:fq_declined:invalid_amount|fq_low:1000
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 import "lib/billing_errors"
 
 fn tryCharge(cents: Int) -> String
@@ -13,8 +12,8 @@ fn tryCharge(cents: Int) -> String
         charged = billing_errors.chargeCard(cents)
         "charged:{charged}"
     with
-        fn Fail.raise(billing_errors.CardDeclined(r)) "declined:{r}" end
-        fn Fail.raise(billing_errors.InsufficientFunds(n)) "low_funds:{n}" end
+        fail(billing_errors.CardDeclined(r)) => "declined:{r}"
+        fail(billing_errors.InsufficientFunds(n)) => "low_funds:{n}"
     end
 end
 
@@ -23,13 +22,13 @@ fn handleDeclinedOnly(cents: Int) -> String ! {Fail<billing_errors.BillingErr[In
         charged = billing_errors.chargeCard(cents)
         "ok:{charged}"
     with
-        fn Fail.raise(billing_errors.CardDeclined(r)) "inner_declined:{r}" end
+        fail(billing_errors.CardDeclined(r)) => "inner_declined:{r}"
     end
 end
 
 fn stagedCharge(cents: Int) -> String
     handle handleDeclinedOnly(cents) with
-        fn Fail.raise(billing_errors.InsufficientFunds(n)) "outer_low:{n}" end
+        fail(billing_errors.InsufficientFunds(n)) => "outer_low:{n}"
     end
 end
 
@@ -39,11 +38,11 @@ fn refutableCrossModule(cents: Int) -> String
             _ = billing_errors.chargeCard(cents)
             "ok"
         with
-            fn Fail.raise(billing_errors.CardDeclined("invalid_amount")) "exact_zero" end
+            fail(billing_errors.CardDeclined("invalid_amount")) => "exact_zero"
         end
     with
-        fn Fail.raise(billing_errors.CardDeclined(r)) "other_declined:{r}" end
-        fn Fail.raise(billing_errors.InsufficientFunds(n)) "other_low:{n}" end
+        fail(billing_errors.CardDeclined(r)) => "other_declined:{r}"
+        fail(billing_errors.InsufficientFunds(n)) => "other_low:{n}"
     end
 end
 
@@ -52,8 +51,8 @@ fn qualifiedThreeSeg(cents: Int) -> String
         charged = billing_errors.chargeCard(cents)
         "fq_ok:{charged}"
     with
-        fn Fail.raise(billing_errors.BillingErr.CardDeclined(r)) "fq_declined:{r}" end
-        fn Fail.raise(billing_errors.BillingErr.InsufficientFunds(n)) "fq_low:{n}" end
+        fail(billing_errors.BillingErr.CardDeclined(r)) => "fq_declined:{r}"
+        fail(billing_errors.BillingErr.InsufficientFunds(n)) => "fq_low:{n}"
     end
 end
 

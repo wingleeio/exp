@@ -722,6 +722,8 @@ affine_walk_block :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, d
 			if pushed {
 				ctx.active_handles_len -= 1
 			}
+			uhd := ast.ast_get_data(s.ast_mod, st)
+			affine_walk_handle_items(ctx, ast.ast_get_extra_slice(s.ast_mod, uhd.a, uhd.b), depth + 1)
 			break
 		}
 		affine_walk_expr(ctx, st, is_move && idx == len(stmts) - 1, depth + 1)
@@ -759,6 +761,33 @@ affine_walk_assign :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, depth: u32) {
 }
 
 @(private = "file")
+affine_walk_handle_items :: proc(ctx: ^Affine_Ctx, items: []u32, depth: u32) {
+	s := ctx.s
+	for raw in items {
+		it := base.Node_Id(raw)
+		ik := ast.ast_get_kind(s.ast_mod, it)
+		if ik == .Handler_Clause {
+			cd := ast.ast_get_data(s.ast_mod, it)
+			cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
+			if len(cex) >= 5 {
+				ctx.clos_depth += 1
+				if base.Node_Id(cex[4]) != base.INVALID_NODE {
+					affine_walk_expr(ctx, base.Node_Id(cex[4]), false, depth)
+				}
+				affine_walk_expr(ctx, base.Node_Id(cex[3]), false, depth)
+				ctx.clos_depth -= 1
+			}
+		} else if ik == .Value_Clause {
+			ctx.clos_depth += 1
+			affine_walk_expr(ctx, base.Node_Id(ast.ast_get_data(s.ast_mod, it).a), false, depth)
+			ctx.clos_depth -= 1
+		} else {
+			affine_walk_expr(ctx, it, false, depth)
+		}
+	}
+}
+
+@(private = "file")
 affine_walk_handle :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, depth: u32) {
 	s := ctx.s
 	d := ast.ast_get_data(s.ast_mod, node)
@@ -777,25 +806,7 @@ affine_walk_handle :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, 
 	if pushed {
 		ctx.active_handles_len -= 1
 	}
-	for raw in items[1:] {
-		it := base.Node_Id(raw)
-		ik := ast.ast_get_kind(s.ast_mod, it)
-		if ik == .Handler_Clause {
-			cd := ast.ast_get_data(s.ast_mod, it)
-			cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
-			if len(cex) >= 4 {
-				ctx.clos_depth += 1
-				affine_walk_expr(ctx, base.Node_Id(cex[3]), false, depth + 1)
-				ctx.clos_depth -= 1
-			}
-		} else if ik == .Value_Clause {
-			ctx.clos_depth += 1
-			affine_walk_expr(ctx, base.Node_Id(ast.ast_get_data(s.ast_mod, it).a), false, depth + 1)
-			ctx.clos_depth -= 1
-		} else {
-			affine_walk_expr(ctx, it, false, depth + 1)
-		}
-	}
+	affine_walk_handle_items(ctx, items[1:], depth + 1)
 }
 
 @(private = "file")

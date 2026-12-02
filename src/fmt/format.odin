@@ -1149,7 +1149,7 @@ format_handler_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 			emit_newline(f)
 		}
 		emit_indent(f)
-		format_stmt(f, cl)
+		format_named_decl_clause(f, cl)
 		emit_trailing_comment(f, csp.end_bytes)
 		emit_newline(f)
 		had_item = true

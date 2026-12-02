@@ -4,7 +4,6 @@
 -- expect-stdout: close:guard
 -- expect-stdout: defer:outer
 -- expect-defect: unrecoverable defect
-
 type AppError
     BadInput(String)
 end
@@ -22,9 +21,7 @@ fn raiseExpected() -> String ! {Fail<AppError>}
 end
 
 export fn main()
-    msg = handle raiseExpected() with
-        fn Fail.raise(BadInput(s)) s end
-    end
+    msg = handle raiseExpected() with fail(BadInput(s)) => s
     print("fail_caught:{msg}")
 
     _ = handle
@@ -34,9 +31,8 @@ export fn main()
         print("before_panic")
         panic("unrecoverable defect")
     with
-        fn Fail.raise(_)
+        fail(_) =>
             print("BUG_FAIL_HANDLER_CAUGHT_DEFECT")
             ()
-        end
     end
 end

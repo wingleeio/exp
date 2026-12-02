@@ -2,7 +2,6 @@
 -- expect-stdout: race_win:fast_win:loser_cancelled
 -- expect-stdout: race_fail:kapow:slow_cancelled
 -- assert-js: try_finally, monomorphic_fields
-
 type RaceError
     FastFail(String)
 end
@@ -14,19 +13,20 @@ end
 fn testRaceWin() -> String ! {Async}
     log = Ref.new([])
     ready = Channel.new()
-    winner = Async.race([
-        =>
-            _ = ready.receive()
-            Async.yield()
-            "fast_win"
-        ,
-        =>
-            defer push(log, "loser_cancelled")
-            ready.send(true)
-            Async.sleep(500.ms())
-            "slow_lose"
-        ,
-    ])
+    winner = Async.race(
+        [
+            =>
+                _ = ready.receive()
+                Async.yield()
+                "fast_win"
+            ,
+            =>
+                defer push(log, "loser_cancelled")
+                ready.send(true)
+                Async.sleep(500.ms())
+                "slow_lose"
+        ],
+    )
     joined = log.get().join(",")
     "race_win:{winner}:{joined}"
 end
@@ -35,21 +35,22 @@ fn testRaceFail() -> String ! {Async}
     log = Ref.new([])
     ready = Channel.new()
     out = handle
-        Async.race([
-            =>
-                _ = ready.receive()
-                if true then fail(FastFail("kapow")) end
-                "fast"
-            ,
-            =>
-                defer push(log, "slow_cancelled")
-                ready.send(true)
-                Async.sleep(500.ms())
-                "slow"
-            ,
-        ])
+        Async.race(
+            [
+                =>
+                    _ = ready.receive()
+                    if true then fail(FastFail("kapow")) end
+                    "fast"
+                ,
+                =>
+                    defer push(log, "slow_cancelled")
+                    ready.send(true)
+                    Async.sleep(500.ms())
+                    "slow"
+            ],
+        )
     with
-        fn Fail.raise(FastFail(msg)) msg end
+        fail(FastFail(msg)) => msg
     end
     joined = log.get().join(",")
     "race_fail:{out}:{joined}"

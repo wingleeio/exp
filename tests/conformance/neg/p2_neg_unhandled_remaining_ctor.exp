@@ -1,6 +1,5 @@
 -- feature: p2.err.constructor_subtraction, p2.err.restrictable_fail
 -- expect-error: E0046
-
 type UserError
     InvalidId(Int)
     NotFound(Int)
@@ -16,8 +15,6 @@ end
 
 -- Subtracts InvalidId and NotFound, leaving Banned unhandled at entry
 export fn main()
-    name = handle loadUser(2) with
-        fn Fail.raise(InvalidId(_) | NotFound(_)) "guest" end
-    end
+    name = handle loadUser(2) with fail(InvalidId(_) | NotFound(_)) => "guest"
     print(name)
 end

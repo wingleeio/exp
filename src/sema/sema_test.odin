@@ -753,12 +753,11 @@ export fn compute(base: Int) -> Int
     handle
         Ask.ask(a32)
     with
-        fn Ask.ask(n) with resume
+        Ask.ask(n) with resume =>
             s1 = a01 + a02 + a03 + a04 + a05 + a06 + a07 + a08 + a09 + a10
             s2 = a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19 + a20
             s3 = a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30
             resume(n + s1 + s2 + s3 + a31 + a32)
-        end
     end
 end
 `

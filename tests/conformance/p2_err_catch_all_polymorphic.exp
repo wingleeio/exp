@@ -5,7 +5,6 @@
 -- expect-stdout: retry_pure:99:tries=1
 -- expect-stdout: to_opt:10|none
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 type UserError
     NotFound(Int)
     Banned(String)
@@ -22,12 +21,9 @@ fn retrySync(maxAttempts: Int, attempts: Ref<Int>, f)
         res = handle
             Some(f())
         with
-            fn Fail.raise(err)
-                if attempt >= maxAttempts then
-                    fail(err)
-                end
+            fail(err) =>
+                if attempt >= maxAttempts then fail(err) end
                 None
-            end
         end
         match res with
             Some(v) then return v
@@ -41,7 +37,7 @@ fn toOption(f)
     handle
         Some(f())
     with
-        fn Fail.raise(_) None end
+        fail(_) => None
     end
 end
 
@@ -53,11 +49,7 @@ fn flakyNotFound(counter: Ref<Int>) -> Int ! {Fail<UserError[NotFound]>}
 end
 
 fn multiFail(kind: Int) -> Int ! {Fail<UserError[Banned]>, Fail<DbError[Timeout]>}
-    if kind == 1 then
-        fail(Banned("x"))
-    else
-        fail(Timeout)
-    end
+    if kind == 1 then fail(Banned("x")) else fail(Timeout) end
 end
 
 fn failInt() -> Int ! {Fail<DbError[Timeout]>}
@@ -70,7 +62,7 @@ export fn main()
     v1 = handle
         retrySync(3, t1, => flakyNotFound(c1))
     with
-        fn Fail.raise(NotFound(_)) -1 end
+        fail(NotFound(_)) => -1
     end
     print("retry_ok:{v1}:tries={t1.get()}")
 
@@ -80,7 +72,7 @@ export fn main()
         n = retrySync(2, t2, => flakyNotFound(c2))
         "ok:{n}"
     with
-        fn Fail.raise(NotFound(id)) "nf:{id}" end
+        fail(NotFound(id)) => "nf:{id}"
     end
     print("retry_fail:{r2}:tries={t2.get()}")
 
@@ -89,16 +81,16 @@ export fn main()
         _ = retrySync(2, t3, => multiFail(1))
         "ok"
     with
-        fn Fail.raise(Banned(s)) "banned:{s}" end
-        fn Fail.raise(Timeout) "timeout" end
+        fail(Banned(s)) => "banned:{s}"
+        fail(Timeout) => "timeout"
     end
     t4 = Ref.new(0)
     m2 = handle
         _ = retrySync(2, t4, => multiFail(2))
         "ok"
     with
-        fn Fail.raise(Banned(s)) "banned:{s}" end
-        fn Fail.raise(Timeout) "timeout" end
+        fail(Banned(s)) => "banned:{s}"
+        fail(Timeout) => "timeout"
     end
     print("retry_multi:{m1}|{m2}")
 

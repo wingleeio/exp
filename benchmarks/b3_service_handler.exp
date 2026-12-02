@@ -3,7 +3,6 @@
 -- 0 per-call heap allocations.
 -- Workload: Tight loop performing 100,000 statically known, dependency-wired
 -- tail-resumptive service handler operations (StepCalc -> ScaleCfg).
-
 effect ScaleCfg
     factor() -> Float
     bias() -> Float
@@ -14,14 +13,12 @@ effect StepCalc
 end
 
 handler FixedScale: ScaleCfg
-    fn factor() 1.000125 end
-    fn bias() 0.03125 end
+    fn factor() => 1.000125
+    fn bias() => 0.03125
 end
 
 handler LinearStep: StepCalc
-    fn step(acc, x)
-        acc * 0.9999 + x * ScaleCfg.factor() - ScaleCfg.bias()
-    end
+    fn step(acc, x) => acc * 0.9999 + x * ScaleCfg.factor() - ScaleCfg.bias()
 end
 
 export fn bench() -> Float

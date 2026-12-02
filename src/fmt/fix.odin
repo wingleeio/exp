@@ -1087,6 +1087,262 @@ scan_foreign_tokens_loop :: proc(
 	}
 }
 
+@(private = "file")
+Legacy_Block_Kind :: enum u8 {
+	Other,
+	Handler_Decl,
+	Handle_Body,
+	Handle_With,
+}
+
+@(private = "file")
+scan_fix_paren_end :: proc(toks: []Fix_Tok, lparen_idx: int) -> (int, bool) {
+	if lparen_idx >= len(toks) || toks[lparen_idx].kind != .LParen {
+		return lparen_idx, false
+	}
+	depth := 1
+	j := lparen_idx + 1
+	for j < len(toks) && depth > 0 {
+		k := toks[j].kind
+		if k == .LParen || k == .LBracket || k == .LBrace {
+			depth += 1
+		} else if k == .RParen || k == .RBracket || k == .RBrace {
+			depth -= 1
+		}
+		j += 1
+	}
+	return j - 1, depth == 0
+}
+
+@(private = "file")
+is_fix_block_opener :: proc(source: string, toks: []Fix_Tok, i: int) -> bool {
+	if toks[i].kind != .Ident {
+		return false
+	}
+	txt := tok_text(source, toks[i])
+	if txt == "if" || txt == "match" || txt == "do" || txt == "for" || txt == "while" ||
+	   txt == "loop" || txt == "fn" || txt == "effect" || txt == "handler" {
+		return true
+	}
+	if txt == "handle" {
+		if i > 0 && toks[i - 1].kind == .Ident && tok_text(source, toks[i - 1]) == "use" {
+			return i + 1 < len(toks) && toks[i + 1].line_start
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+find_matching_clause_end :: proc(source: string, toks: []Fix_Tok, start: int) -> (int, bool) {
+	depth := 1
+	j := start
+	for j < len(toks) && depth > 0 {
+		if toks[j].kind == .Ident {
+			t := tok_text(source, toks[j])
+			if t == "end" {
+				depth -= 1
+				if depth == 0 {
+					return j, true
+				}
+			} else if t == "if" && j > start && !toks[j].line_start &&
+			          toks[j - 1].kind == .Ident && tok_text(source, toks[j - 1]) == "else" {
+			} else if is_fix_block_opener(source, toks, j) {
+				depth += 1
+			}
+		}
+		j += 1
+	}
+	return -1, false
+}
+
+@(private = "file")
+try_rewrite_legacy_inline_clause :: proc(
+	source: string,
+	toks: []Fix_Tok,
+	i: int,
+	edits: ^Edit_Buf,
+	links: ^Link_Buf,
+	diags: ^base.Diag_List,
+) -> (int, bool) {
+	if i + 2 >= len(toks) || toks[i + 1].kind != .Ident {
+		return i, false
+	}
+	head := tok_text(source, toks[i + 1])
+	is_fail := false
+	lp := -1
+	if head == "value" && toks[i + 2].kind == .LParen {
+		lp = i + 2
+	} else if len(head) > 0 && head[0] >= 'A' && head[0] <= 'Z' &&
+	          i + 4 < len(toks) && toks[i + 2].kind == .Dot &&
+	          toks[i + 3].kind == .Ident && toks[i + 4].kind == .LParen {
+		op := tok_text(source, toks[i + 3])
+		is_fail = head == "Fail" && op == "raise"
+		lp = i + 4
+	}
+	if lp < 0 {
+		return i, false
+	}
+	rp, ok := scan_fix_paren_end(toks, lp)
+	if !ok {
+		return i, false
+	}
+	hdr_end_idx := rp
+	if hdr_end_idx + 2 < len(toks) && !toks[hdr_end_idx + 1].line_start &&
+	   toks[hdr_end_idx + 1].kind == .Ident && tok_text(source, toks[hdr_end_idx + 1]) == "with" &&
+	   toks[hdr_end_idx + 2].kind == .Ident {
+		hdr_end_idx += 2
+	}
+	end_i, end_ok := find_matching_clause_end(source, toks, hdr_end_idx + 1)
+	if !end_ok {
+		return i, false
+	}
+	head_sp := base.make_byte_span(toks[i].start_bytes, toks[i + 1].start_bytes)
+	head_rep := ""
+	if is_fail {
+		head_sp = base.make_byte_span(toks[i].start_bytes, toks[lp].start_bytes)
+		head_rep = "fail"
+	}
+	arrow_pos := toks[hdr_end_idx].end_bytes
+	arrow_sp := base.make_byte_span(arrow_pos, arrow_pos)
+	end_start := toks[end_i].start_bytes
+	if !toks[end_i].line_start && end_start > 0 && source[end_start - 1] == ' ' {
+		end_start -= 1
+	}
+	end_sp := base.make_byte_span(end_start, toks[end_i].end_bytes)
+	if edit_overlaps_existing(edits.items[:edits.count], head_sp) ||
+	   edit_overlaps_existing(edits.items[:edits.count], arrow_sp) ||
+	   edit_overlaps_existing(edits.items[:edits.count], end_sp) {
+		return i, false
+	}
+	push_foreign_diag_edit(
+		edits, links, diags, base.Text_Edit{head_sp, head_rep}, head_sp,
+		"use inline '=>' clause syntax instead of 'fn ... end'",
+	)
+	_ = edit_buf_push(edits, base.Text_Edit{arrow_sp, " =>"})
+	_ = edit_buf_push(edits, base.Text_Edit{end_sp, ""})
+	return hdr_end_idx + 1, true
+}
+
+@(private = "file")
+try_rewrite_legacy_single_line_handle :: proc(
+	source: string,
+	toks: []Fix_Tok,
+	with_i: int,
+	edits: ^Edit_Buf,
+	links: ^Link_Buf,
+	diags: ^base.Diag_List,
+) {
+	depth := 0
+	has_comma := false
+	end_i := -1
+	for j := with_i + 1; j < len(toks); j += 1 {
+		if toks[j].line_start {
+			break
+		}
+		k := toks[j].kind
+		if k == .LParen || k == .LBracket || k == .LBrace {
+			depth += 1
+		} else if k == .RParen || k == .RBracket || k == .RBrace {
+			if depth == 0 {
+				break
+			}
+			depth -= 1
+		} else if depth == 0 {
+			if k == .Comma {
+				has_comma = true
+			} else if k == .Ident && tok_text(source, toks[j]) == "end" {
+				end_i = j
+				break
+			}
+		}
+	}
+	if end_i < 0 {
+		return
+	}
+	if has_comma {
+		pos := toks[with_i].end_bytes
+		sp := base.make_byte_span(pos, pos)
+		if !edit_overlaps_existing(edits.items[:edits.count], sp) {
+			push_foreign_diag_edit(
+				edits, links, diags, base.Text_Edit{sp, "\n"}, sp,
+				"multi-handler 'handle ... with' uses a multi-line block",
+			)
+		}
+		return
+	}
+	end_start := toks[end_i].start_bytes
+	if end_start > 0 && source[end_start - 1] == ' ' {
+		end_start -= 1
+	}
+	sp := base.make_byte_span(end_start, toks[end_i].end_bytes)
+	if !edit_overlaps_existing(edits.items[:edits.count], sp) {
+		push_foreign_diag_edit(
+			edits, links, diags, base.Text_Edit{sp, ""}, sp,
+			"single-line 'handle ... with' does not use 'end'",
+		)
+	}
+}
+
+@(private = "file")
+collect_legacy_handle_edits :: proc(
+	source: string,
+	toks: []Fix_Tok,
+	edits: ^Edit_Buf,
+	links: ^Link_Buf,
+	diags: ^base.Diag_List,
+) {
+	stack: [128]Legacy_Block_Kind
+	sp := 0
+	for i := 0; i < len(toks); i += 1 {
+		if toks[i].kind != .Ident {
+			continue
+		}
+		txt := tok_text(source, toks[i])
+		if txt == "fn" && sp > 0 && stack[sp - 1] == .Handle_With {
+			if next_i, ok := try_rewrite_legacy_inline_clause(source, toks, i, edits, links, diags); ok {
+				if sp < len(stack) {
+					stack[sp] = .Other
+					sp += 1
+				}
+				i = next_i - 1
+				continue
+			}
+		}
+		if txt == "handle" {
+			is_use := i > 0 && toks[i - 1].kind == .Ident && tok_text(source, toks[i - 1]) == "use"
+			if is_use {
+				if i + 1 < len(toks) && toks[i + 1].line_start && sp < len(stack) {
+					stack[sp] = .Handle_With
+					sp += 1
+				}
+			} else if sp < len(stack) {
+				stack[sp] = .Handle_Body
+				sp += 1
+			}
+		} else if txt == "with" && sp > 0 && stack[sp - 1] == .Handle_Body {
+			if i + 1 < len(toks) && toks[i + 1].line_start {
+				stack[sp - 1] = .Handle_With
+			} else {
+				try_rewrite_legacy_single_line_handle(source, toks, i, edits, links, diags)
+				sp -= 1
+			}
+		} else if txt == "handler" && sp < len(stack) {
+			stack[sp] = .Handler_Decl
+			sp += 1
+		} else if txt == "end" {
+			if sp > 0 {
+				sp -= 1
+			}
+		} else if txt == "if" && i > 0 && !toks[i].line_start &&
+		          toks[i - 1].kind == .Ident && tok_text(source, toks[i - 1]) == "else" {
+		} else if is_fix_block_opener(source, toks, i) && sp < len(stack) {
+			stack[sp] = .Other
+			sp += 1
+		}
+	}
+}
+
 collect_foreign_idiom_edits :: proc(
 	source: string,
 	diags: ^base.Diag_List,
@@ -1111,6 +1367,7 @@ collect_foreign_idiom_edits :: proc(
 		delete(links.items, alloc)
 	}
 	scan_foreign_tokens_loop(source, toks, &edits, &links, diags)
+	collect_legacy_handle_edits(source, toks, &edits, &links, diags)
 	collect_unused_var_edits(source, toks, diags, initial_diag_count, &edits, &links)
 	if edits.count == 0 {
 		return nil

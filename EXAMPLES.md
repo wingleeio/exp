@@ -83,8 +83,8 @@ end
 
 fn loadOrGuest(id)
     handle loadProfile(id) with
-        fn Fail.raise(InvalidId(_) | NotFound(_)) { id: 0, name: "guest" } end
-        fn Fail.raise(Banned(reason)) { id: 0, name: "banned: {reason}" } end
+        fail(InvalidId(_) | NotFound(_)) => { id: 0, name: "guest" }
+        fail(Banned(reason))             => { id: 0, name: "banned: {reason}" }
     end
 end
 -- exp sig:  fn loadOrGuest : (Int) -> { id: Int, name: String } ! {Users, Fail<DbError>}
@@ -120,8 +120,8 @@ end
 
 handler MemoryCache: Cache
     store = Ref.new([:])
-    fn get(key) store.get().get(key) end
-    fn set(key, user) store.set(store.get().set(key, user)) end
+    fn get(key) => store.get().get(key)
+    fn set(key, user) => store.set(store.get().set(key, user))
 end
 
 handler CachedUsers(db: Handler<Database>): Users
@@ -149,20 +149,19 @@ handler TestDb: Database
 end
 
 handler QuietLogger: Logger
-    fn info(_) () end
+    fn info(_) => ()
 end
 
 fn main()
     db = TestDb
     use handle CachedUsers(db), MemoryCache, QuietLogger
-    user = handle Users.find(1) with
-        fn Fail.raise(NotFound(_)) { id: 0, name: "unknown", email: "" } end
-    end
+    user = handle Users.find(1) with fail(NotFound(_)) => { id: 0, name: "unknown", email: "" }
     print("Hello, {user.name}")
 end
 ```
 
-- `MemoryCache`, `QuietLogger` and `CachedUsers(db)` are **service handlers** (all clauses tail-resumptive).
+- `MemoryCache`, `QuietLogger` and `CachedUsers(db)` are **service handlers** (all clauses tail-resumptive). Single-expression handler methods use `fn op(args) => expr` shorthand, while multi-line methods keep `fn find(id) ... end`.
+- Single-line `handle Users.find(1) with fail(NotFound(_)) => ...` needs no closing `end`. Inline `=>` clauses also work directly in `use handle` (single-line `use handle Logger.info(msg) => print("[log] {msg}")` or a multi-line `use handle ... end` block).
 - The compiler resolves that `CachedUsers` needs `{Cache, Logger}`, wires `MemoryCache` and `QuietLogger` directly, and emits plain argument passing / inlined calls in JavaScript.
 - Multiple instances of the same service coexist naturally as values (`primary = Postgres(url1)`, `replica = Postgres(url2)`).
 
@@ -248,10 +247,11 @@ end
 
 fn allOutcomes() -> List<Int>
     handle pairs() with
-        fn value(x) [x] end
-        fn Choose.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(x)                  => [x]
+        Choose.pick() with resume =>
+            a = resume(true)
+            b = resume(false)
+            a ++ b
     end
 end
 -- allOutcomes() == [11, 12, 21, 22]

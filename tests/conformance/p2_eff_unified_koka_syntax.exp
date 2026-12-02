@@ -1,0 +1,227 @@
+-- feature: p2.eff.service_handlers, p2.err.constructor_subtraction, p2.ctrl.multishot_resume
+-- expect: single_fail=none|single_eff=ok|single_val=42|comma=42:99|multi_or=guest|multi_guard=retry:client:banned:spam|explicit_fail=caught|stmt_disambig=nested:20|use_eff=2|use_fail=fallback|use_block=cached:1|named_arrow=11:30|eff_guard=big:small|fallthrough_ca=other|choose=[11, 12, 21, 22]|val_pat=15
+
+type ProfileErr
+    InvalidId(Int)
+    NotFound(Int)
+    Banned(String)
+    Http(Int)
+end
+
+type InnerErr
+    Boom(Int)
+end
+
+effect Logger
+    info(msg: String) -> Unit
+end
+
+effect Store
+    get(k: Int) -> Int
+end
+
+effect Cache
+    read(k: Int) -> Option<Int>
+end
+
+effect Choose
+    pick() -> Bool
+end
+
+effect Ask
+    ask(n: Int) -> Int
+end
+
+handler QuietLogger: Logger
+    fn info(_) => ()
+end
+
+handler ConstStore: Store
+    fn get(_) => 42
+end
+
+handler MemoryCache: Cache
+    fn read(k) => if k == 1 then Some(1) else None end
+end
+
+handler CachedStore: Store
+    fn get(k)
+        match Cache.read(k) with
+            Some(v) then v
+            None then 0
+        end
+    end
+end
+
+handler PlusOneAsk: Ask
+    fn ask(n) with resume => resume(n + 1)
+    fn value((a, b)) => a + b
+end
+
+fn loadProfile(code: Int) -> String ! {Logger, Fail<ProfileErr>}
+    Logger.info("load:{code}")
+    if code == 0 then fail(InvalidId(code)) end
+    if code == 1 then fail(NotFound(code)) end
+    if code == 2 then fail(Banned("spam")) end
+    if code == 503 then fail(Http(503)) end
+    if code == 404 then fail(Http(404)) end
+    "ok"
+end
+
+fn findSingle(id: Int) -> String ! {Fail<ProfileErr[NotFound]>}
+    if id == 1 then fail(NotFound(id)) end
+    "found"
+end
+
+fn pair(a: Int, b: Int) -> String
+    "{a}:{b}"
+end
+
+fn lookupWithUseFail(code: Int) -> String ! {Logger, Fail<ProfileErr[InvalidId | Banned | Http]>}
+    use handle fail(NotFound(_)) => "fallback"
+    loadProfile(code)
+end
+
+fn runUseBlock() -> String
+    hits = Ref.new(0)
+    use handle
+        CachedStore
+        MemoryCache
+        Logger.info(_) => hits.set(hits.get() + 1)
+    end
+    Logger.info("go")
+    v = Store.get(1)
+    "cached:{v * hits.get()}"
+end
+
+fn multiStmtDisambig(x: Int) -> String
+    out = Ref.new("")
+    handle
+        handle
+            Logger.info("outer")
+            if x > 0 then fail(Boom(x)) end
+            "none"
+        with
+            Logger.info(msg) =>
+                Logger.info("inner:{msg}")
+                out.set("nested")
+            fail(Boom(n)) =>
+                v = n * 2
+                fail(Boom(v))
+        end
+    with
+        Logger.info(_) => ()
+        fail(Boom(v)) => "{out.get()}:{v}"
+    end
+end
+
+fn guardedFailFallthrough(code: Int) -> String
+    handle
+        if code == 503 then fail(Http(503)) end
+        if code == 404 then fail(Http(404)) end
+        fail(NotFound(code))
+    with
+        fail(Http(c)) if c >= 500 => "retry"
+        fail(e) =>
+            _ = e
+            "other"
+    end
+end
+
+fn guardedEffOp(x: Int) -> String
+    handle Store.get(x) with
+        Store.get(n) if n > 10 => 100
+        Store.get(_) => 1
+    end
+    res = handle Store.get(x) with
+        Store.get(n) if n > 10 => 100
+        Store.get(_) => 1
+    end
+    if res == 100 then "big" else "small" end
+end
+
+fn multiShotWithPatValue() -> List<Int>
+    handle
+        a = if Choose.pick() then 10 else 20 end
+        b = if Choose.pick() then 1 else 2 end
+        a + b
+    with
+        value(x) => [x]
+        Choose.pick() with resume =>
+            l = resume(true)
+            r = resume(false)
+            l ++ r
+    end
+end
+
+fn valuePatDestructure() -> Int
+    handle (7, 8) with
+        value((a, b)) => a + b
+    end
+end
+
+export fn main()
+    use handle QuietLogger
+    single_fail = handle findSingle(1) with fail(NotFound(_)) => "none"
+    single_eff = handle
+        Logger.info("hi")
+        "ok"
+    with Logger.info(_) => ()
+    single_val = handle Store.get(0) with ConstStore
+    comma = pair(handle Store.get(0) with ConstStore, 99)
+
+    multi_or = handle loadProfile(0) with
+        fail(InvalidId(_) | NotFound(_)) => "guest"
+        fail(Banned(_)) => "ban"
+        fail(Http(_)) => "http"
+    end
+
+    g1 = handle loadProfile(503) with
+        fail(Http(c)) if c >= 500 => "retry"
+        fail(Http(_)) => "client"
+        fail(InvalidId(_) | NotFound(_)) => "guest"
+        fail(Banned(r)) => "banned:{r}"
+    end
+    g2 = handle loadProfile(404) with
+        fail(Http(c)) if c >= 500 => "retry"
+        fail(Http(_)) => "client"
+        fail(InvalidId(_) | NotFound(_)) => "guest"
+        fail(Banned(r)) => "banned:{r}"
+    end
+    g3 = handle loadProfile(2) with
+        fail(Http(c)) if c >= 500 => "retry"
+        fail(Http(_)) => "client"
+        fail(InvalidId(_) | NotFound(_)) => "guest"
+        fail(Banned(r)) => "banned:{r}"
+    end
+
+    explicit_fail = handle loadProfile(1) with
+        Fail.raise(NotFound(_)) => "caught"
+        fail(_) => "other"
+    end
+
+    disambig = multiStmtDisambig(10)
+
+    log_hits = Ref.new(0)
+    use_eff = handle
+        use handle Logger.info(_) => log_hits.set(log_hits.get() + 1)
+        Logger.info("a")
+        Logger.info("b")
+        log_hits.get()
+    with QuietLogger
+
+    use_fail = handle lookupWithUseFail(1) with fail(_) => "other"
+    use_blk = runUseBlock()
+
+    n1 = handle (Ask.ask(10), 0) with PlusOneAsk
+    n2 = handle (Ask.ask(10), 19) with PlusOneAsk
+
+    eg = "{guardedEffOp(20)}:{guardedEffOp(3)}"
+    ca = guardedFailFallthrough(404)
+    ch = multiShotWithPatValue()
+    vp = valuePatDestructure()
+
+    print(
+        "single_fail={single_fail}|single_eff={single_eff}|single_val={single_val}|comma={comma}|multi_or={multi_or}|multi_guard={g1}:{g2}:{g3}|explicit_fail={explicit_fail}|stmt_disambig={disambig}|use_eff={use_eff}|use_fail={use_fail}|use_block={use_blk}|named_arrow={n1}:{n2}|eff_guard={eg}|fallthrough_ca={ca}|choose={ch}|val_pat={vp}",
+    )
+end

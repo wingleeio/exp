@@ -3,7 +3,6 @@
 -- expect-stdout: depth4_fail:caught:depth4:defers=3
 -- expect-stdout: drain_fail:caught:during_drain
 -- assert-js: try_finally, monomorphic_fields
-
 type DeepErr
     DeepBoom(String)
 end
@@ -23,9 +22,7 @@ fn testGrandchildFail() -> String ! {Async}
             _ = Async.spawn do
                 defer parentDefer.set(true)
                 _ = ready.receive()
-                _ = Async.spawn do
-                    fail(DeepBoom("grandchild"))
-                end
+                _ = Async.spawn do fail(DeepBoom("grandchild")) end
                 Async.sleep(500.ms())
                 2
             end
@@ -33,7 +30,7 @@ fn testGrandchildFail() -> String ! {Async}
         end
         "unexpected_ok"
     with
-        fn Fail.raise(DeepBoom(m)) "caught:{m}" end
+        fail(DeepBoom(m)) => "caught:{m}"
     end
     "grandchild_fail:{res}:parent_defer={parentDefer.get()}:sib_defer={sibDefer.get()}"
 end
@@ -62,7 +59,7 @@ fn testDepth4Fail() -> String ! {Async}
         end
         "unexpected_ok"
     with
-        fn Fail.raise(DeepBoom(m)) "caught:{m}" end
+        fail(DeepBoom(m)) => "caught:{m}"
     end
     "depth4_fail:{res}:defers={defers.get()}"
 end
@@ -81,7 +78,7 @@ fn testFailDuringDrain() -> String ! {Async}
         end
         "unexpected_ok"
     with
-        fn Fail.raise(DeepBoom(m)) "caught:{m}" end
+        fail(DeepBoom(m)) => "caught:{m}"
     end
     "drain_fail:{res}"
 end

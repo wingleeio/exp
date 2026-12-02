@@ -16,9 +16,8 @@ export fn main()
         _ = jsDecodeUntyped("%E0%A4%A")
         ()
     with
-        fn Fail.raise(_)
+        fail(_) =>
             print("BUG_FAIL_CAUGHT_UNTYPED_EXTERN_THROW")
             ()
-        end
     end
 end

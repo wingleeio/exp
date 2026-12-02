@@ -7,7 +7,6 @@
 -- expect-stdout: overwrite:close:db://1,close:db://2
 -- expect-stdout: pair:close:db://p2,close:db://p1
 -- assert-js: no_async_promise, no_new_error, try_finally
-
 type DbError
     Disconnected
 end
@@ -29,7 +28,11 @@ fn openConnection(url: String, events: Ref<List<String>>) -> Connection
     Connection(url, Ref.new(true), events)
 end
 
-fn importBatch(url: String, rows: List<String>, events: Ref<List<String>>) -> Int ! {Logger, Fail<DbError>}
+fn importBatch(
+    url: String,
+    rows: List<String>,
+    events: Ref<List<String>>,
+) -> Int ! {Logger, Fail<DbError>}
     if rows.isEmpty() then return 0 end
     defer Logger.info("import finished")
 
@@ -44,9 +47,7 @@ fn importBatch(url: String, rows: List<String>, events: Ref<List<String>>) -> In
 end
 
 handler LogToEvents(events: Ref<List<String>>): Logger
-    fn info(msg)
-        events.set(events.get() ++ [msg])
-    end
+    fn info(msg) => events.set(events.get() ++ [msg])
 end
 
 -- Lent parameter: only reads non-affine field
@@ -61,9 +62,7 @@ end
 
 fn branchMove(moveEarly: Bool, url: String, events: Ref<List<String>>)
     c = openConnection(url, events)
-    if moveEarly then
-        closeNow(c)
-    end
+    if moveEarly then closeNow(c) end
 end
 
 fn overwriteResource(events: Ref<List<String>>)
@@ -84,7 +83,7 @@ export fn main()
     ev1 = Ref.new([])
     n1 = handle importBatch("db://main", ["r1", "r2"], ev1) with
         LogToEvents(ev1)
-        fn Fail.raise(Disconnected) -1 end
+        fail(Disconnected) => -1
     end
     j1 = ev1.get().join("|")
     print("batch_ok:{n1}:{j1}")
@@ -92,7 +91,7 @@ export fn main()
     ev2 = Ref.new([])
     n2 = handle importBatch("db://err", ["r1", ""], ev2) with
         LogToEvents(ev2)
-        fn Fail.raise(Disconnected) -1 end
+        fail(Disconnected) => -1
     end
     j2 = ev2.get().join("|")
     print("batch_err:{n2}:{j2}")
@@ -100,7 +99,7 @@ export fn main()
     ev3 = Ref.new([])
     n3 = handle importBatch("db://empty", [], ev3) with
         LogToEvents(ev3)
-        fn Fail.raise(Disconnected) -1 end
+        fail(Disconnected) => -1
     end
     print("batch_empty:{n3}:{ev3.get().len()}")
 

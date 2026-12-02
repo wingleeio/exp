@@ -1407,15 +1407,11 @@ fn {fn_name}_step(c: Int) -> String ! {{Fail<{err_ty}[{e0} | {e1} | {e2}]>}}
 end
 
 fn {fn_name}_strip(c: Int) -> String ! {{Fail<{err_ty}[{e2}]>}}
-    handle {fn_name}_step(c) with
-        fn Fail.raise({e0}(n) | {e1}(n)) "sub:{{n}}" end
-    end
+    handle {fn_name}_step(c) with fail({e0}(n) | {e1}(n)) => "sub:{{n}}"
 end
 
 fn {fn_name}_all(c: Int) -> String
-    handle {fn_name}_strip(c) with
-        fn Fail.raise({e2}(why)) "den:{{why}}" end
-    end
+    handle {fn_name}_strip(c) with fail({e2}(why)) => "den:{{why}}"
 end
 
 fn {fn_name}() -> String
@@ -1496,9 +1492,7 @@ fn {fn_name}() -> String
     v1 = {fn_name}_ret(l1, true)
     v2 = {fn_name}_ret(l1, false)
     l2 = Ref.new([])
-    fv = handle {fn_name}_fail(l2) with
-        fn Fail.raise({err_ctor}) "caught" end
-    end
+    fv = handle {fn_name}_fail(l2) with fail({err_ctor}) => "caught"
     l3 = Ref.new([])
     ev = {fn_name}_esc(l3)
     j1 = l1.get().join(",")
@@ -1535,13 +1529,12 @@ fn {fn_name}_oneshot(log: Ref<List<String>>) -> Int
         y = {eff_yield}.ask({v_b})
         x + y
     with
-        fn value(v) v * {mul} end
-        fn {eff_yield}.ask(n) with resume
+        value(v) => v * {mul}
+        {eff_yield}.ask(n) with resume =>
             log.set(log.get() ++ ["pre:{{n}}"])
             r = resume(n + {v_c})
             log.set(log.get() ++ ["post:{{n}}"])
             r + 1
-        end
     end
 end
 
@@ -1563,10 +1556,8 @@ fn {fn_name}_multishot() -> List<String>
         end
         "{{st.sum}}:{{xs[0]}}"
     with
-        fn value(s) [s] end
-        fn {eff_choose}.pick() with resume
-            resume(true) ++ resume(false)
-        end
+        value(s) => [s]
+        {eff_choose}.pick() with resume => resume(true) ++ resume(false)
     end
 end
 
@@ -1635,7 +1626,7 @@ fn {fn_name}() -> String ! {{Async}}
             }})
         end
     with
-        fn Fail.raise({err_ctor}) {{ left: -1, retried: -1, label: "err" }} end
+        fail({err_ctor}) => {{ left: -1, retried: -1, label: "err" }}
     end
     "async:{{xs[0]}},{{xs[1]}},{{xs[2]}}|{{recRes.left}},{{recRes.retried}},{{recRes.label}}:t={{tries.get()}}"
 end"""

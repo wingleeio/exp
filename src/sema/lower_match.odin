@@ -1153,7 +1153,49 @@ lower_match_expr :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 	return blk
 }
 
-@(private = "file")
+reset_pat_locals :: proc(lc: ^Lower_Ctx, pat: base.Node_Id) {
+	if pat == base.INVALID_NODE {
+		return
+	}
+	s := lc.s
+	k := ast.ast_get_kind(s.ast_mod, pat)
+	d := ast.ast_get_data(s.ast_mod, pat)
+	switch k {
+	case .Pat_Ident:
+		res := s.node_res[u32(pat)]
+		if res.kind == .Local && res.id < u32(len(lc.local_map)) {
+			lc.local_map[res.id] = core_ir.INVALID_LOCAL
+		}
+	case .Pat_Or:
+		reset_pat_locals(lc, base.Node_Id(d.a))
+		reset_pat_locals(lc, base.Node_Id(d.b))
+	case .Pat_Record_Field:
+		reset_pat_locals(lc, base.Node_Id(d.b))
+	case .Pat_Ctor, .Pat_Record, .Pat_Tuple, .Pat_List:
+		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		start := 1 if k == .Pat_Ctor else 0
+		for raw in items[start:] {
+			reset_pat_locals(lc, base.Node_Id(raw))
+		}
+	case .Pat_List_Rest:
+		reset_pat_locals(lc, base.Node_Id(d.a))
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
+		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Variant, .Lit_Int, .Lit_Float,
+		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
+		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
+		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
+		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Block,
+		.If_Expr, .Match_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr, .Break_Stmt,
+		.Continue_Stmt, .Return_Stmt, .Defer_Stmt, .Use_Bind, .Use_Expr, .Use_Handle, .Lambda,
+		.Do_Block, .Handle_Expr, .Handler_Clause, .Value_Clause, .Path_Expr, .Typed_Expr,
+		.Paren_Expr, .Pat_Wildcard, .Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String,
+		.Pat_Unit, .Ty_Named, .Ty_Var, .Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record, .Ty_Record_Field,
+		.Ty_Effect_Row, .Ty_Effect_Entry, .Ty_Fail_Set, .Ty_Error_Union, .Ty_Constraint, .Param,
+		.Type_Param:
+	}
+}
+
 lower_match_arm_step :: proc(
 	lc: ^Lower_Ctx,
 	pat: base.Node_Id,
@@ -1164,6 +1206,15 @@ lower_match_arm_step :: proc(
 	lbl: core_ir.Label_Id,
 	sp: base.Byte_Span,
 ) -> base.Core_Id {
+	if pat != base.INVALID_NODE && ast.ast_get_kind(lc.s.ast_mod, pat) == .Pat_Or {
+		d := ast.ast_get_data(lc.s.ast_mod, pat)
+		s1 := lower_match_arm_step(lc, base.Node_Id(d.a), guard, body_node, scrut_loc, scrut_ty, lbl, sp)
+		reset_pat_locals(lc, base.Node_Id(d.a))
+		s2 := lower_match_arm_step(lc, base.Node_Id(d.b), guard, body_node, scrut_loc, scrut_ty, lbl, sp)
+		pair := [2]base.Core_Id{s1, s2}
+		res, _ := core_ir.emit_seq(lc.b, pair[:], lc.cty_unit, sp)
+		return res
+	}
 	cond := build_pat_cond(lc, pat, scrut_loc, scrut_ty, sp)
 	inner: Dyn_Buf(base.Core_Id)
 	buf_init(&inner, 8)

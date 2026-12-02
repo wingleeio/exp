@@ -2,7 +2,6 @@
 -- expect-stdout: mcp_ok:ord-1:total=250:receipt=paid:250
 -- expect-stdout: mcp_err:out_of_stock:sku-9
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 export type OrderError
     OutOfStock(String)
     PaymentDeclined(Int)
@@ -28,18 +27,14 @@ end
 
 export handler LiveInventory: Inventory
     fn reserve(sku)
-        if sku == "sku-9" then
-            fail(OutOfStock(sku))
-        end
+        if sku == "sku-9" then fail(OutOfStock(sku)) end
         ()
     end
 end
 
 export handler LivePayment: Payment
     fn charge(amount)
-        if amount > 1000 then
-            fail(PaymentDeclined(amount))
-        end
+        if amount > 1000 then fail(PaymentDeclined(amount)) end
         "paid:{amount}"
     end
 end
@@ -51,7 +46,9 @@ export handler LiveCheckout: Checkout
     end
 end
 
-export fn processOrder(order: Order) -> String ! {Checkout, Fail<OrderError[OutOfStock | PaymentDeclined]>}
+export fn processOrder(
+    order: Order,
+) -> String ! {Checkout, Fail<OrderError[OutOfStock | PaymentDeclined]>}
     receipt = Checkout.submit(order)
     "{order.id}:total={order.amount}:receipt={receipt}"
 end
@@ -61,15 +58,15 @@ export fn main()
 
     o1: Order = { id: "ord-1", sku: "sku-1", amount: 250 }
     r1 = handle processOrder(o1) with
-        fn Fail.raise(OutOfStock(s)) "out_of_stock:{s}" end
-        fn Fail.raise(PaymentDeclined(a)) "declined:{a}" end
+        fail(OutOfStock(s)) => "out_of_stock:{s}"
+        fail(PaymentDeclined(a)) => "declined:{a}"
     end
     print("mcp_ok:{r1}")
 
     o2: Order = { id: "ord-2", sku: "sku-9", amount: 50 }
     r2 = handle processOrder(o2) with
-        fn Fail.raise(OutOfStock(s)) "out_of_stock:{s}" end
-        fn Fail.raise(PaymentDeclined(a)) "declined:{a}" end
+        fail(OutOfStock(s)) => "out_of_stock:{s}"
+        fail(PaymentDeclined(a)) => "declined:{a}"
     end
     print("mcp_err:{r2}")
 end

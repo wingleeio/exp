@@ -212,7 +212,7 @@ ast_nodes_equal_decl :: proc(
 		return ast_structured_equal(a, sa, b, sb, 1, 1, 4, depth)
 	}
 	if kind == .Handler_Clause {
-		return ast_structured_equal(a, sa, b, sb, 3, 1, 0, depth)
+		return ast_structured_equal(a, sa, b, sb, 3, 2, 0, depth)
 	}
 	return ast_slices_equal(a, sa, b, sb, depth)
 }
@@ -292,7 +292,7 @@ ast_nodes_equal :: proc(
 		return ast_nodes_equal_leaf_or_pair(a, na, b, nb, ka, depth)
 	case .Ident_Lower, .Ident_Upper, .Field_Accessor, .Pat_Ident, .Ty_Var, .Type_Param:
 		return ast_syms_equal(a, base.Str_Id(da.a), b, base.Str_Id(db.a))
-	case .Field_Access, .Value_Clause:
+	case .Field_Access:
 		return ast_syms_equal(a, base.Str_Id(da.b), b, base.Str_Id(db.b)) &&
 			ast_nodes_equal(a, base.Node_Id(da.a), b, base.Node_Id(db.a), depth + 1)
 	case .Named_Arg, .Record_Field, .Pat_Record_Field, .Ty_Record_Field, .Param, .Ty_Constraint:
@@ -302,7 +302,7 @@ ast_nodes_equal :: proc(
 		.Type_Distinct, .Ty_Effect_Entry, .Paren_Expr, .Loop_Expr:
 		return ast_nodes_equal(a, base.Node_Id(da.a), b, base.Node_Id(db.a), depth + 1)
 	case .Assign, .Bind_Pattern, .Index_Access, .Map_Entry, .Range_Expr, .While_Expr, .Typed_Expr,
-		.Pat_Or:
+		.Pat_Or, .Value_Clause:
 		return ast_nodes_equal(a, base.Node_Id(da.a), b, base.Node_Id(db.a), depth + 1) &&
 			ast_nodes_equal(a, base.Node_Id(da.b), b, base.Node_Id(db.b), depth + 1)
 	case .Path_Expr:
@@ -525,32 +525,65 @@ test_format_canonical_layout_and_comments :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_format_handler_clauses_always_end_closed :: proc(t: ^testing.T) {
+test_format_handler_clauses_canonical_arrow :: proc(t: ^testing.T) {
 	src := "effect Store\n" +
 		"  get(k:String)->Int\n" +
 		"end\n" +
 		"handler Mem:Store\n" +
-		"  fn get(k) k.len()\n" +
+		"  fn get(k) => k.len()\n" +
 		"end\n" +
 		"fn run()\n" +
+		"  a = handle Store.get(\"a\") with Fail.raise(NotFound(_)) => 0\n" +
+		"  use handle Store.get(k) => k.len()\n" +
 		"  handle Store.get(\"a\") with\n" +
-		"    fn value(x) [x]\n" +
-		"    fn Store.get(k) k.len()\n" +
+		"    value(x) => [x]\n" +
+		"    Store.get(k) => k.len()\n" +
+		"    Fail.raise(InvalidId(_) | NotFound(_)) => [0]\n" +
 		"  end\n" +
 		"end\n"
 	expected := "effect Store\n" +
 		"    get(k: String) -> Int\n" +
 		"end\n\n" +
 		"handler Mem: Store\n" +
-		"    fn get(k) k.len() end\n" +
+		"    fn get(k) => k.len()\n" +
 		"end\n\n" +
 		"fn run()\n" +
+		"    a = handle Store.get(\"a\") with fail(NotFound(_)) => 0\n" +
+		"    use handle Store.get(k) => k.len()\n" +
 		"    handle Store.get(\"a\") with\n" +
-		"        fn value(x) [x] end\n" +
-		"        fn Store.get(k) k.len() end\n" +
+		"        value(x) => [x]\n" +
+		"        Store.get(k) => k.len()\n" +
+		"        fail(InvalidId(_) | NotFound(_)) => [0]\n" +
 		"    end\n" +
 		"end\n"
 	expect_format_eq(t, src, expected)
+}
+
+@(test)
+test_fix_migrates_legacy_inline_handler_clauses :: proc(t: ^testing.T) {
+	src := "fn run()\n" +
+		"    handle work() with\n" +
+		"        fn Fail.raise(NotFound(_)) 0 end\n" +
+		"        fn Logger.info(m) print(m) end\n" +
+		"        fn value(x) x + 1 end\n" +
+		"    end\n" +
+		"end\n"
+	expected := "fn run()\n" +
+		"    handle work() with\n" +
+		"        fail(NotFound(_)) => 0\n" +
+		"        Logger.info(m) => print(m)\n" +
+		"        value(x) => x + 1\n" +
+		"    end\n" +
+		"end\n"
+	h: Fmt_Test_Harness
+	harness_init(&h)
+	defer harness_destroy(t, &h)
+	fixed, changed, ok := fix_source(src, nil, h.out_alloc, h.scratch_alloc)
+	defer if len(fixed) > 0 {
+		delete(fixed, h.out_alloc)
+	}
+	testing.expect(t, ok && changed)
+	testing.expect_value(t, fixed, expected)
 }
 
 @(test)

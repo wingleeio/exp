@@ -6,7 +6,6 @@
 -- expect-stdout: fail:caught:boom|inner_defer_ok,close:r1,d1
 -- expect-stdout: escape:escaped|d2,close:r1,d1
 -- assert-js: no_async_promise, no_new_error, try_finally
-
 type CleanupErr
     Boom
     InnerErr
@@ -52,18 +51,14 @@ fn runBreak(log: Ref<List<String>>)
         defer pushLog(log, "iter:{i}")
         r = Handle("r{i}", log)
         _ = r.name
-        if i == 1 then
-            break
-        end
+        if i == 1 then break end
     end
 end
 
 fn runContinue(log: Ref<List<String>>)
     for i in 0..3 do
         defer pushLog(log, "c:{i}")
-        if i == 1 then
-            continue
-        end
+        if i == 1 then continue end
         pushLog(log, "body:{i}")
     end
 end
@@ -76,7 +71,7 @@ fn failWithInnerDeferFail(log: Ref<List<String>>) -> String ! {Fail<CleanupErr[B
         tag = handle
             fail(InnerErr)
         with
-            fn Fail.raise(InnerErr) "inner_defer_ok" end
+            fail(InnerErr) => "inner_defer_ok"
         end
         pushLog(log, tag)
     end
@@ -116,9 +111,7 @@ export fn main()
     print("continue:{j4}")
 
     l5 = Ref.new([])
-    fres = handle failWithInnerDeferFail(l5) with
-        fn Fail.raise(Boom) "caught:boom" end
-    end
+    fres = handle failWithInnerDeferFail(l5) with fail(Boom) => "caught:boom"
     j5 = l5.get().join(",")
     print("fail:{fres}|{j5}")
 

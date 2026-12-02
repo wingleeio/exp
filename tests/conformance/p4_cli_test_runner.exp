@@ -2,7 +2,6 @@
 -- expect-stdout: test_di:Ada:guest
 -- expect-stdout: test_vclock_timeout:none
 -- expect-stdout: test_vclock_deadline:a50,b120,c400
-
 export type UserLookupErr
     UserMissing(Int)
 end
@@ -13,18 +12,12 @@ end
 
 export handler MockUserRepo: UserRepo
     fn getById(id)
-        if id == 1 then
-            "Ada"
-        else
-            fail(UserMissing(id))
-        end
+        if id == 1 then "Ada" else fail(UserMissing(id)) end
     end
 end
 
 export fn lookupOrGuest(id: Int) -> String ! {UserRepo}
-    handle UserRepo.getById(id) with
-        fn Fail.raise(UserMissing(_)) "guest" end
-    end
+    handle UserRepo.getById(id) with fail(UserMissing(_)) => "guest"
 end
 
 test("swappable test handler resolves UserRepo deterministically") do
@@ -37,9 +30,11 @@ test("swappable test handler resolves UserRepo deterministically") do
 end
 
 test("virtual clock advances instantaneously past timeout") do
-    res = Async.timeout(100.ms(), =>
-        Async.sleep(2_000.ms())
-        "late"
+    res = Async.timeout(
+        100.ms(),
+        =>
+            Async.sleep(2_000.ms())
+            "late"
     )
     assertEq(res, None)
     print("test_vclock_timeout:none")

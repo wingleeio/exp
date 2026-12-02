@@ -4,7 +4,6 @@
 -- expect-stdout: propagated:Ada:cached Ada
 -- expect-stdout: order:([ok])|[(ok)]
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 type User
     id: Int
     name: String
@@ -34,8 +33,8 @@ end
 
 handler MemoryCache: Cache
     store = Ref.new([:])
-    fn get(key) store.get().get(key) end
-    fn set(key, user) store.set(store.get().set(key, user)) end
+    fn get(key) => store.get().get(key)
+    fn set(key, user) => store.set(store.get().set(key, user))
 end
 
 handler CachedUsers(db: Handler<Database>): Users
@@ -54,22 +53,16 @@ end
 
 handler TestDb: Database
     fn queryUser(id)
-        if id == 1 then
-            { id: 1, name: "Ada", email: "ada@example.com" }
-        else
-            fail(NotFound(id))
-        end
+        if id == 1 then { id: 1, name: "Ada", email: "ada@example.com" } else fail(NotFound(id)) end
     end
 end
 
 handler QuietLogger: Logger
-    fn info(_) () end
+    fn info(_) => ()
 end
 
 handler RecordingLogger(entries: Ref<List<String>>): Logger
-    fn info(msg)
-        entries.set(entries.get() ++ [msg])
-    end
+    fn info(msg) => entries.set(entries.get() ++ [msg])
 end
 
 effect Formatter
@@ -77,21 +70,19 @@ effect Formatter
 end
 
 handler BaseFmt: Formatter
-    fn fmt(s) s end
+    fn fmt(s) => s
 end
 
 handler WrapParen: Formatter
-    fn fmt(s) "(" ++ Formatter.fmt(s) ++ ")" end
+    fn fmt(s) => "(" ++ Formatter.fmt(s) ++ ")"
 end
 
 handler WrapBracket: Formatter
-    fn fmt(s) "[" ++ Formatter.fmt(s) ++ "]" end
+    fn fmt(s) => "[" ++ Formatter.fmt(s) ++ "]"
 end
 
 fn findOrUnknown(id: Int) -> User ! {Users}
-    handle Users.find(id) with
-        fn Fail.raise(NotFound(_)) { id: 0, name: "unknown", email: "" } end
-    end
+    handle Users.find(id) with fail(NotFound(_)) => { id: 0, name: "unknown", email: "" }
 end
 
 fn runWithUseHandle() -> String
@@ -127,7 +118,15 @@ export fn main()
     end
     print("propagated:{propagated.name}:{outerLogs.get()[0]}")
 
-    o1 = handle Formatter.fmt("ok") with WrapParen, WrapBracket, BaseFmt end
-    o2 = handle Formatter.fmt("ok") with WrapBracket, WrapParen, BaseFmt end
+    o1 = handle Formatter.fmt("ok") with
+        WrapParen
+        WrapBracket
+        BaseFmt
+    end
+    o2 = handle Formatter.fmt("ok") with
+        WrapBracket
+        WrapParen
+        BaseFmt
+    end
     print("order:{o1}|{o2}")
 end

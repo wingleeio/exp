@@ -2,7 +2,6 @@
 -- expect-stdout: restricted:Ada|missing:5|banned:abuse
 -- expect-stdout: multi:ok:1|bad_id:-3|not_found:8|timeout
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 export type UserError
     InvalidId(Int)
     NotFound(Int)
@@ -30,26 +29,24 @@ export fn resolveExisting(id: Int) -> String
         u = findExisting(id)
         u.name
     with
-        fn Fail.raise(NotFound(n)) "missing:{n}" end
-        fn Fail.raise(Banned(reason)) "banned:{reason}" end
+        fail(NotFound(n)) => "missing:{n}"
+        fail(Banned(reason)) => "banned:{reason}"
     end
 end
 
-export fn queryMulti(id: Int) -> String ! {Fail<UserError[InvalidId | NotFound]>, Fail<DbError[Timeout]>}
+export fn queryMulti(
+    id: Int,
+) -> String ! {Fail<UserError[InvalidId | NotFound]>, Fail<DbError[Timeout]>}
     if id <= 0 then fail(InvalidId(id)) end
     if id == 9 then fail(Timeout) end
-    if id == 1 then
-        "ok:1"
-    else
-        fail(NotFound(id))
-    end
+    if id == 1 then "ok:1" else fail(NotFound(id)) end
 end
 
 export fn runMulti(id: Int) -> String
     handle queryMulti(id) with
-        fn Fail.raise(InvalidId(n)) "bad_id:{n}" end
-        fn Fail.raise(NotFound(n)) "not_found:{n}" end
-        fn Fail.raise(Timeout) "timeout" end
+        fail(InvalidId(n)) => "bad_id:{n}"
+        fail(NotFound(n)) => "not_found:{n}"
+        fail(Timeout) => "timeout"
     end
 end
 

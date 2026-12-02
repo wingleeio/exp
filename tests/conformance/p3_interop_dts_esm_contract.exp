@@ -3,7 +3,6 @@
 -- expect-stdout: async:hello:Ada:100
 -- assert-js: monomorphic_fields
 -- assert-js-contains: export
-
 export type AccountId = distinct Int
 
 export type Outcome<a, e>
@@ -30,7 +29,7 @@ export effect ClockService
 end
 
 export handler FixedClock(start: Int): ClockService
-    fn tick() start end
+    fn tick() => start
 end
 
 export apiVersion: String = "v3"
@@ -51,9 +50,7 @@ export fn wrapEntry(actor: String, seq: Int) -> Outcome<AuditEntry, String>
 end
 
 export fn main()
-    acct = handle parseAccount(42) with
-        fn Fail.raise(NonPositive(_)) AccountId(0) end
-    end
+    acct = handle parseAccount(42) with fail(NonPositive(_)) => AccountId(0)
     cfg: ClientConfig = {}
     entry = wrapEntry("Ada", 1)
     actor = match entry with
@@ -62,6 +59,6 @@ export fn main()
     end
     print("esm:{apiVersion}:acct={acct.value()}:host={cfg.host}:retries={cfg.retries}")
 
-    msg = handle fetchGreeting(actor) with FixedClock(100) end
+    msg = handle fetchGreeting(actor) with FixedClock(100)
     print("async:{msg}")
 end

@@ -2,7 +2,6 @@
 -- expect-stdout: hot:15250
 -- expect-stdout: accum:30
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields, native_loop
-
 effect ScaleCfg
     factor() -> Int
     bias() -> Int
@@ -18,18 +17,18 @@ effect Accum
 end
 
 handler StaticCfg: ScaleCfg
-    fn factor() 3 end
-    fn bias() 1 end
+    fn factor() => 3
+    fn bias() => 1
 end
 
 handler LinearMath: StepMath
-    fn transform(x) x * ScaleCfg.factor() + ScaleCfg.bias() end
+    fn transform(x) => x * ScaleCfg.factor() + ScaleCfg.bias()
 end
 
 handler LocalAccum: Accum
     acc = Ref.new(0)
-    fn add(n) acc.set(acc.get() + n) end
-    fn total() acc.get() end
+    fn add(n) => acc.set(acc.get() + n)
+    fn total() => acc.get()
 end
 
 export fn computeSeries(n: Int) -> Int
@@ -44,9 +43,7 @@ end
 export fn sumEvens(n: Int) -> Int
     use handle LocalAccum
     for i in 1..=n do
-        if i % 2 == 0 then
-            Accum.add(i)
-        end
+        if i % 2 == 0 then Accum.add(i) end
     end
     Accum.total()
 end

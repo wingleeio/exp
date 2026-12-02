@@ -59,7 +59,7 @@ Meaningful only in position, otherwise ordinary identifiers: `value` (handler re
 ### Operators (loosest to tightest)
 
 ```
-=>                         lambda
+=>                         lambda / handler clause arm
 or
 and
 not                        (prefix)
@@ -151,8 +151,16 @@ A `do ... end` block after a call expression is passed as that call's final argu
 - `use expr` desugars to `expr do <rest> end`
 - `use a, b = expr` desugars to `expr do |a, b| <rest> end`
 - `use handle H1, h2` desugars to `handle <rest> with H1 h2 end`
+- Single-line inline `=>` clause: `use handle Logger.info(msg) => print("[log] {msg}")` or `use handle fail(NotFound(_)) => fallback`
+- Multi-line `use handle` block (one closing `end`) mixing handler values and inline `=>` clauses:
 
-Inline handler clauses stay in explicit `handle ... with ... end` because their return value replaces the entire expression.
+```exp
+use handle
+    CachedUsers(db)
+    MemoryCache
+    Logger.info(msg) => print("[log] {msg}")
+end
+```
 
 ### Escape modes (inferred)
 
@@ -313,31 +321,61 @@ Handlers are **lexically scoped**, never dynamically searched on a stack:
 ```exp
 handler Postgres(url: String): Database
     conn = Pg.connect(url)
-    fn find(id) conn.queryOne(id) end
-    fn create(user) conn.insert(user) end
+    fn find(id) => conn.queryOne(id)
+    fn create(user) => conn.insert(user)
+end
+
+handler QuietLogger: Logger
+    fn info(_) => ()
 end
 ```
 
 - Statements before clauses initialize the handler where it is constructed/installed; their effects appear in the handler constructor's signature, and their locals serve all clauses.
+- Named `handler` declarations support both single-expression shorthand (`fn op(args) => expr`, `fn op(args) with resume => expr`, `fn value(pat) => expr` — with no per-method `end`) and multi-statement blocks (`fn find(id) ... end`).
 - A clause without `with resume` is **tail-resumptive** (its result returns directly to the perform site).
-- A clause with `with resume` receives the deep continuation and may call `resume` zero, one or many times. `fn value(x) ... end` transforms the body's normal return value.
-- One-line clauses may omit `end` when unambiguous, or always close with `end` (canonical `exp fmt` output).
+- A clause with `with resume` receives the deep continuation and may call `resume` zero, one or many times. `fn value(pat) => expr` (or `fn value(pat) ... end`) transforms the body's normal return value.
 
 Every handler belongs to one of three statically inferred **capability classes**:
 
 | Class | Definition | First-class (may escape)? |
 |---|---|---|
-| **Service** | All clauses are tail-resumptive | Yes — usable as a value (`db = Postgres(url)`, `db.find(1)`, `handle app() with db end`) |
+| **Service** | All clauses are tail-resumptive | Yes — usable as a value (`db = Postgres(url)`, `db.find(1)`, `handle app() with db`) |
 | **Root control** | Runtime-provided effects (`Async`, host effects) | Yes |
 | **Scoped control** | Uses `resume` non-tail, aborts (`Never`), or multi-shot | No — second-class; capturing in an escaping closure is a compile error |
 
 ### Dependency-wired composition
 
+Inline `handle` clauses use unified `=>` arms with no per-clause `fn` or `end`:
+
+- Service / abort clause: `Effect.op(pat1, pat2) => body`
+- Control continuation clause: `Effect.op(pat1, pat2) with resume => body`
+- Return value clause: `value(pat) => body`
+- Error shorthand: `fail(pat) => body` (canonical shorthand for `Fail.raise(pat) => body`)
+
+Clause patterns support guards (`if cond`) and or-patterns (`A | B`), identical to `match` patterns. Multi-statement bodies run until the next clause head or outer `end`.
+
+**Single-line `handle`** (no closing `end`) accepts one inline clause or one handler value on the same line after `with`, terminating at newline or an enclosing delimiter:
+
 ```exp
-handle app() with
-    LiveUsers
+first = handle Users.find(1) with fail(NotFound(_)) => { id: 0, name: "none" }
+logged = handle work() with Logger.info(_) => ()
+res = handle app() with TestDb
+foo(handle app() with TestDb, 42)
+```
+
+**Multi-line / multi-item `handle ... with ... end`** mixes named handlers and inline `=>` clauses under a single closing `end`:
+
+```exp
+result = handle loadProfile(id) with
     MemoryCache
-    Postgres(url)
+    Logger.info(msg)                 => print("[log] {msg}")
+    fail(InvalidId(_) | NotFound(_)) => { id: 0, name: "guest" }
+    fail(Banned(reason))             => { id: 0, name: "banned: {reason}" }
+    Choose.pick() with resume        =>
+        a = resume(true)
+        b = resume(false)
+        a ++ b
+    value(x)                         => [x]
 end
 ```
 
@@ -349,7 +387,7 @@ Errors are operations of the built-in `Fail<E>` effect raised via `fail(err)`. V
 
 - `fail(InvalidId(id))` contributes `Fail<UserError[InvalidId]>`.
 - Different error types are distinct row entries (`Fail<UserError[...]>, Fail<DbError[...]>`).
-- Handling a constructor pattern (`fn Fail.raise(UserNotFound(_)) ... end`) subtracts it from the set; handling all raised constructors removes the entry completely. Unmatched errors forward to the outer handler.
+- Handling a constructor pattern (`fail(UserNotFound(_)) => ...`, canonical shorthand for `Fail.raise(UserNotFound(_)) => ...`) subtracts it from the set; handling all raised constructors removes the entry completely. Unmatched errors forward to the outer handler. Explicit `Fail.raise(pat) => body` is also accepted and canonicalized by `exp fmt` to `fail(pat) => body`; `exp fix` migrates legacy `fn ... end` inline handler clauses.
 - A catch-all over an open or multi-type union receives `Error<U>`, and `fail(e)` re-raises the exact union `U` (enabling exact error-polymorphic combinators like `Async.retry`).
 - **Defects** (`panic`, `assert`, `assertEq`, integer overflow, out-of-bounds `xs[i]`, missing `m[k]`, `unwrap`) represent bugs, never appear in effect rows, run all lexical cleanups, and surface only at supervisor boundaries.
 
@@ -367,18 +405,20 @@ Errors are operations of the built-in `Fail<E>` effect raised via `fail(err)`. V
 
 ## 8. Concurrency without coloring
 
-Functions never carry `async`/`await` syntax. Calling a suspending operation simply adds `Async` to the inferred effect row.
+Functions never carry `async`/`await` syntax. Calling a suspending operation simply adds `Async` to the inferred effect row. Formal runtime invariants across T0 and compiled backends are specified in `docs/design/04-concurrency-semantics.md`.
 
-- **`Async.scope do ... end`** introduces a lexical `Spawn<E>` capability. Every spawned fiber's error row merges into `E`. If any child or the scope body fails, all siblings are cancelled and the scope re-raises the failure with its exact typed error row. `fiber.join()` never fails. Nothing outlives its scope.
+- **`Async.scope do ... end`** introduces a lexical `Spawn<E>` capability. Every spawned fiber's error row merges into `E`. Every fiber and scope terminates in one of four disjoint outcomes: `Completed(v: T)`, `Failed(e: E)`, `Defected(cause)`, or `Cancelled`. If any child or the scope body fails or defects, all siblings are cancelled and drained (running LIFO `defer` and affine cleanups), and descendant failures/defects are reconciled transitively and deterministically before the scope exits. Nothing outlives its scope.
+- **Type-sound `Fiber<T>.join()`:** joining a completed fiber returns `T`; joining a cancelled fiber interrupts the joiner with `Cancelled` (never fabricating `undefined` or an invalid `T`); joining a failed or defected fiber propagates the typed failure/defect while the enclosing scope cancels siblings and deterministically reconciles descendant failures/defects (`docs/design/04-concurrency-semantics.md`).
+- **Interrupt-Until-Resume cancellation linearization:** across all suspending primitives (`join`, `channel.receive`, `channel.send`, `semaphore.hold`, `Async.sleep`/`Async.yield`, `Async.race`, `Async.timeout`, and `#extern(..., async: true)` promises), cancellation wins at every transition strictly before user code resumes (`Committed`), atomically rolling back any reserved ownership (channel delivery or semaphore permit) and unwinding lexical LIFO cleanups.
 - Spawning a fiber that can fail requires an enclosing `Async.scope`; root `Spawn` admits only infallible fibers.
 - **Prelude combinators** (all error-polymorphic):
   - `Async.all([=> a(), => b()])` and row-mapped `Async.all({ users: => ..., posts: => ... })`
-  - `Async.race([=> primary(), => backup()])`
-  - `Async.timeout(500.ms(), => work()) -> Option<T>`
-  - `Async.retry(attempts: 3) do work() end`
+  - `Async.race([=> primary(), => backup()])` — first branch to reach `Completed`, `Failed`, or `Defected` wins and cancels all losers; all losing-branch `defer` cleanups complete before exit, and outer cancellation arriving during losing-branch cleanup overrides the winner.
+  - `Async.timeout(500.ms(), => work()) -> Option<T>` — returns `None` iff the timeout timer cancelled `work()`, propagating typed failures, defects, and outer cancellation faithfully.
+  - `Async.retry(attempts: 3) do work() end` and `Async.retry(3, 100.ms()) do work() end` (with optional retry delay; retries only typed `Fail`, never defects or cancellation, and aborts immediately if cancelled during backoff sleep).
   - `Async.parallel(items, limit: 4) do |item| work(item) end`
-  - `Semaphore.new(n)` with `gate.hold do ... end`
-  - `Channel.new()` / `Channel.bounded(n)` with `send`, `receive`, `close`, `each`
+  - `Semaphore.new(n)` with `gate.hold do ... end` (strict permit conservation `available + held + reserved == total` across errors and cancellation)
+  - `Channel.new()` / `Channel.bounded(n)` with `send`, `receive`, `close`, `each`: explicit `OPEN -> CLOSING -> CLOSED/EOF` lifecycle, ordered in-flight handoff rollback preserving strict FIFO ordering, capacity conservation (`buffered + pending <= capacity`), and terminal non-resurrecting EOF.
   - `Async.sleep(d)`, `Async.now()`, `Async.yield()`, `fiber.cancel()`, `fiber.status()`
 - **Determinism:** `exp test` runs with a deterministic virtual clock that advances instantaneously to the next timer deadline, making concurrent and timeout tests fast and reproducible.
 
@@ -447,20 +487,23 @@ typeBody     ::= ( ctorDecl | fieldDecl | fnSig )*
 fieldDecl    ::= ident ':' type ('=' expr)?
 binding      ::= (Upper '.')? ident (':' type)? '=' expr
 effectDecl   ::= 'effect' Upper typeParams? opSig* 'end'
-handlerDecl  ::= 'handler' Upper ('(' params ')')? ':' type block? clause* 'end'
-clause       ::= 'fn' opRef '(' patterns? ')' ('with' ident)? block 'end'
-handleExpr   ::= 'handle' (expr | NEWLINE block) 'with' (handlerRef | valueExpr | clause)* 'end'
-matchExpr    ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
-ctorRef      ::= Upper ('.' Upper)?
-ifExpr       ::= 'if' expr 'then' block ('else' block)? 'end'
-forExpr      ::= 'for' pattern 'in' expr 'do' block 'end'
-whileExpr    ::= 'while' expr 'do' block 'end'
-loopExpr     ::= 'loop' 'do' block 'end'
-breakStmt    ::= 'break'
-continueStmt ::= 'continue'
-returnStmt   ::= 'return' expr?
-deferStmt    ::= 'defer' ( 'do' block 'end' | expr )
-doBlock      ::= 'do' ('|' params '|')? block 'end'
-useStmt      ::= 'use' ( 'handle' handlerItem (','? handlerItem)* | (ident (',' ident)* '=')? expr )
-lambda       ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident
+handlerDecl   ::= 'handler' Upper ('(' params ')')? ':' type block? handlerMethod* 'end'
+handlerMethod ::= 'fn' (ident | 'value') '(' patterns? ')' ('with' ident)? ( '=>' expr | block 'end' )
+clauseHead    ::= ( Upper '.' ident | 'fail' | 'value' ) '(' patterns? ')' ('if' expr)? ('with' ident)?
+handleClause  ::= clauseHead '=>' block
+handleItem    ::= handleClause | handlerRef | valueExpr
+handleExpr    ::= 'handle' (expr | NEWLINE block) 'with' ( clauseHead '=>' expr | handlerRef | valueExpr | NEWLINE handleItem* 'end' )
+matchExpr     ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
+ctorRef       ::= Upper ('.' Upper)?
+ifExpr        ::= 'if' expr 'then' block ('else' block)? 'end'
+forExpr       ::= 'for' pattern 'in' expr 'do' block 'end'
+whileExpr     ::= 'while' expr 'do' block 'end'
+loopExpr      ::= 'loop' 'do' block 'end'
+breakStmt     ::= 'break'
+continueStmt  ::= 'continue'
+returnStmt    ::= 'return' expr?
+deferStmt     ::= 'defer' ( 'do' block 'end' | expr )
+doBlock       ::= 'do' ('|' params '|')? block 'end'
+useStmt       ::= 'use' ( 'handle' ( clauseHead '=>' expr | handleItem (',' handleItem)* | NEWLINE handleItem* 'end' ) | (ident (',' ident)* '=')? expr )
+lambda        ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident
 ```

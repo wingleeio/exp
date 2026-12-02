@@ -3,7 +3,6 @@
 -- expect-stdout: validated:user=Ada:role=admin
 -- expect-stdout: fallback:bad_input:empty_name
 -- assert-js: no_async_promise, no_new_error, monomorphic_fields
-
 export type ValidationError
     EmptyName
     NegativeId(Int)
@@ -15,14 +14,14 @@ export type AccountRecord
     role: String = "member"
 end
 
-export fn validateAccount(id: Int, name: String, role: String) -> AccountRecord ! {Fail<ValidationError[EmptyName | NegativeId]>}
-    if id <= 0 then
-        fail(NegativeId(id))
-    end
-    if name == "" then
-        fail(EmptyName)
-    end
-    { id: id, name: name, role: role }
+export fn validateAccount(
+    id: Int,
+    name: String,
+    role: String,
+) -> AccountRecord ! {Fail<ValidationError[EmptyName | NegativeId]>}
+    if id <= 0 then fail(NegativeId(id)) end
+    if name == "" then fail(EmptyName) end
+    { id, name, role }
 end
 
 export fn formatUnicodeTag(label: String, value: Int) -> String
@@ -36,8 +35,8 @@ export fn main()
     print("unicode:{t1}|{t2}")
 
     okAcc = handle validateAccount(7, "Ada", "admin") with
-        fn Fail.raise(EmptyName) { id: 0, name: "none", role: "guest" } end
-        fn Fail.raise(NegativeId(_)) { id: 0, name: "neg", role: "guest" } end
+        fail(EmptyName) => { id: 0, name: "none", role: "guest" }
+        fail(NegativeId(_)) => { id: 0, name: "neg", role: "guest" }
     end
     print("validated:user={okAcc.name}:role={okAcc.role}")
 
@@ -45,8 +44,8 @@ export fn main()
         _ = validateAccount(1, "", "member")
         "ok"
     with
-        fn Fail.raise(EmptyName) "bad_input:empty_name" end
-        fn Fail.raise(NegativeId(n)) "bad_input:neg:{n}" end
+        fail(EmptyName) => "bad_input:empty_name"
+        fail(NegativeId(n)) => "bad_input:neg:{n}"
     end
     print("fallback:{errTag}")
 end

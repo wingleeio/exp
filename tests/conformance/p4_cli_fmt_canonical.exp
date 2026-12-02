@@ -3,7 +3,6 @@
 -- expect-stdout: fmt_match:square=16|rect=6|circle=3.14
 -- expect-stdout: fmt_svc:Ada:v2:done
 -- assert-js: no_async_promise, monomorphic_fields
-
 export type TagId = distinct Int
 
 export type FmtConfig
@@ -22,19 +21,13 @@ end
 
 export handler PlainGreeting: Greeting
     prefix = "Ada"
-    fn hello(name)
-        "{prefix}:{name}"
-    end
+    fn hello(name) => "{prefix}:{name}"
 end
 
 --- Tail-recursive accumulator verifying attribute + canonical formatting.
 #tail
 export fn sumTo(n: Int, acc: Int) -> Int
-    if n <= 0 then
-        acc
-    else
-        sumTo(n - 1, acc + n)
-    end
+    if n <= 0 then acc else sumTo(n - 1, acc + n) end
 end
 
 export fn describeFigure(fig: Figure) -> String

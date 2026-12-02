@@ -3,7 +3,6 @@
 -- expect-stdout: timeout_none:none:close:tg,timed_out_defer
 -- expect-stdout: timeout_err:err:early
 -- assert-js: try_finally, monomorphic_fields
-
 type WorkErr
     WorkBoom(String)
 end
@@ -28,32 +27,38 @@ fn showOptInt(o: Option<Int>) -> String
 end
 
 export fn main()
-    okRes = Async.timeout(200.ms(), =>
-        Async.yield()
-        42
+    okRes = Async.timeout(
+        200.ms(),
+        =>
+            Async.yield()
+            42
     )
     print("timeout_ok:{showOptInt(okRes)}")
 
     log = Ref.new([])
-    noneRes = Async.timeout(15.ms(), =>
-        defer push(log, "timed_out_defer")
-        g = TimerGuard("tg", log)
-        _ = g.name
-        Async.sleep(500.ms())
-        99
+    noneRes = Async.timeout(
+        15.ms(),
+        =>
+            defer push(log, "timed_out_defer")
+            g = TimerGuard("tg", log)
+            _ = g.name
+            Async.sleep(500.ms())
+            99
     )
     joined = log.get().join(",")
     print("timeout_none:{showOptInt(noneRes)}:{joined}")
 
     errRes = handle
-        o = Async.timeout(200.ms(), =>
-            Async.yield()
-            if true then fail(WorkBoom("early")) end
-            0
+        o = Async.timeout(
+            200.ms(),
+            =>
+                Async.yield()
+                if true then fail(WorkBoom("early")) end
+                0
         )
         showOptInt(o)
     with
-        fn Fail.raise(WorkBoom(s)) "err:{s}" end
+        fail(WorkBoom(s)) => "err:{s}"
     end
     print("timeout_err:{errRes}")
 end

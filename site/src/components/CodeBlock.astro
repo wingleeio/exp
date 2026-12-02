@@ -1,5 +1,6 @@
 ---
 import {
+  analyzeExpFallback,
   escapeHtml,
   highlightC,
   highlightCoreIr,
@@ -7,11 +8,12 @@ import {
   highlightJs,
   highlightShell,
   highlightSig,
+  renderExpCodeHtml,
 } from "../lib/highlight-targets";
 
 interface Props {
   code: string;
-  lang?: "js" | "ts" | "dts" | "c" | "sig" | "ir" | "bash" | "ebnf" | "text";
+  lang?: "exp" | "js" | "ts" | "dts" | "c" | "sig" | "ir" | "bash" | "ebnf" | "text";
   title?: string;
 }
 
@@ -20,6 +22,11 @@ const trimmed = code.replace(/\r\n/g, "\n").trim();
 
 let html: string;
 switch (lang) {
+  case "exp": {
+    const { tokens } = analyzeExpFallback(trimmed);
+    html = renderExpCodeHtml(trimmed, tokens, [], false);
+    break;
+  }
   case "js":
   case "ts":
     html = highlightJs(trimmed);
