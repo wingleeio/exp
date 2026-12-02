@@ -23,8 +23,8 @@ compute_type_pat_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.A
 		return compute_pat_flat_width(f, id, kind)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
-		.Lit_Float,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int, .Lit_Float,
 		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
@@ -272,8 +272,8 @@ format_type :: proc(f: ^Formatter, id: base.Node_Id) {
 		format_path_expr(f, id)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
-		.Lit_Float,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int, .Lit_Float,
 		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower, .Wildcard,
 		.Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern, .Field_Access,
 		.Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field, .Record_Spread, .Tuple_Lit,
@@ -487,8 +487,8 @@ format_pattern :: proc(f: ^Formatter, id: base.Node_Id) {
 		format_type(f, base.Node_Id(d.b))
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
-		.Lit_Float,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int, .Lit_Float,
 		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,

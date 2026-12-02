@@ -1,165 +1,284 @@
 ---
 import DocsLayout from "../../layouts/DocsLayout.astro";
 import Callout from "../../components/Callout.astro";
-import { BENCHMARK_ROWS, LOWERING_TIERS } from "../../data/benchmarks";
+import {
+  WebDomComparisonChart,
+  ReactiveDiamondChart,
+  MemoryAndBundleCharts,
+  EffectTsComparisonChart,
+  CompilerOverheadChart,
+} from "../../components/BenchmarkCharts";
+import {
+  BENCHMARK_ROWS,
+  CROSS_BROWSER_APPS,
+  EFFECT_TS_B5,
+  LOWERING_TIERS,
+  VERIFIED_COUNTS,
+  WEB_BENCH_ENV,
+  WEB_BENCH_FRAMEWORKS,
+} from "../../data/benchmarks";
 
 const headings = [
   { id: "summary", text: "Verification & measurement discipline", depth: 2 as const },
-  { id: "tiers", text: "Stratified lowering tiers (Tiers 0–5)", depth: 2 as const },
-  { id: "budgets", text: "Full B1–B14 verified results vs floors", depth: 2 as const },
-  { id: "conformance", text: "Conformance matrix (92/92 features)", depth: 2 as const },
+  { id: "web-benchmarks", text: "Chromium head-to-head web benchmarks", depth: 2 as const },
+  { id: "compiler-charts", text: "Effect-TS & JS overhead visualizations", depth: 2 as const },
+  { id: "tiers", text: "Stratified lowering tiers (Tiers 0 to 5)", depth: 2 as const },
+  { id: "budgets", text: "Full B1 to B14 compiler & runtime budgets", depth: 2 as const },
+  { id: "conformance", text: "Conformance & 3-browser verification", depth: 2 as const },
 ];
 ---
 
 <DocsLayout
   title="Benchmarks & Budgets"
-  description="Full B1–B14 verified measurements on pinned V8 (Node v24.22.1) and JavaScriptCore (Bun 1.3.14), estimated lower-bound floors, and pay-for-what-you-use lowering tiers."
+  description="Verified Chromium head-to-head Web Framework benchmarks, pinned V8 (Node v24.22.1) and JSC (Bun 1.3.14) measurements, and B1 to B14 compiler budgets."
   section="Tooling & Backends"
   headings={headings}
+  wide={true}
 >
   <h2 id="summary">Verification &amp; measurement discipline</h2>
   <p>
-    Exp's performance budgets live in <code>EXP_STYLE.md §2</code> and are measured against
-    explicit lower-bound floors stored in <code>benchmarks/floors.json</code>. Every JavaScript
-    budget (<code>B1</code>–<code>B7</code>) is measured across 10 warmed-up runs on both
-    <strong>pinned V8 (Node v24.22.1)</strong> and <strong>pinned JavaScriptCore (Bun 1.3.14)</strong>,
-    while every compiler budget (<code>B8</code>–<code>B14</code>) is verified with deterministic
-    work counters and counting allocators.
+    Every performance claim on this site comes from reproducible benchmark suites checked into the
+    repository. JavaScript runtime budgets (<code>B1</code> to <code>B7</code>) run 10 warmed-up
+    iterations on pinned <strong>V8 (Node v24.22.1)</strong> and{" "}
+    <strong>JavaScriptCore (Bun 1.3.14)</strong>. Compiler throughput and memory budgets
+    (<code>B8</code> to <code>B14</code>) are gated by deterministic work counters and counting
+    allocators. Web framework benchmarks execute in real Chromium {WEB_BENCH_ENV.chromium} with CDP
+    HeapProfiler GC and DOM correctness oracles.
   </p>
 
-  <Callout tone="pure" title="19/19 Budgets Passing · 92/92 Features · 193/193 Conformance Tests">
+  <Callout
+    tone="pure"
+    title={`${VERIFIED_COUNTS.compilerBenchmarksPassing}/${VERIFIED_COUNTS.compilerBenchmarksTotal} Compiler Budgets · ${VERIFIED_COUNTS.browserTestsPassing}/${VERIFIED_COUNTS.browserTestsTotal} Browser Tests · 1.021x Chromium DOM`}
+  >
     <p>
-      Every budget from <code>B1</code> through <code>B14</code> passes with wide headroom, along
-      with <strong>92/92 features</strong>, <strong>193/193 conformance tests</strong>, the
-      mandatory <code>[concurrency-audit]</code> compositional oracle, compiled continuation-boundary
-      suite &amp; 10k-iteration retention gate across Node &amp; Bun, and strict
-      <code>NodeNext</code> TypeScript boundary checks. Pure <code>.exp</code> code runs at
-      <strong>0.992× (V8) / 1.006× (JSC)</strong> of hand-written JS with <strong>0 bytes</strong>
-      of runtime overhead, full <code>effect@3.22.5</code> parity workloads run in
-      <strong>0.046× Node / 0.048× Bun wall time</strong> at <strong>4.9% of the gzipped bundle
-      size</strong> (<code>0.049×</code>), and the full runtime weighs
-      <strong>6,987 B min / 3,054 B gz</strong> (vs <code>≤ 8 KB min / ≤ 3 KB gz</code> budget).
+      Pure modules emit <strong>0 B</strong> of JS runtime (<code>B2</code>) and run at{" "}
+      <strong>0.992x V8 / 1.006x JSC</strong> of hand-written JS (<code>B1</code>). Full{" "}
+      <code>{EFFECT_TS_B5.baselineVersion}</code> parity workloads run in{" "}
+      <strong>{EFFECT_TS_B5.v8Ratio.toFixed(3)}x Node / {EFFECT_TS_B5.jscRatio.toFixed(3)}x Bun wall time</strong>{" "}
+      at <strong>4.9% of the gzipped bundle size</strong>. The full JS runtime weighs{" "}
+      <strong>6,401 B min / 2,948 B gz</strong> (under the 3 KB gz ceiling), and the Odin compiler
+      sustains <strong>&gt; 800,000 LOC/s</strong> on a single core.
     </p>
   </Callout>
 
-  <h2 id="tiers">Stratified lowering tiers (Tiers 0–5)</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Tier</th>
-        <th>Inferred Row / Form</th>
-        <th>Lowering Strategy</th>
-        <th>Runtime Cost</th>
-        <th>Budget</th>
-      </tr>
-    </thead>
-    <tbody>
-      {
-        LOWERING_TIERS.map((t) => (
-          <tr>
-            <td class="font-mono font-semibold text-[var(--ink-primary)] whitespace-nowrap">
-              {t.tier} · {t.name}
-            </td>
-            <td class="font-mono text-[12px] whitespace-nowrap">{t.row}</td>
-            <td>{t.jsLowering}</td>
-            <td class="font-mono text-[12px] whitespace-nowrap text-[var(--ink-primary)]">{t.runtimeCost}</td>
-            <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">{t.budget}</td>
-          </tr>
-        ))
-      }
-    </tbody>
-  </table>
-
-  <h2 id="budgets">Full <code>B1</code>–<code>B14</code> verified results vs floors</h2>
+  <h2 id="web-benchmarks">Chromium head-to-head web benchmarks</h2>
   <p>
-    Budgets represent minimum acceptance criteria; progress is tracked against each metric's
-    hardware/hand-written lower-bound <strong>floor</strong> (<code>EXP_STYLE.md §14.10</code>).
+    Measured in Chromium {WEB_BENCH_ENV.chromium} ({WEB_BENCH_ENV.warmups} warmups,{" "}
+    {WEB_BENCH_ENV.runs} runs, median reported) comparing a 100%-Exp app compiled by{" "}
+    <code>exp build</code> against optimized Vanilla JS, SolidJS {WEB_BENCH_ENV.solidJs}, and
+    Svelte {WEB_BENCH_ENV.svelte} (runes mode).
   </p>
 
-  <table>
-    <thead>
-      <tr>
-        <th>ID</th>
-        <th>Metric</th>
-        <th>Measured (V8 / Native)</th>
-        <th>Measured (JSC)</th>
-        <th>Budget</th>
-        <th>Floor</th>
-        <th>Status</th>
-      </tr>
-    </thead>
-    <tbody>
-      {
-        BENCHMARK_ROWS.map((row) => (
-          <tr class={row.highlight ? "bg-[var(--bg-subtle)]" : undefined}>
-            <td class="font-mono text-[12px] font-semibold text-[var(--ink-primary)] whitespace-nowrap">
-              {row.id}
-            </td>
-            <td>{row.metric}</td>
-            <td class="font-mono text-[12.5px] font-semibold tabular-nums text-[var(--accent-pure)] whitespace-nowrap">
-              {row.measuredV8}
-            </td>
-            <td class="font-mono text-[12px] tabular-nums text-[var(--ink-secondary)] whitespace-nowrap">
-              {row.measuredJsc ?? "—"}
-            </td>
-            <td class="font-mono text-[12px] tabular-nums text-[var(--ink-secondary)] whitespace-nowrap">
-              {row.budget}
-            </td>
-            <td class="font-mono text-[12px] tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
-              {row.floor}
-            </td>
-            <td class="whitespace-nowrap">
-              <span class="inline-flex items-center rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--accent-pure)]">
-                {row.status}
-              </span>
-            </td>
-          </tr>
-        ))
-      }
-    </tbody>
-  </table>
+  <div class="my-6 space-y-5">
+    <WebDomComparisonChart client:visible />
+    <ReactiveDiamondChart client:visible />
+    <MemoryAndBundleCharts client:visible />
+  </div>
 
-  <h2 id="conformance">Conformance matrix (92/92 features)</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Phase</th>
-        <th>Scope</th>
-        <th>Passing</th>
-        <th>Verification Gates</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td class="font-mono font-semibold text-[var(--ink-primary)]">Phase 1</td>
-        <td>Core syntax, HM + row inference, Maranget match, loops, Tier 0 pure JS, Source Maps &amp; <code>.d.ts</code></td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">37 / 37</td>
-        <td>T0 vs JS (V8 + JSC), negative tests, <code>tsc --strict</code>, 0 B runtime check</td>
-      </tr>
-      <tr>
-        <td class="font-mono font-semibold text-[var(--ink-primary)]">Phase 2</td>
-        <td>Lexical capabilities, compile-time DI wiring, <code>Fail&lt;E[...]&gt;</code> subtraction, affine + <code>defer</code>, <code>with resume</code></td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">20 / 20</td>
-        <td>T0 vs JS, linearity/escape negative tests, 0 <code>Error</code> alloc check</td>
-      </tr>
-      <tr>
-        <td class="font-mono font-semibold text-[var(--ink-primary)]">Phase 3</td>
-        <td>Colorless <code>Async</code>, <code>Async.scope</code>, combinators, virtual clock, sync specialization, <code>#extern</code></td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">15 / 15</td>
-        <td>T0 vs JS, mandatory <code>[concurrency-audit]</code> state-machine oracle &amp; 10k-iteration retention gate (Node &amp; Bun), 0 Promise sync check (B6), <code>tsc --strict --moduleResolution NodeNext</code> <code>.d.mts</code> &amp; <code>bigint</code> boundary</td>
-      </tr>
-      <tr>
-        <td class="font-mono font-semibold text-[var(--ink-primary)]">Phase 4</td>
-        <td>CLI, LSP, MCP, <code>exp fmt</code>/<code>fix</code>/<code>diff</code>/<code>sig</code>, incremental early cutoff, fuzzers, Effect-TS parity</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">16 / 16</td>
-        <td>Work counters, 0-leak counting allocator, differential + adversarial fuzzers, B5/B8–B14</td>
-      </tr>
-      <tr>
-        <td class="font-mono font-semibold text-[var(--ink-primary)]">Phase 5</td>
-        <td>Interchangeable standalone C99 backend over unchanged Core IR</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">4 / 4</td>
-        <td>Three-way T0 / JS / C99 differential parity, zero JS leakage proof</td>
-      </tr>
-    </tbody>
-  </table>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Web Benchmark Metric</th>
+          <th>Exp</th>
+          <th>Vanilla JS</th>
+          <th>SolidJS {WEB_BENCH_ENV.solidJs}</th>
+          <th>Svelte {WEB_BENCH_ENV.svelte}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)]">GeoMean vs Vanilla JS</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.geoMeanVsVanilla.toFixed(3)}x
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Create 1k / Replace 1k / Create 10k</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+              {f.metrics.create1k_ms.toFixed(1)} / {f.metrics.replace1k_ms.toFixed(1)} / {f.metrics.create10k_ms.toFixed(1)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Swap rows / Remove row / Clear 1k</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono text-[12px] tabular-nums whitespace-nowrap ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.metrics.swapRows_ms.toFixed(1)} / {f.metrics.removeRow_ms.toFixed(1)} / {f.metrics.clear1k_ms.toFixed(1)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Reactive diamond (10,000 updates)</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono text-[12px] tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.metrics.diamond10k_ms.toFixed(2)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Heap delta @ 1k rows / Total heap</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono text-[12px] tabular-nums whitespace-nowrap ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              +{f.metrics.heap_delta_1k_mb.toFixed(2)} MB / {f.metrics.heap_1k_mb.toFixed(2)} MB
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Production bundle (min / gzip)</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono text-[12px] tabular-nums whitespace-nowrap ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {(f.minifiedBytes / 1000).toFixed(1)} KB / {(f.gzipBytes / 1000).toFixed(1)} KB
+            </td>
+          ))}
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="compiler-charts">Effect-TS &amp; JS overhead visualizations</h2>
+  <div class="my-6 space-y-5">
+    <EffectTsComparisonChart client:visible />
+    <CompilerOverheadChart client:visible />
+  </div>
+
+  <h2 id="tiers">Stratified lowering tiers (Tiers 0 to 5)</h2>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Tier</th>
+          <th>Inferred Row / Form</th>
+          <th>Lowering Strategy</th>
+          <th>Runtime Cost</th>
+          <th>Budget</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          LOWERING_TIERS.map((t) => (
+            <tr>
+              <td class="font-mono font-semibold text-[var(--ink-primary)] whitespace-nowrap">
+                {t.tier} · {t.name}
+              </td>
+              <td class="font-mono text-[12px] whitespace-nowrap">{t.row}</td>
+              <td>{t.jsLowering}</td>
+              <td class="font-mono text-[12px] whitespace-nowrap text-[var(--ink-primary)]">{t.runtimeCost}</td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">{t.budget}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="budgets">Full <code>B1</code> to <code>B14</code> compiler &amp; runtime budgets</h2>
+  <p>
+    Budgets enforce minimum acceptance thresholds; optimization work tracks each metric against its
+    hardware or hand-written lower-bound <strong>floor</strong>.
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Metric</th>
+          <th>Measured (V8 / Native)</th>
+          <th>Measured (JSC)</th>
+          <th>Budget</th>
+          <th>Floor</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          BENCHMARK_ROWS.map((row) => (
+            <tr class={row.highlight ? "bg-[var(--bg-subtle)]" : undefined}>
+              <td class="font-mono text-[12px] font-semibold text-[var(--ink-primary)] whitespace-nowrap">
+                {row.id}
+              </td>
+              <td>{row.metric}</td>
+              <td class="font-mono text-[12.5px] font-semibold tabular-nums text-[var(--accent-pure)] whitespace-nowrap">
+                {row.measuredV8}
+              </td>
+              <td class="font-mono text-[12px] tabular-nums text-[var(--ink-secondary)] whitespace-nowrap">
+                {row.measuredJsc ?? "n/a"}
+              </td>
+              <td class="font-mono text-[12px] tabular-nums text-[var(--ink-secondary)] whitespace-nowrap">
+                {row.budget}
+              </td>
+              <td class="font-mono text-[12px] tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
+                {row.floor}
+              </td>
+              <td class="whitespace-nowrap">
+                <span class="inline-flex items-center rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--accent-pure)]">
+                  {row.status}
+                </span>
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="conformance">Conformance &amp; 3-browser verification</h2>
+  <p>
+    Compiler correctness is validated across <strong>{VERIFIED_COUNTS.featuresTotal}/{VERIFIED_COUNTS.featuresTotal}</strong>{" "}
+    tracked language features, <strong>{VERIFIED_COUNTS.conformanceFiles}</strong> conformance
+    programs (positive, negative, defect, and library modules), three-way differential T0/JS/C99
+    execution, NodeNext TypeScript boundary checks, and{" "}
+    <strong>{VERIFIED_COUNTS.browserTestsPassing}/{VERIFIED_COUNTS.browserTestsTotal}</strong>{" "}
+    Playwright cross-browser tests ({CROSS_BROWSER_APPS.length} compiled Exp web apps across
+    Chromium, Firefox, and WebKit).
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Phase</th>
+          <th>Scope</th>
+          <th>Features</th>
+          <th>Verification Gates</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)] whitespace-nowrap">Phase 1</td>
+          <td>Core syntax, HM + row inference, Maranget match, loops, Tier 0 pure JS, Source Maps, <code>.d.ts</code></td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold whitespace-nowrap">37 / 37</td>
+          <td>T0 vs JS (V8 + JSC), negative tests, <code>tsc --strict</code>, 0 B runtime check</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)] whitespace-nowrap">Phase 2</td>
+          <td>Lexical capabilities, compile-time DI wiring, <code>Fail&lt;E[...]&gt;</code> subtraction, affine + <code>defer</code>, <code>with resume</code></td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold whitespace-nowrap">20 / 20</td>
+          <td>T0 vs JS, linearity and escape negative tests, 0 <code>Error</code> alloc check</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)] whitespace-nowrap">Phase 3</td>
+          <td>Colorless <code>Async</code>, <code>Async.scope</code>, <code>Async.signal()</code>, virtual clock, sync specialization, zero-overhead <code>#extern</code>, <code>mut</code> structs, <code>Union2..4</code></td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold whitespace-nowrap">15 / 15</td>
+          <td>T0 vs JS, concurrency state-machine oracle and 10k-iteration retention gate, 0 Promise sync check, NodeNext <code>.d.mts</code>, 15/15 3-browser Playwright suite</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)] whitespace-nowrap">Phase 4</td>
+          <td>CLI, LSP, MCP, <code>exp fmt</code>/<code>fix</code>/<code>diff</code>/<code>sig</code>, incremental early cutoff, fuzzers, Effect-TS parity</td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold whitespace-nowrap">16 / 16</td>
+          <td>Work counters, 0-leak counting allocator, differential + adversarial fuzzers, B5 and B8 to B14</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)] whitespace-nowrap">Phase 5</td>
+          <td>Interchangeable standalone C99 backend over unchanged Core IR</td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold whitespace-nowrap">4 / 4</td>
+          <td>Three-way T0 / JS / C99 differential parity, zero JS leakage check</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 </DocsLayout>

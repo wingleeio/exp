@@ -3,22 +3,29 @@ import DocsLayout from "../../layouts/DocsLayout.astro";
 import CodeShowcase from "../../components/CodeShowcase.astro";
 import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
+import { EffectTsComparisonChart } from "../../components/BenchmarkCharts";
+import { EFFECT_TS_B5 } from "../../data/benchmarks";
 
 const headings = [
   { id: "capability-matrix", text: "Feature-by-feature parity matrix", depth: 2 as const },
   { id: "side-by-side", text: "Side-by-side: DI, typed errors & scopes", depth: 2 as const },
-  { id: "why-faster", text: "Why Exp is 19–20× faster & 21× smaller", depth: 2 as const },
+  { id: "why-faster", text: "Why Exp is 30x faster & 20x smaller", depth: 2 as const },
   { id: "b5-breakdown", text: "Verified B5 benchmark breakdown", depth: 2 as const },
 ];
 
-const expSide = `enum UserError
+const expSide = `export enum UserError
     InvalidId(Int)
     NotFound(Int)
     Banned(String)
 end
 
+export type User = {
+    id: Int
+    name: String
+}
+
 effect Database
-    queryUser(id: Int) -> { id: Int, name: String } ! {Fail<UserError[NotFound | Banned]>}
+    queryUser(id: Int) -> User ! {Fail<UserError[NotFound | Banned]>}
 end
 
 effect Logger
@@ -49,10 +56,14 @@ handler QuietLog: Logger
     fn info(_) => ()
 end
 
-fn main()
+export fn lookupGuestSafe(id: Int) -> User
     use handle TestDb, QuietLog
-    u1 = loadOrGuest(1)
-    u2 = loadOrGuest(99)
+    loadOrGuest(id)
+end
+
+export fn main()
+    u1 = lookupGuestSafe(1)
+    u2 = lookupGuestSafe(99)
     print("{u1.name}, {u2.name}")
 end`;
 
@@ -62,8 +73,13 @@ class InvalidId extends Data.TaggedError("InvalidId")<{ id: number }> {}
 class NotFound extends Data.TaggedError("NotFound")<{ id: number }> {}
 class Banned extends Data.TaggedError("Banned")<{ reason: string }> {}
 
+interface User {
+  readonly id: number;
+  readonly name: string;
+}
+
 class Database extends Context.Tag("Database")<Database, {
-  readonly queryUser: (id: number) => Effect.Effect<{ id: number; name: string }, NotFound | Banned>;
+  readonly queryUser: (id: number) => Effect.Effect<User, NotFound | Banned>;
 }>() {}
 
 class Logger extends Context.Tag("Logger")<Logger, {
@@ -87,142 +103,190 @@ const loadOrGuest = (id: number) =>
       NotFound: () => Effect.succeed({ id: 0, name: "guest" }),
       Banned: (e) => Effect.succeed({ id: 0, name: \`banned:\${e.reason}\` }),
     })
-  );`;
+  );
+
+const TestDbLayer = Layer.succeed(Database, {
+  queryUser: (id) =>
+    id === 1 ? Effect.succeed({ id: 1, name: "Ada" }) : Effect.fail(new NotFound({ id })),
+});
+const QuietLogLayer = Layer.succeed(Logger, { info: () => Effect.void });
+
+const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
+  Effect.provide(Layer.mergeAll(TestDbLayer, QuietLogLayer))
+);`;
 ---
 
 <DocsLayout
   title="Exp vs Effect-TS"
-  description="Every core capability that motivates Effect-TS — exact typed errors, DI layers, scoped resource cleanup, structured concurrency, and virtual clocks — delivered at compile time with 21–22× faster runtime and 0.049× gzipped bundle size."
+  description="Exact typed errors, compile-time DI wiring, scoped resource cleanup, structured concurrency, and virtual clocks compiled ahead of time at 30x to 32x faster wall time and 0.049x gzipped bundle size."
   section="Guide"
   headings={headings}
+  wide={true}
 >
-  <Callout tone="pure" title="Verified B5 Benchmark Result (vs effect@3.22.5)">
+  <Callout tone="pure" title={`Verified B5 Benchmark Result (vs ${EFFECT_TS_B5.baselineVersion})`}>
     <p>
-      On the identical end-to-end parity suite (DI layers, typed errors + narrowing, scoped resource
-      acquisition, and structured concurrency with retry &amp; timeout), Exp runs in
-      <strong>0.046× Node wall time (22× faster on V8)</strong> and
-      <strong>0.048× Bun wall time (21× faster on JSC)</strong>, allocates <strong>0.075× heap</strong>,
-      and ships <strong>0.049× the gzipped bundle size</strong> of <code>effect@3.22.5</code>.
+      On the identical end-to-end parity workload (DI layers, typed errors with narrowing, scoped
+      resource acquisition, and structured concurrency with retry and timeout), Exp runs in{" "}
+      <strong>{EFFECT_TS_B5.v8Ratio.toFixed(3)}x Node V8 wall time ({EFFECT_TS_B5.v8Speedup} faster)</strong>{" "}
+      and <strong>{EFFECT_TS_B5.jscRatio.toFixed(3)}x Bun JSC wall time ({EFFECT_TS_B5.jscSpeedup} faster)</strong>,
+      allocates <strong>{EFFECT_TS_B5.heapRatio.toFixed(3)}x JS heap</strong> ({EFFECT_TS_B5.heapReduction}{" "}
+      fewer allocations), and ships <strong>{EFFECT_TS_B5.bundleRatio.toFixed(3)}x the gzipped bundle size</strong>{" "}
+      ({EFFECT_TS_B5.bundleReduction} smaller) compared to <code>{EFFECT_TS_B5.baselineVersion}</code>.
     </p>
   </Callout>
 
   <h2 id="capability-matrix">Feature-by-feature parity matrix</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Capability</th>
-        <th>Effect-TS (Runtime Monad)</th>
-        <th>Exp (Compile-Time Effects)</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td><strong>Typed errors &amp; narrowing</strong></td>
-        <td><code>Data.TaggedError</code> + <code>Effect.fail</code> + <code>Effect.catchTags</code></td>
-        <td><code>Fail&lt;T[A | B]&gt;</code> with automatic constructor subtraction; 0 <code>new Error()</code> allocs</td>
-      </tr>
-      <tr>
-        <td><strong>Errors vs defects</strong></td>
-        <td>Typed <code>E</code> channel vs <code>Effect.die</code> / <code>Cause</code></td>
-        <td><code>Fail&lt;E&gt;</code> row vs untyped defects (<code>panic</code>, <code>assert</code>, bounds, overflow)</td>
-      </tr>
-      <tr>
-        <td><strong>Dependency injection</strong></td>
-        <td><code>Context.Tag</code> + <code>Layer.effect</code> + <code>Layer.provide</code> (runtime Map)</td>
-        <td><code>effect</code> + <code>handler</code> + <code>use handle H1, H2</code> (compile-time Kahn topological sort)</td>
-      </tr>
-      <tr>
-        <td><strong>Resource cleanup</strong></td>
-        <td><code>Effect.acquireRelease</code> + <code>Effect.scoped</code></td>
-        <td>Affine <code>fn T.close(self)</code> + <code>defer</code> lowered to lexical LIFO <code>try/finally</code></td>
-      </tr>
-      <tr>
-        <td><strong>Structured concurrency</strong></td>
-        <td><code>Effect.all</code>, <code>Effect.race</code>, <code>Effect.retry</code>, <code>Effect.timeoutOption</code></td>
-        <td>Colorless <code>Async.scope</code>, row-mapped <code>Async.all</code>, <code>race</code>, <code>retry</code>, <code>timeout</code>, <code>Semaphore</code>, <code>Channel</code></td>
-      </tr>
-      <tr>
-        <td><strong>Flat composition</strong></td>
-        <td><code>Effect.gen(function* () {"{ yield* ... }"})</code> / <code>.pipe(...)</code></td>
-        <td>Direct sequential statements + <code>use</code> flattening — zero generators or pipes</td>
-      </tr>
-      <tr>
-        <td><strong>Deterministic timers</strong></td>
-        <td><code>TestClock.adjust(...)</code></td>
-        <td>Built-in virtual clock in <code>exp test</code> advancing instantaneously to timer deadlines</td>
-      </tr>
-      <tr>
-        <td><strong>Pure code runtime cost</strong></td>
-        <td>Effect runtime &amp; fiber interpreter (~79 KB gz)</td>
-        <td><strong>0 bytes</strong> runtime for pure modules; ≤ 3 KB gz when every feature is used</td>
-      </tr>
-    </tbody>
-  </table>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Feature</th>
+          <th>Effect-TS (Runtime Monad)</th>
+          <th>Exp (Compile-Time Effects)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Typed errors &amp; narrowing</strong></td>
+          <td><code>Data.TaggedError</code> + <code>Effect.fail</code> + <code>Effect.catchTags</code></td>
+          <td><code>Fail&lt;T[A | B]&gt;</code> with automatic constructor subtraction; 0 <code>new Error()</code> allocs</td>
+        </tr>
+        <tr>
+          <td><strong>Errors vs defects</strong></td>
+          <td>Typed <code>E</code> channel vs <code>Effect.die</code> / <code>Cause</code></td>
+          <td><code>Fail&lt;E&gt;</code> row vs untyped defects (<code>panic</code>, <code>assert</code>, bounds, overflow)</td>
+        </tr>
+        <tr>
+          <td><strong>Dependency injection</strong></td>
+          <td><code>Context.Tag</code> + <code>Layer.effect</code> + <code>Layer.provide</code> (runtime Map)</td>
+          <td><code>effect</code> + <code>handler</code> + <code>use handle H1, H2</code> (compile-time Kahn topological sort)</td>
+        </tr>
+        <tr>
+          <td><strong>Resource cleanup</strong></td>
+          <td><code>Effect.acquireRelease</code> + <code>Effect.scoped</code></td>
+          <td>Affine <code>fn T.close(self)</code> + <code>defer</code> lowered to lexical LIFO <code>try/finally</code></td>
+        </tr>
+        <tr>
+          <td><strong>Structured concurrency</strong></td>
+          <td><code>Effect.all</code>, <code>Effect.race</code>, <code>Effect.retry</code>, <code>Effect.timeoutOption</code></td>
+          <td>Colorless <code>Async.scope</code>, <code>Async.signal()</code>, row-mapped <code>Async.all</code>, <code>race</code>, <code>retry</code>, <code>timeout</code>, <code>Semaphore</code>, <code>Channel</code></td>
+        </tr>
+        <tr>
+          <td><strong>Flat composition</strong></td>
+          <td><code>Effect.gen(function* () {"{ yield* ... }"})</code> / <code>.pipe(...)</code></td>
+          <td>Direct sequential statements and <code>use</code> flattening with zero generators or pipes</td>
+        </tr>
+        <tr>
+          <td><strong>Deterministic timers</strong></td>
+          <td><code>TestClock.adjust(...)</code></td>
+          <td>Built-in virtual clock in <code>exp test</code> advancing instantaneously to timer deadlines</td>
+        </tr>
+        <tr>
+          <td><strong>Pure code runtime cost</strong></td>
+          <td>Effect runtime and fiber interpreter (~79 KB gz)</td>
+          <td><strong>0 B</strong> runtime for pure modules; 2,948 B gz ceiling when every feature is used</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <h2 id="side-by-side">Side-by-side: DI, typed errors &amp; scopes</h2>
   <p>
-    Compare idiomatic <strong>Exp</strong> (no generators, no <code>yield*</code>, no manual
-    <code>Layer.mergeAll</code>, and exact constructor-level inference) against equivalent
-    <strong>Effect-TS 3.x</strong>:
+    Compare <strong>Exp</strong> (no generators, no <code>yield*</code>, no manual{" "}
+    <code>Layer.mergeAll</code>, and constructor-level inference) alongside equivalent{" "}
+    <strong>Effect-TS 3.x</strong>. Press <strong>Run</strong> on the Exp card to execute the
+    compiled ES2022+ output in a Web Worker.
   </p>
 
-  <CodeShowcase code={expSide} title="Exp — direct syntax, zero runtime DI" />
-  <CodeBlock lang="ts" title="Effect-TS 3.x — runtime Tag/Layer + generator wrappers" code={effectTsSide} />
+  <div class="grid grid-cols-1 gap-4 xl:grid-cols-2 items-start my-5">
+    <div class="min-w-0 [&>.my-5]:my-0">
+      <CodeShowcase code={expSide} title="Exp (static DI, 0 Context map)" />
+    </div>
+    <div class="min-w-0 [&>.my-5]:my-0">
+      <CodeBlock lang="ts" title="Effect-TS 3.x (Tag, Layer, generator VM)" code={effectTsSide} />
+    </div>
+  </div>
 
-  <h2 id="why-faster">Why Exp is 19–20× faster &amp; 21× smaller</h2>
+  <h2 id="why-faster">Why Exp is {EFFECT_TS_B5.v8Speedup} faster &amp; {EFFECT_TS_B5.bundleReduction} smaller</h2>
   <p>
-    Effect-TS achieves remarkable safety within TypeScript's constraints by interpreting a runtime
-    fiber/monad AST over JavaScript generators, runtime <code>Context</code> service maps, and
-    <code>Exit</code>/<code>Cause</code> allocations on every step. Because Exp owns the type
-    checker and compiler:
+    Effect-TS cannot change TypeScript's compiler, so it encodes effects, errors, and dependency
+    graphs as runtime values interpreted by a fiber VM over generators, <code>Context</code> service
+    maps, and <code>Exit</code>/<code>Cause</code> wrappers. Exp moves those passes into the
+    compiler:
   </p>
   <ol>
-    <li><strong>Zero fiber interpreter:</strong> pure and service-handler code lowers straight to plain V8/JSC functions with zero thunk or generator-frame allocation.</li>
-    <li><strong>Static handler specialization:</strong> <code>handle ... with</code> resolves the DI graph at compile time and passes capabilities as direct arguments or inlines calls completely.</li>
-    <li><strong>Native control flow:</strong> <code>for</code> loops, early <code>return</code>, and <code>defer</code> lower to native JS loops and <code>try/finally</code> rather than monadic combinator chains.</li>
-    <li><strong>Sync/async specialization:</strong> synchronous callers of polymorphic helpers emit plain sync JS with zero <code>Promise</code> creation or microtask scheduling.</li>
+    <li>
+      Pure and service-handler functions compile straight to plain V8 and JSC functions with zero
+      thunk or generator-frame allocation.
+    </li>
+    <li>
+      <code>handle ... with</code> solves the service dependency graph at compile time and passes
+      capabilities as direct parameters or inlines tail-resumptive calls.
+    </li>
+    <li>
+      <code>for</code> loops, early <code>return</code>, and <code>defer</code> lower directly to
+      native JavaScript loops and nested <code>try/finally</code> blocks.
+    </li>
+    <li>
+      Synchronous callers of effect-polymorphic helpers specialize to synchronous JavaScript with 0
+      <code>Promise</code> allocations and 0 microtask ticks.
+    </li>
   </ol>
 
   <h2 id="b5-breakdown">Verified B5 benchmark breakdown</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Metric (B5 Parity Suite)</th>
-        <th>effect@3.22.5</th>
-        <th>Exp</th>
-        <th>Ratio (Exp / Effect-TS)</th>
-        <th>Budget</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td>Wall time (pinned V8, Node 24)</td>
-        <td class="font-mono tabular-nums">1.000×</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.046× (22× faster)</td>
-        <td class="font-mono tabular-nums">0.048×</td>
-        <td class="font-mono tabular-nums">≤ 0.25×</td>
-      </tr>
-      <tr>
-        <td>Wall time (pinned JSC, Bun 1.3)</td>
-        <td class="font-mono tabular-nums">1.000×</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.050× (20× faster)</td>
-        <td class="font-mono tabular-nums">0.050×</td>
-        <td class="font-mono tabular-nums">≤ 0.25×</td>
-      </tr>
-      <tr>
-        <td>JS Heap allocations</td>
-        <td class="font-mono tabular-nums">1.00×</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.06×</td>
-        <td class="font-mono tabular-nums">0.06×</td>
-        <td class="font-mono tabular-nums">≤ 0.25×</td>
-      </tr>
-      <tr>
-        <td>Gzipped bundle bytes</td>
-        <td class="font-mono tabular-nums">1.000×</td>
-        <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">0.049× (20× smaller)</td>
-        <td class="font-mono tabular-nums">0.049×</td>
-        <td class="font-mono tabular-nums">≤ 0.15×</td>
-      </tr>
-    </tbody>
-  </table>
+  <div class="my-5">
+    <EffectTsComparisonChart client:visible />
+  </div>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Metric (B5 Parity Suite)</th>
+          <th>{EFFECT_TS_B5.baselineVersion}</th>
+          <th>Exp</th>
+          <th>Ratio (Exp / Effect-TS)</th>
+          <th>Budget</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Wall time (pinned V8, Node 24)</td>
+          <td class="font-mono tabular-nums">1.000x</td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">
+            {EFFECT_TS_B5.v8Ratio.toFixed(3)}x ({EFFECT_TS_B5.v8Speedup} faster)
+          </td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.v8Ratio.toFixed(3)}x</td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.budgetWall}</td>
+        </tr>
+        <tr>
+          <td>Wall time (pinned JSC, Bun 1.3)</td>
+          <td class="font-mono tabular-nums">1.000x</td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">
+            {EFFECT_TS_B5.jscRatio.toFixed(3)}x ({EFFECT_TS_B5.jscSpeedup} faster)
+          </td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.jscRatio.toFixed(3)}x</td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.budgetWall}</td>
+        </tr>
+        <tr>
+          <td>JS Heap allocations (V8)</td>
+          <td class="font-mono tabular-nums">1.000x</td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">
+            {EFFECT_TS_B5.heapRatio.toFixed(3)}x ({EFFECT_TS_B5.heapReduction} fewer)
+          </td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.heapRatio.toFixed(3)}x</td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.budgetHeap}</td>
+        </tr>
+        <tr>
+          <td>Gzipped bundle bytes</td>
+          <td class="font-mono tabular-nums">1.000x</td>
+          <td class="font-mono tabular-nums text-[var(--accent-pure)] font-semibold">
+            {EFFECT_TS_B5.bundleRatio.toFixed(3)}x ({EFFECT_TS_B5.bundleReduction} smaller)
+          </td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.bundleRatio.toFixed(3)}x</td>
+          <td class="font-mono tabular-nums">{EFFECT_TS_B5.budgetBundle}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 </DocsLayout>

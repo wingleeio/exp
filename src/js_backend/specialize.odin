@@ -517,7 +517,9 @@ analyze_inline_variant_fields :: proc(em: ^Js_Emitter) {
 			rhs != base.INVALID_CORE && mod.ops[u32(rhs)] == .Variant_Field &&
 			em.node_simple[u32(rhs)] {
 			tgt := base.Core_Id(mod.extra[mod.data[u32(rhs)].a])
-			if tgt != base.INVALID_CORE && mod.ops[u32(tgt)] == .Local_Get &&
+			tgt_mut := tgt != base.INVALID_CORE &&
+				mod.types_table[u32(unwrap_distinct_type(mod, mod.types[u32(tgt)]))].has_mut_fields
+			if !tgt_mut && tgt != base.INVALID_CORE && mod.ops[u32(tgt)] == .Local_Get &&
 				em.local_inline_rhs[mod.data[u32(tgt)].a] == INLINE_PARAM_OK {
 				em.local_inline_rhs[loc] = rhs
 				continue
@@ -535,9 +537,77 @@ analyze_inline_variant_fields :: proc(em: ^Js_Emitter) {
 	}
 }
 
+@(private = "file")
+dict_make_matches :: proc(
+	mod: ^core_ir.Core_Module,
+	a: base.Core_Id,
+	b: base.Core_Id,
+) -> bool {
+	da := mod.data[u32(a)]
+	db := mod.data[u32(b)]
+	if da.b != db.b {
+		return false
+	}
+	for i := u32(0); i < da.b; i += 1 {
+		if mod.extra[da.a + i] != mod.extra[db.a + i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+analyze_hoisted_dicts :: proc(em: ^Js_Emitter) -> bool {
+	mod := em.mod
+	cnt := u32(0)
+	for i := 1; i < len(mod.ops); i += 1 {
+		if mod.ops[i] == .Dict_Make {
+			cnt += 1
+		}
+	}
+	if cnt == 0 {
+		return true
+	}
+	ids, ok0 := alloc_scratch_slice(em.scratch, u32, u32(len(mod.ops)))
+	nodes, ok1 := alloc_scratch_slice(em.scratch, base.Core_Id, cnt)
+	if !ok0 || !ok1 {
+		free_scratch_slice(em.scratch, ids)
+		free_scratch_slice(em.scratch, nodes)
+		em.err = .Scratch_Alloc_Failed
+		return false
+	}
+	em.dict_hoist_id = ids
+	em.dict_hoist_nodes = nodes
+	unique := u32(0)
+	for i := 1; i < len(mod.ops); i += 1 {
+		if mod.ops[i] != .Dict_Make {
+			continue
+		}
+		cur := base.Core_Id(i)
+		found := u32(0)
+		for u := u32(0); u < unique; u += 1 {
+			if dict_make_matches(mod, nodes[u], cur) {
+				found = u + 1
+				break
+			}
+		}
+		if found == 0 {
+			nodes[unique] = cur
+			unique += 1
+			found = unique
+		}
+		ids[i] = found
+	}
+	em.dict_hoist_count = unique
+	return true
+}
+
 @(private = "package")
 analyze_handlers_and_consts :: proc(em: ^Js_Emitter) -> bool {
 	analyze_inline_variant_fields(em)
+	if !analyze_hoisted_dicts(em) {
+		return false
+	}
 	mod := em.mod
 	if len(mod.handlers) <= 1 {
 		for i := 1; i < len(mod.ops); i += 1 {
@@ -686,6 +756,25 @@ emit_hoisted_module_consts :: proc(em: ^Js_Emitter) -> bool {
 					return false
 				}
 			} else if !js_fn_name(em, cls.clause_fn) {
+				return false
+			}
+		}
+		if !js_str(em, " };\n") {
+			return false
+		}
+	}
+	for di := u32(0); di < em.dict_hoist_count; di += 1 {
+		nid := em.dict_hoist_nodes[di]
+		d := mod.data[u32(nid)]
+		if !js_str(em, "const $D") || !js_u64(em, u64(di)) || !js_str(em, " = /*#__PURE__*/ { ") {
+			return false
+		}
+		for k := u32(0); k < d.b; k += 1 {
+			if k > 0 && !js_str(em, ", ") {
+				return false
+			}
+			if !js_byte(em, 'm') || !js_u64(em, u64(k)) || !js_str(em, ": ") ||
+				!js_fn_name(em, base.Func_Id(mod.extra[d.a + k])) {
 				return false
 			}
 		}

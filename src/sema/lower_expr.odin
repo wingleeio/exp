@@ -134,7 +134,8 @@ lower_stmt :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		return res
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access,
 		.Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field, .Record_Spread,
@@ -195,6 +196,31 @@ lower_assign_stmt :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 			return emit_bind_local_sym(lc, lsym, val, sp)
 		}
 		return emit_unit(lc, sp)
+	}
+	ares := s.node_res[u32(node)]
+	if ares.kind == .Nominal_Field && (ares.flags & NODE_FLAG_MUT_FIELD_SET) != 0 &&
+	   lk == .Field_Access {
+		ld := ast.ast_get_data(s.ast_mod, lhs)
+		obj_c := lower_expr(lc, base.Node_Id(ld.a))
+		val := lower_expr(lc, rhs)
+		res, _ := core_ir.emit_variant_field_set(lc.b, obj_c, ares.aux, val, lc.cty_unit, sp)
+		return res
+	}
+	if ares.kind == .Method_Fn {
+		ld := ast.ast_get_data(s.ast_mod, lhs)
+		if lk == .Field_Access {
+			obj_c := lower_expr(lc, base.Node_Id(ld.a))
+			val := lower_expr(lc, rhs)
+			ca := [2]base.Core_Id{obj_c, val}
+			return emit_call_sema_fn(lc, Fn_Def_Id(ares.id), ca[:], lc.cty_unit, {}, sp)
+		}
+		if lk == .Index_Access {
+			coll_c := lower_expr(lc, base.Node_Id(ld.a))
+			idx_c := lower_expr(lc, base.Node_Id(ld.b))
+			val := lower_expr(lc, rhs)
+			ca := [3]base.Core_Id{coll_c, idx_c, val}
+			return emit_call_sema_fn(lc, Fn_Def_Id(ares.id), ca[:], lc.cty_unit, {}, sp)
+		}
 	}
 	if lk == .Field_Access {
 		return lower_field_assign(lc, lhs, rhs, sp)
@@ -313,6 +339,29 @@ update_place_step :: proc(
 }
 
 @(private = "file")
+find_innermost_mut_step :: proc(s: ^Sema, steps: []Place_Step) -> (int, u32) {
+	for i := len(steps) - 1; i >= 0; i -= 1 {
+		st := steps[i]
+		if st.is_index || st.obj_sema == base.INVALID_TYPE ||
+		   s.tp.kinds.items[u32(st.obj_sema)] != .Variant {
+			continue
+		}
+		td := s.type_defs.items[s.tp.a.items[u32(st.obj_sema)]]
+		if !td.is_single_ctor_rec || !td.has_mut_fields || td.ctors_len != 1 {
+			continue
+		}
+		cd := s.ctor_defs.items[td.ctors_start]
+		for f := u32(0); f < u32(cd.fields_len); f += 1 {
+			cf := s.field_defs.items[cd.fields_start + f]
+			if cf.name == st.fname && cf.is_mut {
+				return i, f
+			}
+		}
+	}
+	return -1, 0
+}
+
+@(private = "file")
 lower_nested_place_assign :: proc(
 	lc: ^Lower_Ctx,
 	lhs: base.Node_Id,
@@ -332,16 +381,13 @@ lower_nested_place_assign :: proc(
 		d := ast.ast_get_data(s.ast_mod, cur)
 		parent := base.Node_Id(d.a)
 		p_sema := resolve_type_root(&s.tp, s.node_types[u32(parent)])
-		st := Place_Step{
-			node     = cur,
-			is_index = k == .Index_Access,
-			fname    = map_ast_str(s, base.Str_Id(d.b)) if k == .Field_Access else base.INVALID_STR,
+		_, _ = buf_push(&steps, lc.scratch, Place_Step{
+			node = cur, is_index = k == .Index_Access,
+			fname = map_ast_str(s, base.Str_Id(d.b)) if k == .Field_Access else base.INVALID_STR,
 			idx_node = base.Node_Id(d.b) if k == .Index_Access else base.INVALID_NODE,
-			obj_sema = p_sema,
-			obj_ty   = lower_type(lc, p_sema),
-			res_ty   = lower_type(lc, s.node_types[u32(cur)]),
-		}
-		_, _ = buf_push(&steps, lc.scratch, st)
+			obj_sema = p_sema, obj_ty = lower_type(lc, p_sema),
+			res_ty = lower_type(lc, s.node_types[u32(cur)]),
+		})
 		cur = parent
 	}
 	n := steps.count
@@ -358,26 +404,31 @@ lower_nested_place_assign :: proc(
 		if steps.items[i].is_index {
 			idx_n := steps.items[i].idx_node
 			ity := lower_type(lc, s.node_types[u32(idx_n)])
-			ic := lower_expr(lc, idx_n)
 			steps.items[i].idx_ty = ity
-			steps.items[i].idx_loc = make_temp_local(lc, ity, ic, sp, &stmts)
+			steps.items[i].idx_loc = make_temp_local(lc, ity, lower_expr(lc, idx_n), sp, &stmts)
 		}
 		_, _ = buf_push(&obj_locs, lc.scratch, core_ir.INVALID_LOCAL)
 	}
+	obj_locs.items[0] = make_temp_local(lc, steps.items[0].obj_ty, lower_expr(lc, cur), sp, &stmts)
 	for i := u32(0); i + 1 < n; i += 1 {
-		prev := lower_expr(lc, cur) if i == 0 else
-			emit_local_get_or_unit(lc, obj_locs.items[i], steps.items[i].obj_ty, sp)
+		prev := emit_local_get_or_unit(lc, obj_locs.items[i], steps.items[i].obj_ty, sp)
 		nxt := read_place_step(lc, prev, steps.items[i], sp)
 		obj_locs.items[i + 1] = make_temp_local(lc, steps.items[i].res_ty, nxt, sp, &stmts)
 	}
 	val := lower_expr(lc, rhs)
-	for i := int(n) - 1; i >= 0; i -= 1 {
-		base_c := lower_expr(lc, cur) if i == 0 else
-			emit_local_get_or_unit(lc, obj_locs.items[i], steps.items[i].obj_ty, sp)
+	mut_idx, mut_f := find_innermost_mut_step(s, buf_slice(&steps))
+	stop_i := mut_idx + 1 if mut_idx >= 0 else 0
+	for i := int(n) - 1; i >= stop_i; i -= 1 {
+		base_c := emit_local_get_or_unit(lc, obj_locs.items[i], steps.items[i].obj_ty, sp)
 		val = update_place_step(lc, base_c, steps.items[i], val, sp)
 	}
-	wb := write_back_root(lc, cur, val, sp)
-	_, _ = buf_push(&stmts, lc.scratch, wb)
+	if mut_idx >= 0 {
+		m_obj := emit_local_get_or_unit(lc, obj_locs.items[mut_idx], steps.items[mut_idx].obj_ty, sp)
+		ms, _ := core_ir.emit_variant_field_set(lc.b, m_obj, mut_f, val, lc.cty_unit, sp)
+		_, _ = buf_push(&stmts, lc.scratch, ms)
+	} else {
+		_, _ = buf_push(&stmts, lc.scratch, write_back_root(lc, cur, val, sp))
+	}
 	res, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), lc.cty_unit, sp)
 	return res
 }
@@ -638,7 +689,7 @@ lower_expr :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		return lower_handle_expr(lc, node)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Format_Part, .Wildcard, .Assign,
 		.Bind_Pattern, .Named_Arg, .Record_Field, .Record_Spread, .Map_Entry, .Match_Arm,
 		.For_Expr, .While_Expr, .Loop_Expr, .Break_Stmt, .Continue_Stmt, .Return_Stmt, .Defer_Stmt,
@@ -803,6 +854,9 @@ lower_ident_lower :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		)
 		return g
 	case .Fn:
+		if (res.flags & NODE_FLAG_EXTERN_VAL) != 0 {
+			return emit_call_sema_fn(lc, Fn_Def_Id(res.id), nil, ty, {}, sp)
+		}
 		cfn := lc.fn_def_to_core[res.id]
 		f, _ := core_ir.emit_node(
 			lc.b, .Fn_Ref, ty, core_ir.Core_Node_Data{a = u32(cfn)}, {}, {}, .Pure, sp,
@@ -835,6 +889,9 @@ lower_ident_upper :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		return id
 	}
 	if res.kind == .Fn {
+		if (res.flags & NODE_FLAG_EXTERN_VAL) != 0 {
+			return emit_call_sema_fn(lc, Fn_Def_Id(res.id), nil, ty, {}, sp)
+		}
 		cfn := lc.fn_def_to_core[res.id]
 		id, _ := core_ir.emit_node(
 			lc.b, .Fn_Ref, ty, core_ir.Core_Node_Data{a = u32(cfn)}, {}, {}, .Pure, sp,
@@ -937,6 +994,14 @@ lower_binary_op :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 	}
 	if op == .Eq || op == .Neq {
 		lk := core_type_kind(lc, lty)
+		if lk == .Opaque_Extern {
+			eq_id, _ := core_ir.emit_binary(lc.b, .Ref_Eq, lv, rv, lc.cty_bool, sp)
+			if op == .Neq {
+				neq, _ := core_ir.emit_unary(lc.b, .Not_Bool, eq_id, lc.cty_bool, sp)
+				return neq
+			}
+			return eq_id
+		}
 		if lk == .Int || lk == .Float || lk == .Bool {
 			cop: core_ir.Core_Bin_Op = .Eq_Prim if op == .Eq else .Neq_Prim
 			id, _ := core_ir.emit_binary(lc.b, cop, lv, rv, lc.cty_bool, sp)
@@ -1323,6 +1388,9 @@ lower_field_access :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		return id
 	}
 	if res.kind == .Fn {
+		if (res.flags & NODE_FLAG_EXTERN_VAL) != 0 {
+			return emit_call_sema_fn(lc, Fn_Def_Id(res.id), nil, ty, {}, sp)
+		}
 		cfn := lc.fn_def_to_core[res.id]
 		id, _ := core_ir.emit_node(
 			lc.b, .Fn_Ref, ty, core_ir.Core_Node_Data{a = u32(cfn)}, {}, {}, .Pure, sp,
@@ -1338,6 +1406,10 @@ lower_field_access :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		return lower_bound_method_ref(lc, obj, res, s.node_types[u32(node)], sp)
 	}
 	obj_core := lower_expr(lc, obj)
+	if res.kind == .Method_Fn {
+		ca := [1]base.Core_Id{obj_core}
+		return emit_call_sema_fn(lc, Fn_Def_Id(res.id), ca[:], ty, {}, sp)
+	}
 	if res.kind == .Tuple_Field {
 		id, _ := core_ir.emit_node(
 			lc.b, .Tuple_Get, ty, core_ir.Core_Node_Data{a = u32(obj_core), b = res.id},
@@ -1365,6 +1437,11 @@ lower_index_access :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 	obj_core := lower_expr(lc, obj_node)
 	idx_core := lower_expr(lc, idx_node)
 	res_ty := lower_type(lc, s.node_types[u32(node)])
+	ires := s.node_res[u32(node)]
+	if ires.kind == .Method_Fn {
+		ca := [2]base.Core_Id{obj_core, idx_core}
+		return emit_call_sema_fn(lc, Fn_Def_Id(ires.id), ca[:], res_ty, {}, sp)
+	}
 	ok := s.tp.kinds.items[u32(obj_sema)] if obj_sema != base.INVALID_TYPE else .Invalid
 	if ok == .Vector {
 		return emit_vector_op(lc, .Get, {obj_core, idx_core}, res_ty, sp)

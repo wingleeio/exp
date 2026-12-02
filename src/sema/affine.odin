@@ -10,10 +10,22 @@ type_is_affine :: proc(s: ^Sema, raw_ty: base.Type_Id, depth: u32 = 0) -> bool {
 	ty := resolve_type_root(&s.tp, raw_ty)
 	idx := u32(ty)
 	switch s.tp.kinds.items[idx] {
-	case .Variant, .Distinct:
+	case .Variant, .Distinct, .Opaque_Extern:
 		td_id := Type_Def_Id(s.tp.a.items[idx])
-		if u32(td_id) < s.type_defs.count && s.type_defs.items[u32(td_id)].is_affine {
-			return true
+		if u32(td_id) < s.type_defs.count {
+			if s.type_defs.items[u32(td_id)].is_affine {
+				return true
+			}
+			cur := s.type_defs.items[u32(td_id)].super_type
+			for step := u32(0); step < 32 && cur != INVALID_TYPE_DEF; step += 1 {
+				if u32(cur) >= s.type_defs.count {
+					break
+				}
+				if s.type_defs.items[u32(cur)].is_affine {
+					return true
+				}
+				cur = s.type_defs.items[u32(cur)].super_type
+			}
 		}
 		for a in get_nominal_args(&s.tp, ty) {
 			if type_is_affine(s, a, depth + 1) {
@@ -52,7 +64,7 @@ type_is_affine :: proc(s: ^Sema, raw_ty: base.Type_Id, depth: u32 = 0) -> bool {
 			type_is_affine(s, base.Type_Id(s.tp.b.items[idx]), depth + 1)
 	case .Invalid, .Prim_Unit, .Prim_Never, .Prim_Bool, .Prim_Int, .Prim_Float, .Prim_String,
 		.Prim_Bytes, .Int_Lit_Poly, .Var, .Link, .Gen, .Rigid, .App, .Fn, .Ref, .Range,
-		.Handler, .Error_Union, .Fail_Set, .Fiber, .Channel, .Semaphore, .Opaque_Extern:
+		.Handler, .Error_Union, .Fail_Set, .Fiber, .Channel, .Semaphore:
 		return false
 	}
 	unreachable()
@@ -244,7 +256,8 @@ scan_param_sinks_walk :: proc(
 		scan_param_sinks_compound(s, node, k, in_tail, changed, depth)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access,
 		.Index_Access, .Named_Arg, .Record_Field, .Record_Spread, .Map_Lit, .Map_Entry,
@@ -792,6 +805,13 @@ affine_walk_assign :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, depth: u32) {
 	affine_walk_expr(ctx, base.Node_Id(d.b), true, depth + 1)
 	res := s.node_res[u32(node)]
 	if res.kind != .Local {
+		if res.kind == .Nominal_Field && (res.flags & NODE_FLAG_MUT_FIELD_SET) != 0 &&
+		   type_is_affine(s, s.node_types[u32(d.a)]) {
+			emit_sema_error(
+				s, .E0018_Invalid_Assignment_Target, ast.ast_get_span(s.ast_mod, node),
+				"cannot assign affine value to a 'mut' struct field",
+			)
+		}
 		affine_walk_expr(ctx, base.Node_Id(d.a), false, depth + 1)
 		return
 	}
@@ -942,7 +962,8 @@ affine_walk_expr :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, de
 		affine_walk_loop_or_lit(ctx, node, k, depth)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Upper,
 		.Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access, .Index_Access,
 		.Named_Arg, .Record_Field, .Record_Spread, .Map_Lit, .Map_Entry, .Range_Expr,
@@ -984,10 +1005,31 @@ module_needs_affine_pass :: proc(s: ^Sema) -> bool {
 	return s.has_any_affine_type || s.has_any_defer
 }
 
+@(private = "file")
+check_affine_mut_fields :: proc(s: ^Sema) {
+	for i := u32(1); i < s.type_defs.count; i += 1 {
+		td := s.type_defs.items[i]
+		if td.is_imported || !td.has_mut_fields || td.ctors_len != 1 {
+			continue
+		}
+		cd := s.ctor_defs.items[td.ctors_start]
+		for f := u32(0); f < u32(cd.fields_len); f += 1 {
+			cf := s.field_defs.items[cd.fields_start + f]
+			if cf.is_mut && type_is_affine(s, cf.type_id) {
+				emit_sema_error(
+					s, .E0018_Invalid_Assignment_Target, td.span,
+					"affine type cannot be stored in a 'mut' struct field",
+				)
+			}
+		}
+	}
+}
+
 check_affine_and_defer :: proc(s: ^Sema) {
 	if !module_needs_affine_pass(s) {
 		return
 	}
+	check_affine_mut_fields(s)
 	infer_affine_param_modes(s)
 	check_affine_closure_captures(s)
 	n := max(u32(1), s.locals.count)

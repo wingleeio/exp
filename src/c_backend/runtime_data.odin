@@ -143,6 +143,13 @@ static ExpVal exp_var_field(ExpVal vv, size_t idx) {
     if (idx >= vr->len) exp_defect("index_bounds", "variant field index out of bounds");
     return vr->fields[idx];
 }
+static ExpVal exp_var_field_set(ExpVal vv, size_t idx, ExpVal val) {
+    if (vv.tag != VAL_VAR || !vv.v.p) exp_defect("unreachable", "expected variant value");
+    ExpVar *vr = (ExpVar *)vv.v.p;
+    if (idx >= vr->len) exp_defect("index_bounds", "variant field index out of bounds");
+    vr->fields[idx] = val;
+    return exp_unit();
+}
 static uint32_t exp_switch_tag(ExpVal scrut) {
     if (scrut.tag == VAL_VAR && scrut.v.p) return ((ExpVar *)scrut.v.p)->tag;
     if (scrut.tag == VAL_INT) return (uint32_t)scrut.v.i;

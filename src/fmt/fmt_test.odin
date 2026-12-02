@@ -284,7 +284,7 @@ ast_nodes_equal :: proc(
 	db := ast.ast_get_data(&b.mod, nb)
 	switch ka {
 	case .Invalid, .Error, .Lit_Unit, .Wildcard, .Break_Stmt, .Continue_Stmt, .Pat_Wildcard,
-		.Pat_Unit, .Ty_Unit:
+		.Pat_Unit, .Ty_Unit, .Type_Opaque:
 		return true
 	case .Lit_Bool, .Pat_Lit_Bool, .Lit_Int, .Pat_Lit_Int, .Lit_Float, .Pat_Lit_Float,
 		.Lit_String, .Pat_Lit_String, .Unary_Op, .Binary_Op, .Format_Part, .If_Expr, .Match_Arm,

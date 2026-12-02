@@ -24,6 +24,7 @@ Prelude_Fn_Kind :: enum u8 {
 	Test,
 	Fail,
 	Escape,
+	Ref_Eq,
 }
 
 Prelude_Static_Kind :: enum u8 {
@@ -47,6 +48,8 @@ Prelude_Static_Kind :: enum u8 {
 	Async_Sleep,
 	Async_Now,
 	Async_Yield,
+	Async_Signal,
+	Async_On_Cancel,
 	Channel_New,
 	Channel_Bounded,
 	Semaphore_New,
@@ -277,9 +280,32 @@ Prelude_Syms :: struct {
 	s_wasm:          base.Str_Id,
 	s_native:        base.Str_Id,
 	s_method:        base.Str_Id,
-	s_attempts:      base.Str_Id,
-	s_limit:         base.Str_Id,
-	s_delay:         base.Str_Id,
+	s_attempts:       base.Str_Id,
+	s_limit:          base.Str_Id,
+	s_delay:          base.Str_Id,
+	s_val:            base.Str_Id,
+	s_index_get:      base.Str_Id,
+	s_index_set:      base.Str_Id,
+	s_instanceof:     base.Str_Id,
+	s_raw:            base.Str_Id,
+	s_null_none:      base.Str_Id,
+	s_variadic:       base.Str_Id,
+	s_omit_undefined: base.Str_Id,
+	s_default:        base.Str_Id,
+	s_namespace:      base.Str_Id,
+	s_side_effect:    base.Str_Id,
+	s_dynamic_import: base.Str_Id,
+	s_type_key:       base.Str_Id,
+	s_extends:        base.Str_Id,
+	s_signal:         base.Str_Id,
+	s_on_cancel:      base.Str_Id,
+	s_abort_signal:   base.Str_Id,
+	s_ref_eq:         base.Str_Id,
+	s_range_key:      base.Str_Id,
+	s_union2:         base.Str_Id,
+	s_union3:         base.Str_Id,
+	s_union4:         base.Str_Id,
+	s_identity:       base.Str_Id,
 }
 
 @(private = "file")
@@ -444,11 +470,39 @@ prelude_syms_init_methods_b :: proc(ps: ^Prelude_Syms, it: ^base.String_Interner
 	ps.s_delay = intern_req(it, "delay", ok)
 }
 
+@(private = "file")
+prelude_syms_init_web :: proc(ps: ^Prelude_Syms, it: ^base.String_Interner, ok: ^bool) {
+	ps.s_val = intern_req(it, "val", ok)
+	ps.s_index_get = intern_req(it, "index_get", ok)
+	ps.s_index_set = intern_req(it, "index_set", ok)
+	ps.s_instanceof = intern_req(it, "instanceof", ok)
+	ps.s_raw = intern_req(it, "raw", ok)
+	ps.s_null_none = intern_req(it, "null_none", ok)
+	ps.s_variadic = intern_req(it, "variadic", ok)
+	ps.s_omit_undefined = intern_req(it, "omit_undefined", ok)
+	ps.s_default = intern_req(it, "default", ok)
+	ps.s_namespace = intern_req(it, "namespace", ok)
+	ps.s_side_effect = intern_req(it, "side_effect", ok)
+	ps.s_dynamic_import = intern_req(it, "dynamic_import", ok)
+	ps.s_type_key = intern_req(it, "type", ok)
+	ps.s_extends = intern_req(it, "extends", ok)
+	ps.s_signal = intern_req(it, "signal", ok)
+	ps.s_on_cancel = intern_req(it, "onCancel", ok)
+	ps.s_abort_signal = intern_req(it, "AbortSignal", ok)
+	ps.s_ref_eq = intern_req(it, "refEq", ok)
+	ps.s_range_key = intern_req(it, "range", ok)
+	ps.s_union2 = intern_req(it, "Union2", ok)
+	ps.s_union3 = intern_req(it, "Union3", ok)
+	ps.s_union4 = intern_req(it, "Union4", ok)
+	ps.s_identity = intern_req(it, "identity", ok)
+}
+
 prelude_syms_init :: proc(ps: ^Prelude_Syms, it: ^base.String_Interner) -> bool {
 	ok := true
 	prelude_syms_init_types(ps, it, &ok)
 	prelude_syms_init_methods_a(ps, it, &ok)
 	prelude_syms_init_methods_b(ps, it, &ok)
+	prelude_syms_init_web(ps, it, &ok)
 	return ok
 }
 
@@ -476,6 +530,9 @@ find_prelude_fn :: proc(ps: ^Prelude_Syms, name: base.Str_Id) -> Prelude_Fn_Kind
 	}
 	if name == ps.s_escape {
 		return .Escape
+	}
+	if name == ps.s_ref_eq {
+		return .Ref_Eq
 	}
 	return .None
 }
@@ -564,6 +621,12 @@ find_prelude_async_static :: proc(ps: ^Prelude_Syms, member: base.Str_Id) -> Pre
 	}
 	if member == ps.s_yield {
 		return .Async_Yield
+	}
+	if member == ps.s_signal {
+		return .Async_Signal
+	}
+	if member == ps.s_on_cancel {
+		return .Async_On_Cancel
 	}
 	return .None
 }

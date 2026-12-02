@@ -20,10 +20,7 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
     <div class="flex items-center gap-6">
       <div class="flex items-center gap-2.5">
         <MobileNav client:load currentPath={normalized} />
-        <a
-          href="/"
-          class="inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-effect)] rounded-md"
-        >
+        <a href="/" class="inline-flex items-center rounded-md">
           <ExpLogo />
         </a>
       </div>
@@ -33,11 +30,14 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
           TOP_NAV.map((item) => {
             const active =
               item.href === "/docs/getting-started"
-                ? normalized.startsWith("/docs") && normalized !== "/docs/benchmarks"
+                ? normalized.startsWith("/docs") &&
+                  normalized !== "/docs/benchmarks" &&
+                  normalized !== "/docs/web-platform"
                 : normalized === item.href;
             return (
               <a
                 href={item.href}
+                aria-current={active ? "page" : undefined}
                 class={`rounded-md px-2.5 py-1.5 text-[13.5px] font-medium transition-colors ${
                   active
                     ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
@@ -50,7 +50,7 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
           })
         }
         <a
-          href="https://github.com/zeronsh/exp"
+          href="https://github.com/wingleeio/exp"
           target="_blank"
           rel="noreferrer"
           class="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-[13.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"

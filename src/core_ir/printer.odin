@@ -339,6 +339,28 @@ print_effects_and_handlers :: proc(mod: ^Core_Module, out: ^base.Byte_Builder) -
 }
 
 @(private = "file")
+js_binding_kind_str :: proc(k: Js_Binding_Kind) -> string {
+	switch k {
+	case .Module:           return "module"
+	case .Module_Default:   return "module_default"
+	case .Module_Namespace: return "module_namespace"
+	case .Side_Effect:      return "side_effect"
+	case .Dynamic_Import:   return "dynamic_import"
+	case .Global:           return "global"
+	case .Val:              return "val"
+	case .Method:           return "method"
+	case .Get:              return "get"
+	case .Set:              return "set"
+	case .New:              return "new"
+	case .Index_Get:        return "index_get"
+	case .Index_Set:        return "index_set"
+	case .Instanceof:       return "instanceof"
+	case .Identity:         return "identity"
+	}
+	unreachable()
+}
+
+@(private = "file")
 print_extern_target_meta :: proc(
 	mod: ^Core_Module,
 	meta: Extern_Target_Meta,
@@ -346,15 +368,7 @@ print_extern_target_meta :: proc(
 ) -> bool {
 	switch m in meta {
 	case Js_Extern_Meta:
-		kind_str: string
-		switch m.binding_kind {
-		case .Module:
-			kind_str = "module"
-		case .Global:
-			kind_str = "global"
-		case .Method:
-			kind_str = "method"
-		}
+		kind_str := js_binding_kind_str(m.binding_kind)
 		if !base.push_string(out, " js(") || !base.push_string(out, kind_str) ||
 			!base.push_string(out, " mod=") || !print_str_id(mod, m.module_name, out) ||
 			!base.push_string(out, " name=") || !print_str_id(mod, m.foreign_name, out) {
@@ -445,6 +459,7 @@ print_node_payload_consts :: proc(
 	case .Invalid, .Const_Unit, .String_Concat, .String_Format, .Show_Value, .Eq_Value,
 		.Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
 		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
+		.Variant_Field_Set,
 		.Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get,
 		.List_Set, .List_Len, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New,
 		.Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set,
@@ -474,7 +489,7 @@ print_node_payload_prims :: proc(
 				print_str_id(mod, base.Str_Id(mod.extra[d.a + 1]), out) &&
 				base.push_byte(out, '#') && base.push_u64(out, u64(d.b))
 		}
-	case .Tuple_Get, .Variant_New, .Variant_Field:
+	case .Tuple_Get, .Variant_New, .Variant_Field, .Variant_Field_Set:
 		return base.push_string(out, " #") && base.push_u64(out, u64(d.b))
 	case .List_Op:
 		return base.push_byte(out, ' ') &&
@@ -564,7 +579,8 @@ print_node_payload_ops :: proc(
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some, .Option_Is_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some, .Option_Is_Some,
 		.Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice,
 		.List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op,
 		.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag,
@@ -658,7 +674,7 @@ print_child_label :: proc(
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,

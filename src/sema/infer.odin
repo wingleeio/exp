@@ -3,6 +3,213 @@ package sema
 import "exp:ast"
 import "exp:base"
 
+@(private = "file")
+is_untagged_union_def :: proc(s: ^Sema, td_id: Type_Def_Id) -> bool {
+	if td_id == s.ty_union2_def || td_id == s.ty_union3_def || td_id == s.ty_union4_def {
+		return true
+	}
+	if td_id == INVALID_TYPE_DEF || u32(td_id) >= s.type_defs.count {
+		return false
+	}
+	ts := s.type_defs.items[u32(td_id)].extern_ts_name
+	return ts == s.prelude.s_union2 || ts == s.prelude.s_union3 || ts == s.prelude.s_union4
+}
+
+@(private = "file")
+types_match_for_union :: proc(
+	s: ^Sema,
+	raw_actual: base.Type_Id,
+	raw_arm: base.Type_Id,
+	depth: u32,
+	covariant: bool = true,
+) -> bool {
+	if raw_actual == base.INVALID_TYPE || raw_arm == base.INVALID_TYPE || depth >= 16 {
+		return false
+	}
+	actual := resolve_type_root(&s.tp, raw_actual)
+	arm := resolve_type_root(&s.tp, raw_arm)
+	if actual == arm {
+		return true
+	}
+	if covariant && is_opaque_subtype(s, actual, arm, depth + 1) {
+		return true
+	}
+	ak := s.tp.kinds.items[u32(actual)]
+	bk := s.tp.kinds.items[u32(arm)]
+	if ak == .Int_Lit_Poly && bk == .Prim_Int {
+		return true
+	}
+	if ak == bk {
+		switch ak {
+		case .Prim_Unit, .Prim_Never, .Prim_Bool, .Prim_Int, .Prim_Float, .Prim_String,
+			.Prim_Bytes:
+			return true
+		case .Option, .List, .Vector:
+			return types_match_for_union(
+				s, base.Type_Id(s.tp.a.items[u32(actual)]), base.Type_Id(s.tp.a.items[u32(arm)]),
+				depth + 1, covariant,
+			)
+		case .Ref:
+			return types_match_for_union(
+				s, base.Type_Id(s.tp.a.items[u32(actual)]), base.Type_Id(s.tp.a.items[u32(arm)]),
+				depth + 1, false,
+			)
+		case .Variant, .Distinct, .Opaque_Extern:
+			a_td := Type_Def_Id(s.tp.a.items[u32(actual)])
+			b_td := Type_Def_Id(s.tp.a.items[u32(arm)])
+			same := a_td == b_td
+			if !same && ak == .Opaque_Extern {
+				ats := s.type_defs.items[u32(a_td)].extern_ts_name
+				bts := s.type_defs.items[u32(b_td)].extern_ts_name
+				same = ats != base.INVALID_STR && ats == bts
+			}
+			if !same {
+				return false
+			}
+			arg_cov := covariant && ak != .Opaque_Extern &&
+				!(ak == .Variant && s.type_defs.items[u32(a_td)].has_mut_fields)
+			a_args := get_nominal_args(&s.tp, actual)
+			b_args := get_nominal_args(&s.tp, arm)
+			if len(a_args) != len(b_args) {
+				return false
+			}
+			for i := 0; i < len(a_args); i += 1 {
+				if !types_match_for_union(s, a_args[i], b_args[i], depth + 1, arg_cov) {
+					return false
+				}
+			}
+			return true
+		case .Invalid, .Int_Lit_Poly, .Var, .Link, .Gen, .Rigid, .App, .Fn, .Tuple, .Record,
+			.Map, .Range, .Handler, .Error_Union, .Fail_Set, .Fiber, .Channel, .Semaphore:
+		}
+	}
+	return false
+}
+
+@(private = "file")
+is_assignable_to_union :: proc(
+	s: ^Sema,
+	actual: base.Type_Id,
+	expected: base.Type_Id,
+	depth: u32,
+) -> bool {
+	exp_args := get_nominal_args(&s.tp, expected)
+	if len(exp_args) == 0 {
+		return false
+	}
+	ak := s.tp.kinds.items[u32(actual)]
+	if ak == .Opaque_Extern && is_untagged_union_def(s, Type_Def_Id(s.tp.a.items[u32(actual)])) {
+		act_args := get_nominal_args(&s.tp, actual)
+		if len(act_args) == 0 {
+			return false
+		}
+		for a_arm in act_args {
+			matched := false
+			for e_arm in exp_args {
+				if types_match_for_union(s, a_arm, e_arm, depth + 1) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	}
+	for e_arm in exp_args {
+		if types_match_for_union(s, actual, e_arm, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+is_opaque_subtype :: proc(
+	s: ^Sema,
+	raw_actual: base.Type_Id,
+	raw_expected: base.Type_Id,
+	depth: u32 = 0,
+) -> bool {
+	if raw_actual == base.INVALID_TYPE || raw_expected == base.INVALID_TYPE || depth >= 16 {
+		return false
+	}
+	actual := resolve_type_root(&s.tp, raw_actual)
+	expected := resolve_type_root(&s.tp, raw_expected)
+	if actual == expected {
+		return false
+	}
+	ak := s.tp.kinds.items[u32(actual)]
+	ek := s.tp.kinds.items[u32(expected)]
+	if ak == .Option && ek == .Option {
+		return is_opaque_subtype(
+			s, base.Type_Id(s.tp.a.items[u32(actual)]), base.Type_Id(s.tp.a.items[u32(expected)]),
+			depth + 1,
+		)
+	}
+	if ak == .List && ek == .List {
+		return is_opaque_subtype(
+			s, base.Type_Id(s.tp.a.items[u32(actual)]), base.Type_Id(s.tp.a.items[u32(expected)]),
+			depth + 1,
+		)
+	}
+	if ek == .Opaque_Extern && is_untagged_union_def(s, Type_Def_Id(s.tp.a.items[u32(expected)])) {
+		return is_assignable_to_union(s, actual, expected, depth)
+	}
+	if ak != .Opaque_Extern || ek != .Opaque_Extern {
+		return false
+	}
+	target_td_id := Type_Def_Id(s.tp.a.items[u32(expected)])
+	target_td := s.type_defs.items[u32(target_td_id)]
+	cur := Type_Def_Id(s.tp.a.items[u32(actual)])
+	for hop := 0; hop < 32 && cur != INVALID_TYPE_DEF; hop += 1 {
+		ctd := s.type_defs.items[u32(cur)]
+		matched := cur == target_td_id ||
+			(target_td.extern_ts_name != base.INVALID_STR &&
+				ctd.extern_ts_name == target_td.extern_ts_name)
+		if matched {
+			if cur == target_td_id && len(get_nominal_args(&s.tp, expected)) > 0 {
+				return false
+			}
+			return len(get_nominal_args(&s.tp, expected)) == 0
+		}
+		cur = ctd.super_type
+	}
+	return false
+}
+
+unify_assignable :: proc(s: ^Sema, actual: base.Type_Id, expected: base.Type_Id) -> Unify_Result {
+	if is_opaque_subtype(s, actual, expected, 0) {
+		return Unify_Result{err = .Ok}
+	}
+	return unify_types(&s.uc, actual, expected)
+}
+
+@(private = "file")
+precheck_extern_fns :: proc(s: ^Sema) {
+	mark := base.scratch_mark_save(s.scratch_alloc)
+	defer base.scratch_mark_restore(mark)
+	tp_binds: Dyn_Buf(Ty_Param_Binding)
+	buf_init(&tp_binds, 32)
+	defer buf_destroy(&tp_binds, s.scratch_alloc)
+	s.current_level = 1
+	for i := u32(1); i < s.fn_defs.count; i += 1 {
+		fd := &s.fn_defs.items[i]
+		if fd.is_imported || !(.Extern in fd.attrs) {
+			continue
+		}
+		fn_id := Fn_Def_Id(i)
+		setup_fn_sig(s, fn_id, &tp_binds)
+		validate_extern_fn_decl(s, fn_id)
+		close_unreferenced_fn_row_tails(s, fn_id)
+		ty_cnt, row_cnt := generalize_type(&s.uc, fd.fn_type, 1)
+		fd.gen_ty_count = ty_cnt
+		fd.gen_row_count = row_cnt
+		collect_fn_abil_reqs(s, fn_id)
+	}
+	s.current_level = 0
+}
+
 queue_ability_check :: proc(
 	s: ^Sema,
 	ty: base.Type_Id,
@@ -84,7 +291,7 @@ type_satisfies_ability_rec :: proc(
 			return uk == .Prim_Int || uk == .Prim_Float
 		}
 	}
-	if k == .Variant || k == .Distinct {
+	if k == .Variant || k == .Distinct || k == .Opaque_Extern {
 		return type_has_explicit_impl(s, Type_Def_Id(s.tp.a.items[idx]), abil)
 	}
 	if k == .Record && s.tp.b.items[idx] != 0 {
@@ -146,8 +353,10 @@ type_satisfies_structural_abil :: proc(
 	case .Invalid, .Prim_Unit, .Prim_Never, .Prim_Bool, .Prim_Int, .Prim_Float, .Prim_String,
 		.Prim_Bytes, .Int_Lit_Poly, .Range:
 		return true
-	case .Fn, .Handler, .Ref, .Channel, .Semaphore, .Opaque_Extern, .Fiber:
+	case .Fn, .Handler, .Ref, .Channel, .Semaphore, .Fiber:
 		return false
+	case .Opaque_Extern:
+		return abil == ABIL_EQ || type_has_explicit_impl(s, Type_Def_Id(s.tp.a.items[idx]), abil)
 	case .Option, .List, .Vector:
 		elem := base.Type_Id(s.tp.a.items[idx])
 		return type_satisfies_ability_rec(s, elem, abil, depth + 1, vis, vis_len)
@@ -256,7 +465,7 @@ check_default_field_exprs :: proc(s: ^Sema) {
 			if fd.has_default && fd.default_node != base.INVALID_NODE {
 				dty := infer_expr(s, fd.default_node, fd.type_id)
 				emit_unify_diag(
-					s, unify_types(&s.uc, dty, fd.type_id), ast.ast_get_span(s.ast_mod, fd.default_node),
+					s, unify_assignable(s, dty, fd.type_id), ast.ast_get_span(s.ast_mod, fd.default_node),
 				)
 			}
 		}
@@ -282,7 +491,7 @@ check_top_level_bindings :: proc(s: ^Sema) {
 		s.current_level = 1
 		ity := infer_expr(s, init_node, annot)
 		if annot != base.INVALID_TYPE {
-			emit_unify_diag(s, unify_types(&s.uc, ity, annot), bd.span)
+			emit_unify_diag(s, unify_assignable(s, ity, annot), bd.span)
 			bd.type_id = annot
 		} else {
 			default_int_lit_vars(&s.uc, 1)
@@ -536,7 +745,7 @@ infer_fn_body :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
 		}
 	}
 	bty := infer_block(s, body, fdesc.ret_type)
-	emit_unify_diag(s, unify_types(&s.uc, bty, fdesc.ret_type), ast.ast_get_span(s.ast_mod, body))
+	emit_unify_diag(s, unify_assignable(s, bty, fdesc.ret_type), ast.ast_get_span(s.ast_mod, body))
 	mark_block_tail_escape(s, body)
 	pop_scope_frame(s, true)
 	if !fd.has_eff_annot && !fd.has_ret_annot {
@@ -700,15 +909,24 @@ check_fn_sccs :: proc(s: ^Sema) {
 		end := s.scc_starts.items[scc_i + 1]
 		s.current_level = 1
 		for k := start; k < end; k += 1 {
-			setup_fn_sig(s, s.scc_order.items[k], &tp_binds)
+			fn_id := s.scc_order.items[k]
+			if !(.Extern in s.fn_defs.items[u32(fn_id)].attrs) {
+				setup_fn_sig(s, fn_id, &tp_binds)
+			}
 		}
 		buf_destroy(&tp_binds, s.scratch_alloc)
 		for k := start; k < end; k += 1 {
-			infer_fn_body(s, s.scc_order.items[k])
+			fn_id := s.scc_order.items[k]
+			if !(.Extern in s.fn_defs.items[u32(fn_id)].attrs) {
+				infer_fn_body(s, fn_id)
+			}
 		}
 		for k := start; k < end; k += 1 {
 			fn_id := s.scc_order.items[k]
 			fd := &s.fn_defs.items[u32(fn_id)]
+			if .Extern in fd.attrs {
+				continue
+			}
 			close_unreferenced_fn_row_tails(s, fn_id)
 			ty_cnt, row_cnt := generalize_type(&s.uc, fd.fn_type, 1)
 			fd.gen_ty_count = ty_cnt
@@ -852,7 +1070,8 @@ check_tail_calls_walk :: proc(
 		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.b), false, depth + 1)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Field_Access, .Index_Access, .Named_Arg,
 		.Record_Lit, .Record_Field, .Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry,
@@ -954,6 +1173,7 @@ check_module :: proc(s: ^Sema, compute_hashes := true) -> bool {
 	resolve_module_decls(s)
 	base.scratch_mark_restore(res_mark)
 	setup_all_handler_sigs(s)
+	precheck_extern_fns(s)
 	check_default_field_exprs(s)
 	check_top_level_bindings(s)
 	check_fn_sccs(s)

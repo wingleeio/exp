@@ -1,0 +1,20 @@
+-- feature: p1.fn.escape_modes, p2.lin.affine_close
+-- expect-error: E0050
+
+struct Handle
+    id: Int
+end
+
+fn Handle.close(self)
+end
+
+struct Holder
+    mut cb: () -> Unit
+end
+
+export fn leakViaMutField(h: Holder)
+    r = Handle(id: 1)
+    h.cb = do
+        _ = r.id
+    end
+end

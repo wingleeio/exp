@@ -1,0 +1,161 @@
+{
+  "generatedAt": "2026-12-02T21:02:30.009Z",
+  "environment": {
+    "node": "v24.22.1",
+    "chromium": "159.0.8154.6",
+    "solidJs": "1.9.20",
+    "babelPresetSolid": "1.9.19",
+    "svelte": "5.60.0",
+    "esbuild": "0.25.12",
+    "crossOriginIsolated": true,
+    "timerResolution": "5us (COOP same-origin + COEP require-corp)",
+    "gcBeforeEachOp": "CDP HeapProfiler.collectGarbage",
+    "measurementBoundary": "Action dispatched inside requestAnimationFrame(); end timestamp captured in MessageChannel macrotask after Blink microtask drain, UpdateLayoutTree, Layout, PrePaint, and Paint commit (zero VSync idle wait).",
+    "interleavedRounds": 8,
+    "roundOrders": [
+      [
+        "vanilla",
+        "exp",
+        "solid",
+        "svelte"
+      ],
+      [
+        "exp",
+        "solid",
+        "svelte",
+        "vanilla"
+      ],
+      [
+        "solid",
+        "svelte",
+        "vanilla",
+        "exp"
+      ],
+      [
+        "svelte",
+        "vanilla",
+        "exp",
+        "solid"
+      ],
+      [
+        "svelte",
+        "solid",
+        "exp",
+        "vanilla"
+      ],
+      [
+        "solid",
+        "exp",
+        "vanilla",
+        "svelte"
+      ],
+      [
+        "exp",
+        "vanilla",
+        "svelte",
+        "solid"
+      ],
+      [
+        "vanilla",
+        "svelte",
+        "solid",
+        "exp"
+      ]
+    ],
+    "warmupsPerRound": 1,
+    "samplesPerRound": 1,
+    "fastOpSamplesTotal": 8,
+    "create10kSamplesTotal": 8,
+    "diamondSamplesTotal": 16
+  },
+  "frameworks": {
+    "vanilla": {
+      "bundle": {
+        "minifiedBytes": 2653,
+        "gzipBytes": 1327
+      },
+      "metrics": {
+        "create1k_ms": 35.84,
+        "replace1k_ms": 34.83,
+        "partialUpdate_ms": 17.21,
+        "selectRow_ms": 1.1,
+        "swapRows_ms": 5.24,
+        "removeRow_ms": 7.26,
+        "append1k_ms": 41.19,
+        "clear1k_ms": 3.48,
+        "create10k_ms": 403.94,
+        "heap_1k_mb": 2.16,
+        "heap_delta_1k_mb": 0.18,
+        "heap_after_clear_mb": 1.98,
+        "diamond10k_ms": 0.203
+      },
+      "geoMeanVsVanilla": 1
+    },
+    "exp": {
+      "bundle": {
+        "minifiedBytes": 15910,
+        "gzipBytes": 6288
+      },
+      "metrics": {
+        "create1k_ms": 38.55,
+        "replace1k_ms": 40,
+        "partialUpdate_ms": 13.45,
+        "selectRow_ms": 1.62,
+        "swapRows_ms": 3.56,
+        "removeRow_ms": 7.93,
+        "append1k_ms": 43.98,
+        "clear1k_ms": 3.59,
+        "create10k_ms": 420.62,
+        "heap_1k_mb": 3,
+        "heap_delta_1k_mb": 0.82,
+        "heap_after_clear_mb": 2.18,
+        "diamond10k_ms": 3.12
+      },
+      "geoMeanVsVanilla": 1.021
+    },
+    "solid": {
+      "bundle": {
+        "minifiedBytes": 17222,
+        "gzipBytes": 7076
+      },
+      "metrics": {
+        "create1k_ms": 40.46,
+        "replace1k_ms": 42.44,
+        "partialUpdate_ms": 11.71,
+        "selectRow_ms": 1.11,
+        "swapRows_ms": 6.12,
+        "removeRow_ms": 5.8,
+        "append1k_ms": 36.24,
+        "clear1k_ms": 4.01,
+        "create10k_ms": 372.89,
+        "heap_1k_mb": 3.44,
+        "heap_delta_1k_mb": 1.24,
+        "heap_after_clear_mb": 2.21,
+        "diamond10k_ms": 8.097
+      },
+      "geoMeanVsVanilla": 0.979
+    },
+    "svelte": {
+      "bundle": {
+        "minifiedBytes": 70516,
+        "gzipBytes": 26486
+      },
+      "metrics": {
+        "create1k_ms": 45.36,
+        "replace1k_ms": 41.39,
+        "partialUpdate_ms": 19.24,
+        "selectRow_ms": 1.87,
+        "swapRows_ms": 3.67,
+        "removeRow_ms": 8.54,
+        "append1k_ms": 40.92,
+        "clear1k_ms": 6.21,
+        "create10k_ms": 426.06,
+        "heap_1k_mb": 3.87,
+        "heap_delta_1k_mb": 1.26,
+        "heap_after_clear_mb": 2.6,
+        "diamond10k_ms": 41.993
+      },
+      "geoMeanVsVanilla": 1.179
+    }
+  }
+}

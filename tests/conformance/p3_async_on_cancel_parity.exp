@@ -1,0 +1,43 @@
+-- feature: p3.async.scope_cancellation
+-- expect-stdout: same_sig:true
+-- expect-stdout: unsub_hits:0
+-- expect-stdout: cancel_hits:1
+-- expect-stdout: timeout_hits:1
+
+export fn main()
+    Async.scope do
+        s1 = Async.signal()
+        s2 = Async.signal()
+        print("same_sig:{refEq(s1, s2)}")
+
+        unsubHits = Ref.new(0)
+        unsub = Async.onCancel do
+            unsubHits.set(unsubHits.get() + 1)
+        end
+        unsub()
+        print("unsub_hits:{unsubHits.get()}")
+    end
+
+    cancelHits = Ref.new(0)
+    Async.scope do
+        f = Async.spawn do
+            _ = Async.onCancel do
+                cancelHits.set(cancelHits.get() + 1)
+            end
+            Async.sleep(5000)
+        end
+        Async.sleep(10)
+        f.cancel()
+    end
+    print("cancel_hits:{cancelHits.get()}")
+
+    timeoutHits = Ref.new(0)
+    _ = Async.timeout(15) do
+        _ = Async.onCancel do
+            timeoutHits.set(timeoutHits.get() + 1)
+        end
+        Async.sleep(5000)
+        1
+    end
+    print("timeout_hits:{timeoutHits.get()}")
+end

@@ -4,7 +4,8 @@ import { renderExpCodeHtml } from "./highlight-targets";
 
 export function buildPrecompiledBundle(code: string, includeCoreIr = false): PrecompiledCodeBundle {
   const inspected = compileExpBuildTime(code);
-  const offsetsAreBytes = inspected.sourceEngine === "native-inspect";
+  const offsetsAreBytes =
+    inspected.sourceEngine === "native-inspect" || inspected.sourceEngine === "wasm";
   return {
     source: inspected.source,
     expHtml: renderExpCodeHtml(inspected.source, inspected.tokens, [], offsetsAreBytes),

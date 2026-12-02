@@ -936,8 +936,9 @@ clone_export_sema_types :: proc(
 			id = sema.Type_Def_Id(i), name = st.name, kind = st.kind, span = st.span,
 			origin_module = st.origin_module, is_exported = st.is_exported,
 			is_imported = st.is_imported, is_builtin = st.is_builtin,
-			is_single_ctor_rec = st.is_single_ctor_rec, is_affine = st.is_affine,
-			tparams_len = st.tparams_len,
+			is_single_ctor_rec = st.is_single_ctor_rec, has_mut_fields = st.has_mut_fields,
+			is_affine = st.is_affine,
+			tparams_len = st.tparams_len, extern_ts_name = st.extern_ts_name,
 		})
 		if !ok {
 			return false
@@ -947,6 +948,9 @@ clone_export_sema_types :: proc(
 	for i := u32(1); i < src.type_defs.count; i += 1 {
 		st := src.type_defs.items[i]
 		dt := &dst.type_defs.items[i]
+		if st.super_type != sema.INVALID_TYPE_DEF && int(u32(st.super_type)) < len(type_map) {
+			dt.super_type = type_map[u32(st.super_type)]
+		}
 		dt.underlying_type = sema.clone_type_from_sema(dst, src, st.underlying_type, type_map)
 		fstart, fok := clone_export_field_range(dst, src, st.fields_start, st.fields_len, type_map)
 		if !fok {
@@ -1025,6 +1029,30 @@ clone_export_sema_abils :: proc(
 }
 
 @(private = "file")
+mark_export_super_ancestors :: proc(src: ^sema.Sema, scratch: mem.Allocator) -> []bool {
+	used, ok := inc_alloc_zero_slice(scratch, bool, src.type_defs.count)
+	if !ok {
+		return nil
+	}
+	for i := u32(1); i < src.type_defs.count; i += 1 {
+		st := src.type_defs.items[i]
+		if (!st.is_exported || st.is_imported) &&
+		   !(st.is_builtin && st.super_type != sema.INVALID_TYPE_DEF) {
+			continue
+		}
+		cur := st.super_type
+		for step := u32(0); step < 32 && cur != sema.INVALID_TYPE_DEF; step += 1 {
+			if u32(cur) >= src.type_defs.count || used[u32(cur)] {
+				break
+			}
+			used[u32(cur)] = true
+			cur = src.type_defs.items[u32(cur)].super_type
+		}
+	}
+	return used
+}
+
+@(private = "file")
 clone_export_sema_decls :: proc(
 	dst: ^sema.Sema,
 	src: ^sema.Sema,
@@ -1039,26 +1067,39 @@ clone_export_sema_decls :: proc(
 	if !(ok_f0 && ok_b0) {
 		return false
 	}
+	anc_used := mark_export_super_ancestors(src, dst.scratch_alloc)
+	defer inc_free_slice(dst.scratch_alloc, anc_used)
 	for i := u32(1); i < src.fn_defs.count; i += 1 {
 		sf := src.fn_defs.items[i]
-		if !sf.is_exported || sf.is_imported {
+		is_direct := sf.is_exported && !sf.is_imported
+		is_anc := int(u32(sf.recv_type_def)) < len(anc_used) && anc_used[u32(sf.recv_type_def)]
+		is_trans_ext := sf.is_imported && sf.is_method && (.Extern in sf.attrs) && is_anc
+		if !is_direct && !is_trans_ext {
 			continue
 		}
 		cty := sema.clone_type_from_sema(dst, src, sf.fn_type, type_map)
+		throws_ty := sema.clone_type_from_sema(dst, src, sf.throws_sema_ty, type_map)
 		rdef := sema.INVALID_TYPE_DEF
 		if u32(sf.recv_type_def) < src.type_defs.count {
 			rdef = type_map[u32(sf.recv_type_def)]
 		}
 		f_idx, ok := sema.buf_push(&dst.fn_defs, c, sema.Fn_Def{
 			name = sf.name, recv_type_name = sf.recv_type_name, recv_type_def = rdef,
-			origin_module = sf.origin_module, is_exported = true, is_method = sf.is_method,
-			is_static_fn = sf.is_static_fn, is_synth_default = sf.is_synth_default,
-			fn_type = cty, params_len = sf.params_len,
+			origin_module = sf.origin_module, is_exported = is_direct, is_imported = sf.is_imported,
+			is_method = sf.is_method, is_static_fn = sf.is_static_fn,
+			is_synth_default = sf.is_synth_default, attrs = sf.attrs, ext_meta = sf.ext_meta,
+			throws_sema_ty = throws_ty, throws_ctor_tag = sf.throws_ctor_tag, fn_type = cty,
+			params_len = sf.params_len,
 		})
 		if !ok {
 			return false
 		}
 		dst.fn_defs.items[f_idx].id = sema.Fn_Def_Id(f_idx)
+		if sf.is_method && rdef != sema.INVALID_TYPE_DEF &&
+		   sf.recv_type_def != sema.INVALID_TYPE_DEF &&
+		   src.type_defs.items[u32(sf.recv_type_def)].close_fn == sf.id {
+			dst.type_defs.items[u32(rdef)].close_fn = sema.Fn_Def_Id(f_idx)
+		}
 	}
 	for i := u32(1); i < src.bind_defs.count; i += 1 {
 		sb := src.bind_defs.items[i]

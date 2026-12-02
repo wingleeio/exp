@@ -1,0 +1,57 @@
+-- feature: p3.async.scope_cancellation
+-- skip-t0: true
+-- expect-stdout: signal_reuse:true:false
+-- expect-stdout: unsub_ok:0
+-- expect-stdout: cancel_hook:fired=1:aborted=true
+-- expect-stdout: timeout_abort:None:aborted=true
+
+#extern(js, get: "aborted", raw: true)
+fn AbortSignal.isAborted(self) -> Bool
+end
+
+export fn main()
+    Async.scope do
+        s1 = Async.signal()
+        s2 = Async.signal()
+        print("signal_reuse:{refEq(s1, s2)}:{s1.isAborted}")
+
+        unsubHits = Ref.new(0)
+        unsub = Async.onCancel do
+            unsubHits.set(unsubHits.get() + 1)
+        end
+        unsub()
+        print("unsub_ok:{unsubHits.get()}")
+    end
+
+    fired = Ref.new(0)
+    savedSig: Ref<Option<AbortSignal>> = Ref.new(None)
+    Async.scope do
+        f = Async.spawn do
+            sig = Async.signal()
+            savedSig.set(Some(sig))
+            _ = Async.onCancel do
+                fired.set(fired.get() + 1)
+            end
+            Async.sleep(5000)
+        end
+        Async.sleep(10)
+        f.cancel()
+    end
+    ab1 = match savedSig.get() with
+        Some(s) then s.isAborted
+        None then false
+    end
+    print("cancel_hook:fired={fired.get()}:aborted={ab1}")
+
+    sigBox: Ref<Option<AbortSignal>> = Ref.new(None)
+    res = Async.timeout(15) do
+        sigBox.set(Some(Async.signal()))
+        Async.sleep(5000)
+        42
+    end
+    ab2 = match sigBox.get() with
+        Some(s) then s.isAborted
+        None then false
+    end
+    print("timeout_abort:{res}:aborted={ab2}")
+end

@@ -893,9 +893,9 @@ test_short_circuit_and_or_lazy_rhs :: proc(t: ^testing.T) {
 	testing.expect(t, res.ok)
 	js := base.get_builder_string(&bufs.js_buf)
 	testing.expect(t, strings.contains(js, "let $t0 = false;\n  if ($t0) {\n"))
-	testing.expect(t, strings.contains(js, "let $t2 = true;\n  if (!$t2) {\n"))
+	testing.expect(t, strings.contains(js, "let $t1 = true;\n  if (!$t1) {\n"))
 	testing.expect(t, !strings.contains(js, "($t0 &&"))
-	testing.expect(t, !strings.contains(js, "($t2 ||"))
+	testing.expect(t, !strings.contains(js, "($t1 ||"))
 }
 
 @(private = "file")

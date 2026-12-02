@@ -23,21 +23,22 @@ import { useShortcut, useShortcutHint } from "@ui-sdk/react/shortcuts";
 import { toast } from "@ui-sdk/react/toast";
 import {
   Play,
-  Wand2,
+  Wrench,
   AlignLeft,
   Share2,
   Check,
   ChevronDown,
+  ChevronRight,
   Terminal,
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
   Loader2,
   Cpu,
-  Sparkles,
 } from "lucide-react";
 import { PLAYGROUND_PRESETS } from "../data/presets";
 import type { ExpDiagnostic, ExpInspectResult } from "../lib/exp-types";
+import { splitJsRuntimePrelude } from "../lib/exp-normalize";
 import {
   highlightC,
   highlightCoreIr,
@@ -78,12 +79,15 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
   const [presetId, setPresetId] = React.useState<string>(PLAYGROUND_PRESETS[0].id);
   const [source, setSource] = React.useState<string>(PLAYGROUND_PRESETS[0].code);
   const [activeTab, setActiveTab] = React.useState<string>("output");
+  const [showPrelude, setShowPrelude] = React.useState(false);
   const [wasmStatus, setWasmStatus] = React.useState<WasmStatus>("loading");
   const [wasmLoadMs, setWasmLoadMs] = React.useState<number | null>(null);
   const wasmExportsRef = React.useRef<Awaited<ReturnType<typeof loadExpWasm>>["exports"]>(null);
 
   const [inspectResult, setInspectResult] = React.useState<ExpInspectResult>(
-    () => precompiledPresets[PLAYGROUND_PRESETS[0].id] ?? inspectFallbackClient(PLAYGROUND_PRESETS[0].code)
+    () =>
+      precompiledPresets[PLAYGROUND_PRESETS[0].id] ??
+      inspectFallbackClient(PLAYGROUND_PRESETS[0].code)
   );
   const [running, setRunning] = React.useState(false);
   const [runResult, setRunResult] = React.useState<SandboxRunResult | null>(null);
@@ -91,6 +95,9 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const highlightLayerRef = React.useRef<HTMLPreElement | null>(null);
   const gutterRef = React.useRef<HTMLDivElement | null>(null);
+  const cachedSpansRef = React.useRef<HTMLElement[]>([]);
+  const rafIdRef = React.useRef<number | null>(null);
+  const pointerPosRef = React.useRef<{ x: number; y: number } | null>(null);
 
   const runHint = useShortcutHint("mod+enter");
   const { controller: hoverController, HoverCardPortal } = useExpTokenHover();
@@ -106,7 +113,8 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
       }
     }
     const params = new URLSearchParams(window.location.search);
-    const requestedPreset = params.get("preset");
+    const rawPreset = params.get("preset");
+    const requestedPreset = rawPreset === "records-abilities" ? "records-traits" : rawPreset;
     if (requestedPreset) {
       const found = PLAYGROUND_PRESETS.find((p) => p.id === requestedPreset);
       if (found) {
@@ -152,7 +160,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
         }
       }
 
-      // If matching a precompiled preset byte-for-byte, use full build-time Odin output
       const matchingPreset = PLAYGROUND_PRESETS.find((p) => p.code.trim() === source.trim());
       if (matchingPreset && precompiledPresets[matchingPreset.id]) {
         setInspectResult(precompiledPresets[matchingPreset.id]);
@@ -171,7 +178,7 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
         toast.error("Fix compile errors before running");
       } else {
         toast.info("Waiting for exp.wasm compiler", {
-          description: "Select a preset or build /exp.wasm for arbitrary edits.",
+          description: "Select a preset or wait for /exp.wasm to finish loading.",
         });
       }
       return;
@@ -186,7 +193,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
     }
   }, [inspectResult]);
 
-  // Global ⌘↵ shortcut to Run
   useShortcut(
     "mod+enter",
     (e) => {
@@ -203,6 +209,7 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
     setPresetId(found.id);
     setSource(found.code);
     setRunResult(null);
+    setShowPrelude(false);
     if (window.location.hash) {
       window.history.replaceState(null, "", `/playground?preset=${found.id}`);
     }
@@ -212,7 +219,7 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
     const wasm = wasmExportsRef.current;
     if (!wasm) {
       toast.info("Formatter requires exp.wasm", {
-        description: "Available automatically once /exp.wasm is loaded.",
+        description: "Available automatically once /exp.wasm finishes loading.",
       });
       return;
     }
@@ -231,18 +238,17 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
       const res = fixWithWasm(wasm, source);
       if (res.ok && res.output !== source) {
         setSource(res.output);
-        toast.success("Applied safe fixes (exp fix)");
+        toast.success("Applied machine fixes (exp fix)");
         return;
       }
     }
-    // Lightweight built-in JS/TS idiom rewrite fallback for the demo preset when WASM isn't loaded yet
     const rewritten = source
       .replace(/^(\s*)let\s+([a-z_][A-Za-z0-9_]*)\s*=/gm, "$1$2 =")
       .replace(/^(\s*)const\s+([a-z_][A-Za-z0-9_]*)\s*=/gm, "$1$2 =");
     if (rewritten !== source) {
       setSource(rewritten);
       toast.success("Applied JS/TS idiom fix", {
-        description: "Removed foreign `let`/`const` bindings cleanly.",
+        description: "Replaced foreign let/const declarations with Exp bindings.",
       });
     } else {
       toast.info("No automatic fixes needed");
@@ -294,7 +300,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
     }
   };
 
-  // Synchronize scroll between textarea, highlight overlay, and line gutter
   const handleScroll = () => {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -307,7 +312,7 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
     }
   };
 
-  // Handle Tab key inside textarea cleanly (4 spaces, canonical Exp indentation)
+  // Insert 4 spaces on Tab key (canonical Exp indentation)
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Tab") {
       e.preventDefault();
@@ -322,7 +327,30 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
     }
   };
 
-  // Hit-test hover tokens underneath the transparent textarea at pointer position!
+  const offsetsAreBytes =
+    inspectResult.sourceEngine === "native-inspect" || inspectResult.sourceEngine === "wasm";
+
+  const highlightedExpHtml = React.useMemo(
+    () =>
+      renderExpCodeHtml(
+        source,
+        inspectResult.tokens,
+        inspectResult.diagnostics,
+        offsetsAreBytes
+      ) + "\n",
+    [source, inspectResult.tokens, inspectResult.diagnostics, offsetsAreBytes]
+  );
+
+  // Cache `[data-h]` span elements only when highlighted HTML updates (avoids querySelectorAll on mousemove)
+  React.useEffect(() => {
+    const pre = highlightLayerRef.current;
+    if (!pre) {
+      cachedSpansRef.current = [];
+      return;
+    }
+    cachedSpansRef.current = Array.from(pre.querySelectorAll<HTMLElement>("[data-h]"));
+  }, [highlightedExpHtml]);
+
   const hoverCloseTimer = React.useRef<number | null>(null);
   const lastHoveredSpanRef = React.useRef<HTMLElement | null>(null);
 
@@ -336,21 +364,45 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
   React.useEffect(() => {
     return () => {
       if (hoverCloseTimer.current !== null) window.clearTimeout(hoverCloseTimer.current);
+      if (rafIdRef.current !== null) window.cancelAnimationFrame(rafIdRef.current);
       clearHoveredToken();
     };
   }, [clearHoveredToken]);
 
-  const handleEditorMouseMove = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+  // rAF-throttled binary search over cached span vertical positions
+  const runHoverHitTest = React.useCallback(() => {
+    rafIdRef.current = null;
+    const pos = pointerPosRef.current;
     const pre = highlightLayerRef.current;
-    if (!pre || inspectResult.hovers.length === 0) return;
+    const spans = cachedSpansRef.current;
+    if (!pos || !pre || spans.length === 0 || inspectResult.hovers.length === 0) return;
 
-    const x = e.clientX;
-    const y = e.clientY;
-    const spans = pre.querySelectorAll<HTMLElement>("[data-h]");
+    const { x, y } = pos;
+    const preRect = pre.getBoundingClientRect();
+    if (x < preRect.left || x > preRect.right || y < preRect.top || y > preRect.bottom) {
+      return;
+    }
+
+    // Binary search for first span whose bottom >= y
+    let lo = 0;
+    let hi = spans.length - 1;
+    let firstCandidate = spans.length;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const r = spans[mid].getBoundingClientRect();
+      if (r.bottom >= y) {
+        firstCandidate = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+
     let matched: HTMLElement | null = null;
-    for (let i = 0; i < spans.length; i++) {
-      const rect = spans[i].getBoundingClientRect();
-      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+    for (let i = firstCandidate; i < spans.length; i++) {
+      const r = spans[i].getBoundingClientRect();
+      if (r.top > y) break;
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
         matched = spans[i];
         break;
       }
@@ -384,9 +436,21 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
         hoverCloseTimer.current = null;
       }, 150);
     }
+  }, [clearHoveredToken, hoverController, inspectResult.hovers]);
+
+  const handleEditorMouseMove = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+    pointerPosRef.current = { x: e.clientX, y: e.clientY };
+    if (rafIdRef.current === null) {
+      rafIdRef.current = window.requestAnimationFrame(runHoverHitTest);
+    }
   };
 
   const handleEditorMouseLeave = () => {
+    pointerPosRef.current = null;
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
     if (hoverCloseTimer.current !== null) window.clearTimeout(hoverCloseTimer.current);
     hoverCloseTimer.current = window.setTimeout(() => {
       clearHoveredToken();
@@ -395,23 +459,15 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
     }, 140);
   };
 
-  const offsetsAreBytes =
-    inspectResult.sourceEngine === "native-inspect" || inspectResult.sourceEngine === "wasm";
-
-  const highlightedExpHtml = React.useMemo(
-    () =>
-      renderExpCodeHtml(
-        source,
-        inspectResult.tokens,
-        inspectResult.diagnostics,
-        offsetsAreBytes
-      ) + "\n",
-    [source, inspectResult.tokens, inspectResult.diagnostics, offsetsAreBytes]
+  const jsSplit = React.useMemo(
+    () => splitJsRuntimePrelude(inspectResult.js),
+    [inspectResult.js]
   );
+  const visibleJs = showPrelude || !jsSplit.prelude ? inspectResult.js : jsSplit.body;
 
   const jsHtml = React.useMemo(
-    () => (inspectResult.js ? highlightJs(inspectResult.js) : ""),
-    [inspectResult.js]
+    () => (visibleJs ? highlightJs(visibleJs) : ""),
+    [visibleJs]
   );
   const dtsHtml = React.useMemo(
     () => (inspectResult.dts ? highlightDts(inspectResult.dts) : ""),
@@ -441,13 +497,12 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
       {/* Top IDE Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 sm:px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
-          {/* Preset Select (@ui-sdk/react/select) */}
           <Select
             items={PRESET_SELECT_ITEMS}
             value={presetId}
             onValueChange={handleSelectPreset}
           >
-            <SelectTrigger aria-label="Select playground preset" className="min-w-[200px]">
+            <SelectTrigger aria-label="Select playground preset" className="min-w-[220px]">
               <SelectValue />
               <ChevronDown className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
             </SelectTrigger>
@@ -468,12 +523,11 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
             </SelectContent>
           </Select>
 
-          {/* Run button */}
           <button
             type="button"
             onClick={() => void handleRun()}
             disabled={running}
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-pure-border)] bg-[var(--accent-pure-solid)] px-3 text-[12.5px] font-semibold text-zinc-950 transition-opacity hover:opacity-90 cursor-pointer disabled:opacity-60"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-pure-border)] bg-[var(--accent-pure-solid)] px-3 text-[12.5px] font-semibold text-[var(--accent-pure-on-solid)] transition-opacity hover:opacity-90 cursor-pointer disabled:opacity-60"
           >
             {running ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -486,12 +540,11 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
             </kbd>
           </button>
 
-          {/* Format button */}
           <Tooltip delay={300}>
             <TooltipTrigger
               type="button"
               onClick={handleFormat}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] cursor-pointer"
             >
               <AlignLeft className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Format</span>
@@ -501,14 +554,13 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
             </TooltipContent>
           </Tooltip>
 
-          {/* Fix button */}
           <Tooltip delay={300}>
             <TooltipTrigger
               type="button"
               onClick={handleFix}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] cursor-pointer"
             >
-              <Wand2 className="h-3.5 w-3.5 text-[var(--accent-error)]" aria-hidden="true" />
+              <Wrench className="h-3.5 w-3.5 text-[var(--accent-error)]" aria-hidden="true" />
               <span className="hidden sm:inline">Fix</span>
             </TooltipTrigger>
             <TooltipContent side="bottom" sideOffset={6}>
@@ -516,12 +568,11 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
             </TooltipContent>
           </Tooltip>
 
-          {/* Share button */}
           <Tooltip delay={300}>
             <TooltipTrigger
               type="button"
               onClick={() => void handleShare()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-raised)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] cursor-pointer"
             >
               <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline">Share</span>
@@ -532,43 +583,25 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
           </Tooltip>
         </div>
 
-        {/* Live telemetry strip */}
-        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+        {/* Quiet monospace status line */}
+        <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">
           <span
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 ${
-              isPure
-                ? "border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] text-[var(--accent-pure)]"
-                : "border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] text-[var(--accent-effect)]"
+            className={`font-medium ${
+              isPure ? "text-[var(--accent-pure)]" : "text-[var(--accent-effect)]"
             }`}
           >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                isPure ? "bg-[var(--accent-pure-solid)]" : "bg-[var(--accent-effect-solid)]"
-              }`}
-            />
             {isPure ? "0 B runtime" : `${formatBytes(inspectResult.stats.runtime_bytes)} rt`}
           </span>
-
-          <span className="hidden md:inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[var(--ink-muted)]">
-            {inspectResult.stats.compile_ms.toFixed(1)} ms
-          </span>
-
-          <span
-            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 ${
-              errorCount > 0
-                ? "border-[var(--accent-danger-border)] bg-[var(--accent-danger-bg)] text-[var(--accent-danger)]"
-                : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
-            }`}
-          >
+          <span className="hidden md:inline">{inspectResult.stats.compile_ms.toFixed(1)} ms</span>
+          <span className={errorCount > 0 ? "text-[var(--accent-danger)] font-medium" : undefined}>
             {errorCount} {errorCount === 1 ? "error" : "errors"}
           </span>
-
-          <span className="hidden lg:inline-flex items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[var(--ink-muted)]">
+          <span className="hidden lg:inline-flex items-center gap-1.5">
             <Cpu className="h-3 w-3 text-[var(--accent-effect)]" aria-hidden="true" />
             {wasmStatus === "ready"
               ? `exp.wasm (${wasmLoadMs ?? 0} ms)`
               : wasmStatus === "loading"
-                ? "Loading exp.wasm…"
+                ? "Loading exp.wasm..."
                 : "Prebuilt presets"}
           </span>
         </div>
@@ -580,14 +613,12 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
         <div className="flex flex-col border-b lg:border-b-0 lg:border-r border-[var(--border-hairline)] bg-[var(--bg-code)] min-h-[420px]">
           <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-[11.5px] text-[var(--ink-muted)]">
             <span className="font-mono font-medium text-[var(--ink-secondary)]">main.exp</span>
-            <span className="inline-flex items-center gap-1.5">
-              <Sparkles className="h-3 w-3 text-[var(--accent-effect)]" aria-hidden="true" />
-              Hover any symbol for live inferred types &amp; effects
+            <span className="font-mono text-[11px]">
+              Hover any symbol for inferred types and effects
             </span>
           </div>
 
           <div className="relative flex flex-1 min-h-0 overflow-hidden">
-            {/* Line number gutter */}
             <div
               ref={gutterRef}
               aria-hidden="true"
@@ -598,7 +629,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
               ))}
             </div>
 
-            {/* Pixel-aligned Highlight Pre + Transparent Textarea */}
             <div className="relative flex-1 min-w-0 overflow-hidden">
               <pre
                 ref={highlightLayerRef}
@@ -628,7 +658,7 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
           </div>
         </div>
 
-        {/* Right Pane: Output & Backend Artifacts (@ui-sdk/react/tabs) */}
+        {/* Right Pane: Output & Backend Artifacts */}
         <div className="flex flex-col bg-[var(--bg-surface)] min-h-[420px]">
           <Tabs
             value={activeTab}
@@ -664,7 +694,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
             </div>
 
             <div className="flex-1 overflow-auto bg-[var(--bg-code)]">
-              {/* Output Panel */}
               <TabsPanel value="output" className="p-4 space-y-4">
                 <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
                   <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-[12px]">
@@ -680,7 +709,7 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                           inspectResult.t0?.ok &&
                           runResult.stdout.trim() === inspectResult.t0.stdout.trim() && (
                             <span className="inline-flex items-center rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-pure)]">
-                              T0 verified ✓
+                              T0 oracle match
                             </span>
                           )}
                         <span
@@ -718,14 +747,13 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                         <kbd className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px]">
                           {runHint.text}
                         </kbd>{" "}
-                        to execute the compiled ES2022+ JavaScript directly in an isolated Web Worker.
+                        to execute the compiled ES2022+ JavaScript in an isolated Web Worker.
                       </p>
                     )}
                   </div>
                 </div>
 
-                {/* T0 Reference Oracle Output */}
-                {inspectResult.t0 && (
+                {inspectResult.t0 && inspectResult.t0.ok && (
                   <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
                     <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-[12px]">
                       <div className="flex items-center gap-2">
@@ -741,12 +769,11 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                       )}
                     </div>
                     <pre className="m-0 p-4 font-mono text-[13px] leading-[1.65] whitespace-pre-wrap text-[var(--ink-primary)]">
-                      {inspectResult.t0.stdout || inspectResult.t0.value || inspectResult.t0.error || "(ok)"}
+                      {inspectResult.t0.stdout || inspectResult.t0.value || "(ok)"}
                     </pre>
                   </div>
                 )}
 
-                {/* Quick inferred signatures summary */}
                 {inspectResult.sig && (
                   <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
                     <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 font-mono text-[11.5px] font-medium text-[var(--ink-secondary)]">
@@ -759,8 +786,24 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                 )}
               </TabsPanel>
 
-              {/* JS Panel */}
               <TabsPanel value="js">
+                {jsSplit.prelude && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPrelude((prev) => !prev)}
+                    className="flex w-full items-center justify-between border-b border-[var(--border-hairline)]/70 bg-[var(--bg-subtle)] px-4 py-1.5 font-mono text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {showPrelude ? (
+                        <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      {showPrelude ? "Hide" : "Show"} runtime prelude ({formatBytes(jsSplit.preludeBytes)})
+                    </span>
+                    <span className="tabular-nums">Total JS: {formatBytes(inspectResult.stats.js_bytes)}</span>
+                  </button>
+                )}
                 <pre className="m-0 p-4 font-mono text-[13px] leading-[1.65]">
                   <code
                     dangerouslySetInnerHTML={{
@@ -772,7 +815,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                 </pre>
               </TabsPanel>
 
-              {/* DTS Panel */}
               <TabsPanel value="dts">
                 <pre className="m-0 p-4 font-mono text-[13px] leading-[1.65]">
                   <code
@@ -785,7 +827,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                 </pre>
               </TabsPanel>
 
-              {/* C99 Panel */}
               <TabsPanel value="c">
                 <pre className="m-0 p-4 font-mono text-[13px] leading-[1.65]">
                   <code
@@ -798,7 +839,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                 </pre>
               </TabsPanel>
 
-              {/* Sig Panel */}
               <TabsPanel value="sig">
                 <pre className="m-0 p-4 font-mono text-[13px] leading-[1.65]">
                   <code
@@ -809,7 +849,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                 </pre>
               </TabsPanel>
 
-              {/* Core IR Panel */}
               <TabsPanel value="ir">
                 <pre className="m-0 p-4 font-mono text-[13px] leading-[1.65]">
                   <code
@@ -820,7 +859,6 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                 </pre>
               </TabsPanel>
 
-              {/* Diagnostics Panel */}
               <TabsPanel value="diagnostics" className="p-4">
                 {inspectResult.diagnostics.length === 0 ? (
                   <div className="flex items-center gap-2.5 rounded-xl border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-4 py-3 text-[13px] text-[var(--accent-pure)]">
@@ -871,9 +909,9 @@ export function LivePlayground({ precompiledPresets }: LivePlaygroundProps) {
                             <button
                               type="button"
                               onClick={() => applyDiagnosticFix(d)}
-                              className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-1 font-mono text-[11px] font-medium text-[var(--accent-pure)] hover:bg-[var(--accent-pure-solid)] hover:text-zinc-950 cursor-pointer"
+                              className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-1 font-mono text-[11px] font-medium text-[var(--accent-pure)] hover:bg-[var(--accent-pure-solid)] hover:text-[var(--accent-pure-on-solid)] cursor-pointer"
                             >
-                              <Wand2 className="h-3 w-3" aria-hidden="true" />
+                              <Wrench className="h-3 w-3" aria-hidden="true" />
                               Apply Fix
                             </button>
                           )}

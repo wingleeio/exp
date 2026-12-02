@@ -1339,6 +1339,32 @@ emit_variant_field :: proc(
 	)
 }
 
+emit_variant_field_set :: proc(
+	b: ^Core_Builder,
+	variant: base.Core_Id,
+	field_index: u32,
+	val: base.Core_Id,
+	unit_ty: base.Type_Id,
+	span: base.Byte_Span = {},
+) -> (base.Core_Id, bool) {
+	start, ok := pool_buf_reserve(&b.extra, b.arena, 2)
+	if !ok {
+		return base.INVALID_CORE, false
+	}
+	b.extra.items[start] = u32(variant)
+	b.extra.items[start + 1] = u32(val)
+	return emit_node(
+		b,
+		.Variant_Field_Set,
+		unit_ty,
+		Core_Node_Data{a = start, b = field_index},
+		{},
+		{},
+		.Pure,
+		span,
+	)
+}
+
 emit_list_new :: proc(
 	b: ^Core_Builder,
 	elems: []base.Core_Id,

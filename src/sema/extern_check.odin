@@ -8,15 +8,38 @@ import "exp:core_ir"
 Js_Extern_Parse :: struct {
 	has_module:      bool,
 	has_name:        bool,
+	has_default:     bool,
+	has_namespace:   bool,
+	has_side_effect: bool,
+	has_dyn_import:  bool,
 	has_global:      bool,
+	has_val_str:     bool,
+	has_val_flag:    bool,
 	has_method:      bool,
+	has_get:         bool,
+	has_set:         bool,
+	has_new:         bool,
+	has_index_get:   bool,
+	has_index_set:   bool,
+	has_instanceof:  bool,
+	has_identity:    bool,
 	has_async:       bool,
 	has_throws:      bool,
+	has_raw:         bool,
+	has_null_none:   bool,
+	has_variadic:    bool,
+	has_omit_undef:  bool,
+	has_range:       bool,
 	is_async:        bool,
+	is_raw:          bool,
+	null_none:       bool,
+	is_variadic:     bool,
+	omit_undefined:  bool,
+	is_val_mod:      bool,
+	int_range_kind:  u8,
 	module_sym:      base.Str_Id,
 	name_sym:        base.Str_Id,
-	global_sym:      base.Str_Id,
-	method_sym:      base.Str_Id,
+	target_sym:      base.Str_Id,
 	throws_ty:       base.Type_Id,
 	throws_ctor_tag: i32,
 }
@@ -155,6 +178,35 @@ resolve_extern_throws_type :: proc(
 }
 
 @(private = "file")
+resolve_extern_type_ref :: proc(s: ^Sema, val_node: base.Node_Id) -> (Type_Def_Id, bool) {
+	k := ast.ast_get_kind(s.ast_mod, val_node)
+	d := ast.ast_get_data(s.ast_mod, val_node)
+	if k == .Ident_Upper {
+		return find_local_type_def(s, map_ast_str(s, base.Str_Id(d.a)))
+	}
+	if k == .Field_Access {
+		obj := base.Node_Id(d.a)
+		if ast.ast_get_kind(s.ast_mod, obj) == .Ident_Lower {
+			asym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, obj).a))
+			if imp, ok := find_import_by_alias(s, asym); ok {
+				return find_imported_type(s, imp.module_id, map_ast_str(s, base.Str_Id(d.b)))
+			}
+		}
+	}
+	if k == .Path_Expr {
+		segs := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(segs) == 2 {
+			s0 := map_ast_str(s, base.Str_Id(segs[0]))
+			s1 := map_ast_str(s, base.Str_Id(segs[1]))
+			if imp, ok := find_import_by_alias(s, s0); ok {
+				return find_imported_type(s, imp.module_id, s1)
+			}
+		}
+	}
+	return INVALID_TYPE_DEF, false
+}
+
+@(private = "file")
 parse_extern_str_arg :: proc(
 	s: ^Sema,
 	val_node: base.Node_Id,
@@ -173,6 +225,125 @@ parse_extern_str_arg :: proc(
 	seen^ = true
 	out_sym^ = sym
 	return true
+}
+
+@(private = "file")
+parse_extern_bool_arg :: proc(
+	s: ^Sema,
+	val_node: base.Node_Id,
+	seen: ^bool,
+	out_val: ^bool,
+	sp: base.Byte_Span,
+) -> bool {
+	if seen^ || ast.ast_get_kind(s.ast_mod, val_node) != .Lit_Bool {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "expected Bool in #extern")
+		return false
+	}
+	seen^ = true
+	out_val^ = ast.ast_get_data(s.ast_mod, val_node).a != 0
+	return true
+}
+
+@(private = "file")
+parse_extern_range_arg :: proc(
+	s: ^Sema,
+	val: base.Node_Id,
+	p: ^Js_Extern_Parse,
+	sp: base.Byte_Span,
+) -> bool {
+	rsym := base.INVALID_STR
+	if !parse_extern_str_arg(s, val, &p.has_range, &rsym, sp) {
+		return false
+	}
+	rt := get_sym_text(s, rsym)
+	if rt == "u32" {
+		p.int_range_kind = 1
+		return true
+	}
+	if rt == "i32" {
+		p.int_range_kind = 2
+		return true
+	}
+	emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "range: expects \"u32\" or \"i32\"")
+	return false
+}
+
+@(private = "file")
+parse_extern_true_flag :: proc(
+	s: ^Sema,
+	val: base.Node_Id,
+	seen: ^bool,
+	sp: base.Byte_Span,
+) -> bool {
+	ok_v := false
+	if !parse_extern_bool_arg(s, val, seen, &ok_v, sp) {
+		return false
+	}
+	if !ok_v {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "flag option in #extern must be true")
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+parse_js_extern_arg_b :: proc(
+	s: ^Sema,
+	key: base.Str_Id,
+	val: base.Node_Id,
+	p: ^Js_Extern_Parse,
+	sp: base.Byte_Span,
+) -> bool {
+	ps := &s.prelude
+	if key == ps.s_index_get {
+		return parse_extern_true_flag(s, val, &p.has_index_get, sp)
+	}
+	if key == ps.s_index_set {
+		return parse_extern_true_flag(s, val, &p.has_index_set, sp)
+	}
+	if key == ps.s_default {
+		return parse_extern_true_flag(s, val, &p.has_default, sp)
+	}
+	if key == ps.s_namespace {
+		return parse_extern_true_flag(s, val, &p.has_namespace, sp)
+	}
+	if key == ps.s_dynamic_import {
+		return parse_extern_true_flag(s, val, &p.has_dyn_import, sp)
+	}
+	if key == ps.s_identity {
+		return parse_extern_true_flag(s, val, &p.has_identity, sp)
+	}
+	if key == ps.s_raw {
+		return parse_extern_bool_arg(s, val, &p.has_raw, &p.is_raw, sp)
+	}
+	if key == ps.s_null_none {
+		return parse_extern_bool_arg(s, val, &p.has_null_none, &p.null_none, sp)
+	}
+	if key == ps.s_variadic {
+		return parse_extern_bool_arg(s, val, &p.has_variadic, &p.is_variadic, sp)
+	}
+	if key == ps.s_omit_undefined {
+		return parse_extern_bool_arg(s, val, &p.has_omit_undef, &p.omit_undefined, sp)
+	}
+	if key == ps.s_range_key {
+		return parse_extern_range_arg(s, val, p, sp)
+	}
+	if key == ps.s_async_key {
+		return parse_extern_bool_arg(s, val, &p.has_async, &p.is_async, sp)
+	}
+	if key == ps.s_throws {
+		ty, ctor_tag, ok := resolve_extern_throws_type(s, val)
+		if p.has_throws || !ok {
+			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "invalid throws: error type")
+			return false
+		}
+		p.has_throws = true
+		p.throws_ty = ty
+		p.throws_ctor_tag = ctor_tag
+		return true
+	}
+	emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "unknown option in #extern(js, ...)")
+	return false
 }
 
 @(private = "file")
@@ -196,54 +367,181 @@ parse_js_extern_arg :: proc(
 	if key == ps.s_name {
 		return parse_extern_str_arg(s, val, &p.has_name, &p.name_sym, sp)
 	}
+	if key == ps.s_side_effect {
+		return parse_extern_str_arg(s, val, &p.has_side_effect, &p.module_sym, sp)
+	}
 	if key == ps.s_global {
-		return parse_extern_str_arg(s, val, &p.has_global, &p.global_sym, sp)
+		return parse_extern_str_arg(s, val, &p.has_global, &p.target_sym, sp)
+	}
+	if key == ps.s_val {
+		if ast.ast_get_kind(s.ast_mod, val) == .Lit_Bool {
+			return parse_extern_bool_arg(s, val, &p.has_val_flag, &p.is_val_mod, sp)
+		}
+		return parse_extern_str_arg(s, val, &p.has_val_str, &p.target_sym, sp)
 	}
 	if key == ps.s_method {
-		return parse_extern_str_arg(s, val, &p.has_method, &p.method_sym, sp)
+		return parse_extern_str_arg(s, val, &p.has_method, &p.target_sym, sp)
 	}
-	if key == ps.s_async_key {
-		if p.has_async || ast.ast_get_kind(s.ast_mod, val) != .Lit_Bool {
-			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "async: requires Bool")
-			return false
-		}
-		p.has_async = true
-		p.is_async = ast.ast_get_data(s.ast_mod, val).a != 0
-		return true
+	if key == ps.s_get {
+		return parse_extern_str_arg(s, val, &p.has_get, &p.target_sym, sp)
 	}
-	if key == ps.s_throws {
-		ty, ctor_tag, ok := resolve_extern_throws_type(s, val)
-		if p.has_throws || !ok {
-			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "invalid throws: error type")
-			return false
-		}
-		p.has_throws = true
-		p.throws_ty = ty
-		p.throws_ctor_tag = ctor_tag
-		return true
+	if key == ps.s_set {
+		return parse_extern_str_arg(s, val, &p.has_set, &p.target_sym, sp)
 	}
-	emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "unknown option in #extern(js, ...)")
-	return false
+	if key == ps.s_new {
+		return parse_extern_str_arg(s, val, &p.has_new, &p.target_sym, sp)
+	}
+	if key == ps.s_instanceof {
+		return parse_extern_str_arg(s, val, &p.has_instanceof, &p.target_sym, sp)
+	}
+	return parse_js_extern_arg_b(s, key, val, p, sp)
 }
 
 @(private = "file")
 build_js_extern_meta :: proc(p: Js_Extern_Parse) -> core_ir.Js_Extern_Meta {
 	meta := core_ir.Js_Extern_Meta{
 		is_async_bridge = p.is_async,
+		is_raw          = p.is_raw,
+		null_none       = p.null_none,
+		is_variadic     = p.is_variadic,
+		omit_undefined  = p.omit_undefined,
+		is_val          = p.is_val_mod,
+		int_range_kind  = p.int_range_kind,
 		throws_ctor_tag = p.throws_ctor_tag,
 	}
 	if p.has_module {
-		meta.binding_kind = .Module
 		meta.module_name = p.module_sym
-		meta.foreign_name = p.name_sym
+		if p.has_default {
+			meta.binding_kind = .Module_Default
+		} else if p.has_namespace {
+			meta.binding_kind = .Module_Namespace
+			meta.is_val = true
+		} else {
+			meta.binding_kind = .Module
+			meta.foreign_name = p.name_sym
+		}
+	} else if p.has_side_effect {
+		meta.binding_kind = .Side_Effect
+		meta.module_name = p.module_sym
+	} else if p.has_dyn_import {
+		meta.binding_kind = .Dynamic_Import
 	} else if p.has_global {
 		meta.binding_kind = .Global
-		meta.foreign_name = p.global_sym
-	} else {
+		meta.foreign_name = p.target_sym
+	} else if p.has_val_str {
+		meta.binding_kind = .Val
+		meta.foreign_name = p.target_sym
+	} else if p.has_method {
 		meta.binding_kind = .Method
-		meta.foreign_name = p.method_sym
+		meta.foreign_name = p.target_sym
+	} else if p.has_get {
+		meta.binding_kind = .Get
+		meta.foreign_name = p.target_sym
+	} else if p.has_set {
+		meta.binding_kind = .Set
+		meta.foreign_name = p.target_sym
+	} else if p.has_new {
+		meta.binding_kind = .New
+		meta.foreign_name = p.target_sym
+	} else if p.has_index_get {
+		meta.binding_kind = .Index_Get
+	} else if p.has_index_set {
+		meta.binding_kind = .Index_Set
+	} else if p.has_identity {
+		meta.binding_kind = .Identity
+	} else {
+		meta.binding_kind = .Instanceof
+		meta.foreign_name = p.target_sym
 	}
 	return meta
+}
+
+@(private = "file")
+validate_js_extern_variadic :: proc(
+	s: ^Sema,
+	fd: ^Fn_Def,
+	p: Js_Extern_Parse,
+	attr_sp: base.Byte_Span,
+) -> bool {
+	if !p.is_variadic {
+		return true
+	}
+	min_p: u16 = 2 if p.has_method else 1
+	if fd.params_len < min_p {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp, "variadic: requires array parameter",
+		)
+		return false
+	}
+	rfn := resolve_type_root(&s.tp, fd.fn_type)
+	if rfn == base.INVALID_TYPE || s.tp.kinds.items[u32(rfn)] != .Fn {
+		return true
+	}
+	ps := get_fn_params(&s.tp, get_fn_desc(&s.tp, rfn))
+	if len(ps) > 0 {
+		lk := s.tp.kinds.items[u32(resolve_type_root(&s.tp, ps[len(ps) - 1]))]
+		if lk != .List && lk != .Opaque_Extern && lk != .Vector {
+			emit_sema_error(
+				s, .E0055_Invalid_Extern_Declaration, attr_sp,
+				"variadic: last parameter must be List, Vector, or MutArray",
+			)
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+validate_js_extern_arity :: proc(
+	s: ^Sema,
+	fd: ^Fn_Def,
+	p: Js_Extern_Parse,
+	attr_sp: base.Byte_Span,
+) -> bool {
+	if (p.has_method || p.has_get || p.has_instanceof) && fd.params_len < 1 {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp,
+			"#extern(js, ...) requires receiver parameter",
+		)
+		return false
+	}
+	if p.has_get && fd.params_len != 1 {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, attr_sp, "get: expects 1 parameter")
+		return false
+	}
+	if p.has_instanceof && fd.params_len != 1 {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, attr_sp, "instanceof: expects 1 param")
+		return false
+	}
+	if p.has_identity && fd.params_len != 1 {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, attr_sp, "identity: expects 1 param")
+		return false
+	}
+	if p.has_set && fd.params_len != 2 {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, attr_sp, "set: expects 2 parameters")
+		return false
+	}
+	if p.has_index_get && fd.params_len != 2 {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, attr_sp, "index_get: expects 2 params")
+		return false
+	}
+	if p.has_index_set && fd.params_len != 3 {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, attr_sp, "index_set: expects 3 params")
+		return false
+	}
+	if (p.has_val_str || p.is_val_mod || p.has_side_effect || p.has_namespace) &&
+		fd.params_len != 0 {
+		emit_sema_error(s, .E0055_Invalid_Extern_Declaration, attr_sp, "binding expects 0 params")
+		return false
+	}
+	if p.has_dyn_import && (fd.params_len != 1 || !p.is_async) {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp,
+			"dynamic_import: requires 1 specifier param and async: true",
+		)
+		return false
+	}
+	return validate_js_extern_variadic(s, fd, p, attr_sp)
 }
 
 @(private = "file")
@@ -253,31 +551,36 @@ validate_js_extern_parsed :: proc(
 	p: Js_Extern_Parse,
 	attr_sp: base.Byte_Span,
 ) {
-	kinds := (1 if p.has_module else 0) + (1 if p.has_global else 0) + (1 if p.has_method else 0)
+	kinds := (1 if p.has_module else 0) + (1 if p.has_side_effect else 0) +
+		(1 if p.has_dyn_import else 0) + (1 if p.has_global else 0) +
+		(1 if p.has_val_str else 0) + (1 if p.has_method else 0) +
+		(1 if p.has_get else 0) + (1 if p.has_set else 0) + (1 if p.has_new else 0) +
+		(1 if p.has_index_get else 0) + (1 if p.has_index_set else 0) +
+		(1 if p.has_instanceof else 0) + (1 if p.has_identity else 0)
 	if kinds != 1 {
 		emit_sema_error(
 			s, .E0055_Invalid_Extern_Declaration, attr_sp,
-			"#extern(js, ...) requires exactly one of module:, global:, or method:",
+			"#extern(js, ...) requires exactly one binding kind",
 		)
 		return
 	}
-	if p.has_module && !p.has_name {
-		emit_sema_error(
-			s, .E0055_Invalid_Extern_Declaration, attr_sp, "#extern(js, module: ...) requires name:",
-		)
-		return
-	}
-	if !p.has_module && p.has_name {
-		emit_sema_error(
-			s, .E0055_Invalid_Extern_Declaration, attr_sp, "#extern(js, name: ...) requires module:",
-		)
-		return
-	}
-	if p.has_method && fd.params_len < 1 {
+	mod_forms := (1 if p.has_name else 0) + (1 if p.has_default else 0) +
+		(1 if p.has_namespace else 0)
+	if p.has_module && mod_forms != 1 {
 		emit_sema_error(
 			s, .E0055_Invalid_Extern_Declaration, attr_sp,
-			"#extern(js, method: ...) requires receiver parameter",
+			"#extern(js, module: ...) requires exactly one of name:, default:, or namespace:",
 		)
+		return
+	}
+	if !p.has_module && mod_forms > 0 {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp,
+			"name:/default:/namespace: requires module:",
+		)
+		return
+	}
+	if !validate_js_extern_arity(s, fd, p, attr_sp) {
 		return
 	}
 	rfn := resolve_type_root(&s.tp, fd.fn_type)
@@ -364,4 +667,200 @@ validate_extern_fn_decl :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
 		validate_js_extern_parsed(s, fd, parsed, sp)
 		return
 	}
+}
+
+@(private = "file")
+check_opaque_extends_cycle :: proc(
+	s: ^Sema,
+	def_id: Type_Def_Id,
+	super_id: Type_Def_Id,
+	sp: base.Byte_Span,
+) -> bool {
+	cur := super_id
+	for step := u32(0); step < 32 && cur != INVALID_TYPE_DEF; step += 1 {
+		if cur == def_id {
+			emit_sema_error(
+				s, .E0055_Invalid_Extern_Declaration, sp, "cyclic #extern opaque type inheritance",
+			)
+			return false
+		}
+		cur = s.type_defs.items[u32(cur)].super_type
+	}
+	return true
+}
+
+@(private = "file")
+parse_opaque_extern_args :: proc(
+	s: ^Sema,
+	def_id: Type_Def_Id,
+	args: []u32,
+	attr_sp: base.Byte_Span,
+) {
+	ps := &s.prelude
+	has_type := false
+	has_ext := false
+	ts_sym := s.type_defs.items[u32(def_id)].name
+	super_id := INVALID_TYPE_DEF
+	for raw in args {
+		an := base.Node_Id(raw)
+		sp := ast.ast_get_span(s.ast_mod, an)
+		if ast.ast_get_kind(s.ast_mod, an) != .Named_Arg {
+			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "expected named arg")
+			return
+		}
+		nd := ast.ast_get_data(s.ast_mod, an)
+		key := map_ast_str(s, base.Str_Id(nd.a))
+		val := base.Node_Id(nd.b)
+		if key == ps.s_type_key {
+			if !parse_extern_str_arg(s, val, &has_type, &ts_sym, sp) {
+				return
+			}
+		} else if key == ps.s_extends {
+			if has_ext {
+				emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "duplicate extends:")
+				return
+			}
+			sid, ok := resolve_extern_type_ref(s, val)
+			if !ok || s.type_defs.items[u32(sid)].kind != .Opaque_Extern {
+				emit_sema_error(
+					s, .E0055_Invalid_Extern_Declaration, sp,
+					"extends: must name an #extern opaque type",
+				)
+				return
+			}
+			if !check_opaque_extends_cycle(s, def_id, sid, sp) {
+				return
+			}
+			has_ext = true
+			super_id = sid
+		} else {
+			emit_sema_error(
+				s, .E0055_Invalid_Extern_Declaration, sp, "unknown option on #extern type",
+			)
+			return
+		}
+	}
+	_ = attr_sp
+	s.type_defs.items[u32(def_id)].extern_ts_name = ts_sym
+	s.type_defs.items[u32(def_id)].super_type = super_id
+}
+
+populate_opaque_extern_type :: proc(s: ^Sema, def_id: Type_Def_Id) {
+	td := &s.type_defs.items[u32(def_id)]
+	if td.is_imported || td.ast_node == base.INVALID_NODE {
+		return
+	}
+	td.extern_ts_name = td.name
+	d := ast.ast_get_data(s.ast_mod, td.ast_node)
+	ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+	if len(ex) < 4 {
+		return
+	}
+	attr_cnt := ex[2]
+	found_extern := false
+	for i := u32(0); i < attr_cnt; i += 1 {
+		an := base.Node_Id(ex[4 + i])
+		ad := ast.ast_get_data(s.ast_mod, an)
+		aitems := ast.ast_get_extra_slice(s.ast_mod, ad.a, ad.b)
+		if len(aitems) == 0 || map_ast_str(s, base.Str_Id(aitems[0])) != s.prelude.s_extern {
+			continue
+		}
+		found_extern = true
+		sp := ast.ast_get_span(s.ast_mod, an)
+		if len(aitems) < 2 || ast.ast_get_kind(s.ast_mod, base.Node_Id(aitems[1])) != .Ident_Lower {
+			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "#extern type requires target")
+			return
+		}
+		tsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(aitems[1])).a))
+		ps := &s.prelude
+		if tsym == ps.s_wasm || tsym == ps.s_native {
+			return
+		}
+		if tsym != ps.s_js {
+			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "unsupported #extern target")
+			return
+		}
+		parse_opaque_extern_args(s, def_id, aitems[2:], sp)
+		return
+	}
+	if !found_extern {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, td.span,
+			"opaque 'type' without '=' requires #extern attribute",
+		)
+	}
+}
+
+find_extern_setter_on_type :: proc(
+	s: ^Sema,
+	type_def: Type_Def_Id,
+	prop_sym: base.Str_Id,
+) -> (Fn_Def_Id, bool) {
+	if s.indices_built && !s.has_any_methods {
+		return INVALID_FN_DEF, false
+	}
+	cur := type_def
+	for step := u32(0); step < 32 && cur != INVALID_TYPE_DEF; step += 1 {
+		cur_fn := s.type_defs.items[u32(cur)].first_method_fn
+		for cur_fn != INVALID_FN_DEF {
+			fd := s.fn_defs.items[u32(cur_fn)]
+			if fd.is_method && (.Extern in fd.attrs) {
+				if jm, is_js := fd.ext_meta.(core_ir.Js_Extern_Meta);
+				   is_js && jm.binding_kind == .Set && jm.foreign_name == prop_sym {
+					return fd.id, true
+				}
+			}
+			cur_fn = fd.next_type_method
+		}
+		cur = s.type_defs.items[u32(cur)].super_type
+	}
+	return INVALID_FN_DEF, false
+}
+
+find_extern_index_fn_on_type :: proc(
+	s: ^Sema,
+	type_def: Type_Def_Id,
+	is_set: bool,
+) -> (Fn_Def_Id, bool) {
+	if s.indices_built && !s.has_any_methods {
+		return INVALID_FN_DEF, false
+	}
+	want: core_ir.Js_Binding_Kind = .Index_Set if is_set else .Index_Get
+	cur := type_def
+	for step := u32(0); step < 32 && cur != INVALID_TYPE_DEF; step += 1 {
+		cur_fn := s.type_defs.items[u32(cur)].first_method_fn
+		for cur_fn != INVALID_FN_DEF {
+			fd := s.fn_defs.items[u32(cur_fn)]
+			if fd.is_method && (.Extern in fd.attrs) {
+				if jm, is_js := fd.ext_meta.(core_ir.Js_Extern_Meta);
+				   is_js && jm.binding_kind == want {
+					return fd.id, true
+				}
+			}
+			cur_fn = fd.next_type_method
+		}
+		cur = s.type_defs.items[u32(cur)].super_type
+	}
+	return INVALID_FN_DEF, false
+}
+
+is_extern_val_fn :: proc(s: ^Sema, fn_id: Fn_Def_Id) -> bool {
+	fd := s.fn_defs.items[u32(fn_id)]
+	if !(.Extern in fd.attrs) || fd.params_len != 0 {
+		return false
+	}
+	jm, is_js := fd.ext_meta.(core_ir.Js_Extern_Meta)
+	if !is_js {
+		return false
+	}
+	return jm.binding_kind == .Val || jm.binding_kind == .Module_Namespace || jm.is_val
+}
+
+is_extern_get_method :: proc(s: ^Sema, fn_id: Fn_Def_Id) -> bool {
+	fd := s.fn_defs.items[u32(fn_id)]
+	if !(.Extern in fd.attrs) || !fd.is_method || fd.params_len != 1 {
+		return false
+	}
+	jm, is_js := fd.ext_meta.(core_ir.Js_Extern_Meta)
+	return is_js && jm.binding_kind == .Get
 }

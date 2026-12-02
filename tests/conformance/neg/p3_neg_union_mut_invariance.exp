@@ -1,0 +1,18 @@
+-- feature: p3.interop.extern_module_global
+-- expect-error: E0038
+
+#extern(js, type: "BaseObj")
+type BaseObj
+
+#extern(js, type: "SubObj", extends: BaseObj)
+type SubObj
+
+fn takeUnion(x: Union2<Ref<BaseObj>, String>) -> Int
+    _ = x
+    1
+end
+
+export fn badCovariantRef(s: SubObj) -> Int
+    r = Ref.new(s)
+    takeUnion(r)
+end

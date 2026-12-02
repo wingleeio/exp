@@ -1,0 +1,288 @@
+-- Real-World Browser App 05: Full Web Platform Integration
+-- Streaming Fetch + AbortSignal (Async.signal()) + Shadow DOM + Constructable CSSStyleSheet +
+-- MutationObserver + ResizeObserver + IntersectionObserver + localStorage + IndexedDB +
+-- WebAssembly.instantiate + SSR & In-Place Client Hydration!
+
+import col = "web/collections"
+import bin = "web/binary"
+import ev = "web/events"
+import css = "web/cssom"
+import dom = "web/dom"
+import html = "web/html"
+import obs = "web/observers"
+import net = "web/network"
+import sto = "web/storage"
+import rx = "../../../web/framework/reactive"
+import fdom = "../../../web/framework/dom"
+import ssr = "../../../web/framework/ssr"
+import hyd = "../../../web/framework/hydrate"
+
+#extern(js, method: "getReader", raw: true)
+fn getDefaultReader(s: bin.ReadableStream) -> bin.ReadableStreamDefaultReader
+end
+
+#extern(js, method: "read", raw: true, async: true)
+fn readStreamChunk(r: bin.ReadableStreamDefaultReader) -> col.JsObject ! {Async}
+end
+
+#extern(js, get: "done", raw: true)
+fn chunkDone(c: col.JsObject) -> Bool
+end
+
+#extern(js, get: "value", raw: true)
+fn chunkValue(c: col.JsObject) -> Option<bin.Uint8Array>
+end
+
+#extern(js, method: "decode", raw: true)
+fn decodeBytes(dec: bin.TextDecoder, arr: bin.Uint8Array) -> String
+end
+
+#extern(js, method: "attachShadow", raw: true)
+fn attachShadowOpen(el: dom.Element, init: col.JsObject) -> dom.ShadowRoot
+end
+
+#extern(js, get: "instance", raw: true)
+fn wasmInstance(res: col.JsObject) -> col.JsObject
+end
+
+#extern(js, get: "exports", raw: true)
+fn wasmExports(inst: col.JsObject) -> col.JsObject
+end
+
+#extern(js, method: "add", raw: true, range: "i32")
+fn wasmCallAdd(exports: col.JsObject, a: Int, b: Int) -> Int
+end
+
+#extern(js, get: "result", raw: true)
+fn idbResultObj(req: sto.IDBRequest) -> col.JsObject
+end
+
+#extern(js, get: "result", raw: true)
+fn idbResultDb(req: sto.IDBOpenDBRequest) -> sto.IDBDatabase
+end
+
+#extern(js, method: "put", raw: true)
+fn idbPut(store: sto.IDBObjectStore, val: col.JsObject, key: String) -> sto.IDBRequest
+end
+
+#extern(js, method: "get", raw: true)
+fn idbGet(store: sto.IDBObjectStore, key: String) -> sto.IDBRequest
+end
+
+#extern(js, method: "contains", raw: true)
+fn domListContains(list: col.JsObject, name: String) -> Bool
+end
+
+fn runStreamingFetch() -> String ! {Async}
+    resp = net.fetch("/api/stream")
+    match resp.body with
+        None then "no-body"
+        Some(stream) then
+            reader = getDefaultReader(stream)
+            dec = bin.newTextDecoder()
+            parts: col.MutArray<String> = col.newMutArray()
+            loop do
+                chunk = readStreamChunk(reader)
+                if chunkDone(chunk) then
+                    break
+                end
+                match chunkValue(chunk) with
+                    Some(bytes) then _ = parts.push(decodeBytes(dec, bytes))
+                    None then ()
+                end
+            end
+            parts.join("+")
+    end
+end
+
+struct CancelTestResult
+    timedOut: Bool
+    aborted: Bool
+end
+
+fn runCancelFetchTest() -> CancelTestResult ! {Async}
+    sigRef: Ref<Option<AbortSignal>> = Ref.new(None)
+    res = Async.timeout(40) do
+        sig = Async.signal()
+        sigRef.set(Some(sig))
+        init = col.newJsObject()
+        init["signal"] = sig
+        _ = net.fetchInit("/api/slow", init)
+        "done"
+    end
+    timedOut = match res with
+        None then true
+        Some(_) then false
+    end
+    aborted = match sigRef.get() with
+        Some(s) then s.aborted
+        None then false
+    end
+    CancelTestResult(timedOut: timedOut, aborted: aborted)
+end
+
+fn runWasmTest() -> Int ! {Async}
+    -- Minimal valid WebAssembly binary: (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+    raw: col.MutArray<Int> = col.newMutArray()
+    vals = [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+    ]
+    for b in vals do
+        _ = raw.push(b)
+    end
+    bytes = bin.newUint8ArrayFromArray(raw)
+    if not bin.wasmValidate(bytes) then
+        return -1
+    end
+    instObj = bin.wasmInstantiate(bytes, col.newJsObject())
+    exports = wasmExports(wasmInstance(instObj))
+    wasmCallAdd(exports, 19, 23)
+end
+
+export fn mountApp(root: dom.Element) ! {Async}
+    doc = dom.document()
+    wrap = html.createDiv(doc, "div")
+    wrap.id = "platform-wrap"
+    _ = root.appendChild(wrap)
+
+    -- 1. Shadow DOM + Constructable CSSStyleSheet
+    host = html.createDiv(doc, "div")
+    host.id = "shadow-host"
+    _ = wrap.appendChild(host)
+    shInit = col.newJsObject()
+    shInit["mode"] = "open"
+    shadow = attachShadowOpen(host, shInit)
+    sheet = css.newCSSStyleSheet()
+    sheet.replaceSync(".badge \{ color: rgb(12, 34, 56); \}")
+    sheets: col.MutArray<css.CSSStyleSheet> = col.newMutArray()
+    _ = sheets.push(sheet)
+    shadow.setAdoptedStyleSheetsArr(sheets)
+    badge = html.createDiv(doc, "div")
+    badge.className = "badge"
+    badge.textContent = "shadow-ok"
+    _ = shadow.appendChild(badge)
+    shadowColor = html.getComputedStyle(badge).getPropertyValue("color")
+
+    -- 2. MutationObserver + ResizeObserver + IntersectionObserver
+    mutCount = rx.createSignal(0)
+    resizeCount = rx.createSignal(0)
+    intersectCount = rx.createSignal(0)
+
+    obsBox = html.createHTMLElement(doc, "div")
+    obsBox.id = "obs-box"
+    obsBox.style.setProperty("width", "120px")
+    obsBox.style.setProperty("height", "40px")
+    _ = wrap.appendChild(obsBox)
+
+    mo = dom.newMutationObserver(do |recs: col.MutArray<dom.MutationRecord>, _o: dom.MutationObserver|
+        mutCount.set(mutCount.peek() + recs.length)
+    end)
+    moOpts = col.newJsObject()
+    moOpts["childList"] = true
+    moOpts["attributes"] = true
+    mo.observeOpt(obsBox, Some(moOpts))
+    obsBox.setAttribute("data-ping", "1")
+    _ = obsBox.appendChild(doc.createTextNode("observed"))
+
+    ro = obs.newResizeObserver(do |entries: col.MutArray<obs.ResizeObserverEntry>, _o: obs.ResizeObserver|
+        resizeCount.set(resizeCount.peek() + entries.length)
+    end)
+    ro.observe(obsBox)
+
+    io = obs.newIntersectionObserver(do |entries: col.MutArray<obs.IntersectionObserverEntry>, _o: obs.IntersectionObserver|
+        intersectCount.set(intersectCount.peek() + entries.length)
+    end)
+    io.observe(obsBox)
+
+    -- 3. localStorage + IndexedDB
+    ls = sto.localStorage()
+    ls.setItem("exp_key", "exp_val_42")
+    lsVal = match ls.getItem("exp_key") with
+        Some(v) then v
+        None then "missing"
+    end
+
+    idbVal = rx.createSignal("pending")
+    openReq = sto.indexedDB().openOpt("exp_test_db", Some(1))
+    openReq.addEventListener("upgradeneeded", do |_e: ev.Event|
+        db = idbResultDb(openReq)
+        if not domListContains(db.objectStoreNames, "kv") then
+            _ = db.createObjectStore("kv")
+        end
+    end)
+    openReq.addEventListener("success", do |_e: ev.Event|
+        db = idbResultDb(openReq)
+        tx = db.transactionOpt("kv", Some("readwrite"), None)
+        store = tx.objectStore("kv")
+        rec = col.newJsObject()
+        rec["v"] = "idb-ok-99"
+        _ = idbPut(store, rec, "k1")
+        tx.addEventListener("complete", do |_ce: ev.Event|
+            tx2 = db.transaction("kv")
+            req2 = idbGet(tx2.objectStore("kv"), "k1")
+            req2.addEventListener("success", do |_ge: ev.Event|
+                obj = idbResultObj(req2)
+                idbVal.set(col.jsString(obj["v"]))
+            end)
+        end)
+    end)
+
+    -- 4. SSR + In-Place Client Hydration preserving exact DOM node identity
+    ssrBox = html.createDiv(doc, "div")
+    ssrBox.id = "ssr-box"
+    ssrBox.innerHTML = ssr.renderToString(do
+        slot = ssr.ssrTextSlot(11, "0")
+        emptySlot = ssr.ssrTextSlot(12, "")
+        btnHtml = ssr.ssrHydrateEl(
+            10,
+            "button",
+            [ssr.attr("id", "hyd-btn"), ssr.attr("type", "button")],
+            "Count: {slot}",
+        )
+        emptyHtml = ssr.ssrEl("span", [ssr.attr("id", "hyd-empty")], emptySlot)
+        "{btnHtml}{emptyHtml}<!--exp:h:invalid--><span data-exp-h=\"bad\"></span>"
+    end)
+    _ = wrap.appendChild(ssrBox)
+    beforeBtn = doc.getElementById("hyd-btn")
+    hydCount = rx.createSignal(0)
+    _ = hyd.hydrate(ssrBox, do |cursor: hyd.HydrationCursor|
+        _ = hyd.hydrateText(cursor, 11, do
+            "{hydCount.get()}"
+        end)
+        _ = hyd.hydrateText(cursor, 12, do
+            c = hydCount.get()
+            if c == 0 then "" else "ok-{c}" end
+        end)
+        _ = hyd.hydrateClick(cursor, 10, do |_e: ev.Event|
+            hydCount.set(hydCount.peek() + 1)
+        end)
+    end)
+    afterBtn = doc.getElementById("hyd-btn")
+    sameIdentity = match beforeBtn with
+        Some(a) then
+            match afterBtn with
+                Some(b) then refEq(a, b)
+                None then false
+            end
+        None then false
+    end
+
+    -- 5. Streaming Fetch + AbortSignal Cancel + WebAssembly
+    streamRes = runStreamingFetch()
+    cancelRes = runCancelFetchTest()
+    wasmRes = runWasmTest()
+
+    -- Give observers & IDB a tick to settle
+    Async.sleep(60)
+
+    out = html.createDiv(doc, "div")
+    out.id = "platform-report"
+    fdom.bindTextContent(out, do
+        "shadow={shadowColor}|mut={mutCount.get()}|resize={resizeCount.get()}|intersect={intersectCount.get()}|ls={lsVal}|idb={idbVal.get()}|hydSame={sameIdentity}|hydCnt={hydCount.get()}|stream={streamRes}|aborted={cancelRes.aborted}|timedOut={cancelRes.timedOut}|wasm={wasmRes}"
+    end)
+    _ = wrap.appendChild(out)
+end

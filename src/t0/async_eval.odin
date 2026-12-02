@@ -315,11 +315,56 @@ detach_suspended_fiber :: proc(vm: ^T0_VM, f: ^Fiber_State) {
 }
 
 @(private = "file")
+run_sync_cancel_hook :: proc(vm: ^T0_VM, scope_id: u32, cb: Val) {
+	if cb.kind != .Closure {
+		return
+	}
+	hf: Fiber_State
+	hf.status = .Running
+	hf.scope_id = 1
+	if !vm_invoke_callable(vm, &hf, cb, nil, nil, false) {
+		return
+	}
+	for step_fiber_once(vm, &hf) {}
+	if hf.unwind.kind == .Defect && scope_id > 0 && scope_id < vm.scope_len {
+		sc := &vm.scopes[scope_id]
+		if !sc.has_failure && !sc.has_defect && !sc.is_race {
+			sc.has_defect = true
+			sc.defect_kind = hf.unwind.defect_kind
+			sc.defect_msg = hf.unwind.defect_msg
+		}
+	}
+}
+
+@(private = "file")
+fire_scope_cancel_hooks :: proc(vm: ^T0_VM, scope_id: u32) {
+	sc := &vm.scopes[scope_id]
+	if sc.signal_ref != INVALID_REF && u32(sc.signal_ref) < vm.ref_len {
+		vm.refs[u32(sc.signal_ref)] = val_bool(true)
+	}
+	n := sc.cancel_len
+	sc.cancel_free_head = 0
+	for i := u32(0); i < n; i += 1 {
+		e := &vm.scopes[scope_id].cancel_hooks[i]
+		if !e.active {
+			continue
+		}
+		cb := e.cb
+		e.active = false
+		e.cb = val_unit()
+		e.gen += 1
+		run_sync_cancel_hook(vm, scope_id, cb)
+	}
+	vm.scopes[scope_id].cancel_len = 0
+}
+
+@(private = "file")
 cancel_scope_children_lifo :: proc(vm: ^T0_VM, scope_id: u32, skip: Fiber_Id = INVALID_FIBER) {
 	if scope_id == 0 || scope_id >= vm.scope_len {
 		return
 	}
 	vm.scopes[scope_id].cancelled = true
+	fire_scope_cancel_hooks(vm, scope_id)
 	if vm.scopes[scope_id].timeout_waiter != INVALID_FIBER &&
 		vm.scopes[scope_id].timeout_timer < vm.timer_len {
 		vm.timers[vm.scopes[scope_id].timeout_timer].active = false
@@ -1190,7 +1235,7 @@ init_async_combinator_state :: proc(
 	case .Timeout, .Retry, .Sem_Hold:
 		return init_async_comb_timed(f, kind, args, st)
 	case .Spawn, .Join, .Cancel, .Status, .Sleep, .Now, .Yield, .Sem_New, .Chan_New, .Chan_Bounded,
-		.Chan_Send, .Chan_Recv, .Chan_Close:
+		.Chan_Send, .Chan_Recv, .Chan_Close, .Signal, .On_Cancel:
 		unreachable()
 	}
 	return true
@@ -1287,7 +1332,7 @@ step_async_chan_sem_prim :: proc(
 		}
 		eval_chan_close(vm, f, vb, args[0].data.chan_id)
 	case .Scope, .Spawn, .Join, .Cancel, .Status, .All_List, .All_Record, .Race, .Timeout, .Retry,
-		.Parallel, .Sleep, .Now, .Yield, .Sem_Hold:
+		.Parallel, .Sleep, .Now, .Yield, .Sem_Hold, .Signal, .On_Cancel:
 		unreachable()
 	}
 }
@@ -1343,6 +1388,100 @@ step_async_fiber_prim :: proc(
 	f.wait_target = u32(tid)
 	f.status = .Suspended
 	_ = append_fiber_id(vm, &tf.join_waiters, &tf.join_len, f.id)
+}
+
+@(private = "file")
+eval_async_signal_or_cancel :: proc(
+	vm: ^T0_VM,
+	f: ^Fiber_State,
+	vb: u32,
+	kind: core_ir.Async_Prim_Kind,
+	args: []Val,
+) {
+	sid := f.scope_id
+	if sid == 0 || sid >= vm.scope_len {
+		finish_eval_node(vm, f, vb, val_unit())
+		return
+	}
+	sc := &vm.scopes[sid]
+	if kind == .Signal {
+		if sc.signal_ref == INVALID_REF {
+			if int(vm.ref_len) >= len(vm.refs) {
+				ncap := min(MAX_T0_REFS, u32(len(vm.refs)) * 2)
+				grown, ok := t0_grow_slice(vm.eval_alloc, vm.refs, ncap)
+				if !ok {
+					vm_fail_oom(f)
+					return
+				}
+				vm.refs = grown
+			}
+			rid := Ref_Id(vm.ref_len)
+			vm.refs[vm.ref_len] = val_bool(is_fiber_or_scope_cancelled(vm, f))
+			vm.ref_len += 1
+			sc.signal_ref = rid
+		}
+		finish_eval_node(vm, f, vb, val_ref(sc.signal_ref))
+		return
+	}
+	if len(args) < 1 {
+		vm_trap_defect(f, .Unreachable, "onCancel missing callback")
+		return
+	}
+	idx := u32(0)
+	gen := u32(0)
+	if is_fiber_or_scope_cancelled(vm, f) {
+		run_sync_cancel_hook(vm, sid, args[0])
+		sid = 0
+	} else {
+		reg_ok: bool
+		idx, gen, reg_ok = register_scope_cancel_hook(vm, f, sc, args[0])
+		if !reg_ok {
+			return
+		}
+	}
+	caps, ok := t0_alloc_slice(vm.eval_alloc, Val, 3)
+	if !ok {
+		vm_fail_oom(f)
+		return
+	}
+	caps[0] = val_int(i64(sid))
+	caps[1] = val_int(i64(idx))
+	caps[2] = val_int(i64(gen))
+	unsub, cok := val_make_closure(vm.eval_alloc, base.INVALID_FUNC, caps)
+	if !cok {
+		vm_fail_oom(f)
+		return
+	}
+	finish_eval_node(vm, f, vb, unsub)
+}
+
+@(private = "file")
+register_scope_cancel_hook :: proc(
+	vm: ^T0_VM,
+	f: ^Fiber_State,
+	sc: ^Async_Scope_Obj,
+	cb: Val,
+) -> (u32, u32, bool) {
+	idx, gen: u32
+	if sc.cancel_free_head > 0 {
+		idx = sc.cancel_free_head - 1
+		sc.cancel_free_head = sc.cancel_hooks[idx].next_free
+		gen = sc.cancel_hooks[idx].gen
+	} else {
+		if int(sc.cancel_len) >= len(sc.cancel_hooks) {
+			ncap := max(u32(4), u32(len(sc.cancel_hooks)) * 2)
+			grown, ok := t0_grow_slice(vm.eval_alloc, sc.cancel_hooks, ncap)
+			if !ok {
+				vm_fail_oom(f)
+				return 0, 0, false
+			}
+			sc.cancel_hooks = grown
+		}
+		idx = sc.cancel_len
+		sc.cancel_len += 1
+	}
+	sc.cancel_hooks[idx] = Cancel_Hook_Entry{cb = cb, gen = gen, active = true}
+	return idx, gen, true
 }
 
 @(private = "file")
@@ -1403,6 +1542,8 @@ step_async_leaf_prim :: proc(
 		step_async_fiber_prim(vm, f, frame, kind, args)
 	case .Sem_New, .Chan_New, .Chan_Bounded, .Chan_Send, .Chan_Recv, .Chan_Close:
 		step_async_chan_sem_prim(vm, f, vb, kind, args)
+	case .Signal, .On_Cancel:
+		eval_async_signal_or_cancel(vm, f, vb, kind, args)
 	case .Scope, .All_List, .All_Record, .Race, .Timeout, .Retry, .Parallel, .Sem_Hold:
 		unreachable()
 	}
@@ -1422,7 +1563,7 @@ step_async_prim_node :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 	case .Scope, .All_List, .All_Record, .Race, .Timeout, .Retry, .Parallel, .Sem_Hold:
 		launch_async_combinator(vm, f, frame, kind, args)
 	case .Spawn, .Join, .Cancel, .Status, .Sleep, .Now, .Yield, .Sem_New, .Chan_New, .Chan_Bounded,
-		.Chan_Send, .Chan_Recv, .Chan_Close:
+		.Chan_Send, .Chan_Recv, .Chan_Close, .Signal, .On_Cancel:
 		step_async_leaf_prim(vm, f, frame, kind, args)
 	}
 }
@@ -1937,7 +2078,7 @@ step_async_comb :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 	case .Retry, .Sem_Hold:
 		step_async_retry_sem_hold(vm, f, frame)
 	case .Spawn, .Join, .Cancel, .Status, .Sleep, .Now, .Yield, .Sem_New, .Chan_New, .Chan_Bounded,
-		.Chan_Send, .Chan_Recv, .Chan_Close:
+		.Chan_Send, .Chan_Recv, .Chan_Close, .Signal, .On_Cancel:
 		unreachable()
 	}
 }

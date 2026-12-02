@@ -1,0 +1,705 @@
+-- Exp Fine-Grained Reactive Core (100% Exp, zero handwritten JS runtime)
+-- Glitch-free push-pull signals, lazy memos, render/async effects, ownership roots,
+-- batching, untracking, context, and AbortSignal-integrated async resources.
+-- Optimized with inline single-dep/single-sub fast slots, zero-churn dependency reuse,
+-- and lazy collection allocation (0 empty arrays allocated on leaf signals/effects).
+
+import col = "web/collections"
+import ev = "web/events"
+
+-- Node states:
+--   0 = CLEAN
+--   1 = CHECK (upstream memo may have changed)
+--   2 = DIRTY (must recompute)
+--   3 = DISPOSED
+-- Node kinds:
+--   0 = Signal
+--   1 = Memo
+--   2 = Effect
+--   3 = Root
+
+export struct ReactiveNode
+    mut kind: Int
+    mut state: Int
+    mut version: Float
+    mut queued: Bool
+    mut updateFn: () -> Bool
+    -- Fast inline slot for 1st dependency (0 Array alloc for 1-dep effects/memos)
+    mut dep0: Option<ReactiveNode>
+    mut depVer0: Float
+    mut depCursor: Int
+    mut deps: Option<col.MutArray<ReactiveNode>>
+    mut depVersions: Option<col.MutArray<Float>>
+    -- Fast inline slot for 1st subscriber (0 Array alloc for 1-sub signals/memos)
+    mut sub0: Option<ReactiveNode>
+    mut subs: Option<col.MutArray<ReactiveNode>>
+    -- Lazy ownership arrays (0 Array alloc when unused)
+    mut cleanups: Option<col.MutArray<() -> Unit>>
+    mut children: Option<col.MutArray<ReactiveNode>>
+end
+
+struct RuntimeState
+    mut activeObserver: Option<ReactiveNode>
+    mut activeOwner: Option<ReactiveNode>
+    mut batchDepth: Int
+    mut flushing: Bool
+    mut effectQueue: col.MutArray<ReactiveNode>
+end
+
+rt = RuntimeState(
+    activeObserver: None,
+    activeOwner: None,
+    batchDepth: 0,
+    flushing: false,
+    effectQueue: col.newMutArray(),
+)
+
+fn noopUpdate() -> Bool
+    false
+end
+
+fn makeNode(kind: Int, state: Int, updateFn: () -> Bool, owner: Option<ReactiveNode>) -> ReactiveNode
+    node = ReactiveNode(
+        kind: kind,
+        state: state,
+        version: 0.0,
+        queued: false,
+        updateFn: updateFn,
+        dep0: None,
+        depVer0: 0.0,
+        depCursor: 0,
+        deps: None,
+        depVersions: None,
+        sub0: None,
+        subs: None,
+        cleanups: None,
+        children: None,
+    )
+    match owner with
+        Some(p) then
+            match p.children with
+                Some(arr) then _ = arr.push(node)
+                None then
+                    arr: col.MutArray<ReactiveNode> = col.newMutArray()
+                    _ = arr.push(node)
+                    p.children = Some(arr)
+            end
+        None then ()
+    end
+    node
+end
+
+fn addSub(source: ReactiveNode, target: ReactiveNode)
+    match source.sub0 with
+        None then source.sub0 = Some(target)
+        Some(s0) then
+            if refEq(s0, target) then
+                return ()
+            end
+            match source.subs with
+                Some(arr) then
+                    for i in 0..arr.length do
+                        if refEq(arr[i], target) then
+                            return ()
+                        end
+                    end
+                    _ = arr.push(target)
+                None then
+                    arr: col.MutArray<ReactiveNode> = col.newMutArray()
+                    _ = arr.push(target)
+                    source.subs = Some(arr)
+            end
+    end
+end
+
+fn removeSub(source: ReactiveNode, target: ReactiveNode)
+    match source.sub0 with
+        Some(s0) then
+            if refEq(s0, target) then
+                match source.subs with
+                    Some(arr) then
+                        if arr.length > 0 then
+                            source.sub0 = arr.pop()
+                        else
+                            source.sub0 = None
+                        end
+                    None then source.sub0 = None
+                end
+                return ()
+            end
+        None then ()
+    end
+    match source.subs with
+        Some(arr) then
+            n = arr.length
+            for i in 0..n do
+                if refEq(arr[i], target) then
+                    last = n - 1
+                    if i != last then
+                        arr[i] = arr[last]
+                    end
+                    arr.length = last
+                    break
+                end
+            end
+        None then ()
+    end
+end
+
+fn clearDepsFrom(node: ReactiveNode, keepCount: Int)
+    if keepCount == 0 then
+        match node.dep0 with
+            Some(d0) then
+                removeSub(d0, node)
+                node.dep0 = None
+            None then ()
+        end
+    end
+    match node.deps with
+        Some(arr) then
+            startIdx = if keepCount > 1 then keepCount - 1 else 0 end
+            n = arr.length
+            if startIdx < n then
+                for i in startIdx..n do
+                    removeSub(arr[i], node)
+                end
+                arr.length = startIdx
+                match node.depVersions with
+                    Some(vs) then vs.length = startIdx
+                    None then ()
+                end
+            end
+        None then ()
+    end
+end
+
+fn runCleanups(node: ReactiveNode)
+    match node.cleanups with
+        Some(cs) then
+            n = cs.length
+            if n > 0 then
+                i = n - 1
+                while i >= 0 do
+                    cb = cs[i]
+                    cb()
+                    i = i - 1
+                end
+                cs.length = 0
+            end
+        None then ()
+    end
+end
+
+fn disposeChildren(node: ReactiveNode)
+    match node.children with
+        Some(kids) then
+            klen = kids.length
+            if klen > 0 then
+                i = klen - 1
+                while i >= 0 do
+                    dispose(kids[i])
+                    i = i - 1
+                end
+                kids.length = 0
+            end
+        None then ()
+    end
+end
+
+export fn dispose(node: ReactiveNode)
+    if node.state == 3 then
+        return ()
+    end
+    node.state = 3
+    disposeChildren(node)
+    runCleanups(node)
+    clearDepsFrom(node, 0)
+    node.sub0 = None
+    match node.subs with
+        Some(s) then s.length = 0
+        None then ()
+    end
+end
+
+fn trackDep(source: ReactiveNode)
+    match rt.activeObserver with
+        None then ()
+        Some(obs) then
+            cur = obs.depCursor
+            if cur == 0 then
+                match obs.dep0 with
+                    Some(d0) then
+                        if refEq(d0, source) then
+                            obs.depVer0 = source.version
+                            obs.depCursor = 1
+                            return ()
+                        end
+                        match obs.deps with
+                            Some(arr) then
+                                for j in 0..arr.length do
+                                    if refEq(arr[j], source) then
+                                        arr[j] = d0
+                                        match obs.depVersions with
+                                            Some(vs) then vs[j] = obs.depVer0
+                                            None then ()
+                                        end
+                                        obs.dep0 = Some(source)
+                                        obs.depVer0 = source.version
+                                        obs.depCursor = 1
+                                        return ()
+                                    end
+                                end
+                            None then ()
+                        end
+                        removeSub(d0, obs)
+                    None then ()
+                end
+                obs.dep0 = Some(source)
+                obs.depVer0 = source.version
+                obs.depCursor = 1
+                addSub(source, obs)
+                return ()
+            end
+            -- Fast dedup against slot 0
+            match obs.dep0 with
+                Some(d0) then
+                    if refEq(d0, source) then
+                        return ()
+                    end
+                None then ()
+            end
+            extraIdx = cur - 1
+            match obs.deps with
+                Some(arr) then
+                    if extraIdx < arr.length and refEq(arr[extraIdx], source) then
+                        match obs.depVersions with
+                            Some(vs) then vs[extraIdx] = source.version
+                            None then ()
+                        end
+                        obs.depCursor = cur + 1
+                        return ()
+                    end
+                    for i in 0..extraIdx do
+                        if refEq(arr[i], source) then
+                            return ()
+                        end
+                    end
+                    if extraIdx < arr.length then
+                        for j in (extraIdx + 1)..arr.length do
+                            if refEq(arr[j], source) then
+                                displaced = arr[extraIdx]
+                                arr[extraIdx] = source
+                                arr[j] = displaced
+                                match obs.depVersions with
+                                    Some(vs) then
+                                        displacedVer = vs[extraIdx]
+                                        vs[extraIdx] = source.version
+                                        vs[j] = displacedVer
+                                    None then ()
+                                end
+                                obs.depCursor = cur + 1
+                                return ()
+                            end
+                        end
+                        removeSub(arr[extraIdx], obs)
+                        arr[extraIdx] = source
+                        match obs.depVersions with
+                            Some(vs) then vs[extraIdx] = source.version
+                            None then ()
+                        end
+                    else
+                        _ = arr.push(source)
+                        match obs.depVersions with
+                            Some(vs) then _ = vs.push(source.version)
+                            None then ()
+                        end
+                    end
+                    obs.depCursor = cur + 1
+                    addSub(source, obs)
+                None then
+                    arr: col.MutArray<ReactiveNode> = col.newMutArray()
+                    vs: col.MutArray<Float> = col.newMutArray()
+                    _ = arr.push(source)
+                    _ = vs.push(source.version)
+                    obs.deps = Some(arr)
+                    obs.depVersions = Some(vs)
+                    obs.depCursor = cur + 1
+                    addSub(source, obs)
+            end
+    end
+end
+
+fn markSub(sub: ReactiveNode, markState: Int)
+    if sub.state == 3 then
+        return ()
+    end
+    if sub.kind == 1 then
+        if sub.state < markState then
+            sub.state = markState
+            markDownstream(sub, 1)
+        end
+    else if sub.kind == 2 then
+        if sub.state < markState then
+            sub.state = markState
+        end
+        if not sub.queued then
+            sub.queued = true
+            _ = rt.effectQueue.push(sub)
+        end
+    end
+end
+
+fn markDownstream(source: ReactiveNode, markState: Int)
+    match source.sub0 with
+        Some(s0) then markSub(s0, markState)
+        None then ()
+    end
+    match source.subs with
+        Some(subs) then
+            for i in 0..subs.length do
+                markSub(subs[i], markState)
+            end
+        None then ()
+    end
+end
+
+fn checkUpstream(node: ReactiveNode) -> Bool
+    match node.dep0 with
+        Some(d0) then
+            if d0.kind == 1 and d0.state != 0 then
+                _ = updateNode(d0)
+            end
+            if d0.version != node.depVer0 then
+                return true
+            end
+        None then ()
+    end
+    match node.deps with
+        Some(deps) then
+            match node.depVersions with
+                Some(vers) then
+                    for i in 0..deps.length do
+                        dep = deps[i]
+                        if dep.kind == 1 and dep.state != 0 then
+                            _ = updateNode(dep)
+                        end
+                        if dep.version != vers[i] then
+                            return true
+                        end
+                    end
+                None then ()
+            end
+        None then ()
+    end
+    false
+end
+
+fn updateNode(node: ReactiveNode) -> Bool
+    if node.state == 3 or node.state == 0 then
+        return false
+    end
+    if node.state == 1 then
+        if not checkUpstream(node) then
+            node.state = 0
+            return false
+        end
+        node.state = 2
+    end
+    disposeChildren(node)
+    runCleanups(node)
+    if node.state == 3 then
+        return false
+    end
+    node.depCursor = 0
+    node.queued = false
+    node.state = 0
+    prevObs = rt.activeObserver
+    prevOwner = rt.activeOwner
+    rt.activeObserver = Some(node)
+    rt.activeOwner = Some(node)
+    defer do
+        rt.activeObserver = prevObs
+        rt.activeOwner = prevOwner
+    end
+    f = node.updateFn
+    changed = f()
+    if node.state == 3 then
+        clearDepsFrom(node, 0)
+        return false
+    end
+    clearDepsFrom(node, node.depCursor)
+    if changed then
+        node.version = node.version + 1.0
+    end
+    changed
+end
+
+fn flush()
+    if rt.flushing or rt.batchDepth > 0 then
+        return ()
+    end
+    rt.flushing = true
+    idx = 0
+    defer do
+        while idx < rt.effectQueue.length do
+            rt.effectQueue[idx].queued = false
+            idx = idx + 1
+        end
+        rt.effectQueue.length = 0
+        rt.flushing = false
+    end
+    while idx < rt.effectQueue.length do
+        eff = rt.effectQueue[idx]
+        idx = idx + 1
+        eff.queued = false
+        if eff.state != 3 and eff.state != 0 then
+            _ = updateNode(eff)
+        end
+    end
+end
+
+export fn createRoot<a>(body: (() -> Unit) -> a) -> a
+    root = makeNode(3, 0, noopUpdate, None)
+    prevOwner = rt.activeOwner
+    prevObs = rt.activeObserver
+    rt.activeOwner = Some(root)
+    rt.activeObserver = None
+    defer do
+        rt.activeOwner = prevOwner
+        rt.activeObserver = prevObs
+    end
+    disposer = do
+        dispose(root)
+    end
+    body(disposer)
+end
+
+export fn onCleanup(cb: () -> Unit)
+    match rt.activeOwner with
+        Some(owner) then
+            if owner.state != 3 then
+                match owner.cleanups with
+                    Some(arr) then _ = arr.push(cb)
+                    None then
+                        arr: col.MutArray<() -> Unit> = col.newMutArray()
+                        _ = arr.push(cb)
+                        owner.cleanups = Some(arr)
+                end
+            end
+        None then ()
+    end
+end
+
+export fn untrack<a>(body: () -> a) -> a
+    prevObs = rt.activeObserver
+    rt.activeObserver = None
+    defer do
+        rt.activeObserver = prevObs
+    end
+    body()
+end
+
+export fn batch<a>(body: () -> a) -> a
+    rt.batchDepth = rt.batchDepth + 1
+    defer do
+        rt.batchDepth = rt.batchDepth - 1
+        if rt.batchDepth == 0 then
+            flush()
+        end
+    end
+    body()
+end
+
+-- Signal<t>: zero-wrapper mutable reactive cell
+export struct Signal<t>
+    mut value: t
+    node: ReactiveNode
+end
+
+export fn createSignal<t>(initial: t) -> Signal<t>
+    Signal(value: initial, node: makeNode(0, 0, noopUpdate, None))
+end
+
+export fn Signal.get<t>(self) -> t
+    trackDep(self.node)
+    self.value
+end
+
+export fn Signal.peek<t>(self) -> t
+    self.value
+end
+
+export fn Signal.set<t>(self, next: t) where t: Eq
+    if self.value == next then
+        return ()
+    end
+    self.value = next
+    self.node.version = self.node.version + 1.0
+    markDownstream(self.node, 2)
+    if rt.batchDepth == 0 then
+        flush()
+    end
+end
+
+export fn Signal.setForce<t>(self, next: t)
+    self.value = next
+    self.node.version = self.node.version + 1.0
+    markDownstream(self.node, 2)
+    if rt.batchDepth == 0 then
+        flush()
+    end
+end
+
+export fn Signal.update<t>(self, f: (t) -> t) where t: Eq
+    self.set(f(self.value))
+end
+
+-- Memo<t>: glitch-free derived computation (1 initial run, lazy push-pull updates)
+export struct Memo<t>
+    mut value: t
+    node: ReactiveNode
+end
+
+export fn createMemo<t>(compute: () -> t) -> Memo<t> where t: Eq
+    node = makeNode(1, 0, noopUpdate, rt.activeOwner)
+    prevObs = rt.activeObserver
+    prevOwner = rt.activeOwner
+    rt.activeObserver = Some(node)
+    rt.activeOwner = Some(node)
+    defer do
+        rt.activeObserver = prevObs
+        rt.activeOwner = prevOwner
+    end
+    initial = compute()
+    memo = Memo(value: initial, node: node)
+    node.updateFn = do
+        next = compute()
+        if memo.value == next then
+            false
+        else
+            memo.value = next
+            true
+        end
+    end
+    memo
+end
+
+export fn Memo.get<t>(self) -> t
+    if self.node.state != 0 then
+        _ = updateNode(self.node)
+    end
+    trackDep(self.node)
+    self.value
+end
+
+export fn Memo.peek<t>(self) -> t
+    if self.node.state != 0 then
+        _ = updateNode(self.node)
+    end
+    self.value
+end
+
+-- Render & side-effect computations
+export fn createRenderEffect(run: () -> Unit) -> ReactiveNode
+    node = makeNode(2, 2, noopUpdate, rt.activeOwner)
+    node.updateFn = do
+        run()
+        false
+    end
+    _ = updateNode(node)
+    node
+end
+
+export fn createEffect(run: () -> Unit) -> ReactiveNode
+    createRenderEffect(run)
+end
+
+-- Scoped Context (type-safe, zero boxing, O(1) stack read)
+export struct Context<t>
+    defaultVal: t
+    stack: col.MutArray<t>
+end
+
+export fn createContext<t>(defaultVal: t) -> Context<t>
+    Context(defaultVal: defaultVal, stack: col.newMutArray())
+end
+
+export fn provideContext<t, a>(ctx: Context<t>, value: t, body: () -> a) -> a
+    _ = ctx.stack.push(value)
+    defer do
+        _ = ctx.stack.pop()
+    end
+    body()
+end
+
+export fn useContext<t>(ctx: Context<t>) -> t
+    n = ctx.stack.length
+    if n == 0 then
+        ctx.defaultVal
+    else
+        ctx.stack[n - 1]
+    end
+end
+
+-- Resource<t>: structured async resource with automatic AbortController cancellation
+export struct Resource<t>
+    data: Signal<Option<t>>
+    loading: Signal<Bool>
+    error: Signal<Option<String>>
+    mut activeCtrl: Option<ev.AbortController>
+    mut seq: Int
+end
+
+export fn createResource<s, t>(
+    source: () -> s,
+    fetcher: (s, AbortSignal, (t) -> Unit, (String) -> Unit) -> Unit,
+) -> Resource<t>
+    res = Resource(
+        data: createSignal(None),
+        loading: createSignal(false),
+        error: createSignal(None),
+        activeCtrl: None,
+        seq: 0,
+    )
+    _ = createRenderEffect(do
+        key = source()
+        match res.activeCtrl with
+            Some(prev) then prev.abort()
+            None then ()
+        end
+        ctrl = ev.newAbortController()
+        res.activeCtrl = Some(ctrl)
+        mySeq = res.seq + 1
+        res.seq = mySeq
+        batch(do
+            res.loading.set(true)
+            res.error.set(None)
+        end)
+        onCleanup(do
+            ctrl.abort()
+        end)
+        untrack(do
+            fetcher(
+                key,
+                ctrl.signal,
+                do |val: t|
+                    if res.seq == mySeq and not ctrl.signal.aborted then
+                        batch(do
+                            res.data.setForce(Some(val))
+                            res.loading.set(false)
+                        end)
+                    end
+                end,
+                do |msg: String|
+                    if res.seq == mySeq and not ctrl.signal.aborted then
+                        batch(do
+                            res.error.set(Some(msg))
+                            res.loading.set(false)
+                        end)
+                    end
+                end,
+            )
+        end)
+    end)
+    res
+end

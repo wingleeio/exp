@@ -1,0 +1,9 @@
+-- feature: p3.interop.extern_module_global
+-- expect-error: E0055
+
+#extern(js, type: "Box")
+type Box
+
+#extern(js, index_get: false, raw: true)
+fn Box.at(self, i: Int) -> Int
+end

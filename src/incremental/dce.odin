@@ -211,7 +211,7 @@ dce_visit_extra_data_node :: proc(st: ^Dce_State, op: core_ir.Core_Op, d: core_i
 		if dce_check_extra(mod, d.a, 2) {
 			dce_mark_node(st, base.Core_Id(mod.extra[d.a]))
 		}
-	case .Binary_Op, .Record_Extend, .Range_New:
+	case .Binary_Op, .Record_Extend, .Range_New, .Variant_Field_Set:
 		dce_enqueue_extra_slice(st, d.a, 2)
 	case .List_Set, .List_Slice, .Map_Set, .If_Branch, .Assert_Eq:
 		dce_enqueue_extra_slice(st, d.a, 3)
@@ -342,7 +342,8 @@ dce_visit_extra_ctrl_node :: proc(st: ^Dce_State, op: core_ir.Core_Op, d: core_i
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -391,7 +392,8 @@ dce_visit_node :: proc(st: ^Dce_State, id: base.Core_Id) {
 		.Loop_While, .Try_Finally, .Assert_Cond:
 		dce_mark_node(st, base.Core_Id(d.a))
 		dce_mark_node(st, base.Core_Id(d.b))
-	case .Binary_Op, .Record_Extend, .Range_New, .Record_Get, .Variant_Field, .Record_Update,
+	case .Binary_Op, .Record_Extend, .Range_New, .Record_Get, .Variant_Field, .Variant_Field_Set,
+		.Record_Update,
 		.String_Concat, .Record_New, .Tuple_New, .List_New, .Seq, .Variant_New, .List_Op,
 		.Vector_Op, .Map_Op, .String_Op, .Bytes_Op, .List_Set, .List_Slice, .Map_Set,
 		.Map_New, .If_Branch, .Assert_Eq:
@@ -522,7 +524,8 @@ dce_remap_visited_nodes :: proc(
 			.Const_Bytes, .Local_Get, .Local_Set, .Unary_Op, .Binary_Op, .String_Concat,
 			.String_Format, .Eq_Value, .Compare_Value, .Record_New, .Record_Get, .Record_Update,
 			.Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag,
-			.Variant_Field, .Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap,
+			.Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some, .Option_Is_Some,
+			.Option_Unwrap,
 			.List_New, .List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice, .List_Op,
 			.Vector_Op, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get,
 			.Ref_Set, .Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int,

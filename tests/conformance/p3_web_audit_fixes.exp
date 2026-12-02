@@ -1,0 +1,217 @@
+-- feature: p3.interop.extern_module_global, p3.async.scope_cancellation
+-- skip-t0: true
+-- expect-stdout: c3_nested:77:true:5:88
+-- expect-stdout: c4_boxed_opt:Some(42):None:unit=true
+-- expect-stdout: c5_ancestor_abort:None:true
+-- expect-stdout: c5_dup_oncancel:1:2
+-- expect-stdout: c5_throwing_oncancel:sibling_cancelled=true:hook2_ran=true
+-- expect-stdout: m2_variadic:3:b
+-- expect-stdout: m3_throws_mut:caught=true
+-- expect-stdout: m7_asjsany:true:false
+-- expect-stdout: m7_abort_et:listener_fired=true
+-- expect-stdout: l1_cycle:ok=true
+
+import col = "web/collections"
+import ev = "web/events"
+
+struct Inner
+    val: Int
+end
+
+struct Outer
+    mut inner: Inner
+    mut xs: List<Int>
+end
+
+struct MutParseErr
+    mut message: String
+end
+
+struct CycleNode
+    id: Int
+    mut next: Option<CycleNode>
+end
+
+#extern(js, type: "Function")
+type JsFn
+
+#extern(js, new: "Function", raw: true)
+fn makeJsFn1(arg: String, body: String) -> JsFn
+end
+
+#extern(js, method: "call", raw: true, async: true)
+fn callJsAsync1(self: JsFn, thisArg: Option<col.JsAny>, sig: AbortSignal) -> Int ! {Async}
+end
+
+#extern(js, method: "call")
+fn callJsCycleCheck(self: JsFn, thisArg: Option<col.JsAny>, f: () -> CycleNode) -> Bool
+end
+
+#extern(js, global: "JSON.parse", throws: MutParseErr)
+fn parseJsonMut(s: String) -> col.JsAny ! {Fail<MutParseErr>}
+end
+
+#extern(js, global: "Object.is", raw: true)
+fn jsObjectIs(a: col.JsAny, b: col.JsAny) -> Bool
+end
+
+#extern(js, global: "Array.of", raw: true, variadic: true, omit_undefined: true)
+fn arrayOf(xs: List<String>) -> col.MutArray<String>
+end
+
+#extern(js, method: "push", raw: true)
+fn pushAsUnit<t>(self: col.MutArray<t>, value: t) -> Unit
+end
+
+export fn makeCycle() -> CycleNode
+    n = CycleNode(id: 7, next: None)
+    n.next = Some(n)
+    n
+end
+
+fn getOuter(o: Outer) -> Outer
+    o
+end
+
+export fn main()
+    -- C3: nested place assign mutates mut struct in place, preserving refEq
+    o = Outer(inner: Inner(val: 1), xs: [10, 20])
+    alias = o
+    o.inner.val = 77
+    o.xs[0] = 5
+    v77 = alias.inner.val
+    getOuter(o).inner.val = 88
+    print("c3_nested:{v77}:{refEq(o, alias)}:{alias.xs[0]}:{alias.inner.val}")
+
+    -- C4: polymorphic raw extern returning concrete boxed Option<Option<Int>> and non-discarded Unit
+    m: col.MutMap<String, Option<Int>> = col.newMutMap()
+    m.set("a", Some(42))
+    got = match m.get("a") with
+        Some(Some(v)) then "Some({v})"
+        Some(None) then "Some(None)"
+        None then "None"
+    end
+    missing = match m.get("missing") with
+        Some(_) then "Some"
+        None then "None"
+    end
+    arr: col.MutArray<Int> = col.newMutArray()
+    u = arr.pushAsUnit(1)
+    print("c4_boxed_opt:{got}:{missing}:unit={u == ()}")
+
+    -- C5: ancestor AbortSignal passed into spawned child cancels cleanly on outer Async.timeout
+    waitAbortFn = makeJsFn1(
+        "s",
+        "return new Promise((_, rej) => \{ const e = new Error('ab'); e.name = 'AbortError'; if (s.aborted) rej(e); else s.addEventListener('abort', () => rej(e)); \});",
+    )
+    savedSig: Ref<Option<AbortSignal>> = Ref.new(None)
+    toRes = Async.timeout(15) do
+        sig = Async.signal()
+        savedSig.set(Some(sig))
+        f = Async.spawn do
+            waitAbortFn.callJsAsync1(None, sig)
+        end
+        f.join()
+    end
+    ab = match savedSig.get() with
+        Some(s) then s.aborted
+        None then false
+    end
+    print("c5_ancestor_abort:{toRes}:{ab}")
+
+    -- C5: duplicate Async.onCancel registrations of same callback are independent
+    hits1 = Ref.new(0)
+    cb1 = do
+        hits1.set(hits1.get() + 1)
+    end
+    Async.scope do
+        f = Async.spawn do
+            u1 = Async.onCancel(cb1)
+            _ = Async.onCancel(cb1)
+            u1()
+            Async.sleep(5000)
+        end
+        Async.sleep(5)
+        f.cancel()
+    end
+    hits2 = Ref.new(0)
+    cb2 = do
+        hits2.set(hits2.get() + 1)
+    end
+    Async.scope do
+        f = Async.spawn do
+            _ = Async.onCancel(cb2)
+            _ = Async.onCancel(cb2)
+            Async.sleep(5000)
+        end
+        Async.sleep(5)
+        f.cancel()
+    end
+    print("c5_dup_oncancel:{hits1.get()}:{hits2.get()}")
+
+    -- C5: throwing Async.onCancel hook does not abort sibling cancellation or remaining hooks
+    sibCancelled = Ref.new(false)
+    hook2Ran = Ref.new(false)
+    _ = Async.race([
+        do
+            Async.sleep(2)
+            1
+        end,
+        do
+            _ = Async.onCancel do
+                panic("hook boom")
+            end
+            _ = Async.onCancel do
+                hook2Ran.set(true)
+            end
+            Async.sleep(5000)
+            2
+        end,
+        do
+            _ = Async.onCancel do
+                sibCancelled.set(true)
+            end
+            Async.sleep(5000)
+            3
+        end,
+    ])
+    print("c5_throwing_oncancel:sibling_cancelled={sibCancelled.get()}:hook2_ran={hook2Ran.get()}")
+
+    -- M2: variadic + omit_undefined
+    joined = arrayOf(["a", "b", "c"])
+    print("m2_variadic:{joined.length()}:{joined[1]}")
+
+    -- M3: throws targeting Struct_Plain (mut struct)
+    caught = handle
+        _ = parseJsonMut("\{bad")
+        false
+    with
+        fail(MutParseErr(message: msg)) => msg.len() > 0
+    end
+    print("m3_throws_mut:caught={caught}")
+
+    -- M7: asJsAny is zero-cost identity (does not box String/Bool via Object(...))
+    s1 = col.asJsAny("hi")
+    s2 = col.asJsAny("hi")
+    bAny = col.asJsAny(false)
+    print("m7_asjsany:{jsObjectIs(s1, s2)}:{col.jsBool(bAny)}")
+
+    -- M7: AbortSignal extends EventTarget -> addEventListener works directly!
+    evFired = Ref.new(false)
+    Async.scope do
+        f = Async.spawn do
+            sig = Async.signal()
+            sig.addEventListener("abort", do |_e: ev.Event|
+                evFired.set(true)
+            end)
+            Async.sleep(5000)
+        end
+        Async.sleep(5)
+        f.cancel()
+    end
+    print("m7_abort_et:listener_fired={evFired.get()}")
+
+    -- L1: cyclic mut struct (and exported makeCycle boundary marshaling via $ms)
+    cycleChecker = makeJsFn1("fn", "const n = fn(); return n.id === 7 && n.next === n;")
+    print("l1_cycle:ok={cycleChecker.callJsCycleCheck(None, makeCycle)}")
+end

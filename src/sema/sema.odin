@@ -23,6 +23,7 @@ Field_Def :: struct {
 	default_node: base.Node_Id,
 	has_default:  bool,
 	is_opt_auto:  bool,
+	is_mut:       bool,
 }
 
 Ctor_Def :: struct {
@@ -47,6 +48,7 @@ Type_Def :: struct {
 	is_imported:         bool,
 	is_builtin:          bool,
 	is_single_ctor_rec:  bool,
+	has_mut_fields:      bool,
 	is_affine:           bool,
 	tparams_start:       u32,
 	tparams_len:         u16,
@@ -56,6 +58,9 @@ Type_Def :: struct {
 	ctors_start:         u32,
 	ctors_len:           u16,
 	close_fn:            Fn_Def_Id,
+	first_method_fn:     Fn_Def_Id,
+	super_type:          Type_Def_Id,
+	extern_ts_name:      base.Str_Id,
 	core_type_id:        base.Type_Id,
 }
 
@@ -282,6 +287,7 @@ Fn_Def :: struct {
 	name:               base.Str_Id,
 	recv_type_name:     base.Str_Id,
 	recv_type_def:      Type_Def_Id,
+	next_type_method:   Fn_Def_Id,
 	ast_node:           base.Node_Id,
 	span:               base.Byte_Span,
 	origin_module:      base.Module_Id,
@@ -425,6 +431,8 @@ NODE_FLAG_ESCAPE_CALL      :: u16(1 << 8)
 NODE_FLAG_RESUME_CALL      :: u16(1 << 9)
 NODE_FLAG_CTOR_PAT_RECORD  :: u16(1 << 10)
 NODE_FLAG_CTOR_RECORD_ARG  :: u16(1 << 11)
+NODE_FLAG_EXTERN_VAL       :: u16(1 << 12)
+NODE_FLAG_MUT_FIELD_SET    :: u16(1 << 13)
 
 Esc_Edge :: struct {
 	src:  Esc_Node_Id,
@@ -681,6 +689,11 @@ Sema :: struct {
 	use_cb_types:        Dyn_Buf(Use_Cb_Type),
 	ty_fiber_status_def: Type_Def_Id,
 	ty_fiber_status:     base.Type_Id,
+	ty_abort_signal_def: Type_Def_Id,
+	ty_abort_signal:     base.Type_Id,
+	ty_union2_def:       Type_Def_Id,
+	ty_union3_def:       Type_Def_Id,
+	ty_union4_def:       Type_Def_Id,
 	eff_fail_id:         Eff_Def_Id,
 	eff_async_id:     Eff_Def_Id,
 	eff_escape_id:    Eff_Def_Id,
@@ -833,6 +846,52 @@ seed_builtin_types :: proc(s: ^Sema) -> bool {
 	}
 	s.ty_fiber_status_def = def_id
 	s.ty_fiber_status = vty
+	as_idx, ok_as := buf_push(&s.type_defs, c, Type_Def{
+		name           = ps.s_abort_signal,
+		kind           = .Opaque_Extern,
+		origin_module  = s.module_id,
+		is_builtin     = true,
+		extern_ts_name = ps.s_abort_signal,
+	})
+	if !ok_as {
+		return false
+	}
+	as_def := Type_Def_Id(as_idx)
+	s.type_defs.items[as_idx].id = as_def
+	as_ty, ok_ast := tp_new_nominal(&s.tp, .Opaque_Extern, as_def, nil)
+	if !ok_ast {
+		return false
+	}
+	s.ty_abort_signal_def = as_def
+	s.ty_abort_signal = as_ty
+	return seed_builtin_union_types(s)
+}
+
+@(private = "file")
+seed_builtin_union_types :: proc(s: ^Sema) -> bool {
+	c := s.comp_alloc
+	ps := &s.prelude
+	syms := [3]base.Str_Id{ps.s_union2, ps.s_union3, ps.s_union4}
+	arities := [3]u16{2, 3, 4}
+	defs: [3]Type_Def_Id
+	for i := 0; i < 3; i += 1 {
+		u_idx, ok := buf_push(&s.type_defs, c, Type_Def{
+			name           = syms[i],
+			kind           = .Opaque_Extern,
+			origin_module  = s.module_id,
+			is_builtin     = true,
+			tparams_len    = arities[i],
+			extern_ts_name = syms[i],
+		})
+		if !ok {
+			return false
+		}
+		defs[i] = Type_Def_Id(u_idx)
+		s.type_defs.items[u_idx].id = defs[i]
+	}
+	s.ty_union2_def = defs[0]
+	s.ty_union3_def = defs[1]
+	s.ty_union4_def = defs[2]
 	return true
 }
 

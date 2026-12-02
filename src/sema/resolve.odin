@@ -95,6 +95,31 @@ find_local_bind_def :: proc(s: ^Sema, name: base.Str_Id) -> (Bind_Def_Id, bool) 
 	return INVALID_BIND_DEF, false
 }
 
+link_type_method :: proc(s: ^Sema, r_def: Type_Def_Id, fn_id: Fn_Def_Id) {
+	if r_def == INVALID_TYPE_DEF || fn_id == INVALID_FN_DEF {
+		return
+	}
+	td := &s.type_defs.items[u32(r_def)]
+	s.fn_defs.items[u32(fn_id)].next_type_method = td.first_method_fn
+	td.first_method_fn = fn_id
+}
+
+@(private = "file")
+has_type_method_def :: proc(s: ^Sema, r_def: Type_Def_Id, name: base.Str_Id) -> bool {
+	if r_def == INVALID_TYPE_DEF {
+		return false
+	}
+	cur_fn := s.type_defs.items[u32(r_def)].first_method_fn
+	for cur_fn != INVALID_FN_DEF {
+		fd := s.fn_defs.items[u32(cur_fn)]
+		if fd.name == name {
+			return true
+		}
+		cur_fn = fd.next_type_method
+	}
+	return false
+}
+
 find_method_on_type :: proc(
 	s: ^Sema,
 	type_def: Type_Def_Id,
@@ -103,11 +128,17 @@ find_method_on_type :: proc(
 	if s.indices_built && !s.has_any_methods {
 		return INVALID_FN_DEF, false
 	}
-	for i := u32(1); i < s.fn_defs.count; i += 1 {
-		fd := s.fn_defs.items[i]
-		if fd.is_method && fd.recv_type_def == type_def && fd.name == name {
-			return fd.id, true
+	cur := type_def
+	for step := u32(0); step < 32 && cur != INVALID_TYPE_DEF; step += 1 {
+		cur_fn := s.type_defs.items[u32(cur)].first_method_fn
+		for cur_fn != INVALID_FN_DEF {
+			fd := s.fn_defs.items[u32(cur_fn)]
+			if fd.is_method && fd.name == name {
+				return fd.id, true
+			}
+			cur_fn = fd.next_type_method
 		}
+		cur = s.type_defs.items[u32(cur)].super_type
 	}
 	return INVALID_FN_DEF, false
 }
@@ -270,6 +301,28 @@ find_provided_import :: proc(s: ^Sema, path: string) -> (Imported_Module, bool) 
 }
 
 @(private = "file")
+find_existing_type_for_import :: proc(
+	dst: ^Sema,
+	orig_mod: base.Module_Id,
+	st: Type_Def,
+) -> (Type_Def_Id, bool) {
+	for i := u32(1); i < dst.type_defs.count; i += 1 {
+		dt := dst.type_defs.items[i]
+		if st.is_builtin && dt.is_builtin && dt.name == st.name {
+			return dt.id, true
+		}
+		if dt.origin_module == orig_mod && dt.name == st.name {
+			return dt.id, true
+		}
+		if st.kind == .Opaque_Extern && dt.kind == .Opaque_Extern &&
+		   st.extern_ts_name != base.INVALID_STR && dt.extern_ts_name == st.extern_ts_name {
+			return dt.id, true
+		}
+	}
+	return INVALID_TYPE_DEF, false
+}
+
+@(private = "file")
 import_types_from_mod :: proc(
 	dst: ^Sema,
 	src: ^Sema,
@@ -278,18 +331,25 @@ import_types_from_mod :: proc(
 ) {
 	for i := u32(1); i < src.type_defs.count; i += 1 {
 		st := src.type_defs.items[i]
-		if !st.is_exported || st.is_imported {
+		if !st.is_exported && !st.is_imported && !st.is_builtin {
+			continue
+		}
+		orig := st.origin_module if (st.is_imported || st.is_builtin) else mod_id
+		if existing, found := find_existing_type_for_import(dst, orig, st); found {
+			type_map[i] = existing
 			continue
 		}
 		new_idx, ok := buf_push(&dst.type_defs, dst.comp_alloc, Type_Def{
 			name               = st.name,
 			kind               = st.kind,
 			span               = st.span,
-			origin_module      = mod_id,
+			origin_module      = orig,
 			is_imported        = true,
 			is_single_ctor_rec = st.is_single_ctor_rec,
+			has_mut_fields     = st.has_mut_fields,
 			is_affine          = st.is_affine,
 			tparams_len        = st.tparams_len,
+			extern_ts_name     = st.extern_ts_name,
 		})
 		if !ok {
 			continue
@@ -303,7 +363,17 @@ import_types_from_mod :: proc(
 		if did == INVALID_TYPE_DEF {
 			continue
 		}
-		import_type_body_from_mod(dst, src, src.type_defs.items[i], did, type_map)
+		st := src.type_defs.items[i]
+		if st.super_type != INVALID_TYPE_DEF && int(u32(st.super_type)) < len(type_map) {
+			mapped_sup := type_map[u32(st.super_type)]
+			cur_sup := dst.type_defs.items[u32(did)].super_type
+			if mapped_sup != INVALID_TYPE_DEF && cur_sup == INVALID_TYPE_DEF {
+				dst.type_defs.items[u32(did)].super_type = mapped_sup
+			}
+		}
+		if st.is_exported && !st.is_imported {
+			import_type_body_from_mod(dst, src, st, did, type_map)
+		}
 	}
 }
 
@@ -391,6 +461,29 @@ import_abils_from_mod :: proc(
 }
 
 @(private = "file")
+mark_exported_super_ancestors :: proc(src: ^Sema, dst: ^Sema) -> []bool {
+	used, ok := alloc_zero_slice(dst.scratch_alloc, bool, src.type_defs.count)
+	if !ok {
+		return nil
+	}
+	for i := u32(1); i < src.type_defs.count; i += 1 {
+		st := src.type_defs.items[i]
+		if (!st.is_exported || st.is_imported) && !(st.is_builtin && st.super_type != INVALID_TYPE_DEF) {
+			continue
+		}
+		cur := st.super_type
+		for step := u32(0); step < 32 && cur != INVALID_TYPE_DEF; step += 1 {
+			if u32(cur) >= src.type_defs.count || used[u32(cur)] {
+				break
+			}
+			used[u32(cur)] = true
+			cur = src.type_defs.items[u32(cur)].super_type
+		}
+	}
+	return used
+}
+
+@(private = "file")
 import_decls_from_mod :: proc(dst: ^Sema, imp: Imported_Module) {
 	src := imp.sema_ctx
 	if src == nil {
@@ -401,26 +494,44 @@ import_decls_from_mod :: proc(dst: ^Sema, imp: Imported_Module) {
 		return
 	}
 	defer free_typed_slice(dst.scratch_alloc, type_map)
+	anc_used := mark_exported_super_ancestors(src, dst)
+	defer free_typed_slice(dst.scratch_alloc, anc_used)
 	import_types_from_mod(dst, src, imp.module_id, type_map)
 	import_abils_from_mod(dst, src, imp.module_id, type_map)
 	for i := u32(1); i < src.fn_defs.count; i += 1 {
 		sf := src.fn_defs.items[i]
-		if !sf.is_exported || sf.is_imported {
+		is_direct := sf.is_exported && !sf.is_imported
+		is_anc := int(u32(sf.recv_type_def)) < len(anc_used) && anc_used[u32(sf.recv_type_def)]
+		is_trans_ext := sf.is_imported && sf.is_method && (.Extern in sf.attrs) && is_anc
+		if !is_direct && !is_trans_ext {
 			continue
 		}
-		cloned_ty := clone_type_from_sema(dst, src, sf.fn_type, type_map)
 		r_def := INVALID_TYPE_DEF
 		if u32(sf.recv_type_def) < src.type_defs.count {
 			r_def = type_map[u32(sf.recv_type_def)]
 		}
+		if sf.is_method && r_def != INVALID_TYPE_DEF && has_type_method_def(dst, r_def, sf.name) {
+			continue
+		}
+		cloned_ty := clone_type_from_sema(dst, src, sf.fn_type, type_map)
+		throws_ty := clone_type_from_sema(dst, src, sf.throws_sema_ty, type_map)
+		orig_mod := sf.origin_module if sf.is_imported else imp.module_id
 		f_idx, fok := buf_push(&dst.fn_defs, dst.comp_alloc, Fn_Def{
 			name = sf.name, recv_type_name = sf.recv_type_name, recv_type_def = r_def,
-			origin_module = imp.module_id, is_imported = true, is_method = sf.is_method,
+			origin_module = orig_mod, is_imported = true, is_method = sf.is_method,
 			is_static_fn = sf.is_static_fn, is_synth_default = sf.is_synth_default,
-			fn_type = cloned_ty, params_len = sf.params_len,
+			attrs = sf.attrs, ext_meta = sf.ext_meta, throws_sema_ty = throws_ty,
+			throws_ctor_tag = sf.throws_ctor_tag, fn_type = cloned_ty, params_len = sf.params_len,
 		})
 		if fok {
 			dst.fn_defs.items[f_idx].id = Fn_Def_Id(f_idx)
+			if sf.is_method && r_def != INVALID_TYPE_DEF {
+				link_type_method(dst, r_def, Fn_Def_Id(f_idx))
+				if sf.name == dst.prelude.s_close && !(.Extern in sf.attrs) &&
+				   dst.type_defs.items[u32(r_def)].close_fn == INVALID_FN_DEF {
+					dst.type_defs.items[u32(r_def)].close_fn = Fn_Def_Id(f_idx)
+				}
+			}
 		}
 	}
 	for i := u32(1); i < src.bind_defs.count; i += 1 {
@@ -511,7 +622,18 @@ collect_type_decl_header :: proc(s: ^Sema, node: base.Node_Id) {
 			td_kind = .Record
 		} else if bk == .Type_Struct {
 			td_kind = .Struct
+		} else if bk == .Type_Opaque {
+			td_kind = .Opaque_Extern
 		}
+	}
+	if td_kind == .Opaque_Extern && name == s.prelude.s_abort_signal &&
+	   s.ty_abort_signal_def != INVALID_TYPE_DEF &&
+	   s.type_defs.items[u32(s.ty_abort_signal_def)].ast_node == base.INVALID_NODE {
+		td := &s.type_defs.items[u32(s.ty_abort_signal_def)]
+		td.ast_node = node
+		td.span = span
+		td.is_exported = is_exp
+		return
 	}
 	idx, ok := buf_push(&s.type_defs, s.comp_alloc, Type_Def{
 		name = name, kind = td_kind, ast_node = node, span = span, origin_module = s.module_id,
@@ -692,6 +814,10 @@ populate_type_def_body :: proc(s: ^Sema, def_id: Type_Def_Id) {
 		populate_struct_fields(s, def_id, bd, &env)
 		return
 	}
+	if bk == .Type_Opaque {
+		populate_opaque_extern_type(s, def_id)
+		return
+	}
 	if bk == .Type_Variant {
 		populate_variant_ctors(s, def_id, bd, &env)
 	}
@@ -716,6 +842,12 @@ populate_struct_fields :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, 
 		td.ctors_start = c_start
 		td.ctors_len = 1
 		td.is_single_ctor_rec = true
+		for f := u32(0); f < u32(td.fields_len); f += 1 {
+			if s.field_defs.items[td.fields_start + f].is_mut {
+				td.has_mut_fields = true
+				break
+			}
+		}
 	}
 }
 
@@ -754,6 +886,7 @@ populate_record_fields :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, 
 			default_node = def_expr,
 			has_default  = def_expr != base.INVALID_NODE,
 			is_opt_auto  = is_opt && def_expr == base.INVALID_NODE,
+			is_mut       = ast.FIELD_FLAG_MUT in ast.ast_get_flags(s.ast_mod, fnode),
 		})
 	}
 	td := &s.type_defs.items[u32(def_id)]
@@ -910,6 +1043,9 @@ resolve_methods_and_coherence :: proc(s: ^Sema) {
 		}
 		fd.recv_type_def = r_def
 		check_method_static_and_abilities(s, fd.id, r_def)
+		if fd.is_method {
+			link_type_method(s, r_def, fd.id)
+		}
 	}
 }
 
@@ -933,7 +1069,8 @@ check_method_static_and_abilities :: proc(s: ^Sema, fn_id: Fn_Def_Id, r_def: Typ
 			rpty := resolve_type_root(&s.tp, pty)
 			if rpty != base.INVALID_TYPE {
 				pk := s.tp.kinds.items[u32(rpty)]
-				if (pk == .Variant || pk == .Distinct) && Type_Def_Id(s.tp.a.items[u32(rpty)]) == r_def {
+				if (pk == .Variant || pk == .Distinct || pk == .Opaque_Extern) &&
+				   Type_Def_Id(s.tp.a.items[u32(rpty)]) == r_def {
 					is_instance = true
 				}
 				if pk == .Record && Type_Def_Id(s.tp.b.items[u32(rpty)]) == r_def {
@@ -948,7 +1085,7 @@ check_method_static_and_abilities :: proc(s: ^Sema, fn_id: Fn_Def_Id, r_def: Typ
 		fd.is_method = false
 		fd.is_static_fn = true
 	}
-	if is_instance && fd.name == s.prelude.s_close {
+	if is_instance && fd.name == s.prelude.s_close && !(.Extern in fd.attrs) {
 		r_td.is_affine = true
 		r_td.close_fn = fn_id
 	}
@@ -964,7 +1101,7 @@ check_method_static_and_abilities :: proc(s: ^Sema, fn_id: Fn_Def_Id, r_def: Typ
 			return
 		}
 	}
-	if is_abil && is_instance {
+	if is_abil && is_instance && !(.Extern in fd.attrs && r_td.kind == .Opaque_Extern) {
 		for prev in buf_slice(&s.abil_impls) {
 			if prev.abil_def == abil_id && prev.type_def == r_def && prev.method == fd.name {
 				emit_sema_error(
@@ -1046,74 +1183,74 @@ add_tarjan_edge :: proc(s: ^Sema, ts: ^Tarjan_State, u: u32, v: u32) {
 	}
 }
 
+@(private = "file")
+scan_push_one :: proc(
+	node: base.Node_Id,
+	stack: []base.Node_Id,
+	sp: ^u32,
+	overflow: ^bool,
+) {
+	if node == base.INVALID_NODE {
+		return
+	}
+	if sp^ < u32(len(stack)) {
+		stack[sp^] = node
+		sp^ += 1
+	} else if overflow != nil {
+		overflow^ = true
+	}
+}
+
 push_ast_children_for_scan :: proc(
 	mod: ^ast.Ast_Module,
 	node: base.Node_Id,
 	stack: []base.Node_Id,
 	sp: ^u32,
+	overflow: ^bool = nil,
 ) {
 	k := ast.ast_get_kind(mod, node)
 	d := ast.ast_get_data(mod, node)
-	cap_n := u32(len(stack))
 	switch k {
 	case .Field_Access, .Return_Stmt, .Defer_Stmt, .Use_Expr, .Record_Spread, .Paren_Expr,
-		.Loop_Expr, .Unary_Op, .Value_Clause:
-		if sp^ < cap_n {
-			stack[sp^] = base.Node_Id(d.a)
-			sp^ += 1
-		}
+		.Loop_Expr, .Unary_Op, .Value_Clause, .Break_Stmt:
+		scan_push_one(base.Node_Id(d.a), stack, sp, overflow)
 	case .Named_Arg, .Record_Field, .Format_Part:
-		if sp^ < cap_n {
-			stack[sp^] = base.Node_Id(d.b)
-			sp^ += 1
-		}
+		scan_push_one(base.Node_Id(d.b), stack, sp, overflow)
 	case .Assign, .Bind_Pattern, .Index_Access, .Map_Entry, .Range_Expr, .While_Expr, .Typed_Expr:
-		if sp^ + 2 <= cap_n {
-			stack[sp^] = base.Node_Id(d.a)
-			stack[sp^ + 1] = base.Node_Id(d.b)
-			sp^ += 2
-		}
+		scan_push_one(base.Node_Id(d.a), stack, sp, overflow)
+		scan_push_one(base.Node_Id(d.b), stack, sp, overflow)
 	case .Binary_Op:
 		pair := ast.ast_get_extra_slice(mod, d.b, d.b + 2)
-		if sp^ + 2 <= cap_n {
-			stack[sp^] = base.Node_Id(pair[0])
-			stack[sp^ + 1] = base.Node_Id(pair[1])
-			sp^ += 2
-		}
+		scan_push_one(base.Node_Id(pair[0]), stack, sp, overflow)
+		scan_push_one(base.Node_Id(pair[1]), stack, sp, overflow)
 	case .If_Expr, .Match_Arm, .For_Expr:
 		pair := ast.ast_get_extra_slice(mod, d.b, d.b + 2)
-		if sp^ + 3 <= cap_n {
-			stack[sp^] = base.Node_Id(d.a)
-			stack[sp^ + 1] = base.Node_Id(pair[0])
-			stack[sp^ + 2] = base.Node_Id(pair[1])
-			sp^ += 3
-		}
+		scan_push_one(base.Node_Id(d.a), stack, sp, overflow)
+		scan_push_one(base.Node_Id(pair[0]), stack, sp, overflow)
+		scan_push_one(base.Node_Id(pair[1]), stack, sp, overflow)
 	case .Block, .String_Interp, .Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit, .Match_Expr,
 		.Call, .Lambda, .Do_Block, .Handle_Expr, .Use_Bind, .Use_Handle:
-		items := ast.ast_get_extra_slice(mod, d.a, d.b)
-		for raw in items {
-			if sp^ < cap_n {
-				stack[sp^] = base.Node_Id(raw)
-				sp^ += 1
-			}
+		for raw in ast.ast_get_extra_slice(mod, d.a, d.b) {
+			scan_push_one(base.Node_Id(raw), stack, sp, overflow)
 		}
 	case .Handler_Clause:
 		items := ast.ast_get_extra_slice(mod, d.a, d.b)
-		if len(items) >= 4 && sp^ < cap_n {
-			stack[sp^] = base.Node_Id(items[3]); sp^ += 1
+		if len(items) >= 4 {
+			scan_push_one(base.Node_Id(items[3]), stack, sp, overflow)
 		}
-		if len(items) >= 5 && base.Node_Id(items[4]) != base.INVALID_NODE && sp^ < cap_n {
-			stack[sp^] = base.Node_Id(items[4]); sp^ += 1
+		if len(items) >= 5 {
+			scan_push_one(base.Node_Id(items[4]), stack, sp, overflow)
 		}
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
-		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .Ident_Lower, .Ident_Upper, .Wildcard,
-		.Field_Accessor, .Break_Stmt, .Continue_Stmt, .Path_Expr, .Pat_Wildcard, .Pat_Ident,
-		.Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit, .Pat_Ctor,
-		.Pat_Record, .Pat_Record_Field, .Pat_Tuple, .Pat_List, .Pat_List_Rest, .Pat_Or, .Ty_Named,
-		.Ty_Var, .Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record, .Ty_Record_Field, .Ty_Effect_Row,
-		.Ty_Effect_Entry, .Ty_Fail_Set, .Ty_Error_Union, .Ty_Constraint, .Param, .Type_Param:
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .Ident_Lower, .Ident_Upper,
+		.Wildcard, .Field_Accessor, .Continue_Stmt, .Path_Expr, .Pat_Wildcard,
+		.Pat_Ident, .Pat_Lit_Int, .Pat_Lit_Float, .Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit,
+		.Pat_Ctor, .Pat_Record, .Pat_Record_Field, .Pat_Tuple, .Pat_List, .Pat_List_Rest, .Pat_Or,
+		.Ty_Named, .Ty_Var, .Ty_Fn, .Ty_Tuple, .Ty_Unit, .Ty_Record, .Ty_Record_Field,
+		.Ty_Effect_Row, .Ty_Effect_Entry, .Ty_Fail_Set, .Ty_Error_Union, .Ty_Constraint, .Param,
+		.Type_Param:
 	}
 }
 
@@ -1405,7 +1542,7 @@ type_contains_affine_def :: proc(s: ^Sema, raw_ty: base.Type_Id, depth: u32 = 0)
 	ty := resolve_type_root(&s.tp, raw_ty)
 	idx := u32(ty)
 	switch s.tp.kinds.items[idx] {
-	case .Variant, .Distinct:
+	case .Variant, .Distinct, .Opaque_Extern:
 		return s.type_defs.items[s.tp.a.items[idx]].is_affine
 	case .Record:
 		if s.tp.b.items[idx] != 0 && s.type_defs.items[s.tp.b.items[idx]].is_affine {
@@ -1427,7 +1564,7 @@ type_contains_affine_def :: proc(s: ^Sema, raw_ty: base.Type_Id, depth: u32 = 0)
 		return type_contains_affine_def(s, base.Type_Id(s.tp.a.items[idx]), depth + 1)
 	case .Invalid, .Prim_Unit, .Prim_Never, .Prim_Bool, .Prim_Int, .Prim_Float, .Prim_String,
 		.Prim_Bytes, .Int_Lit_Poly, .Var, .Link, .Gen, .Rigid, .App, .Fn, .Map, .Ref, .Range,
-		.Handler, .Error_Union, .Fail_Set, .Fiber, .Channel, .Semaphore, .Opaque_Extern:
+		.Handler, .Error_Union, .Fail_Set, .Fiber, .Channel, .Semaphore:
 	}
 	return false
 }
@@ -1462,7 +1599,11 @@ propagate_transitive_affine :: proc(s: ^Sema) {
 						}
 					}
 				}
-			case .Invalid, .Opaque_Extern:
+			case .Opaque_Extern:
+				if td.super_type != INVALID_TYPE_DEF && u32(td.super_type) < s.type_defs.count {
+					aff = s.type_defs.items[u32(td.super_type)].is_affine
+				}
+			case .Invalid:
 			}
 			if aff {
 				td.is_affine = true
@@ -1549,7 +1690,8 @@ resolve_module_decls :: proc(s: ^Sema) {
 		case .Binding_Decl:
 			collect_binding_decl_header(s, node, u32(idx))
 		case .Invalid, .Error, .Module, .Attr, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-			.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+			.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int,
 			.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
 			.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign,
 			.Bind_Pattern, .Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit,

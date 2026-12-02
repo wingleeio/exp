@@ -26,6 +26,7 @@ Dts_State :: struct {
 	out:                  ^base.Byte_Builder,
 	exported_names:       []base.Str_Id,
 	sorted_field_indices: []u32,
+	visiting:             []bool,
 	needs:                Dts_Needs,
 	poly_seen:            [64]bool,
 	poly_max:             u16,
@@ -66,6 +67,17 @@ dts_push_ty :: proc(stack: ^[MAX_DTS_DEPTH]base.Type_Id, top: ^u32, id: base.Typ
 	if id != base.INVALID_TYPE && top^ < MAX_DTS_DEPTH {
 		stack[top^] = id
 		top^ += 1
+	}
+}
+
+@(private = "file")
+dts_mark_poly :: proc(st: ^Dts_State, idx: u16) {
+	if idx < 64 {
+		st.poly_seen[idx] = true
+		st.has_poly = true
+		if idx > st.poly_max {
+			st.poly_max = idx
+		}
 	}
 }
 
@@ -120,14 +132,21 @@ dts_scan_type_step :: proc(
 			}
 		}
 	case .Poly_Var:
-		if collect_poly && td.poly_var_index < 64 {
-			st.poly_seen[td.poly_var_index] = true
-			st.has_poly = true
-			if td.poly_var_index > st.poly_max {
-				st.poly_max = td.poly_var_index
+		if collect_poly {
+			dts_mark_poly(st, td.poly_var_index)
+		}
+	case .Opaque_Extern:
+		if td.generic_base != base.INVALID_TYPE &&
+			int(td.generic_args_start + u32(td.generic_args_len)) <= len(mod.extra) {
+			for i := u32(0); i < u32(td.generic_args_len); i += 1 {
+				dts_push_ty(stack, top, base.Type_Id(mod.extra[td.generic_args_start + i]))
+			}
+		} else if collect_poly && td.generic_base == base.INVALID_TYPE && td.generic_args_len > 0 {
+			for i := u16(0); i < td.generic_args_len; i += 1 {
+				dts_mark_poly(st, i)
 			}
 		}
-	case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Handler, .Opaque_Extern:
+	case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Handler:
 	}
 }
 
@@ -353,22 +372,78 @@ dts_emit_type :: proc(
 		return dts_emit_distinct_type(st, ty_id, td, is_ret, depth)
 	}
 	switch td.kind {
-	case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Semaphore, .Opaque_Extern:
+	case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Semaphore:
 		return dts_emit_prim_kind(out, td.kind, is_ret)
+	case .Opaque_Extern:
+		return dts_emit_opaque_extern(st, td, depth)
 	case .Poly_Var:
 		return base.push_byte(out, 'T') && base.push_u64(out, u64(td.poly_var_index))
 	case .Option, .List, .Vector, .Map, .Ref, .Fiber, .Channel:
 		return dts_emit_container_type(st, td, depth)
 	case .Record, .Tuple:
-		return dts_emit_record_or_tuple(st, td, depth)
+		if int(idx) < len(st.visiting) && st.visiting[idx] {
+			return base.push_string(out, "unknown")
+		}
+		if int(idx) < len(st.visiting) {
+			st.visiting[idx] = true
+		}
+		ok_rt := dts_emit_record_or_tuple(st, td, depth)
+		if int(idx) < len(st.visiting) {
+			st.visiting[idx] = false
+		}
+		return ok_rt
 	case .Variant, .Error_Union:
-		return dts_emit_variant(st, td, depth)
+		if int(idx) < len(st.visiting) && st.visiting[idx] {
+			return base.push_string(out, "unknown")
+		}
+		if int(idx) < len(st.visiting) {
+			st.visiting[idx] = true
+		}
+		ok_vt := dts_emit_variant(st, td, depth)
+		if int(idx) < len(st.visiting) {
+			st.visiting[idx] = false
+		}
+		return ok_vt
 	case .Fn:
 		return dts_emit_fn_type(st, td, depth)
 	case .Handler:
 		return dts_emit_handler_type(st, td, depth)
 	}
 	unreachable()
+}
+
+@(private = "file")
+dts_emit_opaque_extern :: proc(
+	st: ^Dts_State,
+	td: core_ir.Core_Type_Desc,
+	depth: u32,
+) -> bool {
+	out := st.out
+	ts_name := get_str_from_mod(st.mod, td.extern_ts_name)
+	if len(ts_name) == 0 {
+		ts_name = get_str_from_mod(st.mod, td.name)
+	}
+	if len(ts_name) == 0 {
+		return base.push_string(out, "unknown")
+	}
+	if (ts_name == "Union2" || ts_name == "Union3" || ts_name == "Union4") &&
+		td.generic_base != base.INVALID_TYPE && td.generic_args_len > 0 &&
+		int(td.generic_args_start + u32(td.generic_args_len)) <= len(st.mod.extra) {
+		if !base.push_byte(out, '(') {
+			return false
+		}
+		for i := u32(0); i < u32(td.generic_args_len); i += 1 {
+			if i > 0 && !base.push_string(out, " | ") {
+				return false
+			}
+			arg_ty := base.Type_Id(st.mod.extra[td.generic_args_start + i])
+			if !dts_emit_type(st, arg_ty, false, base.INVALID_TYPE, depth + 1) {
+				return false
+			}
+		}
+		return base.push_byte(out, ')')
+	}
+	return dts_emit_generic_ref(st, ts_name, td, depth)
 }
 
 @(private = "file")
@@ -440,6 +515,40 @@ dts_emit_record_or_tuple :: proc(
 }
 
 @(private = "file")
+dts_emit_struct_plain :: proc(
+	st: ^Dts_State,
+	c: core_ir.Core_Ctor_Desc,
+	depth: u32,
+) -> bool {
+	mod := st.mod
+	out := st.out
+	if !base.push_string(out, "{ ") {
+		return false
+	}
+	for fi := u32(0); fi < u32(c.fields_len); fi += 1 {
+		fld := mod.fields_table[c.fields_start + fi]
+		if fi > 0 && !base.push_string(out, "; ") {
+			return false
+		}
+		if !fld.is_mut && !base.push_string(out, "readonly ") {
+			return false
+		}
+		if c.has_named_fields {
+			if !dts_field_key(mod, fld, out) {
+				return false
+			}
+		} else if !base.push_byte(out, '_') || !base.push_u64(out, u64(fi)) {
+			return false
+		}
+		if !base.push_string(out, ": ") ||
+			!dts_emit_type(st, fld.type_id, false, base.INVALID_TYPE, depth + 1) {
+			return false
+		}
+	}
+	return base.push_string(out, " }")
+}
+
+@(private = "file")
 dts_emit_variant :: proc(st: ^Dts_State, td: core_ir.Core_Type_Desc, depth: u32) -> bool {
 	mod := st.mod
 	out := st.out
@@ -455,6 +564,12 @@ dts_emit_variant :: proc(st: ^Dts_State, td: core_ir.Core_Type_Desc, depth: u32)
 		}
 		if layout == .Enum_Int {
 			if !base.push_u64(out, u64(c.tag)) {
+				return false
+			}
+			continue
+		}
+		if layout == .Struct_Plain {
+			if !dts_emit_struct_plain(st, c, depth) {
 				return false
 			}
 			continue
@@ -774,12 +889,17 @@ emit_dts_module :: proc(
 		return false
 	}
 	exp_names, alloc_ok := alloc_scratch_slice(scratch, base.Str_Id, ty_n)
-	if !alloc_ok {
+	visiting, vis_ok := alloc_scratch_slice(scratch, bool, ty_n)
+	defer {
+		free_scratch_slice(scratch, exp_names)
+		free_scratch_slice(scratch, visiting)
+	}
+	if !alloc_ok || !vis_ok {
 		return false
 	}
-	defer free_scratch_slice(scratch, exp_names)
 	st := Dts_State{
-		mod = mod, out = dts_out, exported_names = exp_names, sorted_field_indices = sorted_fields,
+		mod = mod, out = dts_out, exported_names = exp_names,
+		sorted_field_indices = sorted_fields, visiting = visiting,
 	}
 	for ex in mod.exports {
 		if ex.kind == .Type {

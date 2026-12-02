@@ -685,6 +685,33 @@ emit_marshal_variant_body :: proc(
 			return false
 		}
 	}
+	if layout == .Struct_Plain {
+		c := mod.ctors_table[td.ctors_start]
+		if !js_str(em, "  if ($ms.has(v)) return $ms.get(v);\n  const $o = {};\n") ||
+			!js_str(em, "  $ms.set(v, $o);\n  try {\n") {
+			return false
+		}
+		for fi := u32(0); fi < u32(c.fields_len); fi += 1 {
+			fld := mod.fields_table[c.fields_start + fi]
+			named := c.has_named_fields
+			if !js_str(em, "    $o") {
+				return false
+			}
+			if named {
+				fnm := get_str_from_mod(mod, fld.name)
+				if !emit_extern_prop_access(em, fnm) {
+					return false
+				}
+			} else if !js_str(em, "._") || !js_u64(em, u64(fi)) {
+				return false
+			}
+			if !js_str(em, " = ") || !emit_marshal_prop_val(em, fld.type_id, is_in, !named, fi, fld) ||
+				!js_str(em, ";\n") {
+				return false
+			}
+		}
+		return js_str(em, "    return $o;\n  } finally { $ms.delete(v); }\n")
+	}
 	if !js_str(em, "  switch (v.$tag) {\n") {
 		return false
 	}
@@ -957,6 +984,23 @@ emit_fail_err_marshal_helper :: proc(em: ^Js_Emitter) -> bool {
 
 @(private = "package")
 emit_marshal_helpers :: proc(em: ^Js_Emitter) -> bool {
+	needs_ms := false
+	for i := 1; i < len(em.marshal_dir); i += 1 {
+		if em.marshal_dir[i] == 0 {
+			continue
+		}
+		td := em.mod.types_table[i]
+		if td.kind == .Variant {
+			layout, _ := get_variant_layout(em.mod, td)
+			if layout == .Struct_Plain {
+				needs_ms = true
+				break
+			}
+		}
+	}
+	if needs_ms && !js_str(em, "const $ms = new Map();\n") {
+		return false
+	}
 	for i := 1; i < len(em.marshal_dir); i += 1 {
 		d := em.marshal_dir[i]
 		if (d & MARSHAL_OUT) != 0 && !emit_one_marshal_helper(em, base.Type_Id(i), false) {

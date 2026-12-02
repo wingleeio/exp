@@ -854,6 +854,37 @@ uip_step_list_set :: proc(st: ^Uip_State, frame: ^Uip_Frame) -> bool {
 }
 
 @(private = "file")
+uip_step_list_push :: proc(st: ^Uip_State, frame: ^Uip_Frame) -> bool {
+	mod := st.mod
+	id := frame.node_id
+	d := mod.data[u32(id)]
+	if !check_extra_range(mod, d.a, 3) || mod.extra[d.a] != 2 {
+		st.stack_len -= 1
+		return true
+	}
+	if frame.child_idx == 0 {
+		frame.child_idx = 1
+		val := base.Core_Id(mod.extra[d.a + 2])
+		uip_demote_if_local(st, val)
+		return uip_push_node(st, val)
+	}
+	if frame.child_idx == 1 {
+		frame.child_idx = 2
+		val_e := base.Core_Id(mod.extra[d.a + 2])
+		sib_ms := len(st.has_multi_shot) > 0 &&
+			(is_valid_core_id(mod, val_e) && st.has_multi_shot[u32(val_e)])
+		base_expr := base.Core_Id(mod.extra[d.a + 1])
+		if uip_try_mark_node(st, id, base_expr, sib_ms) {
+			st.stack_len -= 1
+			return true
+		}
+		return uip_push_node(st, base_expr)
+	}
+	st.stack_len -= 1
+	return true
+}
+
+@(private = "file")
 uip_step_if_branch :: proc(st: ^Uip_State, frame: ^Uip_Frame) -> bool {
 	mod := st.mod
 	d := mod.data[u32(frame.node_id)]
@@ -1033,7 +1064,8 @@ uip_step_loops :: proc(st: ^Uip_State, frame: ^Uip_Frame) -> bool {
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -1055,7 +1087,7 @@ op_aliases_child :: proc(op: Core_Op, child_idx: u32) -> bool {
 		.Map_Set, .Option_Some, .Ref_New, .Closure_New, .Handler_New, .Call_Direct,
 		.Call_Extern, .Perform_Service, .Perform_Control, .Resume_Cont, .Async_Prim:
 		return true
-	case .Ref_Set:
+	case .Ref_Set, .Variant_Field_Set:
 		return child_idx == 1
 	case .Call_Indirect, .Dict_Call:
 		return child_idx > 0
@@ -1199,6 +1231,9 @@ run_uip_on_func :: proc(st: ^Uip_State, fn: Core_Func) -> bool {
 			ok = uip_step_record_update(st, frame)
 		case .List_Set:
 			ok = uip_step_list_set(st, frame)
+		case .List_Op:
+			is_push := List_Prim_Kind(st.mod.data[u32(frame.node_id)].b) == .Push
+			ok = uip_step_list_push(st, frame) if is_push else uip_step_generic(st, frame)
 		case .If_Branch:
 			ok = uip_step_if_branch(st, frame)
 		case .Switch_Tag, .Switch_Int, .Switch_Str:
@@ -1209,9 +1244,10 @@ run_uip_on_func :: proc(st: ^Uip_State, fn: Core_Func) -> bool {
 			.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 			.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 			.Record_Get, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New,
-			.Variant_Tag, .Variant_Field, .Option_None, .Option_Some, .Option_Is_Some,
+			.Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
+			.Option_Is_Some,
 			.Option_Unwrap, .List_New, .List_Get, .List_Len, .List_Concat, .List_Slice,
-			.List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op,
+			.Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op,
 			.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind, .Break_Loop,
 			.Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally,
 			.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Direct, .Call_Indirect, .Call_Extern,
@@ -1325,7 +1361,8 @@ module_needs_uip_scan :: proc(mod: ^Core_Module) -> bool {
 	}
 	for i := 1; i < len(mod.ops); i += 1 {
 		op := mod.ops[i]
-		if op == .Record_Update || op == .List_Set {
+		if op == .Record_Update || op == .List_Set ||
+			(op == .List_Op && List_Prim_Kind(mod.data[i].b) == .Push) {
 			return true
 		}
 	}
@@ -1619,7 +1656,7 @@ eval_bin_int_bitwise :: proc(op: Core_Bin_Op, a: Int_Range, b: Int_Range) -> Int
 		}
 		return int_range_full()
 	case .Add_Int, .Sub_Int, .Mul_Int, .Div_Int, .Rem_Int, .Add_Wrap, .Sub_Wrap, .Mul_Wrap,
-		.Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim,
+		.Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim, .Ref_Eq,
 		.Lt_Int, .Lte_Int, .Gt_Int, .Gte_Int, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float,
 		.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
 		return int_range_full()
@@ -1657,7 +1694,7 @@ eval_bin_int_range :: proc(op: Core_Bin_Op, a: Int_Range, b: Int_Range) -> Int_R
 		return int_range_full()
 	case .Bit_And, .Bit_Or, .Bit_Xor, .Shl, .Shr, .Ushr:
 		return eval_bin_int_bitwise(op, a, b)
-	case .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim,
+	case .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim, .Ref_Eq,
 		.Lt_Int, .Lte_Int, .Gt_Int, .Gte_Int, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float,
 		.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
 		return int_range_full()
@@ -1711,7 +1748,7 @@ refine_cmp_against :: proc(
 		case .Add_Int, .Sub_Int, .Mul_Int, .Div_Int, .Rem_Int, .Add_Wrap, .Sub_Wrap, .Mul_Wrap,
 			.Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Bit_Or, .Bit_Xor,
 			.Bit_And, .Shl, .Shr, .Ushr, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float,
-			.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
+			.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool, .Ref_Eq:
 			return
 		}
 	}
@@ -1730,7 +1767,7 @@ refine_cmp_against :: proc(
 		bound = Int_Range{min_i64 = other.min_i64, max_i64 = max(i64)}
 	case .Eq_Prim:
 		bound = other
-	case .Neq_Prim, .Add_Int, .Sub_Int, .Mul_Int, .Div_Int, .Rem_Int, .Add_Wrap, .Sub_Wrap,
+	case .Neq_Prim, .Ref_Eq, .Add_Int, .Sub_Int, .Mul_Int, .Div_Int, .Rem_Int, .Add_Wrap, .Sub_Wrap,
 		.Mul_Wrap, .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Bit_Or, .Bit_Xor,
 		.Bit_And, .Shl, .Shr, .Ushr, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float, .Lt_Str,
 		.Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
@@ -1760,7 +1797,7 @@ flip_cmp_op :: proc(op: Core_Bin_Op) -> (Core_Bin_Op, bool) {
 	case .Add_Int, .Sub_Int, .Mul_Int, .Div_Int, .Rem_Int, .Add_Wrap, .Sub_Wrap, .Mul_Wrap,
 		.Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Bit_Or, .Bit_Xor, .Bit_And,
 		.Shl, .Shr, .Ushr, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float, .Lt_Str, .Lte_Str,
-		.Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
+		.Gt_Str, .Gte_Str, .And_Bool, .Or_Bool, .Ref_Eq:
 		return op, false
 	}
 	unreachable()
@@ -1921,6 +1958,21 @@ range_forward_child :: proc(st: ^Range_State, child: base.Core_Id) -> Int_Range 
 }
 
 @(private = "file")
+range_eval_extern :: proc(mod: ^Core_Module, ext_idx: u32) -> Int_Range {
+	if ext_idx > 0 && int(ext_idx) < len(mod.externs) {
+		if jm, is_js := mod.externs[ext_idx].target_meta.(Js_Extern_Meta); is_js {
+			if jm.int_range_kind == 1 {
+				return Int_Range{min_i64 = 0, max_i64 = i64(max(u32))}
+			}
+			if jm.int_range_kind == 2 {
+				return Int_Range{min_i64 = i64(min(i32)), max_i64 = i64(max(i32))}
+			}
+		}
+	}
+	return int_range_full()
+}
+
+@(private = "file")
 range_compute_node_value :: proc(st: ^Range_State, id: base.Core_Id) -> Int_Range {
 	mod := st.mod
 	idx := u32(id)
@@ -1969,16 +2021,18 @@ range_compute_node_value :: proc(st: ^Range_State, id: base.Core_Id) -> Int_Rang
 			}
 		}
 		return int_range_full()
+	case .Call_Extern:
+		return range_eval_extern(mod, d.b)
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Float, .Const_String, .Const_Bytes,
 		.Local_Set, .Global_Ref, .Fn_Ref, .String_Concat, .String_Format, .Show_Value,
 		.Eq_Value, .Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
 		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
-		.Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get,
-		.List_Set, .List_Concat, .List_Slice, .List_Op, .Map_New, .Map_Get, .Map_Set,
-		.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Let_Bind, .If_Branch, .Switch_Tag,
-		.Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range, .Loop_For_Each, .Loop_Infinite,
-		.Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Break, .Drop_Affine, .Defect_Trap,
-		.Closure_New, .Call_Indirect, .Call_Extern, .Dict_Make, .Dict_Call,
+		.Variant_Field_Set, .Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap,
+		.List_New, .List_Get, .List_Set, .List_Concat, .List_Slice, .List_Op, .Map_New,
+		.Map_Get, .Map_Set, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Let_Bind, .If_Branch,
+		.Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range, .Loop_For_Each,
+		.Loop_Infinite, .Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Break, .Drop_Affine,
+		.Defect_Trap, .Closure_New, .Call_Indirect, .Dict_Make, .Dict_Call,
 		.Handler_New, .Handle_Scope, .Perform_Service, .Perform_Fail, .Perform_Control,
 		.Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag, .Async_Prim, .Print_Val,
 		.Assert_Cond, .Assert_Eq:
@@ -2446,7 +2500,8 @@ run_ranges_on_root :: proc(st: ^Range_State, root: base.Core_Id) -> bool {
 			.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 			.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 			.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-			.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+			.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 			.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 			.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 			.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,

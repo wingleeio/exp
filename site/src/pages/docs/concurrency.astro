@@ -2,27 +2,29 @@
 import DocsLayout from "../../layouts/DocsLayout.astro";
 import CodeShowcase from "../../components/CodeShowcase.astro";
 import Callout from "../../components/Callout.astro";
-import { HERO_TABS } from "../../data/presets";
+import { PLAYGROUND_PRESETS } from "../../data/presets";
 
 const headings = [
   { id: "colorless-async", text: "Concurrency without function coloring", depth: 2 as const },
   { id: "async-scope", text: "Async.scope & fail-fast sibling cancellation", depth: 2 as const },
+  { id: "abort-signal", text: "Async.signal() & Async.onCancel() AbortSignal bridge", depth: 2 as const },
   { id: "formal-invariants", text: "Formal concurrency invariants", depth: 2 as const },
   { id: "combinators", text: "Error-polymorphic concurrency combinators", depth: 2 as const },
   { id: "sync-specialization", text: "Tier 4 sync/async specialization (B6)", depth: 2 as const },
   { id: "virtual-clock", text: "Deterministic virtual clock in exp test", depth: 2 as const },
 ];
 
-const asyncCode = HERO_TABS.find((t) => t.id === "colorless-async")!.code;
+const asyncCode = PLAYGROUND_PRESETS.find((p) => p.id === "colorless-async")!.code;
+const abortCode = PLAYGROUND_PRESETS.find((p) => p.id === "async-abort-signal")!.code;
 
-const syncPolyCode = `--- Effect-polymorphic helper: works with BOTH pure and Async callbacks.
-fn applyTwice(x: Int, f)
+const syncPolyCode = `--- Effect-polymorphic helper: works with both pure and Async callbacks.
+export fn applyTwice(x: Float, f)
     f(f(x))
 end
 
-fn main()
-    -- Synchronous instantiation: 0 Promises, 0 async keywords, 0 microtask ticks!
-    syncResult = applyTwice(3, n => n * 2)
+export fn main()
+    -- Synchronous instantiation: 0 Promises, 0 async keywords, 0 microtask ticks
+    syncResult = applyTwice(3.0, n => n * 2.0)
     print("sync={syncResult}")
 end`;
 
@@ -51,138 +53,138 @@ end`;
 
 <DocsLayout
   title="Colorless Concurrency"
-  description="Structured concurrency without async/await keywords: Async.scope, fail-fast cancellation, row-mapped Async.all, Semaphore, Channel, sync specialization, and deterministic virtual-clock testing."
+  description="Structured concurrency without async/await keywords: Async.scope, Async.signal(), Async.onCancel(), row-mapped Async.all, Semaphore, Channel, sync specialization, and deterministic virtual-clock testing."
   section="Effects & Concurrency"
   headings={headings}
 >
   <h2 id="colorless-async">Concurrency without function coloring</h2>
   <p>
     Exp has no <code>async</code> or <code>await</code> syntax. Calling any suspending operation
-    simply adds <code>Async</code> to the function's inferred effect row. Higher-order functions
-    like <code>List.map</code>, <code>applyTwice</code>, and <code>Async.retry</code> are
-    effect-polymorphic over an open row variable <code>e</code> — you write them once and call them
-    from both synchronous and suspending code without duplicating APIs.
+    adds <code>Async</code> to the function's inferred effect row. Higher-order functions such as{" "}
+    <code>List.map</code>, <code>applyTwice</code>, and <code>Async.retry</code> are polymorphic
+    over an open effect row variable <code>e</code>, so one implementation serves both synchronous
+    and suspending callers without duplicating APIs.
   </p>
 
   <h2 id="async-scope"><code>Async.scope</code> &amp; fail-fast sibling cancellation</h2>
   <p>
     <code>Async.scope do ... end</code> introduces a lexical <code>Spawn&lt;E&gt;</code> capability
-    enforcing strict structured concurrency:
+    enforcing structured concurrency:
   </p>
   <ul>
     <li>Every spawned fiber's error row merges into <code>E</code>.</li>
-    <li>If any child fiber or the scope body fails or defects, all sibling fibers are immediately cancelled and drained (running their LIFO <code>defer</code> and affine cleanups), and descendant failures/defects are reconciled transitively and deterministically before the scope exits.</li>
-    <li><code>Fiber&lt;T&gt;.join()</code> is strictly type-sound: joining a completed fiber returns <code>T</code>; joining a cancelled fiber interrupts the joiner with <code>Cancelled</code> (never fabricating <code>undefined</code>); and joining a failed or defected fiber propagates the typed failure/defect while the enclosing scope cancels siblings and reconciles descendant failures/defects.</li>
-    <li>Nothing outlives its enclosing scope; spawning a fallible fiber outside an <code>Async.scope</code> is a compile error.</li>
+    <li>If any child fiber or the scope body fails or defects, all siblings are cancelled and drained (executing their LIFO <code>defer</code> and affine cleanups), and descendant causes reconcile transitively before the scope exits.</li>
+    <li><code>Fiber&lt;T&gt;.join()</code> is type-sound: joining a completed fiber returns <code>T</code>; joining a cancelled fiber interrupts the joiner with <code>Cancelled</code>; joining a failed or defected fiber propagates that typed failure or defect while cancelling siblings.</li>
+    <li>Nothing outlives its enclosing scope; spawning a fallible fiber outside <code>Async.scope</code> is a compile error.</li>
   </ul>
 
   <CodeShowcase code={asyncCode} title="dashboard_async.exp" />
 
+  <h2 id="abort-signal"><code>Async.signal()</code> &amp; <code>Async.onCancel()</code> AbortSignal bridge</h2>
+  <p>
+    On the Web Platform, cancelling an Exp fiber must also abort in-flight browser I/O such as{" "}
+    <code>fetch()</code> and <code>ReadableStream.read()</code>. Calling <code>Async.signal()</code>{" "}
+    inside any <code>Async</code> scope lazily creates and reuses one native{" "}
+    <code>AbortController</code> per scope (0 allocations if never called). Calling{" "}
+    <code>Async.onCancel(cb)</code> registers an O(1) cancellation hook and returns an unsubscribe
+    callback.
+  </p>
+
+  <CodeShowcase code={abortCode} title="async_abort_signal.exp" compact={true} />
+
   <h2 id="formal-invariants">Formal concurrency invariants</h2>
   <p>
-    All execution backends (the <code>T0</code> reference evaluator and the ES2022+ JavaScript
-    runtime) conform to the operational semantics specified in
-    <code>docs/design/04-concurrency-semantics.md</code>, verified continuously by the mandatory
-    <code>[concurrency-audit]</code> state-machine oracle and 10,000-iteration memory-retention gate
-    across Node and Bun:
+    Both execution backends (the <code>T0</code> reference evaluator and the ES2022+ JavaScript
+    runtime) are checked continuously by a compositional state-machine oracle and a
+    10,000-iteration memory-retention suite across Node and Bun:
   </p>
-  <ul>
-    <li>
-      <strong>Disjoint terminal outcomes &amp; transitive causality:</strong> every fiber and scope
-      terminates in exactly one of <code>Completed(v: T)</code>, <code>Failed(e: E)</code>,
-      <code>Defected(cause)</code>, or <code>Cancelled</code>. Cancellation triggered by a failing
-      or defecting child is a control mechanism to stop siblings, never the final outcome — scopes
-      drain every owned descendant (including LIFO <code>defer</code> and affine
-      <code>Resource.close()</code>) and deterministically reconcile body and descendant causes
-      transitively at arbitrary nesting depth.
-    </li>
-    <li>
-      <strong>Continuation-boundary Interrupt-Until-Resume &amp; channel reservation-commit:</strong>
-      every suspending call site (direct/indirect async calls, service ops, <code>join</code>,
-      <code>channel.receive</code>, <code>for x in ch</code>, <code>channel.send</code>,
-      <code>semaphore.hold</code>, combinators, <code>#extern(..., async: true)</code> promises,
-      foreign async callbacks, and <code>Async_Cps</code> continuations) enforces cancellation
-      synchronously at the caller's actual continuation boundary. Channel receives suspend with an
-      armed reservation token committed synchronously at resumption so microtask-boundary
-      cancellation rolls back ownership in place with zero lost messages.
-    </li>
-    <li>
-      <strong>Fail-fast typed aggregates &amp; all-cancelled race exhaustion:</strong>
-      <code>Async.all</code> (list and record) and <code>Async.parallel</code> (<code>O(limit)</code>
-      worker pool in both JS and T0) return a typed result iff every branch/item completes — any
-      cancelled branch immediately cancels siblings, drains cleanups, and preserves causal
-      classification (never returning sparse arrays or unclassified failures). Empty
-      <code>Async.race([])</code> panics, while a non-empty race where every branch cancels
-      reconciles cleanly as <code>Cancelled</code>; outer cancellation during losing-branch teardown
-      overrides any selected winner.
-    </li>
-    <li>
-      <strong><code>Channel</code> lifecycle, queued-sender FIFO &amp; terminal EOF:</strong>
-      channels follow <code>OPEN → CLOSING → CLOSED/EOF</code> with capacity conservation
-      (<code>buffered + in_flight_pending &lt;= capacity</code>), strict FIFO admission for queued
-      senders (later senders never bypass or starve older blocked senders), in-place FIFO rollback on
-      cancellation, and non-resurrecting terminal EOF.
-    </li>
-    <li>
-      <strong>Retry backoff, permit conservation &amp; <code>O(1)</code> retention:</strong>
-      <code>Async.retry(attempts, [delay,] thunk)</code> and <code>Semaphore.hold</code> both
-      reconcile caller cancellation on callback settlement (never returning a normal value after
-      cancellation), conserve <code>available + held + reserved == total</code> permits on every
-      exit path, and reclaim cancelled waiters and completed fibers in <code>O(1)</code>.
-    </li>
-  </ul>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Invariant</th>
+          <th>Enforced Guarantee</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">Disjoint terminal outcomes</td>
+          <td>Every fiber and scope terminates in exactly one of <code>Completed(v)</code>, <code>Failed(e)</code>, <code>Defected(cause)</code>, or <code>Cancelled</code>. Scopes drain every owned descendant and reconcile causes transitively at arbitrary nesting depth.</td>
+        </tr>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">Continuation-boundary cancellation</td>
+          <td>Every suspending call site (async calls, <code>join</code>, channel operations, <code>semaphore.hold</code>, combinators, and <code>#extern(..., async: true)</code>) checks cancellation synchronously on resume. Channel receives reserve items and commit synchronously on resume so cancellation rolls back ownership in place with zero lost messages.</td>
+        </tr>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">Fail-fast aggregates &amp; races</td>
+          <td><code>Async.all</code> and <code>Async.parallel</code> (<code>O(limit)</code> worker pool) return a typed result iff every branch completes. Any cancelled branch cancels siblings immediately. Empty <code>Async.race([])</code> panics; an all-cancelled non-empty race reconciles as <code>Cancelled</code>.</td>
+        </tr>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">Channel FIFO &amp; conservation</td>
+          <td>Channels transition strictly <code>OPEN -&gt; CLOSING -&gt; CLOSED/EOF</code> with <code>buffered + in_flight_pending &lt;= capacity</code>, strict FIFO queued-sender admission, and non-resurrecting EOF.</td>
+        </tr>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">O(1) retention &amp; permits</td>
+          <td><code>Semaphore.hold</code> conserves <code>available + held + reserved == total</code> on every exit path, and cancelled waiters and completed fibers are reclaimed in <code>O(1)</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <h2 id="combinators">Error-polymorphic concurrency combinators</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Combinator</th>
-        <th>Behavior</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td><code>Async.all([=&gt; a(), =&gt; b()])</code></td>
-        <td>Runs thunks concurrently inside a scope; cancels siblings on first failure.</td>
-      </tr>
-      <tr>
-        <td><code>Async.all({"{ user: => ..., posts: => ... }"})</code></td>
-        <td>Row-mapped concurrent record evaluation preserving every field's exact type via <code>Row.map</code>.</td>
-      </tr>
-      <tr>
-        <td><code>Async.race([=&gt; primary(), =&gt; backup()])</code></td>
-        <td>First <code>Completed</code>/<code>Failed</code>/<code>Defected</code> branch wins and drains losing cleanups; outer cancellation during teardown overrides the winner.</td>
-      </tr>
-      <tr>
-        <td><code>Async.timeout(500.ms(), =&gt; work())</code></td>
-        <td>Returns <code>Some(v)</code> or <code>None</code> iff the timeout timer cancelled <code>work()</code>; propagates typed failures, defects, and outer cancellation faithfully.</td>
-      </tr>
-      <tr>
-        <td><code>Async.retry(attempts: 3) do ... end</code><br /><code>Async.retry(3, 100.ms()) do ... end</code></td>
-        <td>Error-polymorphic retry (with optional retry delay) preserving <code>Fail&lt;U&gt;</code>; retries only typed failures and aborts immediately on cancellation during backoff sleep.</td>
-      </tr>
-      <tr>
-        <td><code>Async.parallel(items, limit: 4) do |x| ... end</code></td>
-        <td>Bounded concurrency preserving input order and fail-fast cancellation.</td>
-      </tr>
-      <tr>
-        <td><code>Semaphore.new(n)</code> / <code>gate.hold do ... end</code></td>
-        <td>Scoped permit acquisition conserving <code>available + held + reserved == total</code> on normal exit, failure, or cancellation.</td>
-      </tr>
-      <tr>
-        <td><code>Channel.new()</code> / <code>Channel.bounded(n)</code></td>
-        <td>Typed channels (<code>OPEN → CLOSING → CLOSED/EOF</code>) with capacity conservation, strict FIFO cancellation rollback, terminal EOF, and <code>for msg in ch do</code>.</td>
-      </tr>
-    </tbody>
-  </table>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Combinator</th>
+          <th>Behavior</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>Async.all([=&gt; a(), =&gt; b()])</code></td>
+          <td>Runs thunks concurrently inside a scope; cancels siblings on first failure.</td>
+        </tr>
+        <tr>
+          <td><code>Async.all({"{ user: => ..., posts: => ... }"})</code></td>
+          <td>Row-mapped concurrent record evaluation preserving every field's exact type via <code>Row.map</code>.</td>
+        </tr>
+        <tr>
+          <td><code>Async.race([=&gt; primary(), =&gt; backup()])</code></td>
+          <td>First settled branch wins and drains losing cleanups; outer cancellation during teardown overrides the winner.</td>
+        </tr>
+        <tr>
+          <td><code>Async.timeout(500.ms(), =&gt; work())</code></td>
+          <td>Returns <code>Some(v)</code>, or <code>None</code> iff the timeout timer cancelled <code>work()</code>; preserves typed failures, defects, and outer cancellation.</td>
+        </tr>
+        <tr>
+          <td><code>Async.retry(attempts: 3) do ... end</code><br /><code>Async.retry(3, 100.ms()) do ... end</code></td>
+          <td>Error-polymorphic retry preserving <code>Fail&lt;U&gt;</code>; retries only typed failures and aborts immediately on cancellation during backoff sleep.</td>
+        </tr>
+        <tr>
+          <td><code>Async.parallel(items, limit: 4) do |x| ... end</code></td>
+          <td>Bounded concurrency preserving input order and fail-fast cancellation.</td>
+        </tr>
+        <tr>
+          <td><code>Semaphore.new(n)</code> / <code>gate.hold do ... end</code></td>
+          <td>Scoped permit acquisition conserving permits on normal exit, failure, or cancellation.</td>
+        </tr>
+        <tr>
+          <td><code>Channel.new()</code> / <code>Channel.bounded(n)</code></td>
+          <td>Typed channels with capacity conservation, strict FIFO rollback, terminal EOF, and <code>for msg in ch do</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <h2 id="sync-specialization">Tier 4 sync/async specialization (B6)</h2>
   <p>
     When an effect-polymorphic helper is instantiated without <code>Async</code> in its concrete
-    effect row, the JavaScript backend specializes it to a plain synchronous JS function with
+    effect row, the JavaScript backend specializes it to a plain synchronous JS function with{" "}
     <strong>0 <code>Promise</code> allocations</strong> and <strong>0 microtask ticks</strong>.
-    Inspect the <strong>JavaScript</strong> tab below to verify there is zero <code>async</code>
-    keyword or wrapper emitted:
+    Inspect the <strong>JavaScript</strong> tab below to confirm zero <code>async</code> keywords
+    or wrappers are emitted:
   </p>
 
   <CodeShowcase code={syncPolyCode} title="sync_specialization.exp" compact={true} />
@@ -190,18 +192,19 @@ end`;
   <h2 id="virtual-clock">Deterministic virtual clock in <code>exp test</code></h2>
   <p>
     <code>exp test</code> (and <code>exp build --virtual-clock</code>) runs timers on a
-    deterministic virtual clock that advances instantaneously to the next timer deadline. Tests
-    involving <code>Async.sleep</code>, <code>Async.timeout</code>, and <code>Async.race</code>
-    execute in sub-millisecond time with zero flakiness.
+    deterministic virtual clock that jumps straight to the next timer deadline. Tests using{" "}
+    <code>Async.sleep</code>, <code>Async.timeout</code>, and <code>Async.race</code> finish in
+    sub-millisecond wall time with zero timing flakes.
   </p>
 
   <CodeShowcase code={testClockCode} title="virtual_clock_test.exp" runnable={false} compact={true} />
 
   <Callout tone="effect" title="Browser & edge runtime compatibility">
     <p>
-      In single-realm JavaScript runtimes (browsers, Node, Bun, Deno, Cloudflare Workers),
-      <code>Async</code> lowers to native JS <code>async</code>/<code>await</code> + structured
-      cancellation tokens — never requiring <code>SharedArrayBuffer</code> or custom bytecode VMs.
+      In single-realm JavaScript runtimes (browsers, Node, Bun, Deno, Cloudflare Workers),{" "}
+      <code>Async</code> lowers to native JS <code>async</code>/<code>await</code> plus structured
+      cancellation tokens and lazy <code>AbortController</code> instances, never requiring{" "}
+      <code>SharedArrayBuffer</code> or a bytecode VM.
     </p>
   </Callout>
 </DocsLayout>

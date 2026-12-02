@@ -10,7 +10,7 @@ const headings = [
   { id: "errors-vs-defects", text: "Typed errors vs untyped defects", depth: 2 as const },
   { id: "affine-resources", text: "Affine resources & inferred ownership", depth: 2 as const },
   { id: "defer-lifo", text: "LIFO defer & lexical try/finally lowering", depth: 2 as const },
-  { id: "linearity-e1", text: "Control-flow linearity (E¹)", depth: 2 as const },
+  { id: "linearity-e1", text: "Control-flow linearity (E1)", depth: 2 as const },
 ];
 
 const errorCode = HERO_TABS.find((t) => t.id === "typed-errors")!.code;
@@ -19,60 +19,61 @@ const affineCode = PLAYGROUND_PRESETS.find((p) => p.id === "affine-defer")!.code
 
 <DocsLayout
   title="Typed Errors & Resources"
-  description="Constructor-level restrictable Fail<E> sets with automatic subtraction, strict error/defect separation, inferred affine ownership, LIFO defer cleanup, and E¹ multi-shot safety."
+  description="Constructor-level restrictable Fail<E> sets with automatic subtraction, strict error/defect separation, inferred affine ownership, LIFO defer cleanup, and E1 multi-shot safety."
   section="Effects & Concurrency"
   headings={headings}
 >
   <h2 id="error-subtraction">Restrictable <code>Fail&lt;T[A | B]&gt;</code> &amp; subtraction</h2>
   <p>
     Expected domain errors in Exp are operations of the built-in <code>Fail&lt;E&gt;</code> effect
-    raised with <code>fail(err)</code>. Rather than collapsing errors to a coarse base type, Exp's
-    polarized row inference tracks the <strong>exact set of variant constructors</strong> each
-    expression can raise:
+    raised with <code>fail(err)</code>. Rather than collapsing errors to a coarse base type,
+    polarized row inference tracks the exact set of variant constructors each expression can raise:
   </p>
   <ul>
     <li><code>fail(InvalidId(id))</code> contributes <code>Fail&lt;UserError[InvalidId]&gt;</code>.</li>
     <li>Different error types occupy distinct row entries (<code>Fail&lt;UserError[...]&gt;, Fail&lt;DbError[...]&gt;</code>).</li>
-    <li>Matching a constructor inside <code>handle ... with fail(NotFound(_)) =&gt; ...</code> (canonical shorthand for <code>Fail.raise(...) =&gt; ...</code>, supporting pattern guards <code>if cond</code> and or-patterns <code>A | B</code>) <strong>subtracts</strong> that constructor from the row. Handling every raised constructor eliminates the entry completely.</li>
-    <li>Single-clause error recovery omits the closing <code>end</code> (<code>handle Users.find(1) with fail(NotFound(_)) =&gt; guest</code>), and inline error clauses also work directly in <code>use handle fail(NotFound(_)) =&gt; fallback</code>. Explicit <code>Fail.raise(pat) =&gt; body</code> is accepted and canonicalized by <code>exp fmt</code> to <code>fail(pat) =&gt; body</code>; <code>exp fix</code> migrates legacy <code>fn ... end</code> inline handler clauses.</li>
-    <li>On the JavaScript backend (Tier 3), synchronous <code>Fail</code> lowers to a monomorphic tagged-result protocol with <strong>0 <code>new Error()</code> allocations</strong> and <strong>0 stack-trace captures</strong> (B4 ≤ 1.15×).</li>
+    <li>Matching a constructor inside <code>handle ... with fail(NotFound(_)) =&gt; ...</code> (supporting guards <code>if cond</code> and or-patterns <code>A | B</code>) subtracts that constructor from the row. Handling every raised constructor eliminates the entry completely.</li>
+    <li>Single-clause recovery omits the closing <code>end</code> (<code>handle Users.find(1) with fail(NotFound(_)) =&gt; guest</code>), and inline error clauses work directly in <code>use handle fail(NotFound(_)) =&gt; fallback</code>.</li>
+    <li>On the JavaScript backend (Tier 3), synchronous <code>Fail</code> lowers to a monomorphic tagged-result protocol with <strong>0 <code>new Error()</code> allocations</strong> and <strong>0 stack-trace captures</strong> (B4: 0.931x V8 / 0.666x JSC).</li>
   </ul>
 
   <CodeShowcase code={errorCode} title="error_subtraction.exp" />
 
   <h2 id="error-polymorphism">Exact error polymorphism (<code>Error&lt;U&gt;</code>)</h2>
   <p>
-    Generic combinators like <code>Async.retry</code> need to catch and re-raise arbitrary caller
+    Generic combinators like <code>Async.retry</code> must catch and re-raise arbitrary caller
     error unions without losing constructor precision. A catch-all handler clause over an open or
     multi-type union binds <code>Error&lt;U&gt;</code>, and calling <code>fail(e)</code> re-raises
-    the exact union <code>U</code> verbatim.
+    the exact union <code>U</code> unchanged.
   </p>
 
   <h2 id="errors-vs-defects">Typed errors vs untyped defects</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Category</th>
-        <th>Examples</th>
-        <th>In effect row?</th>
-        <th>Cleanup &amp; handling</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td><strong>Typed Errors</strong> (<code>Fail&lt;E&gt;</code>)</td>
-        <td><code>fail(NotFound(id))</code>, <code>#extern(..., throws: NetErr)</code></td>
-        <td><strong>Yes</strong> — exact constructor set</td>
-        <td>Handled lexically via <code>handle ... with fail(...) =&gt; ...</code> (or <code>use handle fail(...) =&gt; ...</code>); runs all LIFO cleanups on unwind.</td>
-      </tr>
-      <tr>
-        <td><strong>Defects</strong></td>
-        <td><code>panic</code>, <code>assert</code>, <code>assertEq</code>, 64-bit <code>Int</code> overflow, out-of-bounds <code>xs[i]</code>, missing <code>m[k]</code></td>
-        <td><strong>No</strong> — never pollutes signatures</td>
-        <td>Represents program bugs; unwinds all lexical <code>defer</code> and affine closes in LIFO order and surfaces only at supervisor boundaries.</td>
-      </tr>
-    </tbody>
-  </table>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Category</th>
+          <th>Examples</th>
+          <th>In effect row?</th>
+          <th>Cleanup &amp; handling</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Typed Errors</strong> (<code>Fail&lt;E&gt;</code>)</td>
+          <td><code>fail(NotFound(id))</code>, <code>#extern(..., throws: NetErr)</code></td>
+          <td><strong>Yes</strong> (exact constructor set)</td>
+          <td>Handled lexically via <code>handle ... with fail(...) =&gt; ...</code> or <code>use handle fail(...) =&gt; ...</code>; runs all LIFO cleanups on unwind.</td>
+        </tr>
+        <tr>
+          <td><strong>Defects</strong></td>
+          <td><code>panic</code>, <code>assert</code>, <code>assertEq</code>, 64-bit <code>Int</code> overflow, out-of-bounds <code>xs[i]</code>, missing <code>m[k]</code></td>
+          <td><strong>No</strong> (never pollutes signatures)</td>
+          <td>Represents program bugs; unwinds all lexical <code>defer</code> and affine closes in LIFO order and surfaces only at supervisor boundaries.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <h2 id="affine-resources">Affine resources &amp; inferred ownership</h2>
   <p>
@@ -80,28 +81,22 @@ const affineCode = PLAYGROUND_PRESETS.find((p) => p.id === "affine-defer")!.code
     automatically <strong>affine</strong> (used at most once), as is any record, variant, or list
     containing one.
   </p>
-  <ul>
-    <li>
-      <strong>Inferred borrow vs move:</strong> ownership is inferred per SCC — parameters are
-      <em>lent</em> by default unless a path moves them (<em>sink</em>). Method calls and field
-      reads lend; returning, storing, rebinding, or passing to a sink moves ownership.
-    </li>
-    <li>
-      Using an affine value after moving it is a compile-time error (<code>E0050</code>).
-    </li>
-    <li>
-      Owned resources close automatically at lexical scope exit on <em>every</em> exit path —
-      normal return, early <code>return</code>, <code>break</code>, <code>continue</code>,
-      <code>Fail</code>, <code>escape</code>, sibling cancellation, and defects.
-    </li>
-  </ul>
+  <p>
+    Ownership is inferred per strongly connected component: parameters are <em>lent</em> by default
+    unless a path moves them (<em>sink</em>). Method calls and field reads lend; returning,
+    storing, rebinding, or passing to a sink moves ownership. Using an affine value after moving it
+    fails at compile time (<code>E0050</code>). Owned resources close automatically at lexical
+    scope exit on every path: normal return, early <code>return</code>, <code>break</code>,{" "}
+    <code>continue</code>, <code>Fail</code>, <code>escape</code>, sibling cancellation, and
+    defects.
+  </p>
 
   <h2 id="defer-lifo">LIFO <code>defer</code> &amp; lexical <code>try/finally</code> lowering</h2>
   <p>
-    <code>defer expr</code> and <code>defer do ... end</code> attach arbitrary cleanup actions to
-    the enclosing block, unified with affine resource drop elaboration in Core IR. Cleanup never
-    relies on GC timing or <code>FinalizationRegistry</code>; in JavaScript it lowers directly to
-    nested lexical <code>try {"{ ... }"} finally {"{ ... }"}</code> blocks in strict LIFO order.
+    <code>defer expr</code> and <code>defer do ... end</code> attach cleanup actions to the
+    enclosing block, unified with affine drop elaboration in Core IR. Cleanup never depends on GC
+    timing or <code>FinalizationRegistry</code>; in JavaScript it lowers directly to nested lexical{" "}
+    <code>try {"{ ... }"} finally {"{ ... }"}</code> blocks in strict LIFO order.
   </p>
 
   <CodeShowcase code={affineCode} title="affine_defer.exp" />
@@ -116,9 +111,8 @@ const affineCode = PLAYGROUND_PRESETS.find((p) => p.id === "affine-defer")!.code
   <h2 id="linearity-e1">Control-flow linearity (<code>E¹</code>)</h2>
   <p>
     Whenever an effect operation is performed while an affine resource is live in the lexical frame,
-    Exp annotates that effect entry with the linearity qualifier <code>¹</code> (at-most-once
-    resumption). Tail-resumptive service handlers and one-shot handlers satisfy <code>E¹</code>
-    trivially; applying a multi-shot <code>with resume</code> handler fails at compile time with
-    <code>E0049</code>.
+    Exp qualifies that effect entry with <code>¹</code> (at-most-once resumption). Tail-resumptive
+    service handlers and one-shot handlers satisfy <code>E¹</code> automatically; applying a
+    multi-shot <code>with resume</code> handler fails at compile time with <code>E0049</code>.
   </p>
 </DocsLayout>

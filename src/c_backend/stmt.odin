@@ -283,7 +283,8 @@ emit_record_op_from_temps :: proc(em: ^C_Emitter, id: base.Core_Id, ts: []u32) -
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Tuple_New,
-		.Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -335,7 +336,8 @@ emit_simple_op_from_temps :: proc(
 		return false, c_str(em, "exp_print_val(") && c_temp_name(em, ts[0]) && c_byte(em, ')')
 	case .Record_New, .Record_Get, .Record_Update, .Record_Extend, .Record_Restrict:
 		return emit_record_op_from_temps(em, id, ts)
-	case .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_Some,
+	case .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op:
 		return emit_agg_list_ops_from_temps(em, id, ts)
@@ -376,6 +378,10 @@ emit_agg_list_ops_from_temps :: proc(
 		return false, emit_call_1temp(em, "exp_var_tag", ts[0])
 	case .Variant_Field:
 		return false, emit_call_temp_u64(em, "exp_var_field", ts[0], u64(d.b))
+	case .Variant_Field_Set:
+		return false, c_str(em, "exp_var_field_set(") && c_temp_name(em, ts[0]) &&
+			c_str(em, ", ") && c_u64(em, u64(d.b)) && c_str(em, "u, ") &&
+			c_temp_name(em, ts[1]) && c_byte(em, ')')
 	case .Option_Some:
 		return false, emit_call_1temp(em, "exp_some", ts[0])
 	case .Option_Is_Some:
@@ -505,7 +511,8 @@ emit_coll_eff_ops_from_temps :: proc(
 		.Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op, .String_Concat,
 		.String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New, .Record_Get,
 		.Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New,
-		.Variant_Tag, .Variant_Field, .Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap,
+		.Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
+		.Option_Is_Some, .Option_Unwrap,
 		.List_New, .List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice, .List_Op,
 		.Vector_Op, .Seq, .Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str,
 		.Loop_While, .Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop, .Continue_Loop,
@@ -553,7 +560,7 @@ get_eval_child_info :: proc(
 		return 1, base.Core_Id(d.a)
 	case .Eq_Value, .Compare_Value, .List_Get, .List_Concat, .Map_Get, .Ref_Set:
 		return 2, base.Core_Id(d.a) if idx == 0 else base.Core_Id(d.b)
-	case .Binary_Op, .Record_Extend, .Range_New:
+	case .Binary_Op, .Record_Extend, .Range_New, .Variant_Field_Set:
 		return 2, base.Core_Id(mod.extra[d.a + idx]) if idx < 2 else base.INVALID_CORE
 	case .Record_Get, .Variant_Field:
 		return 1, base.Core_Id(mod.extra[d.a]) if idx < 1 else base.INVALID_CORE
@@ -2049,7 +2056,8 @@ step_stmt_frame :: proc(em: ^C_Emitter, frame: ^Stmt_Frame, top: ^u32) -> bool {
 		return step_eval_args_op(em, frame, top)
 	case .Unary_Op, .String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value,
 		.Record_New, .Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New,
-		.Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_Some, .Option_Is_Some,
+		.Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_Some,
+		.Option_Is_Some,
 		.Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice,
 		.List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op,
 		.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Closure_New, .Handler_New, .Error_Wrap,

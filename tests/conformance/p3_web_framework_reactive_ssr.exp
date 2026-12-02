@@ -1,0 +1,304 @@
+-- feature: p3.interop.extern_module_global
+-- skip-t0: true
+-- expect-stdout: diamond:runs=2:last=10:ab=10
+-- expect-stdout: batch:runs=2:last=30
+-- expect-stdout: cleanup:order=b,a:after_dispose=2
+-- expect-stdout: ctx:outer=dark:inner=light:restored=dark
+-- expect-stdout: resource:aborted1=true:aborted2=true:val=item-2
+-- expect-stdout: ssr:<div data-exp-h="1" class="card"><!--exp:h:2-->&lt;b&gt;Hi&lt;/b&gt;<!--/exp:h:2--></div>
+-- expect-stdout: stream:<main><section>A</section><section>B</section></main>
+-- expect-stdout: c1a:runs=3:last=20
+-- expect-stdout: c1b:runs=3:last=25
+-- expect-stdout: c1c:runs=4:last=220
+-- expect-stdout: c1d:runs=3:last=10
+-- expect-stdout: reentrant:log=0,1,2,3,1,2,3:final=3
+-- expect-stdout: resource_untrack:runs=2
+-- expect-stdout: ssr_xss:bad1=:bad2=:bad3=:good=<div class="safe" data-ok="a&quot;b">ok</div>
+
+import col = "../../stdlib/web/collections"
+import ev = "../../stdlib/web/events"
+import rx = "../../web/framework/reactive"
+import ssr = "../../web/framework/ssr"
+
+export fn main() ! {Async}
+    -- 1. Glitch-free diamond memo & effect
+    diamondLog: col.MutArray<Int> = col.newMutArray()
+    rx.createRoot(do |disp: () -> Unit|
+        a = rx.createSignal(1)
+        b = rx.createMemo(do
+            a.get() * 2
+        end)
+        c = rx.createMemo(do
+            a.get() * 3
+        end)
+        _ = rx.createEffect(do
+            _ = diamondLog.push(b.get() + c.get())
+        end)
+        a.set(2)
+        -- Redundant same-value set must not trigger recomputation
+        a.set(2)
+        print("diamond:runs={diamondLog.length}:last={diamondLog[diamondLog.length - 1]}:ab={b.peek() + c.peek()}")
+        disp()
+    end)
+
+    -- 2. Batching coalesces multiple signal writes into 1 effect pass
+    batchRuns = Ref.new(0)
+    batchLast = Ref.new(0)
+    rx.createRoot(do |disp: () -> Unit|
+        x = rx.createSignal(1)
+        y = rx.createSignal(2)
+        _ = rx.createEffect(do
+            batchRuns.set(batchRuns.get() + 1)
+            batchLast.set(x.get() + y.get())
+        end)
+        rx.batch(do
+            x.set(10)
+            y.set(20)
+        end)
+        print("batch:runs={batchRuns.get()}:last={batchLast.get()}")
+        disp()
+    end)
+
+    -- 3. Ownership & LIFO cleanup on dispose
+    order: col.MutArray<String> = col.newMutArray()
+    runsAfter = Ref.new(0)
+    rx.createRoot(do |disp: () -> Unit|
+        s = rx.createSignal(0)
+        _ = rx.createEffect(do
+            _ = s.get()
+            runsAfter.set(runsAfter.get() + 1)
+            rx.onCleanup(do
+                _ = order.push("a")
+            end)
+            rx.onCleanup(do
+                _ = order.push("b")
+            end)
+        end)
+        s.set(1)
+        order.length = 0
+        disp()
+        s.set(2)
+        joinedOrder = order.join(",")
+        print("cleanup:order={joinedOrder}:after_dispose={runsAfter.get()}")
+    end)
+
+    -- 4. Scoped Context without boxing
+    themeCtx = rx.createContext("system")
+    outerVal = Ref.new("")
+    innerVal = Ref.new("")
+    restoredVal = Ref.new("")
+    rx.provideContext(themeCtx, "dark", do
+        outerVal.set(rx.useContext(themeCtx))
+        rx.provideContext(themeCtx, "light", do
+            innerVal.set(rx.useContext(themeCtx))
+        end)
+        restoredVal.set(rx.useContext(themeCtx))
+    end)
+    print("ctx:outer={outerVal.get()}:inner={innerVal.get()}:restored={restoredVal.get()}")
+
+    -- 5. Resource automatic AbortSignal cancellation on source change & root dispose
+    signals: col.MutArray<AbortSignal> = col.newMutArray()
+    rx.createRoot(do |disp: () -> Unit|
+        key = rx.createSignal(1)
+        res = rx.createResource(
+            do
+                key.get()
+            end,
+            do |k: Int, sig: AbortSignal, resolve: (String) -> Unit, _reject: (String) -> Unit|
+                _ = signals.push(sig)
+                if k == 2 then
+                    resolve("item-2")
+                end
+            end,
+        )
+        key.set(2)
+        aborted1 = signals[0].aborted
+        v = match res.data.peek() with
+            Some(s) then s
+            None then "none"
+        end
+        disp()
+        aborted2 = signals[1].aborted
+        print("resource:aborted1={aborted1}:aborted2={aborted2}:val={v}")
+    end)
+
+    -- 6. Zero-DOM SSR escaping & hydration markers
+    htmlOut = ssr.renderToString(do
+        ssr.ssrHydrateEl(
+            1,
+            "div",
+            [ssr.attr("class", "card")],
+            ssr.ssrTextSlot(2, "<b>Hi</b>"),
+        )
+    end)
+    print("ssr:{htmlOut}")
+
+    -- 7. Progressive Streaming SSR with Exp Async
+    chunks: col.MutArray<String> = col.newMutArray()
+    ssr.renderToStream(
+        "<main>",
+        [
+            do
+                Async.sleep(1)
+                "<section>A</section>"
+            end,
+            do
+                Async.sleep(1)
+                "<section>B</section>"
+            end,
+        ],
+        "</main>",
+        do |chunk: String|
+            _ = chunks.push(chunk)
+        end,
+    )
+    streamOut = chunks.join("")
+    print("stream:{streamOut}")
+
+    -- 8. C1 Dynamic dependency switching & duplicate reads
+    -- 8a: [show, a, b] -> [show, b]
+    rx.createRoot(do |disp: () -> Unit|
+        show = rx.createSignal(true)
+        a = rx.createSignal(1)
+        b = rx.createSignal(10)
+        runs = Ref.new(0)
+        last = Ref.new(0)
+        _ = rx.createEffect(do
+            runs.set(runs.get() + 1)
+            if show.get() then
+                last.set(a.get() + b.get())
+            else
+                last.set(b.get())
+            end
+        end)
+        show.set(false)
+        a.set(2)
+        b.set(20)
+        print("c1a:runs={runs.get()}:last={last.get()}")
+        disp()
+    end)
+
+    -- 8b: [a, b] -> [b]
+    rx.createRoot(do |disp: () -> Unit|
+        a = rx.createSignal(1)
+        b = rx.createSignal(10)
+        useA = Ref.new(true)
+        runs = Ref.new(0)
+        last = Ref.new(0)
+        _ = rx.createEffect(do
+            runs.set(runs.get() + 1)
+            if useA.get() then
+                last.set(a.get() + b.get())
+            else
+                last.set(b.get())
+            end
+        end)
+        useA.set(false)
+        a.set(2)
+        a.set(3)
+        b.set(25)
+        print("c1b:runs={runs.get()}:last={last.get()}")
+        disp()
+    end)
+
+    -- 8c: [a, b] -> [b, c]
+    rx.createRoot(do |disp: () -> Unit|
+        a = rx.createSignal(1)
+        b = rx.createSignal(10)
+        c = rx.createSignal(100)
+        phase = Ref.new(0)
+        runs = Ref.new(0)
+        last = Ref.new(0)
+        _ = rx.createEffect(do
+            runs.set(runs.get() + 1)
+            if phase.get() == 0 then
+                last.set(a.get() + b.get())
+            else
+                last.set(b.get() + c.get())
+            end
+        end)
+        phase.set(1)
+        a.set(2)
+        a.set(3)
+        b.set(20)
+        c.set(200)
+        print("c1c:runs={runs.get()}:last={last.get()}")
+        disp()
+    end)
+
+    -- 8d: Duplicate reads [a, a, b] -> [a]
+    rx.createRoot(do |disp: () -> Unit|
+        a = rx.createSignal(1)
+        b = rx.createSignal(10)
+        includeB = Ref.new(true)
+        runs = Ref.new(0)
+        last = Ref.new(0)
+        _ = rx.createEffect(do
+            runs.set(runs.get() + 1)
+            v = a.get() + a.get()
+            if includeB.get() then
+                last.set(v + b.get())
+            else
+                last.set(v)
+            end
+        end)
+        includeB.set(false)
+        b.set(20)
+        b.set(30)
+        a.set(5)
+        print("c1d:runs={runs.get()}:last={last.get()}")
+        disp()
+    end)
+
+    -- 9. M9 Re-entrant self-dirtying effect & untracked createResource fetcher
+    rx.createRoot(do |disp: () -> Unit|
+        n = rx.createSignal(0)
+        reLog: col.MutArray<Int> = col.newMutArray()
+        _ = rx.createEffect(do
+            v = n.get()
+            _ = reLog.push(v)
+            if v < 3 then
+                n.set(v + 1)
+            end
+        end)
+        n.set(1)
+        reJoined = reLog.join(",")
+        print("reentrant:log={reJoined}:final={n.peek()}")
+        disp()
+    end)
+
+    rx.createRoot(do |disp: () -> Unit|
+        key = rx.createSignal(1)
+        extra = rx.createSignal(100)
+        fetchRuns = Ref.new(0)
+        _ = rx.createResource(
+            do
+                key.get()
+            end,
+            do |_k: Int, _sig: AbortSignal, _resolve: (Int) -> Unit, _reject: (String) -> Unit|
+                _ = extra.get()
+                fetchRuns.set(fetchRuns.get() + 1)
+            end,
+        )
+        extra.set(200)
+        key.set(2)
+        print("resource_untrack:runs={fetchRuns.get()}")
+        disp()
+    end)
+
+    -- 10. H6 SSR tag & attribute name validation against breakout XSS
+    bad1 = ssr.ssrEl("div><script>alert(1)</script>", [ssr.attr("class", "x")], "hi")
+    bad2 = ssr.ssrVoidEl("img onerror=alert(1)", [ssr.attr("src", "x")])
+    bad3 = ssr.ssrHydrateEl(9, "div\" onclick=alert(1)", [], "hi")
+    good = ssr.ssrEl(
+        "div",
+        [
+            ssr.attr("class", "safe"),
+            ssr.attr("x\" onclick=\"alert(1)", "boom"),
+            ssr.attr("1bad", "no"),
+            ssr.attr("data-ok", "a\"b"),
+        ],
+        "ok",
+    )
+    print("ssr_xss:bad1={bad1}:bad2={bad2}:bad3={bad3}:good={good}")
+end

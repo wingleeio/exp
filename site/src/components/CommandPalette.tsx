@@ -75,7 +75,7 @@ export function CommandPalette() {
         if (!q) {
           // Keep default view focused: show top 6 diagnostics when query is empty
           if (group === "Diagnostics") {
-            return ["E0034", "E0043", "E0046", "E0047", "E0049", "E0059"].some((c) =>
+            return ["E0034", "E0043", "E0046", "E0047", "E0049", "W0010"].some((c) =>
               item.title.startsWith(c)
             );
           }
@@ -135,7 +135,7 @@ export function CommandPalette() {
               <Search className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
               <CommandInput
                 aria-label="Search docs, concepts, diagnostics, and presets"
-                placeholder="Search docs, language concepts, E0001–E0060, or presets…"
+                placeholder="Search docs, concepts, E0001-W0010, or presets..."
                 autoFocus
               />
               <kbd className="shrink-0 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--ink-muted)]">

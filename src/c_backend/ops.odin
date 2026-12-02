@@ -57,6 +57,7 @@ emit_leaf_expr :: proc(em: ^C_Emitter, id: base.Core_Id) -> bool {
 	case .Invalid, .Local_Set, .Unary_Op, .Binary_Op, .String_Concat, .String_Format, .Show_Value,
 		.Eq_Value, .Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
 		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
+		.Variant_Field_Set,
 		.Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set,
 		.List_Len, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get,
 		.Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New,
@@ -145,7 +146,7 @@ emit_binary_int_bit :: proc(em: ^C_Emitter, bop: core_ir.Core_Bin_Op, t0: u32, t
 	case .Shl:      fn_name = "exp_shl"
 	case .Shr:      fn_name = "exp_shr"
 	case .Ushr:     fn_name = "exp_ushr"
-	case .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim,
+	case .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim, .Ref_Eq,
 		.Lt_Int, .Lte_Int, .Gt_Int, .Gte_Int, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float,
 		.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
 		unreachable()
@@ -174,6 +175,9 @@ emit_binary_cmp_flt :: proc(em: ^C_Emitter, bop: core_ir.Core_Bin_Op, t0: u32, t
 			c_temp_name(em, t1) && c_str(em, ".v.f))")
 	case .Eq_Prim:
 		return c_str(em, "exp_bool(exp_val_eq(") && c_temp_name(em, t0) && c_str(em, ", ") &&
+			c_temp_name(em, t1) && c_str(em, "))")
+	case .Ref_Eq:
+		return c_str(em, "exp_bool(exp_val_ref_eq(") && c_temp_name(em, t0) && c_str(em, ", ") &&
 			c_temp_name(em, t1) && c_str(em, "))")
 	case .Neq_Prim:
 		return c_str(em, "exp_bool(!exp_val_eq(") && c_temp_name(em, t0) && c_str(em, ", ") &&
@@ -207,7 +211,7 @@ emit_binary_expr :: proc(em: ^C_Emitter, bop: core_ir.Core_Bin_Op, t0: u32, t1: 
 	case .Add_Int, .Sub_Int, .Mul_Int, .Div_Int, .Rem_Int, .Add_Wrap, .Sub_Wrap, .Mul_Wrap,
 		.Bit_Or, .Bit_Xor, .Bit_And, .Shl, .Shr, .Ushr:
 		return emit_binary_int_bit(em, bop, t0, t1)
-	case .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim,
+	case .Add_Float, .Sub_Float, .Mul_Float, .Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim, .Ref_Eq,
 		.Lt_Int, .Lte_Int, .Gt_Int, .Gte_Int, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float,
 		.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str:
 		return emit_binary_cmp_flt(em, bop, t0, t1)

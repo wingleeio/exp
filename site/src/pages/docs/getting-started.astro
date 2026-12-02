@@ -7,8 +7,8 @@ import Callout from "../../components/Callout.astro";
 const headings = [
   { id: "build-compiler", text: "Build the Odin compiler", depth: 2 as const },
   { id: "first-module", text: "Your first .exp module", depth: 2 as const },
-  { id: "inspect-outputs", text: "Compile to JS, .d.ts, and C99", depth: 2 as const },
-  { id: "verify-with-t0", text: "Test & verify with T0", depth: 2 as const },
+  { id: "multi-file-and-vite", text: "Multi-file projects & Vite", depth: 2 as const },
+  { id: "inspect-outputs", text: "Backends & T0 reference oracle", depth: 2 as const },
   { id: "project-workflow", text: "Day-to-day CLI workflow", depth: 2 as const },
 ];
 
@@ -34,134 +34,177 @@ export fn totalArea(shapes)
     sum
 end
 
-fn main()
+export fn main()
     shapes = [Circle(2.0), Rect(3.0, 3.0), Rect(4.0, 2.5)]
     print("total area = {totalArea(shapes):.2}")
 end`;
 
-const cliBuild = `# Build the standalone Odin release compiler (2.14 MB, zero LLVM / C++ deps)
+const cliBuild = `# Prerequisite: Odin compiler (dev-2026+ on PATH)
+git clone https://github.com/wingleeio/exp.git
+cd exp
+
+# Build the standalone Odin release compiler (2.14 MB stripped, zero LLVM/C++ deps)
 odin build src -out:build/exp-release -o:speed
+export PATH="$PWD/build:$PATH"
 
 # Typecheck, emit ES2022+ .mjs + strict .d.mts/.d.ts + Source Map v3
-exp build hello.exp --target=js --out-dir dist
+exp-release build hello.exp --target=js --out-dir dist
 
-# Or emit standalone C99 from the exact same verified Core IR
-exp build hello.exp --target=c --out-dir dist
+# Emit standalone C99 from the identical verified Core IR
+exp-release build hello.exp --target=c --out-dir dist
 
 # Print inferred types, error constructors, and effect rows
-exp sig hello.exp`;
+exp-release sig hello.exp`;
+
+const multiFileSnippet = `-- app.exp: import local modules and stdlib/web bindings directly
+import dom = "web/dom"
+import html = "web/html"
+import shapes = "./hello"
+
+export fn renderSummary(root: dom.Element)
+    total = shapes.totalArea([shapes.Circle(3.0), shapes.Rect(4.0, 5.0)])
+    p = html.createHTMLElement(dom.document(), "p")
+    p.textContent = "Total area: {total:.2}"
+    _ = root.appendChild(p)
+end`;
 
 const cliTest = `# Run test(...) blocks with the deterministic virtual clock
-exp test app.exp
+exp-release test app.exp
 
 # Execute directly via the independent T0 reference evaluator
-exp eval hello.exp
+exp-release eval hello.exp
 
-# Audit public signature & capability changes between revisions
-exp diff old_api.exp new_api.exp`;
+# Audit public signature and capability changes between revisions
+exp-release diff old_api.exp new_api.exp`;
 ---
 
 <DocsLayout
   title="Getting Started"
-  description="Build the pure Odin compiler, write your first effect-inferred .exp module, and inspect zero-overhead ES2022+ JavaScript, strict .d.ts, and C99 output."
+  description="Build the Odin compiler from source, compile your first .exp module, and inspect emitted ES2022+ JavaScript, strict .d.mts, and standalone C99."
   section="Guide"
   headings={headings}
 >
   <h2 id="build-compiler">Build the Odin compiler</h2>
   <p>
-    The <code>exp</code> compiler is written in pure Odin with zero external native compiler
-    dependencies — no LLVM, no C++ toolchain, and no Node.js required to compile <code>.exp</code>
-    into JavaScript or C99. A stripped release binary weighs <strong>2.14 MB</strong> and compiles
-    at <strong>636,000 LOC/s</strong> on a single core.
+    The <code>exp</code> compiler is written in Odin with zero external compiler dependencies: no
+    LLVM, no C++ toolchain, and no Node.js required to emit JavaScript or C99. A stripped release
+    binary measures <strong>2.14 MB</strong> and compiles cold workspaces at{" "}
+    <strong>&gt; 800,000 LOC/s</strong> on a single core.
   </p>
 
-  <CodeBlock lang="bash" title="Terminal" code={cliBuild} />
+  <CodeBlock lang="bash" title="Clone and build" code={cliBuild} />
 
   <Callout tone="pure" title="Zero-overhead guarantee (B2)">
     <p>
       Pure <code>.exp</code> modules (empty effect row <code>! {"{}"}</code>) emit plain,
-      tree-shakeable ES2022+ ESM with <strong>0 bytes</strong> of runtime imported or inlined. You
-      bundle and deploy emitted <code>.js</code> files with any existing JS toolchain (Vite,
-      esbuild, Rolldown, Bun, Node, Cloudflare Workers).
+      tree-shakeable ES2022+ ESM with <strong>0 bytes</strong> of runtime imported or inlined.
+      Bundle emitted <code>.mjs</code> files with Vite, esbuild, Rolldown, Bun, Node, or Cloudflare
+      Workers.
     </p>
   </Callout>
 
   <h2 id="first-module">Your first .exp module</h2>
   <p>
-    Notice that no type annotations are required on <code>area</code> or <code>totalArea</code>.
-    Hindley–Milner inference resolves exact parameter types, checks pattern exhaustiveness with
-    Maranget's algorithm, and proves both functions pure. Hover any symbol below, inspect the
-    <strong>JavaScript</strong>, <strong>.d.ts</strong>, <strong>C99</strong>, and
-    <strong>exp sig</strong> tabs, or click <strong>Run</strong>.
+    Neither <code>area</code> nor <code>totalArea</code> needs type annotations. Hindley-Milner
+    inference resolves exact parameter types, checks pattern exhaustiveness with Maranget's
+    algorithm, and proves both functions pure. Hover any symbol below, inspect the{" "}
+    <strong>JavaScript</strong>, <strong>.d.ts</strong>, <strong>C99</strong>, and{" "}
+    <strong>exp sig</strong> tabs, or press <strong>Run</strong>.
   </p>
 
   <CodeShowcase code={helloExp} title="hello.exp" showCoreIr={true} />
 
-  <h2 id="inspect-outputs">Compile to JS, .d.ts, and C99</h2>
+  <h2 id="multi-file-and-vite">Multi-file projects &amp; Vite</h2>
   <p>
-    Every frontend pass — name resolution, HM + row inference, restrictable error subtraction,
-    compile-time handler wiring, Maranget match compilation, escape analysis, and affine drop
-    elaboration — finishes before producing one verified, target-neutral <strong>Core IR</strong>.
-  </p>
-  <ul>
-    <li>
-      <strong>JavaScript backend (<code>--target=js</code>):</strong> emits ES2022+ ESM, Source
-      Map v3, and strict TypeScript <code>.d.ts</code> declarations verified under
-      <code>tsc --noEmit --strict</code>.
-    </li>
-    <li>
-      <strong>C99 backend (<code>--target=c</code>):</strong> consumes the unchanged Core IR to
-      emit standalone C99, proving zero JavaScript-specific leakage in the frontend or IR.
-    </li>
-    <li>
-      <strong><code>T0</code> reference evaluator (<code>exp eval</code> / <code>exp test</code>):</strong>
-      an independent CESK interpreter over Core IR with a deterministic virtual clock used as the
-      semantic oracle for differential verification.
-    </li>
-  </ul>
-
-  <h2 id="verify-with-t0">Test &amp; verify with T0</h2>
-  <p>
-    Tests live right beside your code in <code>test("...") do ... end</code> blocks. Concurrent
-    tests using <code>Async.sleep</code> and <code>Async.timeout</code> advance instantaneously on
-    the built-in virtual clock without sleeping in real wall time.
+    Modules resolve relative imports (<code>"./hello"</code>) and standard Web Platform modules
+    (<code>"web/dom"</code>, <code>"web/html"</code>, <code>"web/network"</code>) into a single
+    linked ESM output with Source Map v3 and strict <code>NodeNext</code> declarations. In browser
+    projects, wire <code>web/vite-plugin-exp</code> into <code>vite.config.ts</code> to import{" "}
+    <code>.exp</code> files directly from TypeScript or Astro.
   </p>
 
-  <CodeBlock lang="bash" title="Testing & Verification" code={cliTest} />
+  <CodeBlock lang="exp" title="app.exp" code={multiFileSnippet} />
+
+  <h2 id="inspect-outputs">Backends &amp; <code>T0</code> reference oracle</h2>
+  <p>
+    Name resolution, Hindley-Milner + row inference, restrictable error subtraction, compile-time
+    handler wiring, Maranget match compilation, escape analysis, and affine drop elaboration all
+    complete before emitting one verified, target-neutral <strong>Core IR</strong>. Three
+    independent consumers execute over that IR:
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Backend / Consumer</th>
+          <th>Invocation</th>
+          <th>Output &amp; Role</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">JavaScript backend</td>
+          <td class="font-mono text-[12px] whitespace-nowrap">--target=js</td>
+          <td>ES2022+ ESM (<code>.mjs</code>), Source Map v3 (<code>.mjs.map</code>), and strict <code>.d.mts</code> / <code>.d.ts</code> checked under <code>tsc --noEmit --strict --moduleResolution NodeNext</code>.</td>
+        </tr>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">C99 backend</td>
+          <td class="font-mono text-[12px] whitespace-nowrap">--target=c</td>
+          <td>Standalone C99 emitted from the unchanged Core IR, proving zero JavaScript leakage in frontend semantics.</td>
+        </tr>
+        <tr>
+          <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">T0 reference evaluator</td>
+          <td class="font-mono text-[12px] whitespace-nowrap">exp eval / exp test</td>
+          <td>Independent CESK interpreter over Core IR with a deterministic virtual clock used as the differential verification oracle.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>
+    Tests live beside source declarations inside <code>test("...") do ... end</code> blocks.
+    Concurrent tests using <code>Async.sleep</code> and <code>Async.timeout</code> advance
+    immediately on the built-in virtual clock without sleeping in wall time.
+  </p>
+
+  <CodeBlock lang="bash" title="Testing and verification" code={cliTest} />
 
   <h2 id="project-workflow">Day-to-day CLI workflow</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Command</th>
-        <th>Purpose</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td><code>exp check --json &lt;file&gt;</code></td>
-        <td>Type, effect, and linearity check with stable codes (<code>E0001</code>–<code>E0060</code>) and machine-applicable fixes.</td>
-      </tr>
-      <tr>
-        <td><code>exp build &lt;file&gt;</code></td>
-        <td>Compile to ES2022+ JS + <code>.d.ts</code> + <code>.js.map</code> (or <code>--target=c</code>).</td>
-      </tr>
-      <tr>
-        <td><code>exp sig &lt;file&gt;</code></td>
-        <td>Print inferred top-level signatures in valid round-trippable <code>.exp</code> annotation syntax.</td>
-      </tr>
-      <tr>
-        <td><code>exp fmt --write &lt;file&gt;</code></td>
-        <td>Single canonical layout with zero style options (canonicalizing explicit <code>Fail.raise(...) =&gt; ...</code> to <code>fail(...) =&gt; ...</code>); idempotent and refuses invalid syntax.</td>
-      </tr>
-      <tr>
-        <td><code>exp fix --write &lt;file&gt;</code></td>
-        <td>Apply semantics-preserving machine edits (JS/TS/Effect-TS foreign idioms, legacy <code>fn ... end</code> inline handler clauses, and legacy <code>type ... end</code> declarations).</td>
-      </tr>
-      <tr>
-        <td><code>exp lsp</code> / <code>exp mcp</code></td>
-        <td>Event-driven Language Server and Model Context Protocol server sharing one incremental compiler session.</td>
-      </tr>
-    </tbody>
-  </table>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Command</th>
+          <th>Purpose</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>exp check --json &lt;file&gt;</code></td>
+          <td>Type, effect, and linearity check with stable codes (<code>E0001</code> to <code>W0010</code>) and machine-applicable fixes.</td>
+        </tr>
+        <tr>
+          <td><code>exp build &lt;file&gt;</code></td>
+          <td>Compile to ES2022+ JS, <code>.d.mts</code>/<code>.d.ts</code>, and <code>.mjs.map</code> (or <code>--target=c</code>).</td>
+        </tr>
+        <tr>
+          <td><code>exp sig &lt;file&gt;</code></td>
+          <td>Print inferred top-level signatures in valid round-trippable <code>.exp</code> annotation syntax.</td>
+        </tr>
+        <tr>
+          <td><code>exp fmt --write &lt;file&gt;</code></td>
+          <td>Single canonical layout with zero style flags; canonicalizes <code>Fail.raise(...) =&gt; ...</code> to <code>fail(...) =&gt; ...</code> and refuses invalid syntax.</td>
+        </tr>
+        <tr>
+          <td><code>exp fix --write &lt;file&gt;</code></td>
+          <td>Apply semantics-preserving edits for foreign JS/TS/Effect-TS idioms and legacy syntax.</td>
+        </tr>
+        <tr>
+          <td><code>exp lsp</code> / <code>exp mcp</code></td>
+          <td>Event-driven Language Server and Model Context Protocol server sharing one incremental compiler session.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 </DocsLayout>

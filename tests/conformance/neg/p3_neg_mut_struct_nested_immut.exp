@@ -1,0 +1,16 @@
+-- feature: p3.interop.extern_module_global
+-- expect-error: E0018
+
+struct Inner
+    val: Int
+end
+
+struct Outer
+    mut inner: Inner
+    fixed: Inner
+end
+
+export fn badNestedImmut()
+    o = Outer(inner: Inner(val: 1), fixed: Inner(val: 2))
+    o.fixed.val = 99
+end

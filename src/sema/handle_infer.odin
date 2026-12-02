@@ -56,6 +56,7 @@ is_fail_pat_irrefutable :: proc(s: ^Sema, pat: base.Node_Id) -> bool {
 		.Pat_Lit_String, .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl,
 		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig,
 		.Type_Alias, .Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant,
+		.Type_Opaque,
 		.Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
 		.Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,

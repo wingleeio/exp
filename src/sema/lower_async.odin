@@ -147,7 +147,7 @@ is_async_static_kind :: proc(kind: Prelude_Static_Kind) -> bool {
 	switch kind {
 	case .Channel_New, .Channel_Bounded, .Semaphore_New, .Async_Scope, .Async_Spawn,
 		.Async_All, .Async_Race, .Async_Timeout, .Async_Retry, .Async_Parallel,
-		.Async_Sleep, .Async_Now, .Async_Yield:
+		.Async_Sleep, .Async_Now, .Async_Yield, .Async_Signal, .Async_On_Cancel:
 		return true
 	case .None, .Float_Pi, .Ref_New, .Vector_New, .Vector_From_List, .Bytes_New, .Map_From_List,
 		.String_From_Bytes, .Row_Map, .Row_Fold:
@@ -219,6 +219,14 @@ lower_async_static_call_b :: proc(
 	case .Async_Yield:
 		id, _ := core_ir.emit_async_prim(lc.b, .Yield, nil, res_ty, .Async, sp)
 		return id
+	case .Async_Signal:
+		id, _ := core_ir.emit_async_prim(lc.b, .Signal, nil, res_ty, .Async, sp)
+		return id
+	case .Async_On_Cancel:
+		cb := lower_expr(lc, base.Node_Id(args[0]))
+		a := [1]base.Core_Id{cb}
+		id, _ := core_ir.emit_async_prim(lc.b, .On_Cancel, a[:], res_ty, .Async, sp)
+		return id
 	case .Channel_New:
 		id, _ := core_ir.emit_async_prim(lc.b, .Chan_New, nil, res_ty, .Pure, sp)
 		return id
@@ -283,7 +291,7 @@ lower_async_static_call :: proc(
 		id, _ := core_ir.emit_async_prim(lc.b, .Timeout, a[:], res_ty, .Async_Fail, sp)
 		return id
 	case .Async_Retry, .Async_Parallel, .Async_Sleep, .Async_Now, .Async_Yield,
-		.Channel_New, .Channel_Bounded, .Semaphore_New:
+		.Async_Signal, .Async_On_Cancel, .Channel_New, .Channel_Bounded, .Semaphore_New:
 		return lower_async_static_call_b(lc, kind, args, res_ty, sp)
 	case .None, .Float_Pi, .Ref_New, .Vector_New, .Vector_From_List, .Bytes_New, .Map_From_List,
 		.String_From_Bytes, .Row_Map, .Row_Fold:

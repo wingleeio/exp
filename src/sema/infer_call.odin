@@ -204,7 +204,7 @@ infer_ctor_record_arg :: proc(
 				}
 				ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
 				v := infer_expr(s, val, ft)
-				emit_unify_diag(s, unify_types(&s.uc, v, ft), ast.ast_get_span(s.ast_mod, val))
+				emit_unify_diag(s, unify_assignable(s, v, ft), ast.ast_get_span(s.ast_mod, val))
 				mark_esc_first_class(s, s.node_esc[u32(val)])
 				matched = true
 				break
@@ -289,7 +289,7 @@ infer_ctor_regular_args :: proc(
 					}
 					ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
 					aty := infer_expr(s, val_node, ft)
-					emit_unify_diag(s, unify_types(&s.uc, aty, ft), ast.ast_get_span(s.ast_mod, val_node))
+					emit_unify_diag(s, unify_assignable(s, aty, ft), ast.ast_get_span(s.ast_mod, val_node))
 					mark_esc_first_class(s, s.node_esc[u32(val_node)])
 					found = true
 					break
@@ -310,7 +310,7 @@ infer_ctor_regular_args :: proc(
 			}
 			ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
 			aty := infer_expr(s, an, ft)
-			emit_unify_diag(s, unify_types(&s.uc, aty, ft), ast.ast_get_span(s.ast_mod, an))
+			emit_unify_diag(s, unify_assignable(s, aty, ft), ast.ast_get_span(s.ast_mod, an))
 			mark_esc_first_class(s, s.node_esc[u32(an)])
 			pos_idx += 1
 		}
@@ -396,7 +396,7 @@ infer_named_record_ctor_call :: proc(
 				}
 				ft := subst_gen_args(s, fd.type_id, ta_slice) if len(ta_slice) > 0 else fd.type_id
 				vty := infer_expr(s, val_node, ft)
-				emit_unify_diag(s, unify_types(&s.uc, vty, ft), ast.ast_get_span(s.ast_mod, val_node))
+				emit_unify_diag(s, unify_assignable(s, vty, ft), ast.ast_get_span(s.ast_mod, val_node))
 				matched = true
 				break
 			}
@@ -484,6 +484,17 @@ infer_prelude_fn_call :: proc(
 		return infer_fail_call(s, call_node, args)
 	case .Escape:
 		return infer_escape_call_full(s, call_node, args, expected)
+	case .Ref_Eq:
+		if len(args) != 2 {
+			emit_sema_error(s, .E0040_Arity_Mismatch, span, "refEq expects 2 arguments")
+			return TY_BOOL
+		}
+		t0 := infer_expr(s, base.Node_Id(args[0]), base.INVALID_TYPE)
+		t1 := infer_expr(s, base.Node_Id(args[1]), base.INVALID_TYPE)
+		if !is_opaque_subtype(s, t0, t1) && !is_opaque_subtype(s, t1, t0) {
+			emit_unify_diag(s, unify_types(&s.uc, t0, t1), span)
+		}
+		return TY_BOOL
 	}
 	unreachable()
 }
@@ -676,7 +687,8 @@ infer_prelude_static_coll :: proc(
 		return mty
 	case .None, .Row_Map, .Row_Fold, .Ref_New, .Float_Pi, .Channel_New, .Channel_Bounded,
 		.Semaphore_New, .Async_Scope, .Async_Spawn, .Async_All, .Async_Race, .Async_Timeout,
-		.Async_Retry, .Async_Parallel, .Async_Sleep, .Async_Now, .Async_Yield:
+		.Async_Retry, .Async_Parallel, .Async_Sleep, .Async_Now, .Async_Yield,
+		.Async_Signal, .Async_On_Cancel:
 		unreachable()
 	}
 	unreachable()
@@ -722,7 +734,8 @@ infer_prelude_static_call :: proc(
 		sty, _ := tp_new_semaphore(&s.tp)
 		return sty
 	case .Async_Scope, .Async_Spawn, .Async_All, .Async_Race, .Async_Timeout, .Async_Retry,
-		.Async_Parallel, .Async_Sleep, .Async_Now, .Async_Yield:
+		.Async_Parallel, .Async_Sleep, .Async_Now, .Async_Yield,
+		.Async_Signal, .Async_On_Cancel:
 		return infer_async_static_call(s, call_node, kind, args, expected, span)
 	case .None, .Float_Pi:
 		for raw in args {
@@ -1009,7 +1022,7 @@ infer_prelude_method_call :: proc(
 	for raw, idx in args {
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, params[idx])
-		emit_unify_diag(s, unify_types(&s.uc, aty, params[idx]), ast.ast_get_span(s.ast_mod, an))
+		emit_unify_diag(s, unify_assignable(s, aty, params[idx]), ast.ast_get_span(s.ast_mod, an))
 		rp := resolve_type_root(&s.tp, params[idx])
 		if rp != base.INVALID_TYPE && s.tp.kinds.items[u32(rp)] == .Fn {
 			cb_fd := get_fn_desc(&s.tp, rp)
@@ -1095,22 +1108,26 @@ infer_fn_def_call :: proc(
 	}
 	p_idx := 0
 	if has_recv {
-		emit_unify_diag(s, unify_types(&s.uc, recv_ty, fparams[0]), span)
+		emit_unify_diag(s, unify_assignable(s, recv_ty, fparams[0]), span)
 		p_idx = 1
 	}
 	for raw in args {
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, fparams[p_idx])
-		emit_unify_diag(s, unify_types(&s.uc, aty, fparams[p_idx]), ast.ast_get_span(s.ast_mod, an))
-		if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
+		emit_unify_diag(s, unify_assignable(s, aty, fparams[p_idx]), ast.ast_get_span(s.ast_mod, an))
+		if .Extern in fd.attrs {
+			mark_esc_first_class(s, s.node_esc[u32(an)])
+		} else if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
 			ploc := s.fn_param_locals.items[fd.params_start + u32(p_idx)]
 			add_esc_flow_edge(s, s.node_esc[u32(an)], s.locals.items[u32(ploc)].esc_node)
 		}
 		p_idx += 1
 	}
 	if has_extra_cb {
-		emit_unify_diag(s, unify_types(&s.uc, extra_cb_ty, fparams[p_idx]), span)
-		if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
+		emit_unify_diag(s, unify_assignable(s, extra_cb_ty, fparams[p_idx]), span)
+		if .Extern in fd.attrs {
+			mark_esc_first_class(s, extra_cb_esc)
+		} else if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
 			ploc := s.fn_param_locals.items[fd.params_start + u32(p_idx)]
 			add_esc_flow_edge(s, extra_cb_esc, s.locals.items[u32(ploc)].esc_node)
 		}
@@ -1359,14 +1376,16 @@ infer_use_fn_def_call :: proc(
 	}
 	p_idx := 0
 	if has_recv {
-		emit_unify_diag(s, unify_types(&s.uc, recv_ty, fparams[0]), span)
+		emit_unify_diag(s, unify_assignable(s, recv_ty, fparams[0]), span)
 		p_idx = 1
 	}
 	for raw in args {
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, fparams[p_idx])
-		emit_unify_diag(s, unify_types(&s.uc, aty, fparams[p_idx]), ast.ast_get_span(s.ast_mod, an))
-		if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
+		emit_unify_diag(s, unify_assignable(s, aty, fparams[p_idx]), ast.ast_get_span(s.ast_mod, an))
+		if .Extern in fd.attrs {
+			mark_esc_first_class(s, s.node_esc[u32(an)])
+		} else if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
 			ploc := s.fn_param_locals.items[fd.params_start + u32(p_idx)]
 			add_esc_flow_edge(s, s.node_esc[u32(an)], s.locals.items[u32(ploc)].esc_node)
 		}
@@ -1375,7 +1394,9 @@ infer_use_fn_def_call :: proc(
 	kp, exp_ret := extract_fn_cb_hint(s, fparams[p_idx])
 	cb_ty, _, esc, _, _ := infer_use_body_as_cb(s, use_node, pat_slice, rest, kp, exp_ret)
 	emit_unify_diag(s, unify_types(&s.uc, cb_ty, fparams[p_idx]), span)
-	if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
+	if .Extern in fd.attrs {
+		mark_esc_first_class(s, esc)
+	} else if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
 		ploc := s.fn_param_locals.items[fd.params_start + u32(p_idx)]
 		add_esc_flow_edge(s, esc, s.locals.items[u32(ploc)].esc_node)
 	}
@@ -1408,7 +1429,7 @@ infer_use_prelude_method :: proc(
 	for raw, idx in args {
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, params[idx])
-		emit_unify_diag(s, unify_types(&s.uc, aty, params[idx]), ast.ast_get_span(s.ast_mod, an))
+		emit_unify_diag(s, unify_assignable(s, aty, params[idx]), ast.ast_get_span(s.ast_mod, an))
 	}
 	cb_param := params[len(params) - 1]
 	kp, exp_ret := extract_fn_cb_hint(s, cb_param)
@@ -1586,7 +1607,8 @@ infer_use_instance_method :: proc(
 			return infer_use_indirect_ty(s, use_node, ft, args, pat_slice, rest, span), true
 		}
 	}
-	if ok == .Variant || ok == .Distinct || (ok == .Record && s.tp.b.items[u32(obj_ty)] != 0) {
+	if ok == .Variant || ok == .Distinct || ok == .Opaque_Extern ||
+		(ok == .Record && s.tp.b.items[u32(obj_ty)] != 0) {
 		td_id := Type_Def_Id(s.tp.b.items[u32(obj_ty)] if ok == .Record else s.tp.a.items[u32(obj_ty)])
 		if mfn, mok := find_method_on_type(s, td_id, m_sym); mok {
 			s.node_res[u32(rhs_node)] = Node_Res{kind = .Method_Fn, id = u32(mfn)}
@@ -1749,7 +1771,8 @@ infer_method_call_4step :: proc(
 	); rok {
 		return rty
 	}
-	if ok == .Variant || ok == .Distinct || (ok == .Record && s.tp.b.items[u32(obj_ty)] != 0) {
+	if ok == .Variant || ok == .Distinct || ok == .Opaque_Extern ||
+		(ok == .Record && s.tp.b.items[u32(obj_ty)] != 0) {
 		td_id := Type_Def_Id(s.tp.b.items[u32(obj_ty)] if ok == .Record else s.tp.a.items[u32(obj_ty)])
 		if mfn, mok := find_method_on_type(s, td_id, m_sym); mok {
 			s.node_res[u32(call_node)] = Node_Res{kind = .Method_Fn, id = u32(mfn)}
@@ -2020,7 +2043,7 @@ infer_indirect_call_args :: proc(
 		for raw, i in args {
 			an := base.Node_Id(raw)
 			aty := infer_expr(s, an, fp[i])
-			emit_unify_diag(s, unify_types(&s.uc, aty, fp[i]), ast.ast_get_span(s.ast_mod, an))
+			emit_unify_diag(s, unify_assignable(s, aty, fp[i]), ast.ast_get_span(s.ast_mod, an))
 		}
 		merge_eff_row_into(s, s.current_eff_row, fd.effect_row, span)
 		merge_err_row_into(s, s.current_err_row, fd.error_row, span)

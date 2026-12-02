@@ -1,0 +1,65 @@
+-- feature: p3.interop.extern_module_global
+-- expect-stdout: mut_basic:42:3
+-- expect-stdout: mut_closure:100:2
+-- expect-stdout: mut_nested:99
+-- expect-stdout: uip_map:2000:1998
+-- expect-stdout: uip_filter:500:1996
+-- expect-stdout: use_trim:17
+-- assert-js-contains: .push(
+
+struct Counter
+    id: Int
+    mut value: Int
+    mut version: Int
+end
+
+struct Holder
+    mut node: Counter
+end
+
+fn run_with(x: Int, f: (Int) -> Int) -> Int
+    f(x)
+end
+
+fn test_use_trim() -> Int
+    unused_a = 100
+    unused_b = 200
+    kept = 10
+    _ = unused_a + unused_b
+    use v = run_with(7)
+    v + kept
+end
+
+fn main()
+    c = Counter(id: 1, value: 10, version: 0)
+    alias = c
+    c.value = 42
+    c.version = c.version + 1
+    alias.version = alias.version + 2
+    print("mut_basic:{alias.value}:{c.version}")
+
+    bump = do |delta: Int|
+        c.value = c.value + delta
+        c.version = c.version + 1
+    end
+    bump(58)
+    bump(0)
+    print("mut_closure:{c.value}:{c.version - 3}")
+
+    h = Holder(node: c)
+    h.node.value = 99
+    print("mut_nested:{alias.value}")
+
+    xs = []
+    for i in 0..1000 do
+        xs = xs.push(i)
+    end
+    ys = xs.map((x) => x * 2)
+    print("uip_map:{ys.len() * 2}:{ys[999]}")
+
+    evens = xs.filter((x) => x % 2 == 0)
+    print("uip_filter:{evens.len()}:{evens[499] * 2}")
+
+    res = test_use_trim()
+    print("use_trim:{res}")
+end

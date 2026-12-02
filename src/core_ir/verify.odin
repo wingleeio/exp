@@ -206,6 +206,8 @@ is_fresh_unique_node :: proc(mod: ^Core_Module, id: base.Core_Id) -> bool {
 		.Record_Update, .Record_Extend, .Record_Restrict, .List_Set, .List_Concat,
 		.List_Slice, .Map_Set:
 		return true
+	case .List_Op:
+		return List_Prim_Kind(mod.data[u32(id)].b) == .Push
 	case .Call_Direct:
 		fn_id := base.Func_Id(mod.data[u32(id)].b)
 		if is_valid_func_id(mod, fn_id) {
@@ -215,8 +217,8 @@ is_fresh_unique_node :: proc(mod: ^Core_Module, id: base.Core_Id) -> bool {
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_Get,
-		.Tuple_Get, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some, .Option_Is_Some,
-		.Option_Unwrap, .List_Get, .List_Len, .List_Op, .Vector_Op, .Map_Get, .Map_Op,
+		.Tuple_Get, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
+		.Option_Is_Some, .Option_Unwrap, .List_Get, .List_Len, .Vector_Op, .Map_Get, .Map_Op,
 		.String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind,
 		.If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range,
 		.Loop_For_Each, .Loop_Infinite, .Break_Loop, .Continue_Loop, .Return_Val,
@@ -465,8 +467,11 @@ verify_node_header :: proc(st: ^Verify_State, id: base.Core_Id) -> Verify_Result
 	if .Is_Tail_Call in node_flags && st.tail_barrier > 0 {
 		return make_err(.Tail_Call_Inside_Cleanup_Or_Handler, st.fn.id, id)
 	}
-	if .Unique_In_Place in node_flags && op != .Record_Update && op != .List_Set {
-		return make_err(.Unique_In_Place_Invalid_Op, st.fn.id, id)
+	if .Unique_In_Place in node_flags {
+		is_list_push := op == .List_Op && List_Prim_Kind(mod.data[idx].b) == .Push
+		if op != .Record_Update && op != .List_Set && !is_list_push {
+			return make_err(.Unique_In_Place_Invalid_Op, st.fn.id, id)
+		}
 	}
 	if st.sync_cleanup > 0 {
 		if .Async in node_eff || op == .Async_Prim {
@@ -669,6 +674,7 @@ verify_step_const_leaf :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verif
 	case .Invalid, .Local_Set, .Unary_Op, .Binary_Op, .String_Concat, .String_Format, .Show_Value,
 		.Eq_Value, .Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
 		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
+		.Variant_Field_Set,
 		.Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set,
 		.List_Len, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get,
 		.Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New,
@@ -715,7 +721,8 @@ verify_step_prim_ops :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
 		.Const_Bytes, .Local_Get, .Global_Ref, .Fn_Ref, .Record_New, .Record_Get, .Record_Update,
 		.Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag,
-		.Variant_Field, .Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New,
+		.Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some, .Option_Is_Some,
+		.Option_Unwrap, .List_New,
 		.List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice, .List_Op, .Vector_Op,
 		.Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get,
 		.Ref_Set, .Range_New, .Seq, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str,
@@ -802,6 +809,39 @@ verify_step_list_set :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_
 }
 
 @(private = "file")
+verify_step_list_push :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_Result {
+	mod := st.mod
+	id := frame.node_id
+	d := mod.data[u32(id)]
+	if !check_extra_range(mod, d.a, 3) || mod.extra[d.a] != 2 {
+		return make_err(.Invalid_Extra_Range, st.fn.id, id)
+	}
+	if frame.child_idx == 0 {
+		frame.child_idx = 1
+		val := base.Core_Id(mod.extra[d.a + 2])
+		verify_demote_if_local(st, val)
+		return push_verify_node(st, val)
+	}
+	base_expr := base.Core_Id(mod.extra[d.a + 1])
+	if frame.child_idx == 1 {
+		frame.child_idx = 2
+		if .Unique_In_Place in mod.flags[u32(id)] {
+			res := verify_record_or_list_uip(st, id, base_expr)
+			if !res.ok {
+				return res
+			}
+			if mod.ops[u32(base_expr)] == .Local_Get {
+				st.stack_len -= 1
+				return make_ok()
+			}
+		}
+		return push_verify_node(st, base_expr)
+	}
+	st.stack_len -= 1
+	return make_ok()
+}
+
+@(private = "file")
 verify_step_map_new :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_Result {
 	mod := st.mod
 	id := frame.node_id
@@ -834,13 +874,23 @@ verify_step_agg_and_coll :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Ver
 		return verify_step_single_child(st, frame, base.Core_Id(mod.extra[d.a]))
 	case .Record_Update:
 		return verify_step_record_update(st, frame)
-	case .Record_Extend, .Range_New:
-		return verify_step_extra_list(st, frame, d.a, 2, op == .Record_Extend)
+	case .Record_Extend, .Range_New, .Variant_Field_Set:
+		return verify_step_extra_list(
+			st, frame, d.a, 2, op == .Record_Extend || op == .Variant_Field_Set,
+		)
 	case .Record_Restrict, .Tuple_Get, .Variant_Tag, .Option_Some, .Option_Is_Some,
 		.Option_Unwrap, .List_Len, .Ref_New, .Ref_Get:
 		demote := op == .Ref_New || op == .Option_Some
 		return verify_step_single_child(st, frame, base.Core_Id(d.a), demote)
-	case .Variant_New, .List_Op, .Vector_Op, .Map_Op, .String_Op, .Bytes_Op:
+	case .List_Op:
+		if List_Prim_Kind(d.b) == .Push {
+			return verify_step_list_push(st, frame)
+		}
+		if !check_extra_range(mod, d.a, 1) {
+			return make_err(.Invalid_Extra_Range, st.fn.id, id)
+		}
+		return verify_step_extra_list(st, frame, d.a + 1, mod.extra[d.a], false)
+	case .Variant_New, .Vector_Op, .Map_Op, .String_Op, .Bytes_Op:
 		if !check_extra_range(mod, d.a, 1) {
 			return make_err(.Invalid_Extra_Range, st.fn.id, id)
 		}
@@ -1080,7 +1130,7 @@ verify_step_loops :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_Res
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -1167,7 +1217,7 @@ verify_step_labeled_and_try :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> 
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -1261,7 +1311,7 @@ verify_step_control :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_R
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Let_Bind,
@@ -1403,7 +1453,7 @@ verify_step_calls :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_Res
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -1606,7 +1656,7 @@ verify_step_effects_and_misc :: proc(st: ^Verify_State, frame: ^Verify_Frame) ->
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -1632,7 +1682,8 @@ verify_step_frame :: proc(st: ^Verify_State, frame: ^Verify_Frame) -> Verify_Res
 		.Error_Match_Tag:
 		return verify_step_prim_ops(st, frame)
 	case .Record_New, .Record_Get, .Record_Update, .Record_Extend, .Record_Restrict,
-		.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_Some,
+		.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New:
@@ -1738,7 +1789,8 @@ get_next_child_for_scan :: proc(
 			return base.Core_Id(d.b), true
 		}
 		return base.INVALID_CORE, false
-	case .Binary_Op, .Record_Extend, .Range_New, .Record_Get, .Variant_Field, .Record_Update,
+	case .Binary_Op, .Record_Extend, .Range_New, .Record_Get, .Variant_Field, .Variant_Field_Set,
+		.Record_Update,
 		.String_Concat, .Record_New, .Tuple_New, .List_New, .Seq, .Variant_New, .List_Op,
 		.Vector_Op, .Map_Op, .String_Op, .Bytes_Op, .List_Set, .List_Slice, .Map_Set,
 		.Map_New, .If_Branch, .Assert_Eq:
@@ -1764,7 +1816,7 @@ get_extra_child_data_ops :: proc(
 		if idx == 0 && check_extra_range(mod, d.a, 2) {
 			return base.Core_Id(mod.extra[d.a]), true
 		}
-	case .Binary_Op, .Record_Extend, .Range_New:
+	case .Binary_Op, .Record_Extend, .Range_New, .Variant_Field_Set:
 		if idx < 2 && check_extra_range(mod, d.a, 2) {
 			return base.Core_Id(mod.extra[d.a + idx]), true
 		}
@@ -1939,7 +1991,7 @@ get_extra_child_ctrl_ops :: proc(
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,

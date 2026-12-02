@@ -58,110 +58,143 @@ end`;
 >
   <h2 id="effect-decls">Declaring effects &amp; bidirectional rows</h2>
   <p>
-    An <code>effect</code> declaration specifies a named set of operations. Operations may declare
-    their own effect rows (bidirectional effects), making failure contracts visible at every
-    perform site without hidden exceptions:
+    An <code>effect</code> declaration defines a named set of operations. Operations may declare
+    their own effect rows (bidirectional effects), keeping failure contracts explicit at every call
+    site without hidden exceptions.
   </p>
   <p>
-    <code>effect Users</code> with
-    <code>find(id: Int) -&gt; User ! {"{Fail<UserError[NotFound]>}"}</code> automatically propagates
-    both <code>Users</code> and <code>Fail&lt;UserError[NotFound]&gt;</code> into any function that
-    calls <code>Users.find(id)</code>.
+    Declaring <code>effect Users</code> with{" "}
+    <code>find(id: Int) -&gt; User ! {"{Fail<UserError[NotFound]>}"}</code> propagates both{" "}
+    <code>Users</code> and <code>Fail&lt;UserError[NotFound]&gt;</code> into any caller that invokes{" "}
+    <code>Users.find(id)</code>.
   </p>
 
   <h2 id="lexical-capabilities">Lexical capability passing &amp; tunneling</h2>
   <p>
-    Unlike dynamically scoped effect systems that search a handler stack at runtime, Exp binds
-    every handler <strong>lexically</strong>:
+    Instead of dynamically searching a runtime handler stack, Exp binds every handler lexically:
   </p>
   <ol>
     <li>Each concrete effect <code>E</code> in a function's inferred row lowers to an explicit capability parameter.</li>
-    <li>Polymorphic effect row variables <code>e</code> pass as opaque capability bundles that higher-order helpers forward without intercepting (<strong>tunneling</strong>). Accidental effect capture is impossible.</li>
+    <li>Polymorphic effect row variables <code>e</code> pass as opaque capability bundles that higher-order helpers forward without intercepting (<strong>tunneling</strong>), preventing accidental effect capture.</li>
     <li>Function values capture capabilities from their lexical definition site, except latent effects declared in an expected parameter type.</li>
-    <li>Pure functions (<code>! {"{}"}</code>) receive zero capability parameters and compile to Tier 0 code with <strong>0 bytes</strong> of effect overhead.</li>
+    <li>Pure functions (<code>! {"{}"}</code>) receive zero capability parameters and lower to Tier 0 code with <strong>0 B</strong> of effect overhead.</li>
   </ol>
 
   <h2 id="capability-classes">Three static capability classes</h2>
-  <p>
-    Every handler is classified statically at its declaration site:
-  </p>
-  <table>
-    <thead>
-      <tr>
-        <th>Class</th>
-        <th>Definition</th>
-        <th>May escape in closures / values?</th>
-        <th>Lowering</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td><strong>Service</strong></td>
-        <td>All clauses are tail-resumptive (no <code>with resume</code>, no abort)</td>
-        <td><strong>Yes</strong> — first-class value (<code>db = Postgres(url)</code>, <code>db.find(1)</code>)</td>
-        <td>Tier 1: static specialization / direct calls (B3 ≤ 1.05×, 0 allocs)</td>
-      </tr>
-      <tr>
-        <td><strong>Root control</strong></td>
-        <td>Runtime-provided effects (<code>Async</code>, host root effects)</td>
-        <td><strong>Yes</strong> (within fiber / async runtime)</td>
-        <td>Tier 4: native <code>async</code>/<code>await</code> + scope token</td>
-      </tr>
-      <tr>
-        <td><strong>Scoped control</strong></td>
-        <td>Uses non-tail <code>with resume</code>, abort (<code>Never</code>), or multi-shot</td>
-        <td><strong>No</strong> — second-class (<code>E0047</code> if captured in escaping closure)</td>
-        <td>Tier 3 (<code>Fail</code>) or Tier 5 (isolated continuations)</td>
-      </tr>
-    </tbody>
-  </table>
+  <p>Every handler is classified statically at its declaration site:</p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Class</th>
+          <th>Definition</th>
+          <th>May escape in closures?</th>
+          <th>Lowering</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Service</strong></td>
+          <td>All clauses are tail-resumptive (no <code>with resume</code>, no abort)</td>
+          <td><strong>Yes</strong>. First-class value (<code>db = Postgres(url)</code>, <code>db.find(1)</code>)</td>
+          <td>Tier 1: static specialization / direct calls (B3 &lt;= 1.05x, 0 allocs)</td>
+        </tr>
+        <tr>
+          <td><strong>Root control</strong></td>
+          <td>Runtime-provided effects (<code>Async</code>, host root effects)</td>
+          <td><strong>Yes</strong> (within fiber / async runtime)</td>
+          <td>Tier 4: native <code>async</code>/<code>await</code> + scope token</td>
+        </tr>
+        <tr>
+          <td><strong>Scoped control</strong></td>
+          <td>Uses non-tail <code>with resume</code>, abort (<code>Never</code>), or multi-shot</td>
+          <td><strong>No</strong>. Second-class (<code>E0047</code> if captured in escaping closure)</td>
+          <td>Tier 3 (<code>Fail</code>) or Tier 5 (isolated continuations)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <h2 id="handle-syntax">Unified <code>handle</code>, <code>use handle</code> &amp; <code>handler</code> syntax</h2>
   <p>
-    Inline <code>handle</code> clauses use uniform <code>=&gt;</code> arms with no per-clause
-    <code>fn</code> or <code>end</code>:
+    Inline <code>handle</code> clauses use uniform <code>=&gt;</code> arms with no per-clause{" "}
+    <code>fn</code> or <code>end</code>. Clause patterns accept guards (<code>if cond</code>) and
+    or-patterns (<code>A | B</code>), and multi-statement bodies run until the next clause head or
+    closing <code>end</code>.
   </p>
-  <ul>
-    <li><strong>Service / abort clause:</strong> <code>Effect.op(pat1, pat2) =&gt; body</code></li>
-    <li><strong>Control continuation clause:</strong> <code>Effect.op(pat1, pat2) with resume =&gt; body</code></li>
-    <li><strong>Return value clause:</strong> <code>value(pat) =&gt; body</code></li>
-    <li><strong>Typed error shorthand:</strong> <code>fail(pat) =&gt; body</code> (canonical shorthand for <code>Fail.raise(pat) =&gt; body</code>; <code>exp fmt</code> canonicalizes explicit <code>Fail.raise(...) =&gt; ...</code> to <code>fail(...) =&gt; ...</code>, and <code>exp fix</code> migrates legacy <code>fn ... end</code> inline handler clauses)</li>
-    <li>Clause patterns support guards (<code>if cond</code>) and or-patterns (<code>A | B</code>), identical to <code>match</code> (which stays on <code>then</code>). Multi-statement bodies run until the next clause head or outer <code>end</code>.</li>
-    <li><strong>Single-line vs block:</strong> a single-line <code>handle expr with ...</code> accepts one inline clause or one handler value with no closing <code>end</code> (terminating at newline or an enclosing delimiter); multi-line / multi-item blocks close with a single <code>end</code>. Inline <code>=&gt;</code> clauses work identically inside single-line and multi-line <code>use handle</code>.</li>
-    <li><strong>Named <code>handler</code> declarations:</strong> single-expression methods support <code>fn op(args) =&gt; expr</code> (and <code>fn op(args) with resume =&gt; expr</code>, <code>fn value(pat) =&gt; expr</code>) without per-method <code>end</code>, while multi-line methods keep <code>fn find(id) ... end</code>.</li>
-  </ul>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Clause Kind</th>
+          <th>Syntax</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Service / abort clause</td>
+          <td><code>Effect.op(p1, p2) =&gt; body</code></td>
+          <td>Tail-resumptive when returning the operation result</td>
+        </tr>
+        <tr>
+          <td>Continuation clause</td>
+          <td><code>Effect.op(p1, p2) with resume =&gt; body</code></td>
+          <td>Captures deep continuation for 1-shot or multi-shot control</td>
+        </tr>
+        <tr>
+          <td>Return value clause</td>
+          <td><code>value(pat) =&gt; body</code></td>
+          <td>Transforms the normal return value of the handled block</td>
+        </tr>
+        <tr>
+          <td>Typed error shorthand</td>
+          <td><code>fail(pat) =&gt; body</code></td>
+          <td>Canonical form for <code>Fail.raise(pat) =&gt; body</code>; enforced by <code>exp fmt</code></td>
+        </tr>
+        <tr>
+          <td>Single-line vs block</td>
+          <td><code>handle expr with fail(_) =&gt; fallback</code></td>
+          <td>Single-line form omits <code>end</code>; multi-item blocks close with one <code>end</code></td>
+        </tr>
+        <tr>
+          <td>Named handler shorthand</td>
+          <td><code>fn op(args) =&gt; expr</code></td>
+          <td>Single-expression methods omit <code>end</code>; multi-line methods keep <code>fn ... end</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <CodeBlock lang="exp" title="handle_syntax.exp" code={handleSyntaxCode} />
 
   <h2 id="dependency-wiring">Compile-time dependency wiring (<code>handle ... with</code>)</h2>
   <p>
-    Handlers declare their own dependencies simply by performing other effects in their bodies or
-    initialization statements. When you install handlers with
-    <code>handle expr with ... end</code> (or a single handler <code>handle app() with TestDb</code>,
-    or flattened with <code>use handle H1, H2</code> / multi-line <code>use handle ... end</code>),
-    the compiler runs Kahn's topological sort at compile time to wire every service directly:
+    Handlers declare dependencies by performing other effects in their bodies or initialization
+    statements. When installing handlers with <code>handle expr with ... end</code> (or flattened
+    via <code>use handle H1, H2</code>), the compiler runs Kahn's topological sort ahead of time:
   </p>
   <ul>
-    <li>Unsatisfied dependencies propagate cleanly into the surrounding expression's effect row.</li>
+    <li>Unsatisfied dependencies propagate into the surrounding expression's effect row.</li>
     <li>Dependency cycles fail compilation with <code>E0051</code>.</li>
-    <li>Multiple instances of the same service coexist as ordinary values (e.g. <code>primary = Postgres(url1)</code>, <code>replica = Postgres(url2)</code>).</li>
-    <li>Zero runtime service container, tag registry, or dynamic Map lookup is emitted in JS.</li>
+    <li>Multiple instances of the same service coexist as ordinary values (<code>primary = Postgres(url1)</code>, <code>replica = Postgres(url2)</code>).</li>
+    <li>Zero runtime service container, tag registry, or dynamic Map lookup is emitted in JavaScript.</li>
   </ul>
 
   <CodeShowcase code={diCode} title="compile_time_di.exp" showCoreIr={true} />
 
   <h2 id="control-handlers">Control handlers (<code>with resume</code>) &amp; Tier 5 isolation</h2>
   <p>
-    Handlers that need non-local control flow, backtracking, generators, or probabilistic search
-    capture the deep continuation via <code>Effect.op(...) with resume =&gt; ...</code>, plus an
-    optional <code>value(x) =&gt; ...</code> return-value transformer (or
-    <code>fn value(x) =&gt; expr</code> / <code>fn value(x) ... end</code> inside a named
-    <code>handler</code> declaration).
+    Handlers implementing non-local control flow, backtracking, generators, or search capture the
+    deep continuation via <code>Effect.op(...) with resume =&gt; ...</code> alongside an optional{" "}
+    <code>value(x) =&gt; ...</code> return transformer.
   </p>
   <p>
-    Crucially, Exp enforces <strong>Tier 5 isolation</strong>: continuation machinery is emitted
-    exclusively for functions statically reachable beneath a non-tail-resumptive handler. Pure and
-    service-only modules pay zero CPU or bundle-size cost for its existence.
+    Exp enforces <strong>Tier 5 isolation</strong>: continuation machinery is emitted strictly for
+    functions statically reachable beneath a non-tail-resumptive handler. Pure and service-only
+    modules pay 0 CPU cycles and 0 bundle bytes for continuation support.
   </p>
 
   <CodeShowcase code={chooseCode} title="multi_shot_choose.exp" />
@@ -170,9 +203,9 @@ end`;
     <p>
       If an affine resource (such as a database <code>Connection</code> or file handle) is live
       across a performed operation like <code>Choose.pick()</code>, the compiler qualifies that
-      effect entry as <strong>linear</strong> (<code>Choose¹</code>). Applying a multi-shot handler
-      to an <code>E¹</code> computation is rejected at compile time (<code>E0049</code>) so a
-      resource can never be double-closed or leaked across multiple resumptions.
+      effect entry as linear (<code>Choose¹</code>). Applying a multi-shot handler to an{" "}
+      <code>E¹</code> computation fails at compile time (<code>E0049</code>) so resources can never
+      be double-closed or leaked across multiple resumptions.
     </p>
   </Callout>
 </DocsLayout>

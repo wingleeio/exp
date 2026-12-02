@@ -1,0 +1,172 @@
+-- Exp Client-Side Hydration (100% Exp)
+-- Adopts existing SSR DOM nodes in-place without recreating or tearing down DOM.
+
+import col = "web/collections"
+import ev = "web/events"
+import dom = "web/dom"
+import rx = "./reactive"
+import fdom = "./dom"
+
+#extern(js, get: "data", raw: true)
+fn commentData(node: dom.Node) -> String
+end
+
+#extern(js, method: "startsWith", raw: true)
+fn strStartsWith(s: String, prefix: String) -> Bool
+end
+
+#extern(js, method: "slice", raw: true)
+fn strSlice(s: String, start: Int) -> String
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+fn strLen(s: String) -> Int
+end
+
+#extern(js, method: "charCodeAt", raw: true, range: "u32")
+fn strCharCodeAt(s: String, idx: Int) -> Int
+end
+
+fn parseSlotId(raw: String) -> Option<Int>
+    n = strLen(raw)
+    if n == 0 or n > 11 then
+        return None
+    end
+    start = 0
+    neg = false
+    firstCode = strCharCodeAt(raw, 0)
+    if firstCode == 45 then
+        if n == 1 then
+            return None
+        end
+        neg = true
+        start = 1
+    end
+    acc = 0
+    for i in start..n do
+        c = strCharCodeAt(raw, i)
+        if c < 48 or c > 57 then
+            return None
+        end
+        digit = c - 48
+        if acc > 214748364 then
+            return None
+        end
+        if acc == 214748364 and digit > 7 then
+            return None
+        end
+        acc = acc * 10 + digit
+    end
+    if neg then
+        Some(0 - acc)
+    else
+        Some(acc)
+    end
+end
+
+export struct HydrationCursor
+    textSlots: col.MutMap<Int, dom.Node>
+    elements: col.MutMap<Int, dom.Element>
+end
+
+fn walkHydration(node: dom.Node, cursor: HydrationCursor)
+    if dom.isComment(node) then
+        txt = commentData(node)
+        if strStartsWith(txt, "exp:h:") then
+            match parseSlotId(strSlice(txt, 6)) with
+                Some(id) then
+                    match node.nextSibling with
+                        Some(sib) then
+                            if dom.isText(sib) then
+                                _ = cursor.textSlots.set(id, sib)
+                            else
+                                match node.parentNode with
+                                    Some(parent) then
+                                        t = dom.document().createTextNode("")
+                                        _ = parent.insertBefore(t, Some(sib))
+                                        _ = cursor.textSlots.set(id, t)
+                                    None then ()
+                                end
+                            end
+                        None then
+                            match node.parentNode with
+                                Some(parent) then
+                                    t = dom.document().createTextNode("")
+                                    _ = parent.appendChild(t)
+                                    _ = cursor.textSlots.set(id, t)
+                                None then ()
+                            end
+                    end
+                None then ()
+            end
+        end
+    end
+    cur = node.firstChild
+    while true do
+        match cur with
+            None then break
+            Some(ch) then
+                nxt = ch.nextSibling
+                walkHydration(ch, cursor)
+                cur = nxt
+        end
+    end
+end
+
+export fn collectHydration(root: dom.Element) -> HydrationCursor
+    cursor = HydrationCursor(textSlots: col.newMutMap(), elements: col.newMutMap())
+    walkHydration(root, cursor)
+    marked = root.querySelectorAll("[data-exp-h]")
+    for i in 0..marked.length do
+        match marked.item(i) with
+            Some(n) then
+                if dom.isElement(n) then
+                    el = asEl(n)
+                    match el.getAttribute("data-exp-h") with
+                        Some(rawId) then
+                            match parseSlotId(rawId) with
+                                Some(id) then _ = cursor.elements.set(id, el)
+                                None then ()
+                            end
+                        None then ()
+                    end
+                end
+            None then ()
+        end
+    end
+    cursor
+end
+
+#extern(js, identity: true, raw: true)
+fn asEl(n: dom.Node) -> dom.Element
+end
+
+export fn hydrateText(cursor: HydrationCursor, slotId: Int, read: () -> String) -> Bool
+    match cursor.textSlots.get(slotId) with
+        Some(node) then
+            fdom.bindText(node, read)
+            true
+        None then false
+    end
+end
+
+export fn hydrateClick(
+    cursor: HydrationCursor,
+    slotId: Int,
+    cb: (ev.Event) -> Unit,
+) -> Bool
+    match cursor.elements.get(slotId) with
+        Some(el) then
+            fdom.on(el, "click", cb)
+            true
+        None then false
+    end
+end
+
+export fn hydrate(root: dom.Element, attach: (HydrationCursor) -> Unit) -> () -> Unit
+    rx.createRoot(do |disp: () -> Unit|
+        cursor = collectHydration(root)
+        attach(cursor)
+        disp
+    end)
+end

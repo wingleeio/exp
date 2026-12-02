@@ -26,6 +26,7 @@ Ast_Kind :: enum u8 {
 	Type_Record,
 	Type_Struct,
 	Type_Variant,
+	Type_Opaque,
 	Lit_Int,
 	Lit_Float,
 	Lit_Bool,
@@ -157,6 +158,9 @@ Node_Flag :: enum u8 {
 
 Node_Flags :: bit_set[Node_Flag; u16]
 
+// INVARIANT: Is_Sink is only used on .Param; .Field_Decl reuses it to mark 'mut' fields.
+FIELD_FLAG_MUT :: Node_Flag.Is_Sink
+
 Format_Spec :: struct {
 	fill:      u8,
 	align:     u8,
@@ -228,6 +232,7 @@ AST_KIND_NAMES := [Ast_Kind]string{
 	.Type_Record      = "Type_Record",
 	.Type_Struct      = "Type_Struct",
 	.Type_Variant     = "Type_Variant",
+	.Type_Opaque      = "Type_Opaque",
 	.Lit_Int          = "Lit_Int",
 	.Lit_Float        = "Lit_Float",
 	.Lit_Bool         = "Lit_Bool",
@@ -343,7 +348,7 @@ ast_kind_name :: proc(kind: Ast_Kind) -> string {
 	switch kind {
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant:
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque:
 		return AST_KIND_NAMES[kind]
 	case .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
 		.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign,

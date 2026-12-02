@@ -15,7 +15,6 @@
     "@ui-sdk/core": "latest",
     "@ui-sdk/react": "latest",
     "astro": "^5.7.0",
-    "geist": "^1.4.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

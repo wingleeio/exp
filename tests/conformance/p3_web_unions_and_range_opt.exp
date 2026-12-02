@@ -1,0 +1,50 @@
+-- feature: p3.interop.extern_module_global
+-- skip-t0: true
+-- expect-stdout: union:ok:hello:42
+-- expect-stdout: range_sum:100
+-- assert-js-contains: new Array()
+-- assert-js-contains: String(
+
+#extern(js, type: "Array")
+export type JsArr<t>
+
+#extern(js, raw: true, new: "Array")
+fn newJsArr<t>() -> JsArr<t>
+end
+
+#extern(js, raw: true, method: "push")
+fn JsArr.push<t>(self, v: t)
+end
+
+#extern(js, raw: true, get: "length", range: "u32")
+fn JsArr.length<t>(self) -> Int
+end
+
+#extern(js, raw: true, index_get: true)
+fn JsArr.at<t>(self, i: Int) -> t
+end
+
+#extern(js, raw: true, global: "String")
+fn to_js_str(x: Union2<String, Int>) -> String
+end
+
+export fn format_union(x: Union2<String, Int>) -> String
+    to_js_str(x)
+end
+
+fn main()
+    s1 = format_union("hello")
+    s2 = format_union(42)
+    print("union:ok:{s1}:{s2}")
+
+    arr: JsArr<Int> = newJsArr()
+    arr.push(10)
+    arr.push(20)
+    arr.push(30)
+    arr.push(40)
+    sum = 0
+    for i in 0..arr.length do
+        sum = sum + arr[i]
+    end
+    print("range_sum:{sum}")
+end

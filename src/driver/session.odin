@@ -258,6 +258,51 @@ resolve_abs_path :: proc(raw_path: string, alloc: mem.Allocator) -> (string, boo
 }
 
 @(private = "file")
+resolve_stdlib_import :: proc(
+	importer_abs: string,
+	with_ext: string,
+	alloc: mem.Allocator,
+) -> (string, bool) {
+	rel := ""
+	if strings.has_prefix(with_ext, "web/") {
+		rel = with_ext
+	} else if strings.has_prefix(with_ext, "stdlib/") {
+		rel = with_ext[len("stdlib/"):]
+	} else if strings.has_prefix(with_ext, "std/") {
+		rel = with_ext[len("std/"):]
+	} else {
+		return "", false
+	}
+	cur := os.dir(importer_abs)
+	if len(cur) == 0 {
+		cur = "."
+	}
+	for step := 0; step < 12; step += 1 {
+		parts := [3]string{cur, "stdlib", rel}
+		if cand, err := os.join_path(parts[:], alloc); err == nil {
+			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
+				return abs_c, true
+			}
+		}
+		parent := os.dir(cur)
+		if len(parent) == 0 || parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if exe_p, e_err := os.get_executable_path(alloc); e_err == nil {
+		exe_root := os.dir(os.dir(exe_p))
+		parts := [3]string{exe_root, "stdlib", rel}
+		if cand, err := os.join_path(parts[:], alloc); err == nil {
+			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
+				return abs_c, true
+			}
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
 resolve_import_path :: proc(
 	importer_abs: string,
 	raw_import: string,
@@ -281,7 +326,16 @@ resolve_import_path :: proc(
 		}
 		joined = j
 	}
-	return resolve_abs_path(joined, alloc)
+	res, ok := resolve_abs_path(joined, alloc)
+	if ok && os.exists(res) {
+		return res, true
+	}
+	if !is_abs {
+		if std_res, std_ok := resolve_stdlib_import(importer_abs, with_ext, alloc); std_ok {
+			return std_res, true
+		}
+	}
+	return res, ok
 }
 
 @(private = "file")
@@ -935,7 +989,7 @@ canonical_type_matches :: proc(
 	td: core_ir.Core_Type_Desc,
 ) -> bool {
 	if cand.kind != td.kind || cand.is_erased_distinct != td.is_erased_distinct ||
-		cand.is_affine != td.is_affine {
+		cand.is_affine != td.is_affine || cand.has_mut_fields != td.has_mut_fields {
 		return false
 	}
 	if td.is_erased_distinct {
@@ -958,7 +1012,9 @@ canonical_type_matches :: proc(
 	case .Record:
 		return cand.name == td.name && record_field_names_match(dst, cand, src, td)
 	case .Opaque_Extern:
-		return cand.name == td.name && cand.is_host_handle == td.is_host_handle
+		return cand.name == td.name && cand.is_host_handle == td.is_host_handle &&
+			cand.extern_ts_name == td.extern_ts_name &&
+			cand.generic_base == base.INVALID_TYPE && td.generic_base == base.INVALID_TYPE
 	case .Tuple, .Option, .List, .Vector, .Map, .Ref, .Fn, .Handler, .Fiber, .Channel, .Poly_Var:
 		return false
 	}
@@ -1017,6 +1073,7 @@ link_copy_type_fields_and_ctors :: proc(
 				name      = f.name,
 				type_id   = remap_type_via(m.type_remap, f.type_id),
 				occ_index = f.occ_index,
+				is_mut    = f.is_mut,
 			}
 		}
 		if _, _, ok := core_ir.add_type_fields(dst, f_copy); !ok {
@@ -1038,6 +1095,28 @@ link_copy_type_fields_and_ctors :: proc(
 		}
 	}
 	return true
+}
+
+@(private = "file")
+remap_type_id_slice :: proc(
+	dst: ^core_ir.Core_Builder,
+	src: ^core_ir.Core_Module,
+	type_remap: []base.Type_Id,
+	start: u32,
+	count: u16,
+	scratch: mem.Allocator,
+) -> (u32, u16, bool) {
+	if count == 0 {
+		return 0, 0, true
+	}
+	ps, p_ok := alloc_zero_slice(scratch, base.Type_Id, u32(count))
+	if !p_ok {
+		return 0, 0, false
+	}
+	for j := u32(0); j < u32(count); j += 1 {
+		ps[j] = remap_type_via(type_remap, base.Type_Id(src.extra[start + j]))
+	}
+	return core_ir.add_type_id_list(dst, ps)
 }
 
 @(private = "file")
@@ -1075,26 +1154,27 @@ link_copy_types :: proc(
 		td.value_type = remap_type_via(m.type_remap, td.value_type)
 		td.fn_ret = remap_type_via(m.type_remap, td.fn_ret)
 		td.underlying_type = remap_type_via(m.type_remap, td.underlying_type)
+		td.generic_base = remap_type_via(m.type_remap, td.generic_base)
 		td.fields_start = (td.fields_start + m.fields_base) if td.fields_len > 0 else 0
 		td.ctors_start = (td.ctors_start + m.ctors_base) if td.ctors_len > 0 else 0
-		if td.fn_params_len > 0 {
-			ps, p_ok := alloc_zero_slice(scratch, base.Type_Id, u32(td.fn_params_len))
-			if !p_ok {
+		if td.generic_base != base.INVALID_TYPE && td.generic_args_len > 0 {
+			n_gs, n_gl, g_ok := remap_type_id_slice(
+				dst, src, m.type_remap, td.generic_args_start, td.generic_args_len, scratch,
+			)
+			if !g_ok {
 				return false
 			}
-			for j := u32(0); j < u32(td.fn_params_len); j += 1 {
-				raw_t := base.Type_Id(src.extra[td.fn_params_start + j])
-				ps[j] = remap_type_via(m.type_remap, raw_t)
-			}
-			n_start, n_len, add_ok := core_ir.add_type_id_list(dst, ps)
-			if !add_ok {
-				return false
-			}
-			td.fn_params_start = n_start
-			td.fn_params_len = n_len
+			td.generic_args_start, td.generic_args_len = n_gs, n_gl
 		} else {
-			td.fn_params_start = 0
+			td.generic_args_start = 0
 		}
+		n_ps, n_pl, p_ok := remap_type_id_slice(
+			dst, src, m.type_remap, td.fn_params_start, td.fn_params_len, scratch,
+		)
+		if !p_ok {
+			return false
+		}
+		td.fn_params_start, td.fn_params_len = n_ps, n_pl
 		added_tid, ok := core_ir.add_type(dst, td)
 		if !ok {
 			return false
@@ -1447,7 +1527,8 @@ remap_node_leaf_prim :: proc(
 		nd.b = u32(remap_core_id(base.Core_Id(d.b), m.node_base))
 		return nd, true
 	case .Invalid, .Record_New, .Record_Get, .Record_Update, .Record_Extend, .Record_Restrict,
-		.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_Some,
+		.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op,
 		.String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .If_Branch,
@@ -1531,7 +1612,7 @@ remap_node_agg :: proc(
 		es, ok := remap_record_update_extra(dst, src, m, d, scratch)
 		nd.a = es
 		return nd, ok
-	case .Record_Extend, .Range_New:
+	case .Record_Extend, .Range_New, .Variant_Field_Set:
 		es, ok := push_remapped_core_list(dst, src.extra, d.a, 2, m.node_base, scratch)
 		nd.a = es
 		return nd, ok
@@ -1679,7 +1760,8 @@ remap_node_ctrl :: proc(
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op,
 		.String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Let_Bind,
@@ -1847,7 +1929,8 @@ remap_node_calls :: proc(
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op,
 		.String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind,
@@ -1904,7 +1987,8 @@ remap_node_effects :: proc(
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op,
 		.String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind,
@@ -1985,7 +2069,8 @@ link_copy_nodes_and_bodies :: proc(
 			.Continue_Loop, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag, .Print_Val:
 			nd, ok = remap_node_leaf_prim(dst, src, m, op, d, scratch)
 		case .Record_New, .Record_Get, .Record_Update, .Record_Extend, .Record_Restrict,
-			.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_Some,
+			.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set,
+		.Option_Some,
 			.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 			.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 			.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New:
@@ -2206,6 +2291,8 @@ prepare_js_entry_point :: proc(
 emit_js_outputs :: proc(
 	sess: ^Compile_Session,
 	res: ^Compile_Result,
+	mods: []Loaded_Module,
+	topo: []u32,
 	opts: Compile_Options,
 	has_named_entry: bool,
 ) -> bool {
@@ -2218,6 +2305,22 @@ emit_js_outputs :: proc(
 		}
 		js_name = fmt_concat2(comp, stem, ".mjs")
 	}
+	extra_srcs: []js_backend.Source_File_Info
+	if opts.emit_source_map && len(topo) > 1 {
+		if arr, ok := alloc_zero_slice(
+			sess.lifetimes.pass_scratch, js_backend.Source_File_Info, u32(len(topo)),
+		); ok {
+			for idx, i in topo {
+				m := &mods[idx]
+				arr[i] = js_backend.Source_File_Info{
+					module_id   = m.module_id,
+					source_name = m.display_path,
+					source      = m.source,
+				}
+			}
+			extra_srcs = arr
+		}
+	}
 	use_vclock := opts.virtual_clock || (len(res.core_mod.tests) > 0 && !has_named_entry)
 	js_opts := js_backend.Emit_Options{
 		source_name     = os.base(res.root_path),
@@ -2226,6 +2329,7 @@ emit_js_outputs :: proc(
 		emit_dts        = opts.emit_dts,
 		virtual_clock   = use_vclock,
 		include_tests   = opts.include_tests,
+		extra_sources   = extra_srcs,
 	}
 	js_buf, map_buf, dts_buf: base.Byte_Builder
 	base.builder_init(&js_buf, comp)
@@ -2286,11 +2390,13 @@ emit_c_outputs :: proc(
 emit_target_outputs :: proc(
 	sess: ^Compile_Session,
 	res: ^Compile_Result,
+	mods: []Loaded_Module,
+	topo: []u32,
 	root: ^Loaded_Module,
 	opts: Compile_Options,
 	has_named_entry: bool,
 ) -> bool {
-	if opts.emit_js && !emit_js_outputs(sess, res, opts, has_named_entry) {
+	if opts.emit_js && !emit_js_outputs(sess, res, mods, topo, opts, has_named_entry) {
 		_ = base.push_diag(&root.diags, base.Diagnostic{
 			code     = .E0028_Max_Capacity_Exceeded,
 			severity = .Error,
@@ -2472,7 +2578,7 @@ finalize_core_and_js :: proc(
 	if emit_any {
 		prune_core_and_adjust_root(sess, res)
 	}
-	return emit_target_outputs(sess, res, root, opts, has_named_entry)
+	return emit_target_outputs(sess, res, mods, topo, root, opts, has_named_entry)
 }
 
 compile_file :: proc(

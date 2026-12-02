@@ -3,6 +3,10 @@ build/
 tmp/
 benchmarks/node_modules/
 benchmarks/effect_ts/node_modules/
+benchmarks/web/node_modules/
+benchmarks/web/dist/
+web/toolchain/node_modules/
+tests/browser/dist/
 *.o
 *.tmp
 __pycache__/

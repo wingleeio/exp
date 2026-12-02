@@ -464,7 +464,7 @@ compute_node_flat_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 		.Type_Struct, .Type_Variant:
 		return FLAT_MULTILINE
 	case .Import_Decl, .Attr, .Type_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig,
-		.Type_Alias, .Type_Distinct, .Type_Record, .Param, .Type_Param:
+		.Type_Alias, .Type_Distinct, .Type_Record, .Type_Opaque, .Param, .Type_Param:
 		return compute_decl_flat_width(f, id, kind)
 	case .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
 		.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op,
@@ -506,7 +506,8 @@ compute_decl_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_K
 	}
 	if kind == .Field_Decl {
 		pair := ast.ast_get_extra_slice(f.ast_mod, d.b, d.b + 2)
-		name_w := u32(len(get_sym_text(f, base.Str_Id(d.a)))) + 2
+		mut_w := u32(4) if ast.FIELD_FLAG_MUT in ast.ast_get_flags(f.ast_mod, id) else u32(0)
+		name_w := mut_w + u32(len(get_sym_text(f, base.Str_Id(d.a)))) + 2
 		w := add_width(name_w, get_flat_width(f, base.Node_Id(pair[0])))
 		def_expr := base.Node_Id(pair[1])
 		if def_expr != base.INVALID_NODE {
@@ -985,6 +986,9 @@ format_fn_sig :: proc(f: ^Formatter, id: base.Node_Id, with_fn_kw: bool) {
 format_field_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 	d := ast.ast_get_data(f.ast_mod, id)
 	pair := ast.ast_get_extra_slice(f.ast_mod, d.b, d.b + 2)
+	if ast.FIELD_FLAG_MUT in ast.ast_get_flags(f.ast_mod, id) {
+		emit_str(f, "mut ")
+	}
 	emit_sym(f, base.Str_Id(d.a))
 	emit_str(f, ": ")
 	format_type(f, base.Node_Id(pair[0]))
@@ -1144,6 +1148,9 @@ format_type_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 	}
 	if bk == .Type_Record {
 		format_type_record_body(f, body)
+		return
+	}
+	if bk == .Type_Opaque {
 		return
 	}
 	format_type_block_body(f, id, body, attrs)

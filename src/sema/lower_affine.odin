@@ -31,10 +31,21 @@ get_or_create_close_fn :: proc(
 	rt := resolve_type_root(&s.tp, sema_ty)
 	idx := u32(rt)
 	k := s.tp.kinds.items[idx]
-	if k == .Variant || k == .Distinct {
+	if k == .Variant || k == .Distinct || k == .Opaque_Extern {
 		td := s.type_defs.items[s.tp.a.items[idx]]
 		if td.close_fn != INVALID_FN_DEF {
 			return lc.fn_def_to_core[u32(td.close_fn)]
+		}
+		cur := td.super_type
+		for step := u32(0); step < 32 && cur != INVALID_TYPE_DEF; step += 1 {
+			if u32(cur) >= s.type_defs.count {
+				break
+			}
+			std := s.type_defs.items[u32(cur)]
+			if std.close_fn != INVALID_FN_DEF {
+				return lc.fn_def_to_core[u32(std.close_fn)]
+			}
+			cur = std.super_type
 		}
 	}
 	if k == .Record && s.tp.b.items[idx] != 0 {

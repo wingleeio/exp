@@ -3,9 +3,24 @@ package js_backend
 import "core:mem"
 import "core:unicode/utf8"
 import "exp:base"
+import "exp:core_ir"
 
 @(private = "file")
 BASE64_VLQ_CHARS :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+@(private = "file")
+Source_Map_File :: struct {
+	module_id:      base.Module_Id,
+	source_name:    string,
+	source:         string,
+	line_starts:    []u32,
+	is_pure_ascii:  bool,
+	last_line_hint: u32,
+	last_src_off:   u32,
+	last_src_line:  u32,
+	last_src_col:   u32,
+	has_last_src:   bool,
+}
 
 Source_Map_Writer :: struct {
 	enabled:          bool,
@@ -14,6 +29,9 @@ Source_Map_Writer :: struct {
 	source_name:      string,
 	js_file_name:     string,
 	line_starts:      []u32,
+	files:            []Source_Map_File,
+	last_mod_id:      base.Module_Id,
+	last_file_idx:    u32,
 	last_line_hint:   u32,
 	last_src_off:     u32,
 	last_src_line:    u32,
@@ -105,6 +123,49 @@ sm_init :: proc(
 	pre_bytes := max(u32(256), u32((u64(len(source)) * 2) / 3))
 	if !base.pre_size(&sm.mappings, pre_bytes) {
 		return false
+	}
+	return true
+}
+
+@(private = "package")
+sm_init_multi :: proc(
+	sm: ^Source_Map_Writer,
+	enabled: bool,
+	root_mod_id: base.Module_Id,
+	source: string,
+	source_name: string,
+	js_file_name: string,
+	extra_sources: []Source_File_Info,
+	scratch: mem.Allocator,
+) -> bool {
+	if !sm_init(sm, enabled, source, source_name, js_file_name, scratch) {
+		return false
+	}
+	if !enabled || len(extra_sources) == 0 {
+		return true
+	}
+	n := u32(len(extra_sources))
+	files, ok := alloc_scratch_slice(scratch, Source_Map_File, n)
+	if !ok {
+		return false
+	}
+	sm.files = files
+	sm.last_mod_id = root_mod_id
+	for info, i in extra_sources {
+		st, pure, s_ok := build_source_line_starts(info.source, scratch)
+		if !s_ok {
+			return false
+		}
+		files[i] = Source_Map_File{
+			module_id     = info.module_id,
+			source_name   = info.source_name,
+			source        = info.source,
+			line_starts   = st,
+			is_pure_ascii = pure,
+		}
+		if info.module_id == root_mod_id {
+			sm.last_file_idx = u32(i)
+		}
 	}
 	return true
 }
@@ -334,6 +395,115 @@ sm_record_span :: proc(sm: ^Source_Map_Writer, span: base.Byte_Span) {
 	sm.line_has_segment = true
 }
 
+@(private = "file")
+find_line_in_starts :: proc(starts: []u32, hint_ptr: ^u32, offset_bytes: u32) -> u32 {
+	n := u32(len(starts))
+	assert(n > 0)
+	hint := hint_ptr^
+	if hint < n && offset_bytes >= starts[hint] {
+		if hint + 1 == n || offset_bytes < starts[hint + 1] {
+			return hint
+		}
+		nxt := hint + 1
+		if offset_bytes >= starts[nxt] && (nxt + 1 == n || offset_bytes < starts[nxt + 1]) {
+			hint_ptr^ = nxt
+			return nxt
+		}
+	}
+	lo, hi := u32(0), n - 1
+	for lo < hi {
+		mid := lo + (hi - lo + 1) / 2
+		if starts[mid] <= offset_bytes {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	hint_ptr^ = lo
+	return lo
+}
+
+@(private = "file")
+sm_resolve_file_idx :: proc(sm: ^Source_Map_Writer, mod_id: base.Module_Id) -> (u32, bool) {
+	if mod_id == sm.last_mod_id && int(sm.last_file_idx) < len(sm.files) {
+		return sm.last_file_idx, true
+	}
+	for f, i in sm.files {
+		if f.module_id == mod_id {
+			sm.last_mod_id = mod_id
+			sm.last_file_idx = u32(i)
+			return u32(i), true
+		}
+	}
+	return 0, false
+}
+
+@(private = "package")
+sm_record_origin :: proc(sm: ^Source_Map_Writer, origin: core_ir.Core_Origin) {
+	if !sm.enabled || sm.failed {
+		return
+	}
+	if len(sm.files) == 0 {
+		sm_record_span(sm, origin.span)
+		return
+	}
+	span := origin.span
+	if span.start_bytes == 0 && span.end_bytes == 0 {
+		return
+	}
+	src_idx, found := sm_resolve_file_idx(sm, origin.module_id)
+	if !found {
+		return
+	}
+	f := &sm.files[src_idx]
+	src_len, ok := base.int_to_u32(len(f.source))
+	target := min(span.start_bytes, src_len) if ok else span.start_bytes
+	src_line, src_col: u32
+	if f.has_last_src && target == f.last_src_off {
+		src_line, src_col = f.last_src_line, f.last_src_col
+	} else {
+		src_line = find_line_in_starts(f.line_starts, &f.last_line_hint, target)
+		if f.is_pure_ascii {
+			src_col = target - f.line_starts[src_line]
+		} else if f.has_last_src && src_line == f.last_src_line && target >= f.last_src_off {
+			src_col = f.last_src_col + compute_utf16_col_on_line(f.source, f.last_src_off, target)
+		} else {
+			src_col = compute_utf16_col_on_line(f.source, f.line_starts[src_line], target)
+		}
+		f.last_src_off = target
+		f.last_src_line = src_line
+		f.last_src_col = src_col
+		f.has_last_src = true
+	}
+	gen_col_i := i64(sm.gen_col)
+	src_idx_i := i64(src_idx)
+	src_line_i := i64(src_line)
+	src_col_i := i64(src_col)
+	if sm.line_has_segment && gen_col_i == sm.prev_gen_col && src_idx_i == sm.prev_src_idx &&
+		src_line_i == sm.prev_src_line && src_col_i == sm.prev_src_col {
+		return
+	}
+	buf: [64]byte
+	pos: u32 = 0
+	if sm.line_has_segment {
+		buf[0] = ','
+		pos = 1
+	}
+	encode_vlq_buf(buf[:], &pos, gen_col_i - sm.prev_gen_col)
+	encode_vlq_buf(buf[:], &pos, src_idx_i - sm.prev_src_idx)
+	encode_vlq_buf(buf[:], &pos, src_line_i - sm.prev_src_line)
+	encode_vlq_buf(buf[:], &pos, src_col_i - sm.prev_src_col)
+	if !base.push_bytes(&sm.mappings, buf[:pos]) {
+		sm.failed = true
+		return
+	}
+	sm.prev_gen_col = gen_col_i
+	sm.prev_src_idx = src_idx_i
+	sm.prev_src_line = src_line_i
+	sm.prev_src_col = src_col_i
+	sm.line_has_segment = true
+}
+
 @(private = "package")
 sm_finish :: proc(sm: ^Source_Map_Writer, map_out: ^base.Byte_Builder) -> bool {
 	if !sm.enabled || map_out == nil {
@@ -346,7 +516,16 @@ sm_finish :: proc(sm: ^Source_Map_Writer, map_out: ^base.Byte_Builder) -> bool {
 	ok := base.push_string(map_out, "{\"version\":3,\"file\":")
 	ok = ok && base.push_json_string(map_out, sm.js_file_name)
 	ok = ok && base.push_string(map_out, ",\"sources\":[")
-	ok = ok && base.push_json_string(map_out, sm.source_name)
+	if len(sm.files) > 0 {
+		for f, i in sm.files {
+			if i > 0 {
+				ok = ok && base.push_byte(map_out, ',')
+			}
+			ok = ok && base.push_json_string(map_out, f.source_name)
+		}
+	} else {
+		ok = ok && base.push_json_string(map_out, sm.source_name)
+	}
 	ok = ok && base.push_string(map_out, "],\"names\":[],\"mappings\":\"")
 	ok = ok && base.push_string(map_out, base.get_builder_string(&sm.mappings))
 	ok = ok && base.push_string(map_out, "\"}\n")
@@ -366,5 +545,15 @@ sm_destroy :: proc(sm: ^Source_Map_Writer, scratch: mem.Allocator) {
 			scratch,
 		)
 	}
+	for f in sm.files {
+		if len(f.line_starts) > 0 && scratch.procedure != nil {
+			mem.free_with_size(
+				raw_data(f.line_starts),
+				len(f.line_starts) * size_of(u32),
+				scratch,
+			)
+		}
+	}
+	free_scratch_slice(scratch, sm.files)
 	sm^ = {}
 }

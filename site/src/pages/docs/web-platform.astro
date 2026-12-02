@@ -1,0 +1,425 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeShowcase from "../../components/CodeShowcase.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+import { LiveWebDemo } from "../../components/LiveWebDemo";
+import {
+  WebDomComparisonChart,
+  ReactiveDiamondChart,
+  MemoryAndBundleCharts,
+} from "../../components/BenchmarkCharts";
+import {
+  WEB_COVERAGE_SOURCES,
+  WEB_COVERAGE_TOTALS,
+  WEB_IDL_MAPPINGS,
+  WEB_STDLIB_MODULES,
+} from "../../data/web-coverage";
+import {
+  CROSS_BROWSER_APPS,
+  WEB_BENCH_ENV,
+  WEB_BENCH_FRAMEWORKS,
+} from "../../data/benchmarks";
+import { PLAYGROUND_PRESETS } from "../../data/presets";
+
+const headings = [
+  { id: "live-demo", text: "Live compiled browser DOM demo", depth: 2 as const },
+  { id: "idl-mapping", text: "Zero-overhead Web IDL to Exp mapping", depth: 2 as const },
+  { id: "reactive-framework", text: "Fine-grained signals & LIS reconciliation", depth: 2 as const },
+  { id: "abort-signal", text: "Async.signal() & browser cancellation", depth: 2 as const },
+  { id: "chromium-benchmarks", text: "Chromium head-to-head benchmarks", depth: 2 as const },
+  { id: "cross-browser", text: "15/15 cross-browser Playwright suite", depth: 2 as const },
+  { id: "idl-coverage", text: "16 acyclic stdlib/web modules", depth: 2 as const },
+  { id: "ecosystem", text: "Vite plugin & .d.ts binding generator", depth: 2 as const },
+];
+
+const abortPreset = PLAYGROUND_PRESETS.find((p) => p.id === "async-abort-signal")!;
+
+const viteConfigSnippet = `// vite.config.ts
+import { defineConfig } from "vite";
+import expPlugin from "./web/vite-plugin-exp";
+
+export default defineConfig({
+  plugins: [expPlugin()],
+});`;
+
+const dtsGenSnippet = `# Regenerate all 16 stdlib/web/*.exp modules from @webref/idl 3.88.0
+node tools/gen_web_bindings.mjs
+
+# Generate zero-overhead Exp bindings from any npm package's .d.ts file
+node tools/dts_to_exp.mjs node_modules/pkg/index.d.ts --module "pkg" --out pkg.exp`;
+
+const domMountSnippet = `import dom = "web/dom"
+import html = "web/html"
+
+export fn mountButton(root: dom.Element)
+    btn = html.createButton(dom.document(), "button")
+    btn.textContent = "Clicked 0 times"
+    btn.setAttribute("type", "button")
+    _ = root.appendChild(btn)
+end`;
+---
+
+<DocsLayout
+  title="Web Platform & Reactive DOM"
+  description="1,200 opaque Web IDL host types and 12,530 zero-overhead extern declarations across 16 acyclic modules, paired with a fine-grained reactive DOM framework written 100% in Exp."
+  section="Guide"
+  headings={headings}
+  wide={true}
+>
+  <Callout tone="pure" title="Verified Chromium & Cross-Browser Results">
+    <p>
+      In Chromium {WEB_BENCH_ENV.chromium} (8-round balanced Latin square, COOP/COEP 5 us clock,
+      CDP HeapProfiler GC before every op, full Blink layout + paint), Exp's 100%-Exp reactive DOM
+      framework scores a <strong>1.021x DOM geometric mean</strong> against optimized Vanilla JS
+      (1.000x), SolidJS {WEB_BENCH_ENV.solidJs} (0.979x), and Svelte {WEB_BENCH_ENV.svelte} runes
+      (1.179x), completes <strong>10,000 glitch-free reactive diamond updates in 3.12 ms</strong>
+      (2.6x faster than SolidJS, 13.5x faster than Svelte 5), adds <strong>+0.82 MB</strong> heap
+      at 1,000 rows, ships in <strong>6.3 KB gzipped</strong>, and passes{" "}
+      <strong>15/15 cross-browser Playwright tests</strong> across Chromium, Firefox, and WebKit.
+    </p>
+  </Callout>
+
+  <h2 id="live-demo">Live compiled browser DOM demo</h2>
+  <p>
+    Every interaction in this widget executes JavaScript emitted directly by{" "}
+    <code>exp build site/src/demos/reactive_queue.exp</code>. Signals, memos, batching, template
+    cloning, and the O(N log N) Longest Increasing Subsequence (LIS) keyed reconciler are written
+    in Exp with zero handwritten JS shims.
+  </p>
+
+  <div class="my-6">
+    <LiveWebDemo client:visible />
+  </div>
+
+  <h2 id="idl-mapping">Zero-overhead Web IDL to Exp mapping</h2>
+  <p>
+    Exp reuses <code>#extern(js, ...)</code> with zero new keywords to map every Web IDL construct
+    directly to its native JavaScript operation. Opaque host types check nominal subtyping
+    (<code>HTMLDivElement &lt;: HTMLElement &lt;: Element &lt;: Node &lt;: EventTarget</code>) at
+    compile time and erase completely in emitted JavaScript.
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Web IDL Construct</th>
+          <th>Exp Binding</th>
+          <th>Emitted JavaScript</th>
+          <th>Overhead</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          WEB_IDL_MAPPINGS.map((m) => (
+            <tr>
+              <td class="font-mono text-[12px] text-[var(--ink-primary)] whitespace-nowrap">{m.idl}</td>
+              <td class="font-mono text-[12px]">{m.expBinding}</td>
+              <td class="font-mono text-[12px] text-[var(--ink-primary)]">{m.emittedJs}</td>
+              <td class="font-mono text-[12px] font-semibold text-[var(--accent-pure)] whitespace-nowrap">
+                {m.overhead}
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <CodeBlock lang="exp" title="Direct typed DOM usage (0 B runtime)" code={domMountSnippet} />
+
+  <h2 id="reactive-framework">Fine-grained signals &amp; LIS reconciliation</h2>
+  <p>
+    Exp preserves pure value semantics for ordinary structs and lists, while allowing shared
+    framework state to opt into in-place mutation explicitly via <code>mut</code> struct fields and
+    typed mutable JS collections (<code>MutArray</code>, <code>MutMap</code>, <code>MutSet</code>,{" "}
+    <code>WeakMap</code>). Those primitives support a SolidJS-class reactive graph written entirely in Exp:
+  </p>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Mechanism</th>
+          <th>Exp Implementation</th>
+          <th>Why It Stays Fast</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)] whitespace-nowrap">Push-pull signals &amp; memos</td>
+          <td><code>web/framework/reactive.exp</code> using <code>mut</code> fields on <code>ReactiveNode</code></td>
+          <td>Inline single-dependency and single-subscriber fast slots eliminate empty array allocations on leaf signals and effects.</td>
+        </tr>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)] whitespace-nowrap">Static template cloning</td>
+          <td><code>fdom.createTemplate(html)</code> + <code>cloneDeep(true)</code></td>
+          <td>Parses HTML once into a <code>&lt;template&gt;</code> prototype and clones subtrees natively in C++ inside the browser engine.</td>
+        </tr>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)] whitespace-nowrap">O(N log N) LIS keyed diff</td>
+          <td><code>fdom.reconcileKeyed(parent, items, keyOf, render)</code></td>
+          <td>Prefix/suffix trimming plus Longest Increasing Subsequence moves the minimum number of DOM nodes and uses a single <code>DocumentFragment</code> on full replace.</td>
+        </tr>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)] whitespace-nowrap">Range-proven loop elision</td>
+          <td><code>get: "length", range: "u32"</code> on <code>MutArray</code> &amp; Web IDL lists</td>
+          <td>Proves <code>for i in 0..arr.length</code> stays inside 32-bit integers and emits native <code>for (i = 0; i &lt; $t0; i++)</code> without <code>$add64</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="abort-signal"><code>Async.signal()</code> &amp; browser cancellation</h2>
+  <p>
+    Every <code>Async.scope</code> lazily allocates at most one <code>AbortController</code> when{" "}
+    <code>Async.signal()</code> is requested, paying 0 allocations when unused. When a scope
+    cancels, fails fast, or hits <code>Async.timeout</code>, its <code>AbortSignal</code> aborts
+    immediately and runs all registered <code>Async.onCancel</code> hooks, cancelling in-flight{" "}
+    <code>fetch()</code> and <code>ReadableStream</code> reads natively.
+  </p>
+
+  <CodeShowcase code={abortPreset.code} title="async_abort_signal.exp" compact={true} />
+
+  <h2 id="chromium-benchmarks">Chromium head-to-head benchmarks</h2>
+  <p>
+    Measured in Chromium {WEB_BENCH_ENV.chromium} on Node {WEB_BENCH_ENV.node} ({WEB_BENCH_ENV.warmups}{" "}
+    warmups, {WEB_BENCH_ENV.runs} runs, median reported). SolidJS {WEB_BENCH_ENV.solidJs} is
+    compiled with <code>babel-preset-solid {WEB_BENCH_ENV.babelPresetSolid}</code>; Svelte{" "}
+    {WEB_BENCH_ENV.svelte} is compiled with <code>svelte/compiler</code> runes mode; all four
+    bundles are minified with <code>esbuild {WEB_BENCH_ENV.esbuild}</code>.
+  </p>
+
+  <div class="my-6 space-y-5">
+    <WebDomComparisonChart client:visible />
+    <ReactiveDiamondChart client:visible />
+    <MemoryAndBundleCharts client:visible />
+  </div>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th>Exp</th>
+          <th>Vanilla JS</th>
+          <th>SolidJS {WEB_BENCH_ENV.solidJs}</th>
+          <th>Svelte {WEB_BENCH_ENV.svelte}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)]">GeoMean vs Vanilla JS</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.geoMeanVsVanilla.toFixed(3)}x
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Create 1,000 rows</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class="font-mono tabular-nums">{f.metrics.create1k_ms.toFixed(1)} ms</td>
+          ))}
+        </tr>
+        <tr>
+          <td>Replace 1,000 rows</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class="font-mono tabular-nums">{f.metrics.replace1k_ms.toFixed(1)} ms</td>
+          ))}
+        </tr>
+        <tr>
+          <td>Partial update (every 10th)</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class="font-mono tabular-nums">{f.metrics.partialUpdate_ms.toFixed(1)} ms</td>
+          ))}
+        </tr>
+        <tr>
+          <td>Select row</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class="font-mono tabular-nums">{f.metrics.selectRow_ms.toFixed(1)} ms</td>
+          ))}
+        </tr>
+        <tr>
+          <td>Swap rows (1 &lt;-&gt; 998)</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.metrics.swapRows_ms.toFixed(1)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Remove single row</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.metrics.removeRow_ms.toFixed(1)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Append 1,000 rows</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class="font-mono tabular-nums">{f.metrics.append1k_ms.toFixed(1)} ms</td>
+          ))}
+        </tr>
+        <tr>
+          <td>Clear 1,000 rows</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.metrics.clear1k_ms.toFixed(1)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td>Create 10,000 rows</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.metrics.create10k_ms.toFixed(1)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)]">Reactive diamond (10k updates)</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {f.metrics.diamond10k_ms.toFixed(2)} ms
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)]">Heap delta @ 1k rows (post-GC)</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              +{f.metrics.heap_delta_1k_mb.toFixed(2)} MB
+            </td>
+          ))}
+        </tr>
+        <tr>
+          <td class="font-semibold text-[var(--ink-primary)]">Production bundle (min / gz)</td>
+          {WEB_BENCH_FRAMEWORKS.map((f) => (
+            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+              {(f.minifiedBytes / 1000).toFixed(1)} KB / {(f.gzipBytes / 1000).toFixed(1)} KB
+            </td>
+          ))}
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="cross-browser">15/15 cross-browser Playwright suite</h2>
+  <p>
+    Five full browser applications compiled directly from <code>.exp</code> are verified in
+    Chromium, Firefox, and WebKit against a local HTTP server with streaming responses and slow
+    endpoints for cancellation testing.
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Application</th>
+          <th>Verified Surface</th>
+          <th>Chromium</th>
+          <th>Firefox</th>
+          <th>WebKit</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          CROSS_BROWSER_APPS.map((app) => (
+            <tr>
+              <td class="font-medium text-[var(--ink-primary)] whitespace-nowrap">{app.title}</td>
+              <td>{app.scope}</td>
+              <td class="font-mono text-[11.5px] font-semibold text-[var(--accent-pure)]">{app.chromium}</td>
+              <td class="font-mono text-[11.5px] font-semibold text-[var(--accent-pure)]">{app.firefox}</td>
+              <td class="font-mono text-[11.5px] font-semibold text-[var(--accent-pure)]">{app.webkit}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="idl-coverage">16 acyclic <code>stdlib/web</code> modules</h2>
+  <p>
+    All browser bindings under <code>stdlib/web/</code> are generated deterministically from pinned
+    upstream specifications: <strong>{WEB_COVERAGE_TOTALS.opaqueTypes.toLocaleString("en-US")}</strong>{" "}
+    opaque host types and{" "}
+    <strong>{WEB_COVERAGE_TOTALS.externDeclarations.toLocaleString("en-US")}</strong> zero-overhead{" "}
+    <code>#extern</code> declarations ({WEB_COVERAGE_TOTALS.attributes.toLocaleString("en-US")}{" "}
+    getters, {WEB_COVERAGE_TOTALS.setters.toLocaleString("en-US")} setters,{" "}
+    {(WEB_COVERAGE_TOTALS.methods + WEB_COVERAGE_TOTALS.staticMethods).toLocaleString("en-US")}{" "}
+    methods, {WEB_COVERAGE_TOTALS.constructors.toLocaleString("en-US")} constructors, and{" "}
+    {WEB_COVERAGE_TOTALS.constants.toLocaleString("en-US")} constants) across{" "}
+    <strong>{WEB_COVERAGE_TOTALS.modules}</strong> strictly acyclic layers.
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Package</th>
+          <th>Version</th>
+          <th>Role</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          WEB_COVERAGE_SOURCES.map((s) => (
+            <tr>
+              <td class="font-mono text-[12px] text-[var(--ink-primary)] whitespace-nowrap">{s.pkg}</td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">{s.version}</td>
+              <td>{s.role}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Layer</th>
+          <th>Module</th>
+          <th>Types</th>
+          <th>Getters</th>
+          <th>Setters</th>
+          <th>Methods</th>
+          <th>Ctors</th>
+          <th>Sample Interfaces</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          WEB_STDLIB_MODULES.map((mod) => (
+            <tr>
+              <td class="font-mono text-[12px] tabular-nums text-[var(--ink-muted)]">{mod.layer}</td>
+              <td class="font-mono text-[12px] font-medium text-[var(--ink-primary)] whitespace-nowrap">
+                {mod.module}
+              </td>
+              <td class="font-mono text-[12px] tabular-nums">{mod.interfaces}</td>
+              <td class="font-mono text-[12px] tabular-nums">{mod.attributes}</td>
+              <td class="font-mono text-[12px] tabular-nums">{mod.setters}</td>
+              <td class="font-mono text-[12px] tabular-nums">{mod.methods + mod.staticMethods}</td>
+              <td class="font-mono text-[12px] tabular-nums">{mod.constructors}</td>
+              <td class="font-mono text-[11.5px] text-[var(--ink-muted)]">{mod.sample.join(", ")}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="ecosystem">Vite plugin &amp; <code>.d.ts</code> binding generator</h2>
+  <p>
+    Exp ships a first-party Vite plugin (<code>web/vite-plugin-exp</code>) for direct{" "}
+    <code>.exp</code> module imports with HMR and Source Map v3 support, plus a TypeScript{" "}
+    <code>.d.ts</code> to <code>.exp</code> generator backed by TypeScript 5.9.3 for wrapping any
+    third-party npm library with zero runtime wrappers.
+  </p>
+
+  <CodeBlock lang="ts" title="vite.config.ts" code={viteConfigSnippet} />
+  <CodeBlock lang="bash" title="Binding Generation" code={dtsGenSnippet} />
+</DocsLayout>

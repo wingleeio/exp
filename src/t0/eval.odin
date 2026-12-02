@@ -272,6 +272,14 @@ Fiber_State :: struct {
 }
 
 @(private = "package")
+Cancel_Hook_Entry :: struct {
+	cb:        Val,
+	gen:       u32,
+	next_free: u32,
+	active:    bool,
+}
+
+@(private = "package")
 Async_Scope_Obj :: struct {
 	id:             u32,
 	parent_id:      u32,
@@ -296,6 +304,10 @@ Async_Scope_Obj :: struct {
 	timeout_waiter: Fiber_Id,
 	timeout_timer:  u32,
 	timed_out:      bool,
+	signal_ref:       Ref_Id,
+	cancel_hooks:     []Cancel_Hook_Entry,
+	cancel_len:       u32,
+	cancel_free_head: u32,
 }
 
 @(private = "package")
@@ -673,6 +685,25 @@ vm_invoke_callable :: proc(
 		return false
 	}
 	cls := callee.data.closure_val
+	if cls.fn_id == base.INVALID_FUNC && len(cls.captures) == 3 {
+		sid := u32(cls.captures[0].data.int_val)
+		idx := u32(cls.captures[1].data.int_val)
+		gen := u32(cls.captures[2].data.int_val)
+		if sid > 0 && sid < vm.scope_len && idx < vm.scopes[sid].cancel_len {
+			sc := &vm.scopes[sid]
+			e := &sc.cancel_hooks[idx]
+			if e.active && e.gen == gen {
+				e.active = false
+				e.cb = val_unit()
+				e.gen += 1
+				if !sc.cancelled {
+					e.next_free = sc.cancel_free_head
+					sc.cancel_free_head = idx + 1
+				}
+			}
+		}
+		return fiber_push_val(vm, f, val_unit())
+	}
 	if u32(cls.fn_id) == 0 || int(cls.fn_id) >= len(vm.mod.funcs) {
 		vm_trap_defect(f, .Unreachable, "invalid closure function id")
 		return false

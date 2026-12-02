@@ -1396,6 +1396,31 @@ find_legacy_type_end :: proc(source: string, toks: []Fix_Tok, start: int) -> (in
 }
 
 @(private = "file")
+has_preceding_extern_attr :: proc(source: string, toks: []Fix_Tok, i: int) -> bool {
+	j := i - 1
+	if j >= 0 && toks[j].kind == .Ident && tok_text(source, toks[j]) == "export" {
+		j -= 1
+	}
+	if j < 0 || toks[j].kind != .RParen {
+		return false
+	}
+	depth := 0
+	for k := j; k >= 0; k -= 1 {
+		if toks[k].kind == .RParen {
+			depth += 1
+		} else if toks[k].kind == .LParen {
+			depth -= 1
+			if depth == 0 {
+				return k >= 2 && toks[k - 1].kind == .Ident &&
+					tok_text(source, toks[k - 1]) == "extern" &&
+					tok_text(source, toks[k - 2]) == "#"
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
 try_rewrite_legacy_type_decl :: proc(
 	source: string,
 	toks: []Fix_Tok,
@@ -1404,6 +1429,9 @@ try_rewrite_legacy_type_decl :: proc(
 	links: ^Link_Buf,
 	diags: ^base.Diag_List,
 ) -> int {
+	if has_preceding_extern_attr(source, toks, i) {
+		return i + 1
+	}
 	if i + 2 >= len(toks) || toks[i + 1].line_start || toks[i + 1].kind != .Ident {
 		return i + 1
 	}

@@ -487,6 +487,23 @@ static bool exp_val_eq_depth(ExpVal a, ExpVal b, int depth) {
     return false;
 }
 
+static bool exp_val_ref_eq(ExpVal a, ExpVal b) {
+    if (a.tag != b.tag) return false;
+    switch ((ExpValKind)a.tag) {
+    case VAL_UNIT: case VAL_NONE: case VAL_NIL: return true;
+    case VAL_BOOL: return a.v.b == b.v.b;
+    case VAL_INT: return a.v.i == b.v.i;
+    case VAL_FLOAT: return a.v.f == b.v.f;
+    case VAL_STR: return exp_str_cmp_raw((ExpStr *)a.v.p, (ExpStr *)b.v.p) == 0;
+    case VAL_REF: return ((ExpRef *)a.v.p)->id == ((ExpRef *)b.v.p)->id;
+    case VAL_VAR: case VAL_REC: case VAL_TUP: case VAL_LIST: case VAL_VEC:
+    case VAL_MAP: case VAL_SOME: case VAL_BYTES: case VAL_RANGE: case VAL_ERR:
+    case VAL_CLOSURE: case VAL_DICT: case VAL_HANDLER:
+        return a.v.p == b.v.p;
+    }
+    return false;
+}
+
 static int64_t exp_val_cmp_seq(const ExpVal *a, size_t na, const ExpVal *b, size_t nb, int d) {
     size_t n = na < nb ? na : nb;
     for (size_t i = 0; i < n; i++) {

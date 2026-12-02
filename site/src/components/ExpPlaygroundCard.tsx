@@ -18,13 +18,15 @@ import {
   Check,
   ExternalLink,
   Terminal,
-  Sparkles,
   CheckCircle2,
   XCircle,
   Loader2,
   X,
+  ChevronRight,
+  ChevronDown,
 } from "lucide-react";
 import type { ExpHoverEntry, ExpStats, ExpT0Result } from "../lib/exp-types";
+import { splitJsRuntimePrelude } from "../lib/exp-normalize";
 import {
   highlightC,
   highlightCoreIr,
@@ -76,15 +78,16 @@ export function ExpPlaygroundCard({
   compact = false,
 }: ExpPlaygroundCardProps) {
   const [activeTab, setActiveTab] = React.useState<string>(defaultTab);
+  const [showPrelude, setShowPrelude] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const [running, setRunning] = React.useState(false);
   const [runResult, setRunResult] = React.useState<SandboxRunResult | null>(null);
 
   const { bindTokenContainerProps, HoverCardPortal } = useExpTokenHover();
 
-  // Reset run drawer and guard activeTab when bundle changes (e.g., HeroShowcase tab switch)
   React.useEffect(() => {
     setRunResult(null);
+    setShowPrelude(false);
     setActiveTab((prev) => {
       if (prev === "js" && !bundle.js) return "exp";
       if (prev === "dts" && !bundle.dts) return "exp";
@@ -94,6 +97,9 @@ export function ExpPlaygroundCard({
       return prev;
     });
   }, [bundle.source, bundle.js, bundle.dts, bundle.c, bundle.sig, bundle.coreIr, showCoreIr]);
+
+  const jsSplit = React.useMemo(() => splitJsRuntimePrelude(bundle.js), [bundle.js]);
+  const visibleJs = showPrelude || !jsSplit.prelude ? bundle.js : jsSplit.body;
 
   const activeRawText = React.useMemo(() => {
     switch (activeTab) {
@@ -137,8 +143,8 @@ export function ExpPlaygroundCard({
   };
 
   const jsHtml = React.useMemo(
-    () => (activeTab === "js" && bundle.js ? highlightJs(bundle.js) : ""),
-    [activeTab, bundle.js]
+    () => (activeTab === "js" && visibleJs ? highlightJs(visibleJs) : ""),
+    [activeTab, visibleJs]
   );
   const dtsHtml = React.useMemo(
     () => (activeTab === "dts" && bundle.dts ? highlightDts(bundle.dts) : ""),
@@ -176,7 +182,7 @@ export function ExpPlaygroundCard({
           if (next) setActiveTab(next);
         }}
       >
-        {/* Top chrome bar */}
+        {/* Top chrome bar: single runtime metric + primary actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2">
           <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
             {title && (
@@ -195,43 +201,23 @@ export function ExpPlaygroundCard({
             </TabsList>
           </div>
 
-          {/* Right telemetry + actions */}
           <div className="flex items-center gap-1.5 ml-auto">
-            {/* Runtime size pill */}
             <span
-              className={`hidden md:inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${
+              className={`hidden md:inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums ${
                 isPure
                   ? "border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] text-[var(--accent-pure)]"
                   : "border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] text-[var(--accent-effect)]"
               }`}
             >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  isPure ? "bg-[var(--accent-pure-solid)]" : "bg-[var(--accent-effect-solid)]"
-                }`}
-              />
               {isPure ? "0 B runtime" : `${formatBytes(bundle.stats.runtime_bytes)} rt`}
             </span>
 
-            {bundle.stats.js_bytes > 0 && (
-              <span className="hidden xl:inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">
-                JS {formatBytes(bundle.stats.js_bytes)}
-              </span>
-            )}
-
-            {bundle.dts && bundle.stats.error_count === 0 && (
-              <span className="hidden xl:inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-muted)]">
-                tsc --strict <span className="text-[var(--accent-pure)]">✓</span>
-              </span>
-            )}
-
-            {/* Run button */}
             {canRun && (
               <button
                 type="button"
                 onClick={handleRun}
                 disabled={running}
-                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2.5 text-[12px] font-medium text-[var(--accent-pure)] transition-colors hover:bg-[var(--accent-pure-solid)] hover:text-zinc-950 cursor-pointer disabled:opacity-60"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2.5 text-[12px] font-medium text-[var(--accent-pure)] transition-colors hover:bg-[var(--accent-pure-solid)] hover:text-[var(--accent-pure-on-solid)] cursor-pointer disabled:opacity-60"
               >
                 {running ? (
                   <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -242,7 +228,6 @@ export function ExpPlaygroundCard({
               </button>
             )}
 
-            {/* Copy button with Tooltip */}
             <Tooltip delay={350}>
               <TooltipTrigger
                 type="button"
@@ -261,7 +246,6 @@ export function ExpPlaygroundCard({
               </TooltipContent>
             </Tooltip>
 
-            {/* Open in Playground button */}
             <Tooltip delay={350}>
               <TooltipTrigger
                 render={(props) => (
@@ -303,19 +287,39 @@ export function ExpPlaygroundCard({
                 </pre>
               </div>
             </div>
-            {bundle.hovers.length > 0 && (
-              <div className="flex items-center justify-between border-t border-[var(--border-hairline)]/70 bg-[var(--bg-subtle)] px-3.5 py-1.5 text-[11px] text-[var(--ink-muted)]">
-                <span className="inline-flex items-center gap-1.5">
-                  <Sparkles className="h-3 w-3 text-[var(--accent-effect)]" aria-hidden="true" />
-                  Hover or focus any symbol to inspect inferred types, effects, and errors
+            {(bundle.hovers.length > 0 || caption) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)]/70 bg-[var(--bg-subtle)] px-3.5 py-1.5 font-mono text-[11px] text-[var(--ink-muted)]">
+                <span>
+                  {caption || "Hover any symbol to inspect inferred types, effects, and error constructors"}
                 </span>
-                {caption && <span className="hidden sm:inline truncate max-w-[46%]">{caption}</span>}
+                {bundle.stats.js_bytes > 0 && (
+                  <span className="tabular-nums">
+                    JS {formatBytes(bundle.stats.js_bytes)} · tsc --strict
+                  </span>
+                )}
               </div>
             )}
           </TabsPanel>
 
           {bundle.js && (
             <TabsPanel value="js">
+              {jsSplit.prelude && (
+                <button
+                  type="button"
+                  onClick={() => setShowPrelude((prev) => !prev)}
+                  className="flex w-full items-center justify-between border-b border-[var(--border-hairline)]/70 bg-[var(--bg-subtle)] px-4 py-1.5 font-mono text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {showPrelude ? (
+                      <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    {showPrelude ? "Hide" : "Show"} runtime prelude ({formatBytes(jsSplit.preludeBytes)})
+                  </span>
+                  <span className="tabular-nums">Total JS: {formatBytes(bundle.stats.js_bytes)}</span>
+                </button>
+              )}
               <pre className={`m-0 overflow-auto p-4 font-mono text-[13px] leading-[1.65] ${compact ? "max-h-[380px]" : "max-h-[540px]"}`}>
                 <code dangerouslySetInnerHTML={{ __html: jsHtml }} />
               </pre>
@@ -362,7 +366,7 @@ export function ExpPlaygroundCard({
           <div className="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-1.5 text-[11.5px]">
             <div className="flex items-center gap-2">
               <Terminal className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
-              <span className="font-medium text-[var(--ink-primary)]">Browser Worker Output</span>
+              <span className="font-medium text-[var(--ink-primary)]">Worker stdout</span>
               {runResult.ok ? (
                 <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[var(--accent-pure)]">
                   <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
@@ -375,8 +379,8 @@ export function ExpPlaygroundCard({
                 </span>
               )}
               {t0Verified && (
-                <span className="inline-flex items-center gap-1 rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-pure)]">
-                  T0 verified ✓
+                <span className="inline-flex items-center rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-pure)]">
+                  T0 oracle match
                 </span>
               )}
             </div>

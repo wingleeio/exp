@@ -6,15 +6,16 @@ import Callout from "../../components/Callout.astro";
 const headings = [
   { id: "primitives", text: "Primitives & exact 64-bit Int", depth: 2 as const },
   { id: "records", text: "Structural records, rows & defaults", depth: 2 as const },
-  { id: "structs-enums-distinct", text: "Structs, enums & distinct types", depth: 2 as const },
+  { id: "structs-enums-distinct", text: "Structs, mut fields, enums & distinct types", depth: 2 as const },
+  { id: "unions", text: "Untagged Union2..4 for Web IDL interop", depth: 2 as const },
   { id: "traits", text: "Coherent single-parameter traits", depth: 2 as const },
   { id: "row-mapping", text: "Row-generic programming (Row.map / Row.fold)", depth: 2 as const },
   { id: "method-resolution", text: "Four-step method resolution", depth: 2 as const },
 ];
 
-const typesDemo = `type UserId = distinct Int
+const typesDemo = `export type UserId = distinct Int
 
-type RequestOptions = {
+export type RequestOptions = {
     timeoutMs: Int = 5000
     retries: Int = 2
     bearerToken: Option<String>
@@ -24,28 +25,30 @@ trait Printable
     fn format(self) -> String
 end
 
-struct Metric
+export struct Metric
     name: String
-    value: Float
+    mut value: Float
 end
 
 fn Metric.format(m)
     "{m.name}={m.value:.2}"
 end
 
-fn renderAll(xs)
+export fn renderAll(xs: List<Metric>) -> String
     xs.map(x => x.format()).join(", ")
 end
 
-fn buildOpts() -> RequestOptions
+export fn buildOpts() -> RequestOptions
     -- Missing fields fill declared defaults; Option fields default to None
     { retries: 4 }
 end
 
-fn main()
+export fn main()
     id = UserId(42)
     opts = buildOpts()
-    items = [Metric("p99_ms", 1.60), Metric("rt_bytes", 0.0)]
+    m = Metric(name: "p99_ms", value: 2.10)
+    m.value = 1.65
+    items = [m, Metric(name: "rt_bytes", value: 0.0)]
     print("user={id.value()} timeout={opts.timeoutMs} retries={opts.retries}")
     print(renderAll(items))
 end`;
@@ -55,7 +58,7 @@ const rowGenericDemo = `export fn doubleCounts(rec: { pure: Int, effects: Int, a
     Row.map(rec, n => n * 2)
 end
 
-fn main()
+export fn main()
     counts = { pure: 37, effects: 20, async: 15 }
     doubled = doubleCounts(counts)
     print("pure={doubled.pure} effects={doubled.effects} async={doubled.async}")
@@ -64,67 +67,78 @@ end`;
 
 <DocsLayout
   title="Type System & Traits"
-  description="Hindley–Milner inference with level-based generalization, scoped-label structural rows, structs, enums, zero-cost distinct wrappers, coherent traits, and Rose-style Row.map."
+  description="Hindley-Milner inference with level-based generalization, structural rows, nominal structs with opt-in mut fields, untagged Union2..4, distinct wrappers, coherent traits, and Row.map."
   section="Language"
   headings={headings}
 >
   <h2 id="primitives">Primitives &amp; exact 64-bit <code>Int</code></h2>
   <p>
-    Exp's primitive types are <code>Unit</code>, <code>Never</code>, <code>Bool</code>,
+    Exp's primitive types are <code>Unit</code>, <code>Never</code>, <code>Bool</code>,{" "}
     <code>Int</code>, <code>Float</code> (IEEE-754 binary64 with canonical NaN at observation
     points), <code>String</code> (UTF-8, scalar-indexed), and <code>Bytes</code>.
   </p>
   <p>
-    <code>Int</code> is strictly <strong>64-bit signed with trapping overflow</strong> (use
-    <code>+%</code>, <code>-%</code>, <code>*%</code> for explicit wrapping arithmetic). On the
-    JavaScript backend, static range analysis selects fast JS <code>number</code> paths whenever
-    safe and automatically uses range-checked <code>BigInt</code> otherwise — preventing silent
-    53-bit precision corruption.
+    <code>Int</code> is <strong>64-bit signed with trapping overflow</strong> (use{" "}
+    <code>+%</code>, <code>-%</code>, <code>*%</code> for wrapping arithmetic). On the JavaScript
+    backend, static range analysis selects native JS <code>number</code> arithmetic whenever bounds
+    are proven safe (such as <code>range: "u32"</code> array lengths) and promotes to range-checked{" "}
+    <code>BigInt</code> otherwise, preventing silent 53-bit precision loss.
   </p>
 
   <h2 id="records">Structural records, rows &amp; defaults</h2>
   <p>
     Records are structural with scoped-label row polymorphism (<code>{"{ name: a | r }"}</code>).
-    The compiler sorts record fields into a canonical alphabetical order across modules and
-    backends, guaranteeing identical monomorphic hidden classes in V8 and JSC.
+    The compiler sorts record fields into canonical alphabetical order across modules and backends,
+    keeping V8 hidden classes and JSC structures monomorphic.
   </p>
   <p>
-    Named structural record aliases use <code>type Name = {"{ ... }"}</code> (single-line or
-    multi-line with optional commas across newlines) and may declare default values. Any
-    <code>Option&lt;T&gt;</code> field defaults to <code>None</code> automatically, and when a
-    function's last parameter is a declared record type, it behaves naturally as named arguments.
+    Named structural record aliases use <code>type Name = {"{ ... }"}</code> and may declare field
+    defaults. Any <code>Option&lt;T&gt;</code> field defaults to <code>None</code> automatically.
   </p>
 
-  <h2 id="structs-enums-distinct"><code>struct</code>, <code>enum</code> &amp; <code>distinct</code> types</h2>
-  <ul>
-    <li>
-      <strong>Nominal <code>struct</code> records:</strong> <code>struct Metric ... end</code>
-      declares a nominal record supporting field defaults (<code>= expr</code> and automatic
-      <code>Option&lt;T&gt;</code> = <code>None</code>), positional/named/record construction,
-      field access (<code>m.name</code>), spread updates (<code>{"{ ...m, value: 2.0 }"}</code>),
-      field reassignment (<code>m.value = 2.0</code>), methods (<code>fn Metric.format</code>),
-      affine cleanup (<code>fn T.close</code>), and trait implementations while keeping strict
-      nominal identity.
-    </li>
-    <li>
-      <strong>Algebraic <code>enum</code> variants:</strong> <code>enum Shape ... end</code>
-      declares a nominal sum type whose constructors belong to their declaring type
-      (<code>Shape.Circle</code>). Bare constructor names resolve by uniqueness, expected type,
-      then current file; ambiguous bare names produce <code>E0032</code>. On JS, variants lower
-      to compact integer tags (<code>$tag: 0, 1, ...</code>) with consistent object shapes.
-    </li>
-    <li>
-      <strong><code>distinct</code> types:</strong> <code>type UserId = distinct Int</code> creates
-      a zero-cost nominal wrapper erased completely at runtime — zero object allocation in JS or
-      C99. Construct with <code>UserId(5)</code> and unwrap via <code>id.value()</code> or pattern
-      matching.
-    </li>
-  </ul>
+  <h2 id="structs-enums-distinct"><code>struct</code>, <code>mut</code> fields, <code>enum</code> &amp; <code>distinct</code> types</h2>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Declaration</th>
+          <th>Semantics &amp; Runtime Representation</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>struct Metric ... end</code></td>
+          <td>Nominal record with field defaults, positional/named construction, spread updates (<code>{"{ ...m, value: 2.0 }"}</code>), methods, affine <code>close</code>, and traits. Ordinary fields have value semantics.</td>
+        </tr>
+        <tr>
+          <td><code>mut field: T</code> inside <code>struct</code></td>
+          <td>Opt-in shared reference mutation in place (<code>node.version = node.version + 1</code>). Mutates the JS object property directly with 0 cloning or <code>Ref</code> wrapper allocations, enabling reactive signal graphs and caches.</td>
+        </tr>
+        <tr>
+          <td><code>enum Shape ... end</code></td>
+          <td>Nominal sum type whose constructors belong to their declaring type (<code>Shape.Circle</code>). Ambiguous bare names fail with <code>E0032</code>. Lowers to compact integer tags (<code>$tag: 0, 1, ...</code>).</td>
+        </tr>
+        <tr>
+          <td><code>type UserId = distinct Int</code></td>
+          <td>Zero-cost nominal wrapper erased completely at runtime (0 allocations in JS and C99). Construct with <code>UserId(5)</code> and unwrap with <code>id.value()</code> or pattern matching.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="unions">Untagged <code>Union2..4</code> for Web IDL interop</h2>
+  <p>
+    Web IDL specifications frequently accept untagged union parameters such as{" "}
+    <code>(DOMString or Node)</code> or <code>(Blob or ArrayBuffer or String)</code>. Exp provides
+    built-in untagged union types <code>Union2&lt;A, B&gt;</code>, <code>Union3&lt;A, B, C&gt;</code>,
+    and <code>Union4&lt;A, B, C, D&gt;</code>. Passing any member type requires zero wrapping or
+    conversion at call sites, emitting the JavaScript value directly with 0 runtime bytes.
+  </p>
 
   <h2 id="traits">Coherent single-parameter traits</h2>
   <p>
     <code>trait Name ... end</code> declares a single-parameter, globally coherent typeclass
-    (orphan rule <code>E0056</code>, no overlap <code>E0057</code>, no higher-kinded complexity).
+    enforcing the orphan rule (<code>E0056</code>) and non-overlap (<code>E0057</code>).{" "}
     <code>Show</code>, <code>Eq</code>, and <code>Ord</code> are derived structurally for all data
     types and can be overridden on nominal <code>struct</code> and <code>enum</code> types.
   </p>
@@ -135,32 +149,30 @@ end`;
   <p>
     <code>Row.map(rec, x =&gt; ...)</code> and <code>Row.fold(rec, init, (acc, x) =&gt; ...)</code>
     operate generically across record fields at each field's concrete type using decidable
-    first-order Rose-style row typing. This same mechanism powers record-shaped
-    <code>Async.all({"{ user: => ..., posts: => ... }"})</code> and schema-free typed
-    <code>Json.decode</code>.
+    first-order Rose-style row typing. This mechanism powers record-shaped{" "}
+    <code>Async.all({"{ user: => ..., posts: => ... }"})</code> and typed <code>Json.decode</code>.
   </p>
 
   <CodeShowcase code={rowGenericDemo} title="row_map.exp" compact={true} />
 
   <h2 id="method-resolution">Four-step method resolution</h2>
-  <p>
-    Any dot-call <code>x.f(a)</code> resolves deterministically in four steps:
-  </p>
+  <p>Any dot-call <code>x.f(a)</code> resolves deterministically in four steps:</p>
   <ol>
     <li>Callable record field <code>f</code> on <code>x</code>.</li>
-    <li>Method <code>fn T.f(self, ...)</code> declared on <code>x</code>'s nominal type <code>T</code>.</li>
+    <li>Method <code>fn T.f(self, ...)</code> declared on <code>x</code>'s nominal or opaque host type <code>T</code> (walking <code>extends:</code> supertypes).</li>
     <li>Trait method <code>f</code> implemented for <code>x</code>'s type.</li>
     <li>Function <code>f</code> in lexical scope (uniform call syntax).</li>
   </ol>
 
   <Callout tone="pure" title="Collections & indexing contract">
     <p>
-      Exp provides contiguous value-semantic <code>List&lt;T&gt;</code> (<code>[1, 2, 3]</code>),
-      persistent <code>Vector&lt;T&gt;</code> (<code>O(log n)</code> indexed updates), and
-      deterministic key-ordered <code>Map&lt;K, V&gt;</code> (<code>["a": 1]</code>, empty
-      <code>[:]</code>). Direct indexing (<code>xs[i]</code>, <code>m[k]</code>) raises a
-      <strong>defect</strong> when out of bounds/missing; safe lookup (<code>xs.get(i)</code>,
-      <code>m.get(k)</code>) returns <code>Option&lt;T&gt;</code>.
+      Exp provides value-semantic <code>List&lt;T&gt;</code> (<code>[1, 2, 3]</code>), persistent{" "}
+      <code>Vector&lt;T&gt;</code> (<code>O(log n)</code> updates), and key-ordered{" "}
+      <code>Map&lt;K, V&gt;</code> (<code>["a": 1]</code>, empty <code>[:]</code>). Direct
+      indexing (<code>xs[i]</code>, <code>m[k]</code>) raises a defect when out of bounds or
+      missing; safe lookup (<code>xs.get(i)</code>, <code>m.get(k)</code>) returns{" "}
+      <code>Option&lt;T&gt;</code>. Mutable host collections live in <code>web/collections</code>{" "}
+      (<code>MutArray</code>, <code>MutMap</code>, <code>MutSet</code>).
     </p>
   </Callout>
 </DocsLayout>

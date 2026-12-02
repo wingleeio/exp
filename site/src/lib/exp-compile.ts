@@ -14,7 +14,7 @@ import { analyzeExpFallback } from "./highlight-targets";
 
 const SITE_ROOT = process.cwd();
 const REPO_ROOT = path.resolve(SITE_ROOT, "..");
-const CACHE_VERSION = "v3";
+const CACHE_VERSION = "v4";
 const CACHE_DIR = path.join(SITE_ROOT, ".exp-cache", "site-inspect");
 const WORK_DIR = path.join(SITE_ROOT, ".exp-cache", "site-work");
 
@@ -342,7 +342,7 @@ function runNativeCliFallback(bin: string, source: string, hash: string): ExpIns
 /**
  * Compile and inspect an Exp snippet at Astro build time.
  * Uses native `exp-release inspect --run-t0 --virtual-clock` when present,
- * falling back cleanly to `exp-release build/sig/eval` + pure-TS hover/token enrichment.
+ * falling back to `exp-release build/sig/eval` + pure-TS hover/token enrichment.
  * Results are cached by SHA-256 of source + compiler binary stamp, and intentional compile
  * error snippets never fail the site build.
  */

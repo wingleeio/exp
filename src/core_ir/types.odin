@@ -61,6 +61,7 @@ Core_Type_Field :: struct {
 	name:      base.Str_Id,
 	type_id:   base.Type_Id,
 	occ_index: u16,
+	is_mut:    bool,
 }
 
 Core_Ctor_Desc :: struct {
@@ -150,17 +151,37 @@ Core_Type_Desc :: struct {
 	close_fn:           base.Func_Id,
 	is_erased_distinct: bool,
 	is_host_handle:     bool,
+	has_mut_fields:     bool,
+	extern_ts_name:     base.Str_Id,
 }
 
 Js_Binding_Kind :: enum u8 {
 	Module,
+	Module_Default,
+	Module_Namespace,
+	Side_Effect,
+	Dynamic_Import,
 	Global,
+	Val,
 	Method,
+	Get,
+	Set,
+	New,
+	Index_Get,
+	Index_Set,
+	Instanceof,
+	Identity,
 }
 
 Js_Extern_Meta :: struct {
 	binding_kind:    Js_Binding_Kind,
 	is_async_bridge: bool,
+	is_raw:          bool,
+	null_none:       bool,
+	is_variadic:     bool,
+	omit_undefined:  bool,
+	is_val:          bool,
+	int_range_kind:  u8,
 	module_name:     base.Str_Id,
 	foreign_name:    base.Str_Id,
 	throws_fail_ty:  base.Type_Id,

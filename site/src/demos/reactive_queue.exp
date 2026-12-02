@@ -1,0 +1,361 @@
+-- Live Exp Browser DOM Demo (100% Exp, zero handwritten JS shims)
+-- Demonstrates fine-grained signals, memos, batching, <template> cloning,
+-- and O(N log N) LIS keyed reconciliation compiled directly to ES2022+ DOM ops.
+
+import col = "web/collections"
+import ev = "web/events"
+import dom = "web/dom"
+import html = "web/html"
+import rx = "../../../web/framework/reactive"
+import fdom = "../../../web/framework/dom"
+
+export struct TaskRow
+    id: Int
+    title: rx.Signal<String>
+    done: rx.Signal<Bool>
+    rev: rx.Signal<Int>
+end
+
+rowTpl = fdom.createTemplate(
+    "<div class=\"exp-demo-row\"><button type=\"button\" class=\"exp-demo-check\" aria-label=\"Toggle task\"></button><span class=\"exp-demo-id\"></span><span class=\"exp-demo-title\"></span><span class=\"exp-demo-rev\"></span><button type=\"button\" class=\"exp-demo-bump\" title=\"Mutate single signal\">+rev</button><button type=\"button\" class=\"exp-demo-del\" aria-label=\"Remove task\">&times;</button></div>",
+)
+
+#extern(js, identity: true, raw: true)
+fn asEl(n: dom.Node) -> dom.Element
+end
+
+#extern(js, method: "querySelector", raw: true)
+fn qs(el: dom.Element, sel: String) -> Option<dom.Element>
+end
+
+fn mustQs(el: dom.Element, sel: String) -> dom.Element
+    match qs(el, sel) with
+        Some(found) then found
+        None then el
+    end
+end
+
+seedTitles = [
+    "Lower Tier 0 pure ADTs to switch($tag)",
+    "Verify O(N log N) LIS keyed DOM moves",
+    "Propagate Async.signal() into fetch()",
+    "Eliminate VDOM diffing via signal slots",
+    "Emit strict NodeNext .d.mts declarations",
+    "Unbox Option<Node> to null/undefined",
+    "Check 15/15 cross-browser Playwright suite",
+    "Validate 1,200 Web IDL host interfaces",
+]
+
+fn titleForIndex(idx: Int) -> String
+    n = seedTitles.len()
+    match seedTitles.get(idx % n) with
+        Some(s) then s
+        None then "Compile Exp task #{idx}"
+    end
+end
+
+fn makeInitialRows() -> col.MutArray<TaskRow>
+    out: col.MutArray<TaskRow> = col.newMutArraySized(5)
+    for i in 0..5 do
+        out[i] = TaskRow(
+            id: i + 1,
+            title: rx.createSignal(titleForIndex(i)),
+            done: rx.createSignal(i == 0),
+            rev: rx.createSignal(1),
+        )
+    end
+    out
+end
+
+export fn mountReactiveQueue(root: dom.Element) -> () -> Unit
+    doc = dom.document()
+    nextId = Ref.new(6)
+    rowsSig: rx.Signal<col.MutArray<TaskRow>> = rx.createSignal(makeInitialRows())
+    filterSig = rx.createSignal(0) -- 0 = all, 1 = active, 2 = done
+    nodesCreatedSig = rx.createSignal(0)
+    signalWritesSig = rx.createSignal(0)
+    statusTickSig = rx.createSignal(0)
+
+    bumpWrites = do |n: Int|
+        signalWritesSig.set(signalWritesSig.peek() + n)
+    end
+
+    totalMemo = rx.createMemo(do
+        rowsSig.get().length
+    end)
+
+    doneMemo = rx.createMemo(do
+        _ = statusTickSig.get()
+        cur = rowsSig.get()
+        count = 0
+        for i in 0..cur.length do
+            if cur[i].done.peek() then
+                count = count + 1
+            end
+        end
+        count
+    end)
+
+    activeMemo = rx.createMemo(do
+        totalMemo.get() - doneMemo.get()
+    end)
+
+    visibleRows = do
+        _ = statusTickSig.get()
+        mode = filterSig.get()
+        cur = rowsSig.get()
+        if mode == 0 then
+            cur
+        else
+            out: col.MutArray<TaskRow> = col.newMutArray()
+            for i in 0..cur.length do
+                r = cur[i]
+                isDone = r.done.peek()
+                if (mode == 1 and not isDone) or (mode == 2 and isDone) then
+                    _ = out.push(r)
+                end
+            end
+            out
+        end
+    end
+
+    removeById = do |targetId: Int|
+        cur = rowsSig.peek()
+        next: col.MutArray<TaskRow> = col.newMutArray()
+        for i in 0..cur.length do
+            r = cur[i]
+            if r.id != targetId then
+                _ = next.push(r)
+            end
+        end
+        rx.batch(do
+            rowsSig.setForce(next)
+            bumpWrites(1)
+        end)
+    end
+
+    fdom.mount(root, do
+        shell = html.createDiv(doc, "div")
+        shell.className = "exp-demo-shell"
+
+        -- Reactive telemetry bar (fine-grained text bindings)
+        statsBar = html.createDiv(doc, "div")
+        statsBar.className = "exp-demo-stats"
+
+        addStat = do |label: String, accent: String, readVal: () -> String|
+            cell = html.createDiv(doc, "div")
+            cell.className = "exp-demo-stat"
+            valEl = html.createHTMLElement(doc, "span")
+            valEl.className = "exp-demo-stat-val {accent}"
+            fdom.bindTextContent(valEl, readVal)
+            lblEl = html.createHTMLElement(doc, "span")
+            lblEl.className = "exp-demo-stat-lbl"
+            lblEl.textContent = label
+            _ = cell.appendChild(valEl)
+            _ = cell.appendChild(lblEl)
+            _ = statsBar.appendChild(cell)
+        end
+
+        addStat("Rows", "", do "{totalMemo.get()}" end)
+        addStat("Active", "is-effect", do "{activeMemo.get()}" end)
+        addStat("Done", "is-pure", do "{doneMemo.get()}" end)
+        addStat("DOM Nodes Cloned", "is-pure", do "{nodesCreatedSig.get()}" end)
+        addStat("Signal Writes", "is-warn", do "{signalWritesSig.get()}" end)
+        _ = shell.appendChild(statsBar)
+
+        -- Action toolbar
+        toolbar = html.createDiv(doc, "div")
+        toolbar.className = "exp-demo-toolbar"
+
+        actions = html.createDiv(doc, "div")
+        actions.className = "exp-demo-actions"
+
+        mkBtn = do |id: String, txt: String, cls: String, cb: () -> Unit|
+            b = html.createButton(doc, "button")
+            b.id = id
+            b.className = "exp-demo-btn {cls}"
+            b.setAttribute("type", "button")
+            b.textContent = txt
+            fdom.on(b, "click", do |_e: ev.Event|
+                cb()
+            end)
+            _ = actions.appendChild(b)
+        end
+
+        mkBtn("exp-demo-add", "+ Add task", "is-primary", do
+            cur = rowsSig.peek()
+            id = nextId.get()
+            nextId.set(id + 1)
+            next: col.MutArray<TaskRow> = col.newMutArraySized(cur.length + 1)
+            for i in 0..cur.length do
+                next[i] = cur[i]
+            end
+            next[cur.length] = TaskRow(
+                id: id,
+                title: rx.createSignal("{titleForIndex(id)} (#{id})"),
+                done: rx.createSignal(false),
+                rev: rx.createSignal(1),
+            )
+            rx.batch(do
+                rowsSig.setForce(next)
+                bumpWrites(1)
+            end)
+        end)
+
+        mkBtn("exp-demo-swap", "Swap 1st & last", "", do
+            cur = rowsSig.peek()
+            if cur.length >= 2 then
+                next: col.MutArray<TaskRow> = col.newMutArraySized(cur.length)
+                for i in 0..cur.length do
+                    next[i] = cur[i]
+                end
+                first = next[0]
+                lastIdx = cur.length - 1
+                next[0] = next[lastIdx]
+                next[lastIdx] = first
+                rx.batch(do
+                    rowsSig.setForce(next)
+                    bumpWrites(1)
+                end)
+            end
+        end)
+
+        mkBtn("exp-demo-reverse", "Reverse list", "", do
+            cur = rowsSig.peek()
+            n = cur.length
+            if n >= 2 then
+                next: col.MutArray<TaskRow> = col.newMutArraySized(n)
+                for i in 0..n do
+                    next[i] = cur[n - 1 - i]
+                end
+                rx.batch(do
+                    rowsSig.setForce(next)
+                    bumpWrites(1)
+                end)
+            end
+        end)
+
+        mkBtn("exp-demo-batch", "Batch +rev all", "", do
+            cur = rowsSig.peek()
+            rx.batch(do
+                for i in 0..cur.length do
+                    r = cur[i]
+                    r.rev.set(r.rev.peek() + 1)
+                end
+                bumpWrites(cur.length)
+            end)
+        end)
+
+        mkBtn("exp-demo-add25", "+25 rows", "", do
+            cur = rowsSig.peek()
+            base = nextId.get()
+            nextId.set(base + 25)
+            next: col.MutArray<TaskRow> = col.newMutArraySized(cur.length + 25)
+            for i in 0..cur.length do
+                next[i] = cur[i]
+            end
+            for i in 0..25 do
+                id = base + i
+                next[cur.length + i] = TaskRow(
+                    id: id,
+                    title: rx.createSignal("{titleForIndex(id)} (#{id})"),
+                    done: rx.createSignal(false),
+                    rev: rx.createSignal(1),
+                )
+            end
+            rx.batch(do
+                rowsSig.setForce(next)
+                bumpWrites(1)
+            end)
+        end)
+
+        mkBtn("exp-demo-reset", "Reset", "", do
+            nextId.set(6)
+            rx.batch(do
+                filterSig.set(0)
+                rowsSig.setForce(makeInitialRows())
+                statusTickSig.set(statusTickSig.peek() + 1)
+                bumpWrites(1)
+            end)
+        end)
+
+        _ = toolbar.appendChild(actions)
+
+        -- Filter segment buttons
+        filters = html.createDiv(doc, "div")
+        filters.className = "exp-demo-filters"
+
+        mkFilter = do |mode: Int, label: String|
+            fb = html.createButton(doc, "button")
+            fb.setAttribute("type", "button")
+            fb.className = "exp-demo-filter"
+            fb.textContent = label
+            fdom.bindClass(fb, "is-active", do filterSig.get() == mode end)
+            fdom.on(fb, "click", do |_e: ev.Event|
+                filterSig.set(mode)
+            end)
+            _ = filters.appendChild(fb)
+        end
+
+        mkFilter(0, "All")
+        mkFilter(1, "Active")
+        mkFilter(2, "Done")
+        _ = toolbar.appendChild(filters)
+        _ = shell.appendChild(toolbar)
+
+        -- Keyed row viewport
+        listEl = html.createDiv(doc, "div")
+        listEl.className = "exp-demo-list"
+        listEl.setAttribute("data-exp-demo-list", "true")
+
+        fdom.reconcileKeyed(
+            listEl,
+            visibleRows,
+            do |r: TaskRow| r.id end,
+            do |r: TaskRow|
+                node = rowTpl.clone()
+                el = asEl(node)
+                nodesCreatedSig.set(nodesCreatedSig.peek() + 1)
+
+                checkBtn = mustQs(el, ".exp-demo-check")
+                idSpan = mustQs(el, ".exp-demo-id")
+                titleSpan = mustQs(el, ".exp-demo-title")
+                revSpan = mustQs(el, ".exp-demo-rev")
+                bumpBtn = mustQs(el, ".exp-demo-bump")
+                delBtn = mustQs(el, ".exp-demo-del")
+
+                idSpan.textContent = "#{r.id}"
+                fdom.bindTextContent(titleSpan, do r.title.get() end)
+                fdom.bindTextContent(revSpan, do "r{r.rev.get()}" end)
+                fdom.bindTextContent(checkBtn, do
+                    if r.done.get() then "✓" else "" end
+                end)
+                fdom.bindClass(el, "is-done", do r.done.get() end)
+
+                fdom.on(checkBtn, "click", do |_e: ev.Event|
+                    rx.batch(do
+                        r.done.set(not r.done.peek())
+                        statusTickSig.set(statusTickSig.peek() + 1)
+                        bumpWrites(1)
+                    end)
+                end)
+
+                fdom.on(bumpBtn, "click", do |_e: ev.Event|
+                    rx.batch(do
+                        r.rev.set(r.rev.peek() + 1)
+                        bumpWrites(1)
+                    end)
+                end)
+
+                fdom.on(delBtn, "click", do |_e: ev.Event|
+                    removeById(r.id)
+                end)
+
+                node
+            end,
+        )
+
+        _ = shell.appendChild(listEl)
+        fdom.node(shell)
+    end)
+end

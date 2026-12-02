@@ -1,0 +1,165 @@
+-- Real-World Browser App 02: High-Frequency Reactive Telemetry Dashboard
+-- Canvas 2D + SVG Sparkline + requestAnimationFrame + PerformanceObserver + Web Worker.
+
+import col = "web/collections"
+import bin = "web/binary"
+import ev = "web/events"
+import dom = "web/dom"
+import html = "web/html"
+import svg = "web/svg"
+import obs = "web/observers"
+import sched = "web/scheduling"
+import net = "web/network"
+import wrk = "web/workers"
+import gfx = "web/graphics"
+import rx = "../../../web/framework/reactive"
+import fdom = "../../../web/framework/dom"
+
+#extern(js, get: "data", raw: true)
+fn msgData(e: ev.Event) -> col.JsAny
+end
+
+#extern(js, new: "Blob", raw: true)
+fn makeJsBlob(parts: col.MutArray<String>, opts: col.JsObject) -> bin.Blob
+end
+
+#extern(js, global: "Math.round", raw: true, range: "i32")
+fn mathRound(x: Float) -> Int
+end
+
+#extern(js, global: "Number", raw: true)
+fn intToFloat(x: Int) -> Float
+end
+
+export fn mountApp(root: dom.Element)
+    doc = dom.document()
+    framesSig = rx.createSignal(0)
+    workerSumSig = rx.createSignal(0)
+    perfMarksSig = rx.createSignal(0)
+    points: col.MutArray<Float> = col.newMutArray()
+    for i in 0..24 do
+        _ = points.push(intToFloat((i * 7) % 40 + 10))
+    end
+
+    _ = fdom.mount(root, do
+        wrap = html.createDiv(doc, "div")
+        wrap.className = "telemetry-app"
+
+        canvas = html.createCanvas(doc, "canvas")
+        canvas.id = "telemetry-canvas"
+        canvas.width = 240
+        canvas.height = 80
+        _ = wrap.appendChild(canvas)
+
+        svgNs = "http://www.w3.org/2000/svg"
+        svgEl = svg.createSVGSVGElement(doc, svgNs, "svg")
+        svgEl.id = "sparkline"
+        svgEl.setAttribute("viewBox", "0 0 240 60")
+        svgEl.setAttribute("width", "240")
+        svgEl.setAttribute("height", "60")
+        pathEl = svg.createSVGPathElement(doc, svgNs, "path")
+        pathEl.id = "spark-path"
+        pathEl.setAttribute("fill", "none")
+        pathEl.setAttribute("stroke", "#2563eb")
+        pathEl.setAttribute("stroke-width", "2")
+        _ = svgEl.appendChild(pathEl)
+        _ = wrap.appendChild(svgEl)
+
+        metrics = html.createDiv(doc, "div")
+        metrics.id = "telemetry-metrics"
+        fdom.bindTextContent(metrics, do
+            "frames={framesSig.get()}:worker={workerSumSig.get()}:marks={perfMarksSig.get()}"
+        end)
+        _ = wrap.appendChild(metrics)
+
+        -- PerformanceObserver tracking custom marks
+        perfObs = obs.newPerformanceObserver(do |list: obs.PerformanceObserverEntryList, _o: obs.PerformanceObserver, _d: col.JsObject|
+            entries = list.getEntries()
+            perfMarksSig.set(perfMarksSig.peek() + entries.length)
+        end)
+        poOpts = col.newJsObject()
+        types: col.MutArray<String> = col.newMutArray()
+        _ = types.push("mark")
+        poOpts["entryTypes"] = types
+        perfObs.observeOpt(Some(poOpts))
+        rx.onCleanup(do
+            perfObs.disconnect()
+        end)
+
+        -- Web Worker computing a checksum off the main thread
+        workerCode: col.MutArray<String> = col.newMutArray()
+        _ = workerCode.push("self.onmessage = (e) => \{ let s = 0; for (let i = 1; i <= e.data; i++) s += i; self.postMessage(s); \};")
+        blobOpts = col.newJsObject()
+        blobOpts["type"] = "text/javascript"
+        blob = makeJsBlob(workerCode, blobOpts)
+        blobUrl = net.URL.createObjectURL(blob)
+        worker = wrk.newWorker(blobUrl)
+        worker.addEventListener("message", do |e: ev.Event|
+            val = col.jsNumber(msgData(e))
+            workerSumSig.set(mathRound(val))
+        end)
+        worker.postMessage(col.asJsAny(100))
+        rx.onCleanup(do
+            worker.terminate()
+            net.URL.revokeObjectURL(blobUrl)
+        end)
+
+        -- Canvas 2D + SVG sparkline update via requestAnimationFrame (runs 5 frames then settles)
+        rafId = Ref.new(0)
+        tickRef: Ref<Option<(Float) -> Unit>> = Ref.new(None)
+        tick = do |_ts: Float|
+            f = framesSig.peek() + 1
+            -- Shift telemetry ring buffer
+            for i in 0..(points.length - 1) do
+                points[i] = points[i + 1]
+            end
+            points[points.length - 1] = intToFloat((f * 13) % 45 + 8)
+
+            -- Draw Canvas 2D waveform
+            match gfx.getContext2D(canvas, "2d") with
+                Some(ctx) then
+                    ctx.clearRect(0.0, 0.0, 240.0, 80.0)
+                    ctx.strokeStyle = "#10b981"
+                    ctx.lineWidth = 2.0
+                    ctx.beginPath()
+                    for i in 0..points.length do
+                        x = intToFloat(i * 10)
+                        y = 70.0 - points[i]
+                        if i == 0 then
+                            ctx.moveTo(x, y)
+                        else
+                            ctx.lineTo(x, y)
+                        end
+                    end
+                    ctx.stroke()
+                None then ()
+            end
+
+            -- Update SVG sparkline path
+            segs: col.MutArray<String> = col.newMutArray()
+            for i in 0..points.length do
+                x = i * 10
+                y = 55 - mathRound(points[i])
+                cmd = if i == 0 then "M" else "L" end
+                _ = segs.push("{cmd}{x},{y}")
+            end
+            pathEl.setAttribute("d", segs.join(" "))
+
+            _ = obs.performance().mark("exp-frame-{f}")
+            framesSig.set(f)
+            if f < 5 then
+                match tickRef.get() with
+                    Some(fnTick) then rafId.set(sched.requestAnimationFrame(fnTick))
+                    None then ()
+                end
+            end
+        end
+        tickRef.set(Some(tick))
+        rafId.set(sched.requestAnimationFrame(tick))
+        rx.onCleanup(do
+            sched.cancelAnimationFrame(rafId.get())
+        end)
+
+        fdom.node(wrap)
+    end)
+end

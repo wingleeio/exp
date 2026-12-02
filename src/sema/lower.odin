@@ -316,12 +316,14 @@ lower_type_uncached :: proc(
 			kind = .Map, elem_type = kt, value_type = vt,
 		})
 		return t
-	case .Distinct, .Opaque_Extern, .App:
+	case .Distinct, .App:
 		td_id := s.tp.a.items[idx]
 		if int(td_id) < len(lc.type_def_to_core) && lc.type_def_to_core[td_id] != base.INVALID_TYPE {
 			return lc.type_def_to_core[td_id]
 		}
 		return lc.cty_poly
+	case .Opaque_Extern:
+		return lower_opaque_extern_type(lc, ty, depth)
 	case .Variant:
 		return lower_variant_type(lc, ty, depth)
 	case .Tuple, .Record, .Fn, .Handler, .Error_Union, .Fail_Set, .Fiber, .Channel, .Semaphore:
@@ -361,6 +363,71 @@ lower_poly_var_index :: proc(lc: ^Lower_Ctx, idx: u16) -> base.Type_Id {
 	}
 	t, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{kind = .Poly_Var, poly_var_index = idx})
 	return t
+}
+
+@(private = "file")
+lower_opaque_extern_type :: proc(lc: ^Lower_Ctx, ty: base.Type_Id, depth: u32) -> base.Type_Id {
+	s := lc.s
+	td_id := s.tp.a.items[u32(ty)]
+	if int(td_id) >= len(lc.type_def_to_core) || lc.type_def_to_core[td_id] == base.INVALID_TYPE {
+		return lc.cty_poly
+	}
+	args := get_nominal_args(&s.tp, ty)
+	td := s.type_defs.items[td_id]
+	if len(args) == 0 || td.tparams_len == 0 {
+		return lc.type_def_to_core[td_id]
+	}
+	has_concrete := false
+	cargs: Dyn_Buf(base.Type_Id)
+	buf_init(&cargs, u32(len(args)))
+	defer buf_destroy(&cargs, lc.scratch)
+	for a in args {
+		ct := lower_type(lc, a, depth + 1)
+		_, _ = buf_push(&cargs, lc.scratch, ct)
+		if lc.b.types_table.items[u32(ct)].kind != .Poly_Var {
+			has_concrete = true
+		}
+	}
+	if !has_concrete {
+		return lc.type_def_to_core[td_id]
+	}
+	csl := buf_slice(&cargs)
+	for entry in buf_slice(&lc.inst_variants) {
+		if entry.td_id != td_id || int(entry.args_len) != len(csl) {
+			continue
+		}
+		match := true
+		for j := 0; j < len(csl); j += 1 {
+			if lc.inst_variant_args.items[entry.args_start + u32(j)] != csl[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return entry.core_ty
+		}
+	}
+	cfn := lc.fn_def_to_core[u32(td.close_fn)] if td.close_fn != INVALID_FN_DEF else base.INVALID_FUNC
+	gstart, glen, _ := core_ir.add_type_id_list(lc.b, csl)
+	tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+		kind               = .Opaque_Extern,
+		name               = td.name,
+		extern_ts_name     = td.extern_ts_name,
+		is_host_handle     = true,
+		is_affine          = td.is_affine,
+		close_fn           = cfn,
+		generic_base       = lc.type_def_to_core[td_id],
+		generic_args_start = gstart,
+		generic_args_len   = glen,
+	})
+	astart := lc.inst_variant_args.count
+	for ct in csl {
+		_, _ = buf_push(&lc.inst_variant_args, lc.scratch, ct)
+	}
+	_, _ = buf_push(&lc.inst_variants, lc.scratch, Inst_Variant_Entry{
+		td_id = td_id, args_start = astart, args_len = u16(len(csl)), core_ty = tid,
+	})
+	return tid
 }
 
 @(private = "file")
@@ -411,6 +478,7 @@ lower_variant_type :: proc(lc: ^Lower_Ctx, ty: base.Type_Id, depth: u32) -> base
 		kind               = .Variant,
 		name               = td.name,
 		is_affine          = td.is_affine,
+		has_mut_fields     = td.has_mut_fields,
 		close_fn           = cfn,
 		generic_base       = lc.type_def_to_core[td_id],
 		generic_args_start = gstart,
@@ -544,6 +612,7 @@ reserve_nominal_types :: proc(lc: ^Lower_Ctx) {
 				kind             = .Variant,
 				name             = td.name,
 				is_affine        = td.is_affine,
+				has_mut_fields   = td.has_mut_fields,
 				generic_args_len = td.tparams_len,
 			})
 			lc.type_def_to_core[i] = tid
@@ -554,7 +623,12 @@ reserve_nominal_types :: proc(lc: ^Lower_Ctx) {
 			lc.type_def_to_core[i] = tid
 		case .Opaque_Extern:
 			tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
-				kind = .Opaque_Extern, name = td.name, is_host_handle = true,
+				kind             = .Opaque_Extern,
+				name             = td.name,
+				extern_ts_name   = td.extern_ts_name,
+				is_host_handle   = true,
+				is_affine        = td.is_affine,
+				generic_args_len = td.tparams_len,
 			})
 			lc.type_def_to_core[i] = tid
 		case .Distinct:
@@ -677,7 +751,7 @@ populate_core_variant_ctors :: proc(
 			fd := s.field_defs.items[cd.fields_start + f]
 			fty := subst_gen_args(s, fd.type_id, subst_args) if len(subst_args) > 0 else fd.type_id
 			_, _ = buf_push(&fs, lc.scratch, core_ir.Core_Type_Field{
-				name = fd.name, type_id = lower_type(lc, fty, depth),
+				name = fd.name, type_id = lower_type(lc, fty, depth), is_mut = fd.is_mut,
 			})
 		}
 		fstart, flen, _ := core_ir.add_type_fields(lc.b, buf_slice(&fs))
@@ -811,7 +885,8 @@ try_lower_simple_const :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> (base.Core
 		return id, true
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .String_Interp,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.String_Interp,
 		.Format_Part, .Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op,
 		.Binary_Op, .Assign, .Bind_Pattern, .Field_Access, .Index_Access, .Call, .Named_Arg,
 		.Record_Lit, .Record_Field,
@@ -879,7 +954,8 @@ mark_fn_no_uip_if_clean :: proc(lc: ^Lower_Ctx, cfn: base.Func_Id, start_op: u32
 	end_op := lc.b.node_count
 	for i := start_op; i < end_op; i += 1 {
 		op := lc.b.ops[i]
-		if op == .Record_Update || op == .List_Set {
+		if op == .Record_Update || op == .List_Set ||
+			(op == .List_Op && core_ir.List_Prim_Kind(lc.b.data[i].b) == .Push) {
 			return
 		}
 	}

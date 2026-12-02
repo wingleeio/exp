@@ -1,0 +1,201 @@
+-- Real-World Browser App 01: High-Performance Keyed Data Table (1k/10k rows)
+-- Uses 100% Exp fine-grained signals, <template> cloning, and O(N log N) LIS keyed reconciler.
+
+import col = "web/collections"
+import ev = "web/events"
+import dom = "web/dom"
+import html = "web/html"
+import rx = "../../../web/framework/reactive"
+import fdom = "../../../web/framework/dom"
+
+export struct TableRow
+    id: Int
+    label: rx.Signal<String>
+end
+
+rowTpl = fdom.createTemplate("<tr><td class=\"col-id\"></td><td class=\"col-label\"><a class=\"lbl\"></a></td><td class=\"col-act\"><button class=\"del\" type=\"button\">x</button></td></tr>")
+
+#extern(js, identity: true, raw: true)
+fn asEl(n: dom.Node) -> dom.Element
+end
+
+#extern(js, set: "data", raw: true)
+fn setTextData(node: dom.Node, v: String)
+end
+
+fn makeRows(startId: Int, count: Int) -> col.MutArray<TableRow>
+    out: col.MutArray<TableRow> = col.newMutArraySized(count)
+    for i in 0..count do
+        id = startId + i
+        out[i] = TableRow(id: id, label: rx.createSignal("Item {id}"))
+    end
+    out
+end
+
+export fn mountApp(root: dom.Element)
+    doc = dom.document()
+    nextId = Ref.new(1)
+    rowsSig: rx.Signal<col.MutArray<TableRow>> = rx.createSignal(col.newMutArray())
+    selectedSig = rx.createSignal(-1)
+    filterSig = rx.createSignal("")
+
+    _ = fdom.mount(root, do
+        shell = html.createDiv(doc, "div")
+        shell.className = "table-app"
+
+        controls = html.createDiv(doc, "div")
+        controls.className = "controls"
+
+        mkBtn = do |id: String, txt: String, cb: () -> Unit|
+            b = html.createButton(doc, "button")
+            b.id = id
+            b.textContent = txt
+            fdom.on(b, "click", do |_e: ev.Event|
+                cb()
+            end)
+            _ = controls.appendChild(b)
+        end
+
+        mkBtn("run-1k", "Create 1,000", do
+            base = nextId.get()
+            nextId.set(base + 1000)
+            rowsSig.setForce(makeRows(base, 1000))
+        end)
+        mkBtn("append-1k", "Append 1,000", do
+            cur = rowsSig.peek()
+            base = nextId.get()
+            nextId.set(base + 1000)
+            extra = makeRows(base, 1000)
+            merged: col.MutArray<TableRow> = col.newMutArraySized(cur.length + extra.length)
+            for i in 0..cur.length do
+                merged[i] = cur[i]
+            end
+            for i in 0..extra.length do
+                merged[cur.length + i] = extra[i]
+            end
+            rowsSig.setForce(merged)
+        end)
+        mkBtn("update-10th", "Update every 10th", do
+            cur = rowsSig.peek()
+            rx.batch(do
+                i = 0
+                while i < cur.length do
+                    r = cur[i]
+                    r.label.set("{r.label.peek()} !!!")
+                    i = i + 10
+                end
+            end)
+        end)
+        mkBtn("swap-rows", "Swap 1 and 998", do
+            cur = rowsSig.peek()
+            if cur.length > 998 then
+                copy: col.MutArray<TableRow> = col.newMutArraySized(cur.length)
+                for i in 0..cur.length do
+                    copy[i] = cur[i]
+                end
+                tmp = copy[1]
+                copy[1] = copy[998]
+                copy[998] = tmp
+                rowsSig.setForce(copy)
+            end
+        end)
+        mkBtn("clear-rows", "Clear", do
+            rowsSig.setForce(col.newMutArray())
+            selectedSig.set(-1)
+        end)
+
+        filterInput = html.createInput(doc, "input")
+        filterInput.id = "filter-input"
+        filterInput.setAttribute("aria-label", "Filter rows")
+        fdom.on(filterInput, "input", do |_e: ev.Event|
+            filterSig.set(filterInput.value)
+        end)
+        _ = controls.appendChild(filterInput)
+
+        status = html.createDiv(doc, "div")
+        status.id = "status"
+        fdom.bindTextContent(status, do
+            "rows={rowsSig.get().length}:selected={selectedSig.get()}"
+        end)
+        _ = controls.appendChild(status)
+        _ = shell.appendChild(controls)
+
+        table = doc.createElement("table")
+        tbody = doc.createElement("tbody")
+        tbody.id = "tbody"
+        _ = table.appendChild(tbody)
+        _ = shell.appendChild(table)
+
+        visibleRows = do
+            all = rowsSig.get()
+            q = filterSig.get()
+            if q == "" then
+                all
+            else
+                out: col.MutArray<TableRow> = col.newMutArray()
+                for i in 0..all.length do
+                    r = all[i]
+                    if r.label.peek().contains(q) then
+                        _ = out.push(r)
+                    end
+                end
+                out
+            end
+        end
+
+        fdom.reconcileKeyed(
+            tbody,
+            visibleRows,
+            (r: TableRow) => r.id,
+            do |r: TableRow|
+                trNode = rowTpl.clone()
+                trEl = asEl(trNode)
+                trEl.setAttribute("data-id", "{r.id}")
+                match trNode.firstChild with
+                    Some(tdId) then
+                        tdId.textContent = "{r.id}"
+                        match tdId.nextSibling with
+                            Some(tdLbl) then
+                                match tdLbl.firstChild with
+                                    Some(aNode) then
+                                        txt = doc.createTextNode("")
+                                        _ = aNode.appendChild(txt)
+                                        fdom.bindText(txt, do
+                                            r.label.get()
+                                        end)
+                                        fdom.on(aNode, "click", do |_e: ev.Event|
+                                            selectedSig.set(r.id)
+                                        end)
+                                    None then ()
+                                end
+                                match tdLbl.nextSibling with
+                                    Some(tdAct) then
+                                        match tdAct.firstChild with
+                                            Some(delBtn) then
+                                                fdom.on(delBtn, "click", do |_e: ev.Event|
+                                                    cur = rowsSig.peek()
+                                                    next: col.MutArray<TableRow> = col.newMutArray()
+                                                    for i in 0..cur.length do
+                                                        if cur[i].id != r.id then
+                                                            _ = next.push(cur[i])
+                                                        end
+                                                    end
+                                                    rowsSig.setForce(next)
+                                                end)
+                                            None then ()
+                                        end
+                                    None then ()
+                                end
+                            None then ()
+                        end
+                    None then ()
+                end
+                fdom.bindClassName(trEl, do
+                    if selectedSig.get() == r.id then "danger" else "" end
+                end)
+                trNode
+            end,
+        )
+        fdom.node(shell)
+    end)
+end

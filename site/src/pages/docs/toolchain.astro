@@ -2,14 +2,15 @@
 import DocsLayout from "../../layouts/DocsLayout.astro";
 import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
-import { DIAGNOSTIC_CATALOG } from "../../data/diagnostics";
+import { DiagnosticCatalog } from "../../components/DiagnosticCatalog";
+import { VERIFIED_COUNTS } from "../../data/benchmarks";
 
 const headings = [
   { id: "cli-commands", text: "CLI command reference", depth: 2 as const },
   { id: "agent-workflow", text: "Human & AI agent workflow (LSP, MCP, exp fix)", depth: 2 as const },
   { id: "incremental", text: "Incremental early-cutoff compilation", depth: 2 as const },
   { id: "backends", text: "Core IR, T0 oracle & interchangeable C99 backend", depth: 2 as const },
-  { id: "diagnostics", text: "Diagnostic catalog (E0001–E0060)", depth: 2 as const },
+  { id: "diagnostics", text: "Diagnostic catalog (E0001 to W0010)", depth: 2 as const },
 ];
 
 const cliExamples = `# Typecheck with machine-readable JSON diagnostics & auto-fixes
@@ -18,7 +19,7 @@ exp check --json src/app.exp
 # Apply semantics-preserving fixes (including JS/TS/Effect-TS foreign idioms)
 exp fix --write src/app.exp
 
-# Canonical zero-option formatter (idempotent; never rewrites invalid syntax)
+# Canonical zero-option formatter (idempotent; refuses invalid syntax)
 exp fmt --write src/app.exp
 
 # Audit public signature, error-set, and capability changes between revisions
@@ -34,113 +35,99 @@ exp mcp`;
 
 <DocsLayout
   title="CLI, LSP & MCP Toolchain"
-  description="One pure Odin compiler session powering build, check, sig, diff, fmt, fix, test, explain, lsp, and mcp — plus the complete E0001–E0060 diagnostic catalog."
+  description="One Odin compiler session powering build, check, sig, diff, fmt, fix, test, explain, lsp, and mcp, plus all 70 stable diagnostic codes (E0001 to W0010)."
   section="Tooling & Backends"
   headings={headings}
+  wide={true}
 >
   <h2 id="cli-commands">CLI command reference</h2>
   <p>
     Every CLI subcommand, the Language Server (<code>exp lsp</code>), and the Model Context
-    Protocol server (<code>exp mcp</code>) execute on the <strong>exact same compiler session and
-    verified Core IR</strong>. There is never a second parser or a second typechecker.
+    Protocol server (<code>exp mcp</code>) run on one compiler session and one verified Core IR.
+    There is never a second parser or a second typechecker.
   </p>
 
   <CodeBlock lang="bash" title="Exp CLI" code={cliExamples} />
 
   <h2 id="agent-workflow">Human &amp; AI agent workflow (LSP, MCP, <code>exp fix</code>)</h2>
-  <ul>
-    <li>
-      <strong><code>exp check --json</code>:</strong> emits stable, never-reused error codes
-      (<code>E0001</code>–<code>E0060</code>), exact byte and UTF-16 spans, and structured
-      machine-applicable text edits.
-    </li>
-    <li>
-      <strong><code>exp fix</code> &amp; <code>exp fmt</code>:</strong> <code>exp fix</code> applies
-      safe machine edits — rewriting common foreign JS/TS/Effect-TS idioms (<code>let</code>/<code>const</code>,
-      <code>async fn</code>) and migrating legacy <code>fn ... end</code> inline handler clauses to
-      <code>fail(...) =&gt; ...</code> — while <code>exp fmt</code> enforces one canonical layout
-      (including canonicalizing explicit <code>Fail.raise(pat) =&gt; ...</code> to <code>fail(pat) =&gt; ...</code>).
-    </li>
-    <li>
-      <strong><code>exp diff</code>:</strong> reports public signature, error constructor, and
-      effect/authority changes between revisions so reviewers can audit new capabilities without
-      reading every function body.
-    </li>
-    <li>
-      <strong><code>exp lsp</code> &amp; <code>exp mcp</code>:</strong> event-driven stdio servers
-      with zero polling timers (<strong>0.000 wakeups/s</strong> idle, <strong>1.007× steady memory</strong>
-      after 200 sequential edits — meeting B12 and B13).
-    </li>
-  </ul>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Tool</th>
+          <th>Behavior &amp; Guarantees</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>exp check --json</code></td>
+          <td>Emits stable, never-reused codes (<code>E0001</code> to <code>E0060</code> and <code>W0001</code> to <code>W0010</code>), exact byte and UTF-16 spans, and machine-applicable text edits.</td>
+        </tr>
+        <tr>
+          <td><code>exp fix</code> &amp; <code>exp fmt</code></td>
+          <td><code>exp fix</code> rewrites foreign JS/TS/Effect-TS idioms (<code>let</code>/<code>const</code>, <code>async fn</code>) and legacy handler syntax; <code>exp fmt</code> enforces one canonical layout (canonicalizing <code>Fail.raise(...) =&gt; ...</code> to <code>fail(...) =&gt; ...</code>).</td>
+        </tr>
+        <tr>
+          <td><code>exp diff</code></td>
+          <td>Reports public signature, error constructor, and capability changes between revisions so reviewers can audit new authority without reading every function body.</td>
+        </tr>
+        <tr>
+          <td><code>exp lsp</code> &amp; <code>exp mcp</code></td>
+          <td>Event-driven stdio servers with zero polling timers (<strong>0.000 wakeups/s</strong> idle, <strong>1.007x steady memory</strong> after 200 sequential edits, passing B12 and B13).</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <h2 id="incremental">Incremental early-cutoff compilation</h2>
   <p>
-    Exp hashes every declaration's complete external interface — parameter types, return type,
-    effect row, restrictable error constructors, escape modes, linearity qualifiers, sink
-    parameters, and traits. When a body-only edit leaves the interface hash unchanged, early
-    cutoff stops propagation immediately:
+    Exp hashes every declaration's full external interface: parameter types, return type, effect
+    row, restrictable error constructors, escape modes, linearity qualifiers, sink parameters, and
+    traits. When a body-only edit leaves the interface hash unchanged, early cutoff halts
+    propagation immediately:
   </p>
   <ul>
-    <li>Body-only edit p99 on a 50,000-LOC workspace: <strong>1.64 ms</strong> (budget ≤ 5 ms, B9).</li>
-    <li>No-op rebuild: <strong>0.70 ms</strong> with <strong>0 files</strong> re-parsed or re-emitted (B10).</li>
-    <li>Reachability pruning guarantees unused prelude/stdlib declarations are never inferred or emitted.</li>
+    <li>Cold single-core pipeline throughput: <strong>&gt; 800,000 LOC/s</strong> (budget &gt;= 500k LOC/s, B8).</li>
+    <li>Body-only edit p99 on a 50,000-LOC workspace: <strong>1.65 ms</strong> (budget &lt;= 5.0 ms, B9).</li>
+    <li>No-op rebuild latency: <strong>1.15 ms</strong> with <strong>0 files</strong> re-parsed or re-emitted (B10).</li>
+    <li>Cold build peak resident memory: <strong>0.749 KB/LOC</strong> (budget &lt;= 1.50 KB/LOC, B11).</li>
   </ul>
 
   <h2 id="backends">Core IR, <code>T0</code> oracle &amp; interchangeable C99 backend</h2>
   <p>
-    All frontend semantics terminate in one explicitly typed, capability-passed, ownership-elaborated
-    <strong>Core IR</strong> verified by an internal invariant checker before any backend runs.
-    Three consumers validate every language feature differentially:
+    All frontend passes terminate in an explicitly typed, capability-passed, ownership-elaborated{" "}
+    <strong>Core IR</strong> verified before any backend runs. Three consumers validate every
+    feature differentially:
   </p>
   <ol>
-    <li><strong><code>T0</code> reference evaluator:</strong> simple, independent CESK oracle over Core IR.</li>
-    <li><strong>JavaScript backend (<code>--target=js</code>):</strong> Tier 0–5 ES2022+ ESM + Source Map v3 + strict <code>.d.ts</code>, verified on pinned V8 (Node 24) and JSC (Bun 1.3) including the mandatory <code>[concurrency-audit]</code> state-machine oracle &amp; 10k-iteration retention gate.</li>
+    <li><strong><code>T0</code> reference evaluator:</strong> independent CESK oracle over Core IR with a deterministic virtual clock.</li>
+    <li><strong>JavaScript backend (<code>--target=js</code>):</strong> Tier 0 to 5 ES2022+ ESM, Source Map v3, and strict <code>.d.mts</code> verified on V8 (Node 24), JSC (Bun 1.3), and Chromium, Firefox, and WebKit.</li>
     <li><strong>Standalone C99 backend (<code>--target=c</code>):</strong> consumes the unchanged Core IR with zero JS leakage, passing three-way differential parity (values, stdout, errors, LIFO cleanup, defects).</li>
   </ol>
 
-  <Callout tone="pure" title="Four-class explicit arenas (EXP_STYLE.md §4–5)">
+  <Callout tone="pure" title="Four-class explicit lifetime arenas">
     <p>
-      Every compiler allocation belongs to an explicit lifetime arena (<code>persistent</code>,
+      Every compiler allocation belongs to an explicit lifetime arena (<code>persistent</code>,{" "}
       <code>workspace</code>, <code>compilation</code>, or <code>pass_scratch</code>). Hot passes
-      perform zero implicit heap allocations and decommit whole pages after transient peaks.
+      avoid implicit heap allocations and decommit whole pages back to the OS after peak workloads.
     </p>
   </Callout>
 
-  <h2 id="diagnostics">Diagnostic catalog (<code>E0001</code>–<code>E0060</code>)</h2>
+  <h2 id="diagnostics">
+    Diagnostic catalog ({VERIFIED_COUNTS.errorCodes} errors, {VERIFIED_COUNTS.warningCodes} warnings)
+  </h2>
   <p>
     Every code is stable and never reused. Run <code>exp explain &lt;code&gt;</code> in your
-    terminal or press <kbd class="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px]">⌘K</kbd>
-    anywhere on this site to search diagnostics instantly.
+    terminal, filter below, or press{" "}
+    <kbd class="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px]">
+      Ctrl+K
+    </kbd>{" "}
+    /{" "}
+    <kbd class="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px]">
+      Cmd+K
+    </kbd>{" "}
+    from any page.
   </p>
 
-  <table>
-    <thead>
-      <tr>
-        <th>Code</th>
-        <th>Category</th>
-        <th>Identifier &amp; Summary</th>
-      </tr>
-    </thead>
-    <tbody>
-      {
-        DIAGNOSTIC_CATALOG.map((d) => (
-          <tr id={`diag-${d.code}`} class="scroll-mt-24">
-            <td class="font-mono text-[12px] font-semibold text-[var(--accent-error)] whitespace-nowrap">
-              {d.code}
-            </td>
-            <td class="font-mono text-[11px] text-[var(--ink-muted)] whitespace-nowrap">
-              {d.category}
-            </td>
-            <td>
-              <span class="font-mono text-[12.5px] font-medium text-[var(--ink-primary)]">
-                {d.name}
-              </span>
-              <span class="text-[var(--ink-muted)]"> — </span>
-              <span>{d.summary}</span>
-            </td>
-          </tr>
-        ))
-      }
-    </tbody>
-  </table>
+  <DiagnosticCatalog client:load />
 </DocsLayout>

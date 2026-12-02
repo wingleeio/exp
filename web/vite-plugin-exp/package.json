@@ -1,0 +1,10 @@
+{
+  "name": "vite-plugin-exp",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Zero-overhead Vite and esbuild plugin for compiling .exp modules with Source Map v3 and HMR",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  }
+}

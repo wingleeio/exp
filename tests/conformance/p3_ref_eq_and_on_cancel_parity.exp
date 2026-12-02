@@ -1,0 +1,56 @@
+-- feature: p3.async.scope_cancellation, p3.interop.extern_module_global
+-- expect-stdout: ref_eq:false:true:true
+-- expect-stdout: nested_mut:77:true:5
+-- expect-stdout: oncancel_sync:1:500
+
+struct Inner
+    val: Int
+end
+
+struct Outer
+    mut inner: Inner
+    mut xs: List<Int>
+end
+
+struct CycleBox
+    v: Int
+    mut next: Option<CycleBox>
+end
+
+fn main()
+    -- H4: refEq identity semantics across T0, JS, and C99 (including cyclic mut structs!)
+    a = CycleBox(v: 1, next: None)
+    b = CycleBox(v: 1, next: None)
+    a.next = Some(a)
+    print("ref_eq:{refEq(a, b)}:{refEq(a, a)}:{refEq(b, b)}")
+
+    -- C3: nested place assignment on mut struct preserves identity
+    o = Outer(inner: Inner(val: 1), xs: [10, 20])
+    alias = o
+    o.inner.val = 77
+    o.xs[0] = 5
+    print("nested_mut:{alias.inner.val}:{refEq(o, alias)}:{alias.xs[0]}")
+
+    -- H5: synchronous Async.onCancel dispatch + O(1) slot reclamation & double-unsub safety
+    hits = Ref.new(0)
+    syncSeen = Ref.new(0)
+    Async.scope do
+        for _i in 0..500 do
+            u = Async.onCancel do
+                hits.set(hits.get() + 1000)
+            end
+            u()
+            u()
+        end
+        f = Async.spawn do
+            _ = Async.onCancel do
+                hits.set(hits.get() + 1)
+            end
+            Async.sleep(5000)
+        end
+        Async.sleep(5)
+        f.cancel()
+        syncSeen.set(hits.get())
+    end
+    print("oncancel_sync:{syncSeen.get()}:500")
+end

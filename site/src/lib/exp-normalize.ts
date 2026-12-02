@@ -23,23 +23,41 @@ export function cleanEmittedJs(js: string): string {
  * `src/js_backend`.
  */
 export function estimateRuntimeBytes(js: string): number {
-  if (!js) return 0;
+  return splitJsRuntimePrelude(js).preludeBytes;
+}
+
+/**
+ * Split emitted ES2022+ JavaScript into its optional runtime prelude (`$defect`, `$add64`,
+ * `$Opt`, `$fiber`, etc.) and the user module declarations so code viewers can collapse the
+ * minified prelude by default while keeping exact byte counts transparent.
+ */
+export function splitJsRuntimePrelude(js: string): {
+  prelude: string;
+  preludeBytes: number;
+  body: string;
+} {
+  if (!js) return { prelude: "", preludeBytes: 0, body: "" };
 
   const rtStart = js.indexOf("// --- Exp Runtime");
   if (rtStart >= 0) {
     const rtEnd = js.indexOf("// --- Module", rtStart);
-    const slice = rtEnd > rtStart ? js.slice(rtStart, rtEnd) : js.slice(rtStart);
-    return utf8ByteLength(slice);
+    if (rtEnd > rtStart) {
+      const prelude = js.slice(0, rtEnd).trimEnd();
+      const body = js.slice(rtEnd).trimStart();
+      return { prelude, preludeBytes: utf8ByteLength(prelude), body };
+    }
   }
 
-  let runtimeBytes = 0;
   const lines = js.split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    // User compiled functions use `$f1_...` or `export function ...` or `export const ...`
+  let splitIdx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (splitIdx === i) splitIdx = i + 1;
+      continue;
+    }
     if (
-      /^(?:export\s+|async\s+function\s+\$f\d+_|function\s+\$f\d+_|const\s+\$g\d+_|let\s+\$g\d+_)/.test(
+      /^(?:export\s+|import\s+|async\s+function\s+\$f\d+_|function\s+\$f\d+_|const\s+\$g\d+_|let\s+\$g\d+_)/.test(
         trimmed
       )
     ) {
@@ -50,10 +68,26 @@ export function estimateRuntimeBytes(js: string): number {
         trimmed
       )
     ) {
-      runtimeBytes += utf8ByteLength(line) + 1;
+      splitIdx = i + 1;
+      continue;
     }
+    break;
   }
-  return runtimeBytes;
+
+  if (splitIdx === 0) {
+    return { prelude: "", preludeBytes: 0, body: js };
+  }
+
+  const prelude = lines.slice(0, splitIdx).join("\n").trimEnd();
+  const body = lines.slice(splitIdx).join("\n").trimStart();
+  if (!body) {
+    return { prelude: "", preludeBytes: 0, body: js };
+  }
+  return {
+    prelude,
+    preludeBytes: utf8ByteLength(prelude) + 1,
+    body,
+  };
 }
 
 /**

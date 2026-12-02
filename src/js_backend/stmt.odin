@@ -174,6 +174,18 @@ emit_simple_into_dest :: proc(em: ^Js_Emitter, id: base.Core_Id, dest: Emit_Dest
 }
 
 @(private = "file")
+is_inlineable_raw_val_extern :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
+	mod := em.mod
+	d := mod.data[u32(id)]
+	if d.b == 0 || int(d.b) >= len(mod.externs) || mod.extra[d.a] != 0 {
+		return false
+	}
+	jm, is_js := mod.externs[d.b].target_meta.(core_ir.Js_Extern_Meta)
+	return is_js && jm.binding_kind == .Val && jm.is_raw && !jm.is_async_bridge &&
+		jm.throws_fail_ty == base.INVALID_TYPE
+}
+
+@(private = "file")
 is_inlineable_atomic_leaf :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 	if id == base.INVALID_CORE || u32(id) >= ARG_IS_NODE {
 		return false
@@ -191,25 +203,30 @@ is_inlineable_atomic_leaf :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 		}
 		return !mod.locals[loc].is_mutated && !em.local_mutated[loc] &&
 			!em.local_hoisted[loc] && em.local_inline_rhs[loc] == base.INVALID_CORE
-	case .Const_Unit, .Const_Bool, .Fn_Ref:
+	case .Const_Unit, .Const_Bool, .Const_Float, .Option_None, .Global_Ref, .Fn_Ref:
 		return true
 	case .Const_Int:
 		v := mod.int_pool[mod.data[idx].a]
-		return v >= 0 && v <= core_ir.SAFE_INT53_MAX
+		return v >= core_ir.SAFE_INT53_MIN && v <= core_ir.SAFE_INT53_MAX
+	case .Const_String:
+		return mod.data[idx].b <= 128
 	case .Closure_New:
 		d := mod.data[idx]
 		return int(d.a + 2) <= len(mod.extra) && mod.extra[d.a + 1] == 0
-	case .Invalid, .Const_Float, .Const_String, .Const_Bytes, .Global_Ref, .Local_Set,
+	case .Call_Extern:
+		return is_inlineable_raw_val_extern(em, id)
+	case .Invalid, .Const_Bytes, .Local_Set,
 		.Unary_Op, .Binary_Op, .String_Concat, .String_Format, .Show_Value, .Eq_Value,
 		.Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
 		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
-		.Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get,
+		.Variant_Field_Set,
+		.Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get,
 		.List_Len, .List_Set, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New,
 		.Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set,
 		.Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str,
 		.Loop_While, .Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop,
 		.Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally,
-		.Drop_Affine, .Defect_Trap, .Call_Direct, .Call_Indirect, .Call_Extern, .Dict_Make,
+		.Drop_Affine, .Defect_Trap, .Call_Direct, .Call_Indirect, .Dict_Make,
 		.Dict_Call, .Handler_New, .Handle_Scope, .Perform_Service, .Perform_Fail,
 		.Perform_Control, .Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
 		.Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
@@ -333,7 +350,8 @@ emit_op_from_temps_prim :: proc(
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Record_New, .Record_Get,
 		.Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New,
-		.Variant_Tag, .Variant_Field, .Option_None, .Option_Some, .Option_Is_Some,
+		.Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None, .Option_Some,
+		.Option_Is_Some,
 		.Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice,
 		.List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op,
 		.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag,
@@ -471,22 +489,33 @@ emit_op_from_temps_agg :: proc(em: ^Js_Emitter, id: base.Core_Id, ts: []u32) -> 
 	if op == .Variant_Tag {
 		td := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[d.a]))]
 		layout, _ := get_variant_layout(mod, td)
+		if layout == .Struct_Plain {
+			return js_byte(em, '0')
+		}
 		return js_temp_name(em, ts[0]) && (true if layout == .Enum_Int else js_str(em, ".$tag"))
 	}
 	var_id := base.Core_Id(mod.extra[d.a])
+	return js_temp_name(em, ts[0]) && emit_variant_field_prop(em, var_id, mod.extra[d.a + 1], d.b)
+}
+
+@(private = "package")
+emit_variant_field_prop :: proc(
+	em: ^Js_Emitter,
+	var_id: base.Core_Id,
+	tag: u32,
+	field_idx: u32,
+) -> bool {
+	mod := em.mod
 	td := mod.types_table[u32(unwrap_distinct_type(mod, mod.types[u32(var_id)]))]
 	layout, _ := get_variant_layout(mod, td)
-	if !js_temp_name(em, ts[0]) {
-		return false
-	}
-	if layout == .Named_Small {
-		if ctor, ok := find_ctor_by_tag(mod, td, mod.extra[d.a + 1]); ok {
-			if ctor.has_named_fields && d.b < u32(ctor.fields_len) {
-				return js_prop_access_field(em, mod.fields_table[ctor.fields_start + d.b])
+	if layout == .Named_Small || layout == .Struct_Plain {
+		if ctor, ok := find_ctor_by_tag(mod, td, tag); ok {
+			if ctor.has_named_fields && field_idx < u32(ctor.fields_len) {
+				return js_prop_access_field(em, mod.fields_table[ctor.fields_start + field_idx])
 			}
 		}
 	}
-	return js_str(em, "._") && js_u64(em, u64(d.b))
+	return js_str(em, "._") && js_u64(em, u64(field_idx))
 }
 
 @(private = "file")
@@ -502,15 +531,19 @@ emit_variant_new_from_temps :: proc(em: ^Js_Emitter, id: base.Core_Id, ts: []u32
 		(em.hoisted_nullary_tags & (u64(1) << d.b)) != 0 {
 		return js_str(em, "$T") && js_u64(em, u64(d.b))
 	}
-	if !js_str(em, "{ $tag: ") || !js_u64(em, u64(d.b)) {
+	if layout == .Struct_Plain {
+		if !js_str(em, "{ ") {
+			return false
+		}
+	} else if !js_str(em, "{ $tag: ") || !js_u64(em, u64(d.b)) {
 		return false
 	}
 	for tid, i in ts {
-		if !js_str(em, ", ") {
+		if (layout != .Struct_Plain || i > 0) && !js_str(em, ", ") {
 			return false
 		}
 		named := false
-		if layout == .Named_Small {
+		if layout == .Named_Small || layout == .Struct_Plain {
 			if ctor, found := find_ctor_by_tag(mod, td, d.b); found {
 				if ctor.has_named_fields && u32(i) < u32(ctor.fields_len) {
 					named = true
@@ -706,7 +739,8 @@ emit_prim_op_from_temps :: proc(em: ^Js_Emitter, id: base.Core_Id, ts: []u32) ->
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .Map_New, .Map_Get, .Map_Set, .Ref_New, .Ref_Get, .Ref_Set,
 		.Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str,
@@ -905,7 +939,8 @@ stmt_step_hoisted_expr :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -
 		ok = emit_op_from_temps_coll(em, id, ts)
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Record_Update,
-		.Option_None, .List_Set, .Ref_Set, .Seq, .Let_Bind, .If_Branch, .Switch_Tag,
+		.Option_None, .List_Set, .Ref_Set, .Variant_Field_Set, .Seq, .Let_Bind, .If_Branch,
+		.Switch_Tag,
 		.Switch_Int, .Switch_Str, .Loop_While, .Loop_For_Range, .Loop_For_Each, .Loop_Infinite,
 		.Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally,
 		.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Direct, .Call_Indirect, .Call_Extern,
@@ -946,12 +981,68 @@ stmt_step_seq :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> bool {
 }
 
 @(private = "file")
+is_uip_self_list_push :: proc(
+	mod: ^core_ir.Core_Module,
+	loc: core_ir.Local_Id,
+	rhs: base.Core_Id,
+) -> bool {
+	if rhs == base.INVALID_CORE || mod.ops[u32(rhs)] != .List_Op {
+		return false
+	}
+	d := mod.data[u32(rhs)]
+	if core_ir.List_Prim_Kind(d.b) != .Push || !(.Unique_In_Place in mod.flags[u32(rhs)]) {
+		return false
+	}
+	if int(d.a + 3) > len(mod.extra) || mod.extra[d.a] != 2 {
+		return false
+	}
+	a0 := base.Core_Id(mod.extra[d.a + 1])
+	return a0 != base.INVALID_CORE && mod.ops[u32(a0)] == .Local_Get &&
+		core_ir.Local_Id(mod.data[u32(a0)].a) == loc
+}
+
+@(private = "file")
+stmt_step_uip_list_push :: proc(
+	em: ^Js_Emitter,
+	frame: ^Stmt_Frame,
+	top: ^u32,
+	loc: core_ir.Local_Id,
+	rhs: base.Core_Id,
+) -> bool {
+	elem := base.Core_Id(em.mod.extra[em.mod.data[u32(rhs)].a + 2])
+	if frame.step == 0 && em.node_simple[u32(elem)] {
+		dest := frame.dest
+		top^ -= 1
+		return js_indent(em) && js_local_name(em, loc) && js_str(em, ".push(") &&
+			emit_simple_expr(em, elem) && js_str(em, ");\n") && emit_dest_undef(em, dest)
+	}
+	if frame.step == 0 {
+		t, pushed, ok := hoist_child_or_temp(em, top, elem)
+		if !ok {
+			return false
+		}
+		frame.aux_a = t
+		frame.step = 1
+		if pushed {
+			return true
+		}
+	}
+	dest := frame.dest
+	top^ -= 1
+	return js_indent(em) && js_local_name(em, loc) && js_str(em, ".push(") &&
+		js_temp_name(em, frame.aux_a) && js_str(em, ");\n") && emit_dest_undef(em, dest)
+}
+
+@(private = "file")
 stmt_step_bind_set :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> bool {
 	mod := em.mod
 	op := mod.ops[u32(frame.node_id)]
 	d := mod.data[u32(frame.node_id)]
 	loc := core_ir.Local_Id(d.a)
 	rhs := base.Core_Id(d.b)
+	if op == .Local_Set && is_uip_self_list_push(mod, loc, rhs) {
+		return stmt_step_uip_list_push(em, frame, top, loc, rhs)
+	}
 	if frame.step == 0 {
 		if op == .Let_Bind && int(d.a) < len(em.local_inline_rhs) &&
 			em.local_inline_rhs[d.a] != base.INVALID_CORE {
@@ -1066,15 +1157,20 @@ emit_switch_scrutinee :: proc(
 	temp_id: u32,
 ) -> bool {
 	need_tag := false
+	is_plain_struct := false
 	if op == .Switch_Tag {
 		td := em.mod.types_table[u32(unwrap_distinct_type(em.mod, em.mod.types[u32(scrut_id)]))]
 		if td.kind == .Variant || td.kind == .Error_Union {
 			layout, _ := get_variant_layout(em.mod, td)
-			need_tag = layout != .Enum_Int
+			is_plain_struct = layout == .Struct_Plain
+			need_tag = layout != .Enum_Int && !is_plain_struct
 		}
 	}
 	if !js_indent(em) || !js_str(em, "switch (") {
 		return false
+	}
+	if is_plain_struct {
+		return js_str(em, "0) {\n")
 	}
 	if has_temp {
 		if !js_temp_name(em, temp_id) {
@@ -1122,7 +1218,8 @@ emit_switch_case_label :: proc(em: ^Js_Emitter, op: core_ir.Core_Op, pos: u32) -
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some, .Option_Is_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some, .Option_Is_Some,
 		.Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice,
 		.List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op,
 		.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind, .If_Branch, .Loop_While,
@@ -1556,7 +1653,8 @@ stmt_step_ctrl_jumps :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> 
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some, .Option_Is_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some, .Option_Is_Some,
 		.Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len, .List_Concat, .List_Slice,
 		.List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op,
 		.Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag,
@@ -1732,6 +1830,21 @@ stmt_step_drop_affine :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) ->
 	if guard != core_ir.INVALID_LOCAL {
 		if !js_str(em, "if (") || !js_local_name(em, guard) || !js_str(em, ") ") {
 			return false
+		}
+	}
+	callee := mod.funcs[u32(close_fn)]
+	if .Is_Extern in callee.flags && u32(callee.extern_idx) > 0 &&
+	   int(callee.extern_idx) < len(mod.externs) {
+		ext := mod.externs[callee.extern_idx]
+		if meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta);
+			is_js && meta.is_raw && !meta.is_async_bridge &&
+			meta.throws_fail_ty == base.INVALID_TYPE && meta.binding_kind == .Method {
+			fname := get_str_from_mod(mod, meta.foreign_name)
+			if !js_local_name(em, target) || !emit_extern_prop_access(em, fname) ||
+				!js_str(em, "();\n") {
+				return false
+			}
+			return emit_dest_undef(em, dest)
 		}
 	}
 	if !js_fn_name(em, close_fn) || !js_byte(em, '(') || !js_local_name(em, target) ||
@@ -2092,6 +2205,52 @@ emit_record_copy_literal :: proc(
 		}
 	}
 	return js_str(em, "]);\n")
+}
+
+@(private = "file")
+stmt_step_variant_field_set :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> bool {
+	mod := em.mod
+	d := mod.data[u32(frame.node_id)]
+	var_id := base.Core_Id(mod.extra[d.a])
+	val_id := base.Core_Id(mod.extra[d.a + 1])
+	if frame.step == 0 && em.node_simple[u32(var_id)] && em.node_simple[u32(val_id)] {
+		dest := frame.dest
+		top^ -= 1
+		wrap_v := mod.ops[u32(var_id)] != .Local_Get
+		if !js_indent(em) || (wrap_v && !js_byte(em, '(')) || !emit_simple_expr(em, var_id) ||
+			(wrap_v && !js_byte(em, ')')) || !emit_variant_field_prop(em, var_id, 0, d.b) ||
+			!js_str(em, " = ") || !emit_simple_expr(em, val_id) || !js_str(em, ";\n") {
+			return false
+		}
+		return emit_dest_undef(em, dest)
+	}
+	if frame.step == 0 {
+		t, pushed, ok := hoist_child_or_temp(em, top, var_id)
+		if !ok {
+			return false
+		}
+		frame.aux_a = t
+		frame.step = 1
+		if pushed {
+			return true
+		}
+	}
+	if frame.step == 1 {
+		t, pushed, ok := hoist_child_or_temp(em, top, val_id)
+		if !ok {
+			return false
+		}
+		frame.aux_b = t
+		frame.step = 2
+		if pushed {
+			return true
+		}
+	}
+	dest := frame.dest
+	top^ -= 1
+	return js_indent(em) && js_temp_name(em, frame.aux_a) &&
+		emit_variant_field_prop(em, var_id, 0, d.b) && js_str(em, " = ") &&
+		js_temp_name(em, frame.aux_b) && js_str(em, ";\n") && emit_dest_undef(em, dest)
 }
 
 @(private = "file")
@@ -2514,6 +2673,12 @@ stmt_step_call_direct :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) ->
 	d := mod.data[u32(id)]
 	callee := mod.funcs[d.b]
 	sum := mod.extra[d.a] + mod.extra[d.a + 1]
+	if .Is_Extern in callee.flags {
+		ext_id := core_ir.Extern_Id(callee.extern_idx)
+		if meta, is_js := mod.externs[u32(ext_id)].target_meta.(core_ir.Js_Extern_Meta); is_js {
+			sum = effective_extern_arg_count(mod, meta, d.a + 2, sum)
+		}
+	}
 	if frame.step == 0 {
 		tb, ok := alloc_temp_slots(em, sum)
 		if !ok {
@@ -2535,7 +2700,9 @@ stmt_step_call_direct :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) ->
 	ts := em.temp_pool[frame.temp_base : frame.temp_base + sum]
 	dest := frame.dest
 	if .Is_Extern in callee.flags {
-		ok := emit_extern_call_body(em, core_ir.Extern_Id(callee.extern_idx), ts, dest)
+		ok := emit_extern_call_body(
+			em, core_ir.Extern_Id(callee.extern_idx), ts, dest, mod.types[u32(id)],
+		)
 		em.temp_pool_len = frame.temp_base
 		top^ -= 1
 		return ok
@@ -2925,6 +3092,220 @@ emit_extern_global_path :: proc(em: ^Js_Emitter, fname: string) -> bool {
 }
 
 @(private = "package")
+ext_ret_is_unboxed_option :: proc(mod: ^core_ir.Core_Module, ret_ty: base.Type_Id) -> bool {
+	rt := unwrap_distinct_type(mod, ret_ty)
+	if u32(rt) == 0 || int(u32(rt)) >= len(mod.types_table) {
+		return false
+	}
+	td := mod.types_table[u32(rt)]
+	return td.kind == .Option && !option_needs_box(mod, td.elem_type)
+}
+
+@(private = "package")
+ext_param_is_option :: proc(
+	mod: ^core_ir.Core_Module,
+	ext: core_ir.Core_Extern_Desc,
+	arg_idx: u32,
+) -> bool {
+	if arg_idx >= u32(ext.params_len) || int(ext.params_start + arg_idx) >= len(mod.extra) {
+		return false
+	}
+	pt := unwrap_distinct_type(mod, base.Type_Id(mod.extra[ext.params_start + arg_idx]))
+	if u32(pt) == 0 || int(u32(pt)) >= len(mod.types_table) {
+		return false
+	}
+	return mod.types_table[u32(pt)].kind == .Option
+}
+
+@(private = "package")
+effective_extern_arg_count :: proc(
+	mod: ^core_ir.Core_Module,
+	meta: core_ir.Js_Extern_Meta,
+	arg_base: u32,
+	raw_cnt: u32,
+) -> u32 {
+	if !meta.omit_undefined {
+		return raw_cnt
+	}
+	if meta.binding_kind == .Set || meta.binding_kind == .Index_Set ||
+	   meta.binding_kind == .Instanceof || meta.binding_kind == .Identity {
+		return raw_cnt
+	}
+	min_cnt: u32 = 2 if meta.binding_kind == .Index_Get else
+		(1 if (meta.binding_kind == .Method || meta.binding_kind == .Get) else 0)
+	cnt := raw_cnt
+	for cnt > min_cnt {
+		arg_id := base.Core_Id(mod.extra[arg_base + cnt - 1])
+		if u32(arg_id) == 0 || int(u32(arg_id)) >= len(mod.ops) ||
+			mod.ops[u32(arg_id)] != .Option_None {
+			break
+		}
+		cnt -= 1
+	}
+	return cnt
+}
+
+@(private = "package")
+emit_extern_prop_access :: proc(em: ^Js_Emitter, fname: string) -> bool {
+	if is_valid_js_ident(fname) {
+		return js_byte(em, '.') && js_str(em, fname)
+	}
+	return js_byte(em, '[') && js_quoted_str(em, fname) && js_byte(em, ']')
+}
+
+@(private = "package")
+emit_extern_raw_path :: proc(em: ^Js_Emitter, fname: string) -> bool {
+	if len(fname) == 0 {
+		return emit_extern_global_path(em, fname)
+	}
+	seg_start := 0
+	for i := 0; i <= len(fname); i += 1 {
+		if i == len(fname) || fname[i] == '.' {
+			seg := fname[seg_start:i]
+			if !is_valid_js_ident(seg) || (seg_start == 0 && is_js_reserved_word(seg)) {
+				return emit_extern_global_path(em, fname)
+			}
+			seg_start = i + 1
+		}
+	}
+	return js_str(em, fname)
+}
+
+@(private = "package")
+emit_raw_extern_ret_temp :: proc(
+	em: ^Js_Emitter,
+	ret_ty: base.Type_Id,
+	raw_t: u32,
+) -> bool {
+	mod := em.mod
+	rt := unwrap_distinct_type(mod, ret_ty)
+	if u32(rt) == 0 || int(u32(rt)) >= len(mod.types_table) {
+		return js_temp_name(em, raw_t)
+	}
+	td := mod.types_table[u32(rt)]
+	if td.kind == .Unit {
+		return js_str(em, "undefined")
+	}
+	if td.kind == .Option {
+		if option_needs_box(mod, td.elem_type) {
+			return js_byte(em, '(') && js_temp_name(em, raw_t) &&
+				js_str(em, " == null ? undefined : $some(") && js_temp_name(em, raw_t) &&
+				js_str(em, "))")
+		}
+		return js_byte(em, '(') && js_temp_name(em, raw_t) && js_str(em, " ?? undefined)")
+	}
+	return js_temp_name(em, raw_t)
+}
+
+@(private = "file")
+emit_extern_args_temps :: proc(
+	em: ^Js_Emitter,
+	ext: core_ir.Core_Extern_Desc,
+	meta: core_ir.Js_Extern_Meta,
+	ts: []u32,
+	first_idx: u32,
+) -> bool {
+	mod := em.mod
+	for i := first_idx; i < u32(len(ts)); i += 1 {
+		if i > first_idx && !js_str(em, ", ") {
+			return false
+		}
+		if meta.is_variadic && i + 1 == u32(ext.params_len) {
+			if !js_str(em, "...") || !js_temp_name(em, ts[i]) {
+				return false
+			}
+		} else if meta.null_none && ext_param_is_option(mod, ext, i) {
+			if !js_byte(em, '(') || !js_temp_name(em, ts[i]) || !js_str(em, " ?? null)") {
+				return false
+			}
+		} else if !js_temp_name(em, ts[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+emit_extern_path_by_mode :: proc(
+	em: ^Js_Emitter,
+	meta: core_ir.Js_Extern_Meta,
+	fname: string,
+) -> bool {
+	if meta.is_raw {
+		return emit_extern_raw_path(em, fname)
+	}
+	return emit_extern_global_path(em, fname)
+}
+
+@(private = "file")
+emit_extern_recv_temp :: proc(em: ^Js_Emitter, tid: u32) -> bool {
+	if (tid & ARG_IS_NODE) != 0 {
+		nid := tid & ~ARG_IS_NODE
+		op := em.mod.ops[nid]
+		if op == .Const_Int || op == .Const_Float {
+			return js_byte(em, '(') && js_temp_name(em, tid) && js_byte(em, ')')
+		}
+	}
+	return js_temp_name(em, tid)
+}
+
+@(private = "file")
+emit_extern_invoke_expr :: proc(
+	em: ^Js_Emitter,
+	ext_id: core_ir.Extern_Id,
+	ext: core_ir.Core_Extern_Desc,
+	meta: core_ir.Js_Extern_Meta,
+	ts: []u32,
+) -> bool {
+	fname := get_str_from_mod(em.mod, meta.foreign_name)
+	switch meta.binding_kind {
+	case .Module, .Module_Default, .Module_Namespace:
+		aid := extern_import_id(em, ext_id)
+		if meta.binding_kind == .Module_Namespace || meta.is_val {
+			return js_str(em, "$ext_") && js_u64(em, u64(aid))
+		}
+		return js_str(em, "$ext_") && js_u64(em, u64(aid)) && js_byte(em, '(') &&
+			emit_extern_args_temps(em, ext, meta, ts, 0) && js_byte(em, ')')
+	case .Side_Effect:
+		return js_str(em, "undefined")
+	case .Dynamic_Import:
+		if len(ts) == 0 {
+			mname := get_str_from_mod(em.mod, meta.module_name)
+			return js_str(em, "import(") && js_quoted_str(em, mname) && js_byte(em, ')')
+		}
+		return js_str(em, "import(") && emit_extern_args_temps(em, ext, meta, ts, 0) && js_byte(em, ')')
+	case .Global, .New:
+		return (js_str(em, "new ") if meta.binding_kind == .New else true) &&
+			emit_extern_path_by_mode(em, meta, fname) && js_byte(em, '(') &&
+			emit_extern_args_temps(em, ext, meta, ts, 0) && js_byte(em, ')')
+	case .Val:
+		return emit_extern_path_by_mode(em, meta, fname)
+	case .Method:
+		return len(ts) > 0 && emit_extern_recv_temp(em, ts[0]) && emit_extern_prop_access(em, fname) &&
+			js_byte(em, '(') && emit_extern_args_temps(em, ext, meta, ts, 1) && js_byte(em, ')')
+	case .Get:
+		return len(ts) > 0 && emit_extern_recv_temp(em, ts[0]) && emit_extern_prop_access(em, fname)
+	case .Set:
+		return len(ts) >= 2 && js_byte(em, '(') && emit_extern_recv_temp(em, ts[0]) &&
+			emit_extern_prop_access(em, fname) && js_str(em, " = ") &&
+			emit_extern_args_temps(em, ext, meta, ts, 1) && js_str(em, ", undefined)")
+	case .Index_Get:
+		return len(ts) >= 2 && js_temp_name(em, ts[0]) && js_byte(em, '[') &&
+			js_temp_name(em, ts[1]) && js_byte(em, ']')
+	case .Index_Set:
+		return len(ts) >= 3 && js_byte(em, '(') && js_temp_name(em, ts[0]) && js_byte(em, '[') &&
+			js_temp_name(em, ts[1]) && js_str(em, "] = ") &&
+			emit_extern_args_temps(em, ext, meta, ts, 2) && js_str(em, ", undefined)")
+	case .Instanceof:
+		return len(ts) > 0 && js_byte(em, '(') && js_temp_name(em, ts[0]) &&
+			js_str(em, " instanceof ") && emit_extern_path_by_mode(em, meta, fname) && js_byte(em, ')')
+	case .Identity:
+		return len(ts) > 0 && js_temp_name(em, ts[0])
+	}
+	unreachable()
+}
+
+@(private = "package")
 emit_extern_invoke :: proc(
 	em: ^Js_Emitter,
 	ext_id: core_ir.Extern_Id,
@@ -2932,37 +3313,14 @@ emit_extern_invoke :: proc(
 	raw_t: u32,
 	ts: []u32,
 ) -> bool {
+	ext := em.mod.externs[u32(ext_id)]
 	if !js_indent(em) || !js_temp_name(em, raw_t) || !js_str(em, " = ") {
 		return false
 	}
 	if meta.is_async_bridge && !js_str(em, "await ") {
 		return false
 	}
-	fname := get_str_from_mod(em.mod, meta.foreign_name)
-	switch meta.binding_kind {
-	case .Module:
-		return js_str(em, "$ext_") && js_u64(em, u64(ext_id)) && js_byte(em, '(') &&
-			emit_temp_list_args(em, ts) && js_str(em, ");\n")
-	case .Global:
-		return emit_extern_global_path(em, fname) && js_byte(em, '(') &&
-			emit_temp_list_args(em, ts) && js_str(em, ");\n")
-	case .Method:
-		if len(ts) == 0 {
-			return false
-		}
-		if !js_temp_name(em, ts[0]) {
-			return false
-		}
-		if is_valid_js_ident(fname) {
-			if !js_byte(em, '.') || !js_str(em, fname) {
-				return false
-			}
-		} else if !js_byte(em, '[') || !js_quoted_str(em, fname) || !js_byte(em, ']') {
-			return false
-		}
-		return js_byte(em, '(') && emit_temp_list_args(em, ts[1:]) && js_str(em, ");\n")
-	}
-	unreachable()
+	return emit_extern_invoke_expr(em, ext_id, ext, meta, ts) && js_str(em, ";\n")
 }
 
 @(private = "file")
@@ -3047,19 +3405,45 @@ emit_extern_ex_field_val :: proc(em: ^Js_Emitter, fld: core_ir.Core_Type_Field) 
 }
 
 @(private = "file")
-emit_extern_throws_variant :: proc(
+is_js_error_ctor_name :: proc(name: string) -> bool {
+	if len(name) < 5 {
+		return false
+	}
+	return name[len(name) - 5:] == "Error"
+}
+
+@(private = "file")
+emit_extern_throws_ctor :: proc(
 	em: ^Js_Emitter,
 	td: core_ir.Core_Type_Desc,
-	ctor_tag: i32,
+	ctor: core_ir.Core_Ctor_Desc,
 ) -> bool {
 	mod := em.mod
-	ctor, found := pick_throws_variant_ctor(mod, td, ctor_tag)
-	if !found {
-		return js_str(em, "$ex")
-	}
 	layout, max_arity := get_variant_layout(mod, td)
 	if layout == .Enum_Int {
 		return js_u64(em, u64(ctor.tag))
+	}
+	if layout == .Struct_Plain {
+		if !js_str(em, "{ ") {
+			return false
+		}
+		for fi := u32(0); fi < u32(ctor.fields_len); fi += 1 {
+			fld := mod.fields_table[ctor.fields_start + fi]
+			if fi > 0 && !js_str(em, ", ") {
+				return false
+			}
+			if ctor.has_named_fields {
+				if !js_field_key(em, fld) {
+					return false
+				}
+			} else if !js_byte(em, '_') || !js_u64(em, u64(fi)) {
+				return false
+			}
+			if !js_str(em, ": ") || !emit_extern_ex_field_val(em, fld) {
+				return false
+			}
+		}
+		return js_str(em, " }")
 	}
 	if !js_str(em, "{ $tag: ") || !js_u64(em, u64(ctor.tag)) {
 		return false
@@ -3088,6 +3472,57 @@ emit_extern_throws_variant :: proc(
 		}
 	}
 	return js_str(em, " }")
+}
+
+@(private = "file")
+emit_extern_throws_variant :: proc(
+	em: ^Js_Emitter,
+	td: core_ir.Core_Type_Desc,
+	ctor_tag: i32,
+) -> bool {
+	mod := em.mod
+	fallback, found := pick_throws_variant_ctor(mod, td, ctor_tag)
+	if !found {
+		return js_str(em, "$ex")
+	}
+	if ctor_tag < 0 && td.ctors_len > 1 {
+		c_end := td.ctors_start + u32(td.ctors_len)
+		err_ctors: u32 = 0
+		for ci := td.ctors_start; ci < c_end; ci += 1 {
+			cn := get_str_from_mod(mod, mod.ctors_table[ci].name)
+			if is_js_error_ctor_name(cn) {
+				err_ctors += 1
+			}
+		}
+		if err_ctors > 0 {
+			def_ctor := fallback
+			for ci := td.ctors_start; ci < c_end; ci += 1 {
+				c := mod.ctors_table[ci]
+				cn := get_str_from_mod(mod, c.name)
+				if !is_js_error_ctor_name(cn) {
+					def_ctor = c
+					break
+				}
+			}
+			if !js_str(em, "(() => { switch ($ex?.name) { ") {
+				return false
+			}
+			for ci := td.ctors_start; ci < c_end; ci += 1 {
+				c := mod.ctors_table[ci]
+				cn := get_str_from_mod(mod, c.name)
+				if !is_js_error_ctor_name(cn) {
+					continue
+				}
+				if !js_str(em, "case ") || !js_quoted_str(em, cn) || !js_str(em, ": return ") ||
+					!emit_extern_throws_ctor(em, td, c) || !js_str(em, "; ") {
+					return false
+				}
+			}
+			return js_str(em, "default: return ") && emit_extern_throws_ctor(em, td, def_ctor) &&
+				js_str(em, "; } })()")
+		}
+	}
+	return emit_extern_throws_ctor(em, td, fallback)
 }
 
 @(private = "package")
@@ -3153,21 +3588,97 @@ emit_extern_throws_catch :: proc(em: ^Js_Emitter, meta: core_ir.Js_Extern_Meta) 
 	return js_indent(em) && js_str(em, "}\n")
 }
 
+@(private = "file")
+emit_raw_extern_fast :: proc(
+	em: ^Js_Emitter,
+	ext_id: core_ir.Extern_Id,
+	ext: core_ir.Core_Extern_Desc,
+	meta: core_ir.Js_Extern_Meta,
+	ts: []u32,
+	eff_ret: base.Type_Id,
+	dest: Emit_Dest,
+) -> bool {
+	fname := get_str_from_mod(em.mod, meta.foreign_name)
+	if meta.binding_kind == .Side_Effect {
+		return emit_dest_undef(em, dest)
+	}
+	if meta.binding_kind == .Set && len(ts) >= 2 {
+		if !js_indent(em) || !js_temp_name(em, ts[0]) || !emit_extern_prop_access(em, fname) ||
+			!js_str(em, " = ") || !emit_extern_args_temps(em, ext, meta, ts, 1) ||
+			!js_str(em, ";\n") {
+			return false
+		}
+		return emit_dest_undef(em, dest)
+	}
+	if meta.binding_kind == .Index_Set && len(ts) >= 3 {
+		if !js_indent(em) || !js_temp_name(em, ts[0]) || !js_byte(em, '[') ||
+			!js_temp_name(em, ts[1]) || !js_str(em, "] = ") ||
+			!emit_extern_args_temps(em, ext, meta, ts, 2) || !js_str(em, ";\n") {
+			return false
+		}
+		return emit_dest_undef(em, dest)
+	}
+	rt := unwrap_distinct_type(em.mod, eff_ret)
+	is_unit := u32(rt) > 0 && int(u32(rt)) < len(em.mod.types_table) &&
+		em.mod.types_table[u32(rt)].kind == .Unit
+	if is_unit {
+		if !js_indent(em) || !emit_extern_invoke_expr(em, ext_id, ext, meta, ts) || !js_str(em, ";\n") {
+			return false
+		}
+		return emit_dest_undef(em, dest)
+	}
+	needs_opt := ext_ret_is_unboxed_option(em.mod, eff_ret)
+	if !js_indent(em) {
+		return false
+	}
+	switch dest.kind {
+	case .Discard:
+		return emit_extern_invoke_expr(em, ext_id, ext, meta, ts) && js_str(em, ";\n")
+	case .Return:
+		if !js_str(em, "return ") {
+			return false
+		}
+	case .Assign_Local:
+		if !js_local_name(em, dest.local_id) || !js_str(em, " = ") {
+			return false
+		}
+	case .Assign_Temp:
+		if !js_temp_name(em, dest.temp_id) || !js_str(em, " = ") {
+			return false
+		}
+	}
+	if needs_opt && !js_byte(em, '(') {
+		return false
+	}
+	if !emit_extern_invoke_expr(em, ext_id, ext, meta, ts) {
+		return false
+	}
+	return js_str(em, " ?? undefined);\n" if needs_opt else ";\n")
+}
+
 @(private = "package")
 emit_extern_call_body :: proc(
 	em: ^Js_Emitter,
 	ext_id: core_ir.Extern_Id,
 	ts: []u32,
 	dest: Emit_Dest,
+	call_ret_ty: base.Type_Id = base.INVALID_TYPE,
 ) -> bool {
 	mod := em.mod
 	ext := mod.externs[u32(ext_id)]
+	eff_ret := call_ret_ty if call_ret_ty != base.INVALID_TYPE else ext.ret_type
 	meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta)
 	if !is_js {
 		return js_indent(em) && js_str(em, "$defect(\"Extern_Contract\", \"non-JS extern\");\n")
 	}
-	raw_t := next_temp(em)
 	has_throws := meta.throws_fail_ty != base.INVALID_TYPE
+	rt := unwrap_distinct_type(mod, eff_ret)
+	rtd := mod.types_table[u32(rt)] if u32(rt) > 0 && int(u32(rt)) < len(mod.types_table) else {}
+	is_boxed_opt := rtd.kind == .Option && option_needs_box(mod, rtd.elem_type)
+	if meta.is_raw && !has_throws && !meta.is_async_bridge && !is_boxed_opt {
+		return emit_raw_extern_fast(em, ext_id, ext, meta, ts, eff_ret, dest)
+	}
+	raw_t := next_temp(em)
 	if !js_indent(em) || !js_str(em, "let ") || !js_temp_name(em, raw_t) || !js_str(em, ";\n") {
 		return false
 	}
@@ -3189,20 +3700,100 @@ emit_extern_call_body :: proc(
 			return false
 		}
 	}
+	if meta.is_raw {
+		if rtd.kind != .Unit && rtd.kind != .Option {
+			return emit_dest_value_temp(em, dest, raw_t)
+		}
+		val_t := next_temp(em)
+		if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, val_t) || !js_str(em, " = ") ||
+			!emit_raw_extern_ret_temp(em, eff_ret, raw_t) || !js_str(em, ";\n") {
+			return false
+		}
+		return emit_dest_value_temp(em, dest, val_t)
+	}
 	val_t := next_temp(em)
 	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, val_t) || !js_str(em, " = ") ||
-		!emit_extern_validate_val(em, ext.ret_type, raw_t, 0) || !js_str(em, ";\n") {
+		!emit_extern_validate_val(em, eff_ret, raw_t, 0) || !js_str(em, ";\n") {
 		return false
 	}
 	return emit_dest_value_temp(em, dest, val_t)
 }
 
 @(private = "file")
+emit_raw_simple_arg :: proc(
+	em: ^Js_Emitter,
+	ext: core_ir.Core_Extern_Desc,
+	meta: core_ir.Js_Extern_Meta,
+	arg_node: base.Core_Id,
+	arg_idx: u32,
+) -> bool {
+	if meta.null_none && ext_param_is_option(em.mod, ext, arg_idx) {
+		if em.mod.ops[u32(arg_node)] == .Option_None {
+			return js_str(em, "null")
+		}
+		return js_byte(em, '(') && emit_simple_expr(em, arg_node) && js_str(em, " ?? null)")
+	}
+	return emit_simple_expr(em, arg_node)
+}
+
+@(private = "file")
+try_emit_simple_raw_extern_set :: proc(
+	em: ^Js_Emitter,
+	ext_id: core_ir.Extern_Id,
+	arg_base: u32,
+	cnt: u32,
+	dest: Emit_Dest,
+) -> (bool, bool) {
+	mod := em.mod
+	ext := mod.externs[u32(ext_id)]
+	meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta)
+	if !is_js || !meta.is_raw || meta.is_async_bridge || meta.throws_fail_ty != base.INVALID_TYPE {
+		return false, true
+	}
+	if meta.binding_kind == .Side_Effect {
+		return true, emit_dest_undef(em, dest)
+	}
+	if meta.binding_kind == .Set && cnt == 2 {
+		a0 := base.Core_Id(mod.extra[arg_base])
+		a1 := base.Core_Id(mod.extra[arg_base + 1])
+		if em.node_simple[u32(a0)] && em.node_simple[u32(a1)] {
+			fname := get_str_from_mod(mod, meta.foreign_name)
+			ok := js_indent(em) && emit_simple_expr(em, a0) && emit_extern_prop_access(em, fname) &&
+				js_str(em, " = ") && emit_raw_simple_arg(em, ext, meta, a1, 1) &&
+				js_str(em, ";\n") && emit_dest_undef(em, dest)
+			return true, ok
+		}
+	}
+	if meta.binding_kind == .Index_Set && cnt == 3 {
+		a0 := base.Core_Id(mod.extra[arg_base])
+		a1 := base.Core_Id(mod.extra[arg_base + 1])
+		a2 := base.Core_Id(mod.extra[arg_base + 2])
+		if em.node_simple[u32(a0)] && em.node_simple[u32(a1)] && em.node_simple[u32(a2)] {
+			ok := js_indent(em) && emit_simple_expr(em, a0) && js_byte(em, '[') &&
+				emit_simple_expr(em, a1) && js_str(em, "] = ") &&
+				emit_raw_simple_arg(em, ext, meta, a2, 2) &&
+				js_str(em, ";\n") && emit_dest_undef(em, dest)
+			return true, ok
+		}
+	}
+	return false, true
+}
+
+@(private = "file")
 stmt_step_call_extern :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> bool {
 	mod := em.mod
 	d := mod.data[u32(frame.node_id)]
-	cnt := mod.extra[d.a]
+	ext_id := core_ir.Extern_Id(d.b)
+	raw_cnt := mod.extra[d.a]
+	cnt := raw_cnt
+	if meta, is_js := mod.externs[u32(ext_id)].target_meta.(core_ir.Js_Extern_Meta); is_js {
+		cnt = effective_extern_arg_count(mod, meta, d.a + 1, raw_cnt)
+	}
 	if frame.step == 0 {
+		if handled, ok := try_emit_simple_raw_extern_set(em, ext_id, d.a + 1, cnt, frame.dest); handled {
+			top^ -= 1
+			return ok
+		}
 		tb, ok := alloc_temp_slots(em, cnt)
 		if !ok {
 			return false
@@ -3221,7 +3812,7 @@ stmt_step_call_extern :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) ->
 		return true
 	}
 	ts := em.temp_pool[frame.temp_base : frame.temp_base + cnt]
-	ok := emit_extern_call_body(em, core_ir.Extern_Id(d.b), ts, frame.dest)
+	ok := emit_extern_call_body(em, ext_id, ts, frame.dest, mod.types[u32(frame.node_id)])
 	em.temp_pool_len = frame.temp_base
 	top^ -= 1
 	return ok
@@ -3781,6 +4372,9 @@ emit_fail_clause_cond :: proc(
 		}
 		if td.kind == .Variant {
 			layout, _ := get_variant_layout(em.mod, td)
+			if layout == .Struct_Plain {
+				return true, true
+			}
 			if layout == .Enum_Int {
 				if !js_str(em, " && ") || !js_temp_name(em, ev_t) || !js_str(em, " === ") ||
 					!js_u64(em, u64(cls.op_index)) {
@@ -4411,6 +5005,10 @@ get_async_prim_js_info :: proc(kind: core_ir.Async_Prim_Kind) -> (string, bool, 
 		return "$cTk", true, true
 	case .Chan_Close:
 		return "$cCl", false, false
+	case .Signal:
+		return "$aSg", false, true
+	case .On_Cancel:
+		return "$aOc", false, true
 	}
 	unreachable()
 }
@@ -4541,6 +5139,8 @@ stmt_dispatch_frame :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -> b
 		return stmt_step_record_update(em, frame, top)
 	case .List_Set, .Ref_Set:
 		return stmt_step_list_set_and_ref_set(em, frame, top)
+	case .Variant_Field_Set:
+		return stmt_step_variant_field_set(em, frame, top)
 	case .Closure_New, .Handler_New:
 		return stmt_step_closure_and_handler(em, frame, top)
 	case .Call_Direct:
@@ -4593,7 +5193,7 @@ emit_stmt_tree :: proc(em: ^Js_Emitter, root: base.Core_Id, dest: Emit_Dest) -> 
 		id := frame.node_id
 		op := em.mod.ops[u32(id)]
 		if frame.step == 0 {
-			sm_record_span(&em.sm, em.mod.spans[u32(id)])
+			sm_record_origin(&em.sm, em.mod.origins[u32(id)])
 			if em.node_simple[u32(id)] && op != .If_Branch {
 				d := frame.dest
 				top -= 1
@@ -4610,6 +5210,17 @@ emit_stmt_tree :: proc(em: ^Js_Emitter, root: base.Core_Id, dest: Emit_Dest) -> 
 	return true
 }
 
+@(private = "file")
+sm_record_decl_span :: proc(em: ^Js_Emitter, body_id: base.Core_Id, span: base.Byte_Span) {
+	if body_id != base.INVALID_CORE && u32(body_id) < u32(len(em.mod.origins)) {
+		sm_record_origin(&em.sm, core_ir.Core_Origin{
+			module_id = em.mod.origins[u32(body_id)].module_id, span = span,
+		})
+	} else {
+		sm_record_span(&em.sm, span)
+	}
+}
+
 @(private = "package")
 emit_all_globals :: proc(em: ^Js_Emitter) -> bool {
 	mod := em.mod
@@ -4618,7 +5229,7 @@ emit_all_globals :: proc(em: ^Js_Emitter) -> bool {
 		em.has_cur_fn = false
 		em.cur_fn = {}
 		em.indent = 0
-		sm_record_span(&em.sm, glb.span)
+		sm_record_decl_span(em, glb.init, glb.span)
 		direct_export := em.global_is_exported[i] && !em.global_needs_wrapper[i]
 		if direct_export && !js_str(em, "export ") {
 			return false
@@ -4627,8 +5238,11 @@ emit_all_globals :: proc(em: ^Js_Emitter) -> bool {
 			return false
 		}
 		if glb.init != base.INVALID_CORE && em.node_simple[u32(glb.init)] {
-			if !js_str(em, "/*#__PURE__*/ ") || !emit_simple_expr(em, glb.init) ||
-				!js_str(em, ";\n") {
+			is_ext := mod.ops[u32(glb.init)] == .Call_Extern
+			if !is_ext && !js_str(em, "/*#__PURE__*/ ") {
+				return false
+			}
+			if !emit_simple_expr(em, glb.init) || !js_str(em, ";\n") {
 				return false
 			}
 		} else {
@@ -4738,7 +5352,7 @@ emit_func_impl :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func, is_tco_step: bool
 	em.active_ctrl_body_k_t = 0
 	em.cps_break_k = -2
 	em.cps_cont_k = -2
-	sm_record_span(&em.sm, fn.span)
+	sm_record_decl_span(em, fn.body, fn.span)
 	direct_export := !is_tco_step && em.fn_is_exported[idx] && !em.fn_needs_wrapper[idx]
 	if direct_export && !js_str(em, "export ") {
 		return false

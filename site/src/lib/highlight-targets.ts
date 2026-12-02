@@ -42,6 +42,7 @@ const EXP_KEYWORDS = new Set([
   "not",
   "distinct",
   "where",
+  "mut",
 ]);
 
 const KNOWN_EFFECTS = new Set([
@@ -198,7 +199,7 @@ export function renderExpCodeHtml(
         ? " exp-diag-warning"
         : " exp-diag-error"
       : "";
-    const hoverAttr = hoverId >= 0 ? ` data-h="${hoverId}" tabindex="0"` : "";
+    const hoverAttr = hoverId >= 0 ? ` data-h="${hoverId}"` : "";
     out.push(`<span class="${cls}${diagCls}"${hoverAttr}>${escapeHtml(text)}</span>`);
     cursor = end;
   }
@@ -212,8 +213,8 @@ export function renderExpCodeHtml(
 
 /**
  * Pure-TS Exp tokenizer + semantic hover extractor.
- * Used as a fast fallback when native `exp inspect` or `/exp.wasm` isn't available yet,
- * and seamlessly augmented with real `exp sig` signatures from `exp-release sig`.
+ * Used as a fallback when native `exp inspect` or `/exp.wasm` is unavailable,
+ * augmented with real `exp sig` signatures from `exp-release sig`.
  */
 export function analyzeExpFallback(
   source: string,
@@ -528,7 +529,7 @@ export function analyzeExpFallback(
     if (!hoverByName.has(p.name)) registerHover(p);
   }
 
-  // 3. Tokenize Exp source cleanly
+  // 3. Tokenize Exp source
   const tokens: ExpTokenTuple[] = [];
   const n = source.length;
   let i = 0;
@@ -550,7 +551,7 @@ export function analyzeExpFallback(
       continue;
     }
 
-    // Comments: --- doc or -- line comment
+    // Comments: doc ('---') or line ('--')
     if (ch === "-" && source[i + 1] === "-") {
       const start = i;
       const isDoc = source[i + 2] === "-";

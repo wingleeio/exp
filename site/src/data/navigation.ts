@@ -12,6 +12,7 @@ export interface NavGroup {
 
 export const TOP_NAV = [
   { label: "Docs", href: "/docs/getting-started" },
+  { label: "Web Platform", href: "/docs/web-platform" },
   { label: "Playground", href: "/playground" },
   { label: "Benchmarks", href: "/docs/benchmarks" },
 ];
@@ -23,13 +24,19 @@ export const DOCS_SIDEBAR: NavGroup[] = [
       {
         title: "Getting Started",
         href: "/docs/getting-started",
-        description: "Install the Odin toolchain, compile your first .exp module, and inspect zero-overhead JS.",
+        description: "Build the Odin compiler, compile your first module, and inspect emitted ES2022+ JS and .d.ts.",
+      },
+      {
+        title: "Web Platform & Reactive DOM",
+        href: "/docs/web-platform",
+        description: "1,200 Web IDL host types, 12,530 zero-overhead externs, fine-grained signals, and 1.021x Chromium DOM.",
+        badge: "1.021x",
       },
       {
         title: "Exp vs Effect-TS",
         href: "/docs/effect-ts",
-        description: "Side-by-side comparison of Layers, TaggedErrors, Scopes, and verified benchmark numbers.",
-        badge: "21×",
+        description: "Side-by-side comparison of Layers, TaggedErrors, Scopes, and verified B5 parity numbers.",
+        badge: "30x",
       },
     ],
   },
@@ -44,7 +51,7 @@ export const DOCS_SIDEBAR: NavGroup[] = [
       {
         title: "Type System & Traits",
         href: "/docs/types",
-        description: "Hindley–Milner inference, structural records, structs, enums, distinct types, traits, and Row.map.",
+        description: "Hindley-Milner inference, structural records, structs with mut fields, enums, Union2..4, and Row.map.",
       },
     ],
   },
@@ -59,12 +66,12 @@ export const DOCS_SIDEBAR: NavGroup[] = [
       {
         title: "Typed Errors & Resources",
         href: "/docs/errors-and-resources",
-        description: "Restrictable Fail<T[A | B]> subtraction, defects vs errors, affine linearity (E¹), and LIFO defer.",
+        description: "Restrictable Fail<T[A | B]> subtraction, defects vs errors, affine linearity (E1), and LIFO defer.",
       },
       {
         title: "Colorless Concurrency",
         href: "/docs/concurrency",
-        description: "Async.scope, fail-fast cancellation, row-mapped Async.all, retry, timeout, Semaphore, Channel, virtual clock.",
+        description: "Async.scope, Async.signal(), Async.onCancel(), row-mapped Async.all, Semaphore, Channel, virtual clock.",
       },
     ],
   },
@@ -74,18 +81,18 @@ export const DOCS_SIDEBAR: NavGroup[] = [
       {
         title: "JavaScript & TS Interop",
         href: "/docs/js-interop",
-        description: "Typed #extern bindings, Promise bridging, exception boundaries, ESM, Source Maps, and strict .d.ts.",
+        description: "Zero-overhead #extern bindings, Promise bridging, exception boundaries, ESM, Source Maps, and .d.mts.",
       },
       {
         title: "CLI, LSP & MCP Toolchain",
         href: "/docs/toolchain",
-        description: "exp build, check, sig, diff, fmt, fix, test, lsp, mcp, and the E0001–E0060 diagnostic catalog.",
+        description: "exp build, check, sig, diff, fmt, fix, test, lsp, mcp, and all 70 diagnostic codes (E0001 to W0010).",
       },
       {
         title: "Benchmarks & Budgets",
         href: "/docs/benchmarks",
-        description: "Stratified lowering Tiers 0–5 and full verified B1–B14 measurements on V8, JSC, T0, and C99.",
-        badge: "B1–B14",
+        description: "Chromium Web Framework benchmarks, Tiers 0 to 5, and full verified B1 to B14 measurements.",
+        badge: "19/19",
       },
     ],
   },

@@ -1,0 +1,19 @@
+{
+  "name": "exp-web-toolchain",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@babel/core": "^7.26.0",
+    "@mdn/browser-compat-data": "^5.6.0",
+    "@webref/idl": "^3.55.0",
+    "babel-preset-solid": "^1.9.5",
+    "esbuild": "^0.25.0",
+    "playwright": "^1.52.0",
+    "solid-js": "^1.9.5",
+    "svelte": "^5.25.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.2.0",
+    "webidl2": "^24.4.1"
+  }
+}

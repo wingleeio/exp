@@ -304,9 +304,9 @@ parse_ctor_decl :: proc(p: ^Parser) -> base.Node_Id {
 }
 
 @(private = "file")
-parse_field_decl :: proc(p: ^Parser) -> base.Node_Id {
+parse_field_decl :: proc(p: ^Parser, is_mut := false, mut_start: u32 = 0) -> base.Node_Id {
 	ftok := next_tok(p)
-	start := ftok.start_bytes
+	start := mut_start if is_mut else ftok.start_bytes
 	_, _ = expect_tok(p, .Colon, .E0011_Unexpected_Token, "expected ':' in field declaration")
 	ty := parse_type(p)
 	def_expr := base.INVALID_NODE
@@ -318,8 +318,9 @@ parse_field_decl :: proc(p: ^Parser) -> base.Node_Id {
 		return base.INVALID_NODE
 	}
 	sp := make_span(start, p.last_end_bytes)
+	fl := ast.Node_Flags{ast.FIELD_FLAG_MUT} if is_mut else ast.Node_Flags{}
 	return emit_node(
-		p, .Field_Decl, {}, ast.Ast_Data{a = u32(lexer.get_token_str_id(ftok)), b = pair_idx}, sp,
+		p, .Field_Decl, fl, ast.Ast_Data{a = u32(lexer.get_token_str_id(ftok)), b = pair_idx}, sp,
 	)
 }
 
@@ -453,6 +454,10 @@ parse_type_decl :: proc(
 				p, .Type_Alias, {}, ast.Ast_Data{a = u32(ty)}, make_span(eq_start, p.last_end_bytes),
 			)
 		}
+	} else if attr_count > 0 {
+		body_node = emit_node(
+			p, .Type_Opaque, {}, {}, make_span(start, p.last_end_bytes),
+		)
 	} else {
 		emit_error(
 			p,
@@ -486,7 +491,11 @@ parse_struct_decl :: proc(
 	for !(at(p, .Kw_End) && peek_tok(p, 1).kind != .Colon) && !at(p, .Eof) && !p.depth_exceeded {
 		p0 := peek_tok(p, 0)
 		p1 := peek_tok(p, 1)
-		if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
+		if p0.kind == .Ident_Lower && lexer.lexer_get_token_text(&p.lx, p0) == "mut" &&
+		   lexer.is_field_name_token(p1.kind) && peek_tok(p, 2).kind == .Colon {
+			_ = next_tok(p)
+			_ = scratch_push(p, u32(parse_field_decl(p, true, p0.start_bytes)))
+		} else if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
 			_ = scratch_push(p, u32(parse_field_decl(p)))
 		} else if p0.kind == .Ident_Upper {
 			emit_error(

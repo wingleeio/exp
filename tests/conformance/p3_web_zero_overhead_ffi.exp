@@ -1,0 +1,141 @@
+-- feature: p3.interop.extern_module_global
+-- skip-t0: true
+-- expect-stdout: url:https://exp.dev/docs?a=1&b=2:exp.dev
+-- expect-stdout: opt:Some("1"):None
+-- expect-stdout: subtype:true:true:true:true
+-- expect-stdout: idx:99:42
+-- expect-stdout: err:RangeError:TypeError
+-- expect-stdout: close:closed=1
+-- assert-js: no_async_promise
+-- assert-js-contains: new URL(
+-- assert-js-contains: instanceof URL
+
+#extern(js, type: "Object")
+export type JsObj
+
+#extern(js, type: "URL", extends: JsObj)
+export type JsURL
+
+#extern(js, type: "URLSearchParams", extends: JsObj)
+export type JsParams
+
+#extern(js, new: "URL", raw: true)
+fn newURL(input: String) -> JsURL
+end
+
+#extern(js, get: "href", raw: true)
+fn JsURL.href(self) -> String
+end
+
+#extern(js, get: "hostname", raw: true)
+fn JsURL.hostname(self) -> String
+end
+
+#extern(js, set: "hostname", raw: true)
+fn JsURL.setHostname(self, v: String)
+end
+
+#extern(js, get: "searchParams", raw: true)
+fn JsURL.searchParams(self) -> JsParams
+end
+
+#extern(js, method: "append", raw: true)
+fn JsParams.append(self, k: String, v: String)
+end
+
+#extern(js, method: "get", raw: true)
+fn JsParams.getParam(self, k: String) -> Option<String>
+end
+
+#extern(js, instanceof: "URL", raw: true)
+fn isURL(x: JsObj) -> Bool
+end
+
+#extern(js, type: "Int32Array", extends: JsObj)
+export type JsI32
+
+#extern(js, new: "Int32Array", raw: true)
+fn newI32(n: Int) -> JsI32
+end
+
+#extern(js, index_get: true, raw: true)
+fn JsI32.at(self, i: Int) -> Int
+end
+
+#extern(js, index_set: true, raw: true)
+fn JsI32.put(self, i: Int, v: Int)
+end
+
+enum JsErr
+    RangeError(String)
+    TypeError(String)
+    Other(String)
+end
+
+#extern(js, new: "URL", raw: true, throws: JsErr)
+fn tryURL(s: String) -> JsURL ! {Fail<JsErr>}
+end
+
+#extern(js, method: "toFixed", raw: true, throws: JsErr)
+fn floatToFixed(x: Float, digits: Int) -> String ! {Fail<JsErr>}
+end
+
+#extern(js, type: "Object")
+type GuardHandle
+
+#extern(js, new: "Object", raw: true)
+fn newGuard() -> GuardHandle
+end
+
+closedRef = Ref.new(0)
+
+fn GuardHandle.close(self)
+    _ = self
+    closedRef.set(closedRef.get() + 1)
+end
+
+fn acceptObj(o: JsObj) -> Bool
+    isURL(o)
+end
+
+fn useGuard()
+    _g = newGuard()
+end
+
+export fn main()
+    u = newURL("https://example.com/docs")
+    u.hostname = "exp.dev"
+    u.searchParams.append("a", "1")
+    u.searchParams.append("b", "2")
+    print("url:{u.href}:{u.hostname}")
+
+    a = u.searchParams.getParam("a")
+    z = u.searchParams.getParam("missing")
+    print("opt:{a}:{z}")
+
+    same = refEq(u, u)
+    eqSame = u == u
+    upcast = acceptObj(u)
+    listUp: List<JsObj> = [u]
+    print("subtype:{same}:{eqSame}:{upcast}:{listUp.len() == 1}")
+
+    arr = newI32(4)
+    arr[0] = 99
+    arr[1] = 42
+    print("idx:{arr[0]}:{arr[1]}")
+
+    e1 = handle floatToFixed(1.5, 999) with
+        fail(RangeError(_)) => "RangeError"
+        fail(TypeError(_)) => "TypeError"
+        fail(Other(_)) => "Other"
+    end
+    e2 = handle tryURL("not a valid url").href with
+        fail(RangeError(_)) => "RangeError"
+        fail(TypeError(_)) => "TypeError"
+        fail(Other(_)) => "Other"
+    end
+    print("err:{e1}:{e2}")
+
+    useGuard()
+    print("close:closed={closedRef.get()}")
+end

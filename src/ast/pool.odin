@@ -413,7 +413,7 @@ ast_kind_verify_shape :: proc(kind: Ast_Kind) -> Node_Verify_Shape {
 	switch kind {
 	case .Invalid, .Error, .Lit_Bool, .Lit_Unit, .Ident_Lower, .Ident_Upper, .Wildcard,
 		.Field_Accessor, .Break_Stmt, .Continue_Stmt, .Pat_Wildcard, .Pat_Ident, .Pat_Lit_Bool,
-		.Pat_Unit, .Ty_Var, .Ty_Unit, .Type_Param:
+		.Pat_Unit, .Ty_Var, .Ty_Unit, .Type_Param, .Type_Opaque:
 		return .Leaf
 	case .Lit_Int, .Pat_Lit_Int:
 		return .Int_Lit

@@ -255,6 +255,8 @@ prelude_fn_name :: proc(kind: sema.Prelude_Fn_Kind) -> string {
 		return "fail"
 	case .Escape:
 		return "escape"
+	case .Ref_Eq:
+		return "refEq"
 	}
 	unreachable()
 }
@@ -302,6 +304,10 @@ prelude_static_names :: proc(kind: sema.Prelude_Static_Kind) -> (string, string)
 		return "Async", "Async.now"
 	case .Async_Yield:
 		return "Async", "Async.yield"
+	case .Async_Signal:
+		return "Async", "Async.signal"
+	case .Async_On_Cancel:
+		return "Async", "Async.onCancel"
 	case .Channel_New:
 		return "Channel", "Channel.new"
 	case .Channel_Bounded:
@@ -960,7 +966,8 @@ annotate_single_ast_node :: proc(tc: ^Token_Ctx, nid: base.Node_Id) {
 		}
 	case .Invalid, .Error, .Module, .Import_Decl, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias, .Type_Ability,
-		.Type_Record, .Type_Struct, .Type_Variant, .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String,
+		.Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque, .Lit_Int, .Lit_Float,
+		.Lit_Bool, .Lit_String,
 		.Lit_Unit, .String_Interp, .Format_Part, .Wildcard, .Unary_Op, .Binary_Op, .Assign,
 		.Bind_Pattern, .Index_Access, .Record_Lit, .Record_Spread, .Tuple_Lit, .List_Lit,
 		.Map_Lit, .Map_Entry, .Range_Expr, .Block, .If_Expr, .Match_Expr, .Match_Arm, .For_Expr,

@@ -77,7 +77,8 @@ infer_expr_inner :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 		return infer_stmt(s, node, expected)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Format_Part,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Format_Part,
 		.Wildcard, .Assign, .Bind_Pattern, .Named_Arg, .Record_Field, .Record_Spread, .Map_Entry,
 		.Match_Arm, .For_Expr, .While_Expr, .Loop_Expr, .Defer_Stmt, .Use_Bind, .Use_Expr,
 		.Use_Handle, .Handler_Clause, .Value_Clause, .Path_Expr, .Typed_Expr, .Pat_Wildcard,
@@ -125,6 +126,27 @@ infer_string_interp :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 }
 
 @(private = "file")
+infer_extern_val_ref :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	fn_id: Fn_Def_Id,
+	span: base.Byte_Span,
+) -> base.Type_Id {
+	s.node_res[u32(node)] = Node_Res{
+		kind = .Fn, id = u32(fn_id), flags = NODE_FLAG_EXTERN_VAL,
+	}
+	rfn := instantiate_type(&s.uc, s.fn_defs.items[u32(fn_id)].fn_type, s.current_level)
+	rfn = resolve_type_root(&s.tp, rfn)
+	if rfn == base.INVALID_TYPE || s.tp.kinds.items[u32(rfn)] != .Fn {
+		return base.INVALID_TYPE
+	}
+	fdesc := get_fn_desc(&s.tp, rfn)
+	merge_eff_row_into(s, s.current_eff_row, fdesc.effect_row, span)
+	merge_err_row_into(s, s.current_err_row, fdesc.error_row, span)
+	return resolve_type_root(&s.tp, fdesc.ret_type)
+}
+
+@(private = "file")
 infer_ident_lower :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 	d := ast.ast_get_data(s.ast_mod, node)
 	span := ast.ast_get_span(s.ast_mod, node)
@@ -138,6 +160,9 @@ infer_ident_lower :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 		return resolve_type_root(&s.tp, loc.type_id)
 	}
 	if fn_id, found := find_local_fn_def(s, name); found {
+		if is_extern_val_fn(s, fn_id) {
+			return infer_extern_val_ref(s, node, fn_id, span)
+		}
 		s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
 		fd := s.fn_defs.items[u32(fn_id)]
 		if s.current_fn != INVALID_FN_DEF && !fd.is_imported &&
@@ -195,6 +220,11 @@ make_prelude_fn_ref_type :: proc(s: ^Sema, kind: Prelude_Fn_Kind) -> base.Type_I
 		p := [2]base.Type_Id{v, v}
 		ft, _ := tp_new_fn(&s.tp, p[:], TY_UNIT)
 		return ft
+	case .Ref_Eq:
+		v, _ := tp_new_var(&s.tp, s.current_level)
+		p := [2]base.Type_Id{v, v}
+		ft, _ := tp_new_fn(&s.tp, p[:], TY_BOOL)
+		return ft
 	case .None, .Test, .Fail, .Escape:
 		v, _ := tp_new_var(&s.tp, s.current_level)
 		return v
@@ -217,6 +247,9 @@ infer_ident_upper :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) 
 		return resolve_type_root(&s.tp, opt)
 	}
 	if fn_id, found := find_local_fn_def(s, name); found {
+		if is_extern_val_fn(s, fn_id) {
+			return infer_extern_val_ref(s, node, fn_id, span)
+		}
 		s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
 		fd := s.fn_defs.items[u32(fn_id)]
 		if s.current_fn != INVALID_FN_DEF && !fd.is_imported &&
@@ -438,7 +471,9 @@ infer_binary_op :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) ->
 	case .Eq, .Neq:
 		lt := infer_expr(s, lhs, base.INVALID_TYPE)
 		rt := infer_expr(s, rhs, lt)
-		emit_unify_diag(s, unify_types(&s.uc, lt, rt), span)
+		if !is_opaque_subtype(s, lt, rt) && !is_opaque_subtype(s, rt, lt) {
+			emit_unify_diag(s, unify_types(&s.uc, lt, rt), span)
+		}
 		queue_ability_check(s, lt, ABIL_EQ, span)
 		try_tag_nominal_cmp_op(s, node, lt, s.prelude.s_eq)
 		return TY_BOOL
@@ -524,12 +559,12 @@ infer_list_lit :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> 
 	for raw in items {
 		en := base.Node_Id(raw)
 		et := infer_expr(s, en, elem_ty)
-		emit_unify_diag(s, unify_types(&s.uc, et, elem_ty), ast.ast_get_span(s.ast_mod, en))
+		emit_unify_diag(s, unify_assignable(s, et, elem_ty), ast.ast_get_span(s.ast_mod, en))
 		mark_esc_first_class(s, s.node_esc[u32(en)])
 	}
 	res, _ := tp_new_list(&s.tp, resolve_type_root(&s.tp, elem_ty))
 	if expected != base.INVALID_TYPE {
-		emit_unify_diag(s, unify_types(&s.uc, res, expected), span)
+		emit_unify_diag(s, unify_assignable(s, res, expected), span)
 	}
 	return res
 }
@@ -604,7 +639,7 @@ infer_record_lit_against_named :: proc(
 				}
 				ft := subst_gen_args(s, df.type_id, targs) if len(targs) > 0 else df.type_id
 				vty := infer_expr(s, val, ft)
-				emit_unify_diag(s, unify_types(&s.uc, vty, ft), ast.ast_get_span(s.ast_mod, val))
+				emit_unify_diag(s, unify_assignable(s, vty, ft), ast.ast_get_span(s.ast_mod, val))
 				mark_esc_first_class(s, s.node_esc[u32(val)])
 				matched = true
 				break
@@ -649,7 +684,7 @@ infer_single_ctor_spread :: proc(
 				ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
 				vty := infer_expr(s, val, ft)
 				sp := ast.ast_get_span(s.ast_mod, val)
-				emit_unify_diag(s, unify_types(&s.uc, vty, ft), sp)
+				emit_unify_diag(s, unify_assignable(s, vty, ft), sp)
 				found = true
 				break
 			}
@@ -792,6 +827,9 @@ try_infer_imported_member :: proc(
 		return resolve_type_root(&s.tp, s.bind_defs.items[u32(bd)].type_id), true
 	}
 	if fn_id, fok := find_imported_fn(s, imp.module_id, fsym); fok {
+		if is_extern_val_fn(s, fn_id) {
+			return infer_extern_val_ref(s, node, fn_id, span), true
+		}
 		s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
 		return instantiate_type(&s.uc, s.fn_defs.items[u32(fn_id)].fn_type, s.current_level), true
 	}
@@ -843,6 +881,9 @@ try_infer_static_field_access :: proc(
 						s.node_res[u32(node)] = Node_Res{kind = .Ctor, id = u32(cid)}
 						return instantiate_zero_arg_ctor_type(s, td_id), true
 					}
+					if sfn, sok := find_static_on_type(s, td_id, fsym); sok && is_extern_val_fn(s, sfn) {
+						return infer_extern_val_ref(s, node, sfn, span), true
+					}
 				}
 			}
 		}
@@ -858,21 +899,22 @@ try_infer_static_field_access :: proc(
 				s.node_res[u32(node)] = Node_Res{kind = .Ctor, id = u32(cid)}
 				return instantiate_zero_arg_ctor_type(s, td_id), true
 			}
+			if sfn, sok := find_static_on_type(s, td_id, fsym); sok && is_extern_val_fn(s, sfn) {
+				return infer_extern_val_ref(s, node, sfn, span), true
+			}
 		}
 	}
 	return base.INVALID_TYPE, false
 }
 
-@(private = "file")
-infer_field_access :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> base.Type_Id {
-	d := ast.ast_get_data(s.ast_mod, node)
-	span := ast.ast_get_span(s.ast_mod, node)
-	obj := base.Node_Id(d.a)
-	fsym := map_ast_str(s, base.Str_Id(d.b))
-	if ty, handled := try_infer_static_field_access(s, node, obj, fsym, span); handled {
-		return ty
-	}
-	obj_ty := resolve_type_root(&s.tp, infer_expr(s, obj, base.INVALID_TYPE))
+infer_field_access_from_obj :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	obj: base.Node_Id,
+	obj_ty: base.Type_Id,
+	fsym: base.Str_Id,
+	span: base.Byte_Span,
+) -> base.Type_Id {
 	if obj_ty == base.INVALID_TYPE {
 		if s.node_res[u32(obj)].kind == .Type_Ref {
 			emit_sema_error(s, .E0029_Unresolved_Name, span, "unresolved static member on type")
@@ -903,12 +945,25 @@ infer_field_access :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id)
 		s.node_res[u32(node)] = Node_Res{kind = .Record_Field, id = u32(fsym)}
 		return resolve_type_root(&s.tp, ft)
 	}
-	if ok == .Variant || ok == .Distinct {
+	if ok == .Variant || ok == .Distinct || ok == .Opaque_Extern {
 		return infer_nominal_field_or_bound_method(s, node, obj_ty, fsym, span)
 	}
-	_ = expected
 	emit_sema_error(s, .E0041_Missing_Record_Field, span, "field not found on type")
 	return base.INVALID_TYPE
+}
+
+@(private = "file")
+infer_field_access :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> base.Type_Id {
+	d := ast.ast_get_data(s.ast_mod, node)
+	span := ast.ast_get_span(s.ast_mod, node)
+	obj := base.Node_Id(d.a)
+	fsym := map_ast_str(s, base.Str_Id(d.b))
+	if ty, handled := try_infer_static_field_access(s, node, obj, fsym, span); handled {
+		return ty
+	}
+	obj_ty := resolve_type_root(&s.tp, infer_expr(s, obj, base.INVALID_TYPE))
+	_ = expected
+	return infer_field_access_from_obj(s, node, obj, obj_ty, fsym, span)
 }
 
 @(private = "file")
@@ -969,7 +1024,13 @@ infer_nominal_field_or_bound_method :: proc(
 		fd := get_fn_desc(&s.tp, resolve_type_root(&s.tp, inst_fn))
 		ps := get_fn_params(&s.tp, fd)
 		if len(ps) >= 1 {
-			_ = unify_types(&s.uc, obj_ty, ps[0])
+			_ = unify_assignable(s, obj_ty, ps[0])
+			if is_extern_get_method(s, mfn) {
+				merge_eff_row_into(s, s.current_eff_row, fd.effect_row, span)
+				merge_err_row_into(s, s.current_err_row, fd.error_row, span)
+				s.node_res[u32(node)] = Node_Res{kind = .Method_Fn, id = u32(mfn)}
+				return resolve_type_root(&s.tp, fd.ret_type)
+			}
 			bound_ty, _ := tp_new_fn(&s.tp, ps[1:], fd.ret_type, fd.effect_row, fd.error_row)
 			s.node_res[u32(node)] = Node_Res{
 				kind = .Method_Fn, id = u32(mfn), flags = NODE_FLAG_BOUND_METHOD,
@@ -981,27 +1042,54 @@ infer_nominal_field_or_bound_method :: proc(
 	return base.INVALID_TYPE
 }
 
+infer_index_access_from_coll :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	coll_ty: base.Type_Id,
+	idx_node: base.Node_Id,
+	span: base.Byte_Span,
+) -> base.Type_Id {
+	if coll_ty == base.INVALID_TYPE {
+		_ = infer_expr(s, idx_node, base.INVALID_TYPE)
+		return base.INVALID_TYPE
+	}
+	ck := s.tp.kinds.items[u32(coll_ty)]
+	if ck == .List || ck == .Vector {
+		emit_unify_diag(s, unify_types(&s.uc, infer_expr(s, idx_node, TY_INT), TY_INT), span)
+		return resolve_type_root(&s.tp, base.Type_Id(s.tp.a.items[u32(coll_ty)]))
+	}
+	if ck == .Map {
+		kt := base.Type_Id(s.tp.a.items[u32(coll_ty)])
+		emit_unify_diag(s, unify_assignable(s, infer_expr(s, idx_node, kt), kt), span)
+		return resolve_type_root(&s.tp, base.Type_Id(s.tp.b.items[u32(coll_ty)]))
+	}
+	if ck == .Opaque_Extern {
+		td_id := Type_Def_Id(s.tp.a.items[u32(coll_ty)])
+		if ifn, iok := find_extern_index_fn_on_type(s, td_id, false); iok {
+			inst_fn := instantiate_type(&s.uc, s.fn_defs.items[u32(ifn)].fn_type, s.current_level)
+			fd := get_fn_desc(&s.tp, resolve_type_root(&s.tp, inst_fn))
+			ps := get_fn_params(&s.tp, fd)
+			if len(ps) == 2 {
+				emit_unify_diag(s, unify_assignable(s, coll_ty, ps[0]), span)
+				ity := infer_expr(s, idx_node, ps[1])
+				emit_unify_diag(s, unify_assignable(s, ity, ps[1]), ast.ast_get_span(s.ast_mod, idx_node))
+				merge_eff_row_into(s, s.current_eff_row, fd.effect_row, span)
+				merge_err_row_into(s, s.current_err_row, fd.error_row, span)
+				s.node_res[u32(node)] = Node_Res{kind = .Method_Fn, id = u32(ifn)}
+				return resolve_type_root(&s.tp, fd.ret_type)
+			}
+		}
+	}
+	emit_sema_error(s, .E0038_Type_Mismatch, span, "type cannot be indexed")
+	return base.INVALID_TYPE
+}
+
 @(private = "file")
 infer_index_access :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 	d := ast.ast_get_data(s.ast_mod, node)
 	span := ast.ast_get_span(s.ast_mod, node)
 	coll_ty := resolve_type_root(&s.tp, infer_expr(s, base.Node_Id(d.a), base.INVALID_TYPE))
-	if coll_ty == base.INVALID_TYPE {
-		_ = infer_expr(s, base.Node_Id(d.b), base.INVALID_TYPE)
-		return base.INVALID_TYPE
-	}
-	ck := s.tp.kinds.items[u32(coll_ty)]
-	if ck == .List || ck == .Vector {
-		emit_unify_diag(s, unify_types(&s.uc, infer_expr(s, base.Node_Id(d.b), TY_INT), TY_INT), span)
-		return resolve_type_root(&s.tp, base.Type_Id(s.tp.a.items[u32(coll_ty)]))
-	}
-	if ck == .Map {
-		kt := base.Type_Id(s.tp.a.items[u32(coll_ty)])
-		emit_unify_diag(s, unify_types(&s.uc, infer_expr(s, base.Node_Id(d.b), kt), kt), span)
-		return resolve_type_root(&s.tp, base.Type_Id(s.tp.b.items[u32(coll_ty)]))
-	}
-	emit_sema_error(s, .E0038_Type_Mismatch, span, "type cannot be indexed")
-	return base.INVALID_TYPE
+	return infer_index_access_from_coll(s, node, coll_ty, base.Node_Id(d.b), span)
 }
 
 @(private = "file")
@@ -1095,6 +1183,12 @@ infer_if_expr :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> b
 	}
 	t_ty := infer_block(s, then_b, expected)
 	e_ty := infer_block(s, else_b, t_ty if expected == base.INVALID_TYPE else expected)
+	if is_opaque_subtype(s, e_ty, t_ty) {
+		return resolve_type_root(&s.tp, t_ty)
+	}
+	if is_opaque_subtype(s, t_ty, e_ty) {
+		return resolve_type_root(&s.tp, e_ty)
+	}
 	emit_unify_diag(s, unify_types(&s.uc, t_ty, e_ty), span)
 	return resolve_type_root(&s.tp, t_ty)
 }
@@ -1133,7 +1227,7 @@ infer_match_expr :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 			emit_unify_diag(s, unify_types(&s.uc, gt, TY_BOOL), ast.ast_get_span(s.ast_mod, guard))
 		}
 		bty := infer_block(s, body, res_ty)
-		emit_unify_diag(s, unify_types(&s.uc, bty, res_ty), ast.ast_get_span(s.ast_mod, arm))
+		emit_unify_diag(s, unify_assignable(s, bty, res_ty), ast.ast_get_span(s.ast_mod, arm))
 		pop_scope_frame(s, true)
 	}
 	check_match_exhaustiveness(s, node, resolve_type_root(&s.tp, scrut_ty), arms)

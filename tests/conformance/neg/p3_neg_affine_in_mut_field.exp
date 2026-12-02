@@ -1,0 +1,17 @@
+-- feature: p2.lin.affine_close, p3.interop.extern_module_global
+-- expect-error: E0018
+
+struct Handle
+    id: Int
+end
+
+fn Handle.close(self)
+end
+
+struct BadHolder
+    mut h: Handle
+end
+
+export fn main()
+    _ = BadHolder(h: Handle(id: 1))
+end

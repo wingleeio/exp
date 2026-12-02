@@ -11,12 +11,12 @@ interface Props {
 
 const {
   title,
-  description = "Exp is a statically typed, effect-inferred application language compiling algebraic effects to zero-overhead ES2022+ JavaScript, strict TypeScript .d.ts, and C99.",
+  description = "Exp is a statically typed, effect-inferred language compiling algebraic effects and 1,200 Web IDL host types to zero-overhead ES2022+ JavaScript, strict .d.mts, and standalone C99.",
   hideFooter = false,
 } = Astro.props;
 
 const currentPath = Astro.url.pathname;
-const fullTitle = title === "Exp" ? "Exp — Algebraic effects that compile away" : `${title} — Exp`;
+const fullTitle = title === "Exp" ? "Exp | Algebraic effects that compile away" : `${title} | Exp`;
 ---
 
 <!doctype html>
@@ -47,6 +47,8 @@ const fullTitle = title === "Exp" ? "Exp — Algebraic effects that compile away
           var saved = localStorage.getItem("exp-theme");
           if (saved === "light" || saved === "dark") {
             document.documentElement.dataset.theme = saved;
+          } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+            document.documentElement.dataset.theme = "light";
           } else {
             document.documentElement.dataset.theme = "dark";
           }
@@ -66,14 +68,17 @@ const fullTitle = title === "Exp" ? "Exp — Algebraic effects that compile away
     {
       !hideFooter && (
         <footer class="mt-20 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-          <div class="mx-auto flex max-w-[1440px] flex-col gap-4 px-4 py-8 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-[var(--ink-muted)]">
-              <span class="font-medium text-[var(--ink-primary)]">Exp Language</span>
-              <span>Pure Odin compiler · ES2022+ JS · Strict .d.ts · C99 · T0 Oracle</span>
+          <div class="mx-auto flex max-w-[1360px] flex-col gap-4 px-4 py-7 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-[var(--ink-muted)]">
+              <span class="font-semibold text-[var(--ink-primary)]">Exp 0.1</span>
+              <span>Odin compiler targeting ES2022+, strict .d.mts, and C99.</span>
             </div>
-            <div class="flex flex-wrap items-center gap-4 text-[12.5px] text-[var(--ink-muted)]">
+            <div class="flex flex-wrap items-center gap-5 text-[12.5px] text-[var(--ink-muted)]">
               <a href="/docs/getting-started" class="hover:text-[var(--ink-primary)] transition-colors">
                 Docs
+              </a>
+              <a href="/docs/web-platform" class="hover:text-[var(--ink-primary)] transition-colors">
+                Web Platform
               </a>
               <a href="/playground" class="hover:text-[var(--ink-primary)] transition-colors">
                 Playground
@@ -85,7 +90,7 @@ const fullTitle = title === "Exp" ? "Exp — Algebraic effects that compile away
                 Benchmarks
               </a>
               <a
-                href="https://github.com/zeronsh/exp"
+                href="https://github.com/wingleeio/exp"
                 target="_blank"
                 rel="noreferrer"
                 class="hover:text-[var(--ink-primary)] transition-colors"

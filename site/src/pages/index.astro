@@ -1,9 +1,17 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-import CodeShowcase from "../components/CodeShowcase.astro";
+import CodeBlock from "../components/CodeBlock.astro";
 import { HeroShowcase, type HeroShowcaseItem } from "../components/HeroShowcase";
-import { HERO_METRICS, LOWERING_TIERS } from "../data/benchmarks";
-import { HERO_TABS, PLAYGROUND_PRESETS } from "../data/presets";
+import { LiveWebDemo } from "../components/LiveWebDemo";
+import {
+  WebDomComparisonChart,
+  ReactiveDiamondChart,
+  MemoryAndBundleCharts,
+  EffectTsComparisonChart,
+} from "../components/BenchmarkCharts";
+import { TierExplorer } from "../components/TierExplorer";
+import { HERO_METRICS, EFFECT_TS_B5, VERIFIED_COUNTS } from "../data/benchmarks";
+import { HERO_TABS } from "../data/presets";
 import { buildPrecompiledBundle } from "../lib/bundle-helper";
 
 const heroItems: HeroShowcaseItem[] = HERO_TABS.map((tab) => ({
@@ -14,88 +22,97 @@ const heroItems: HeroShowcaseItem[] = HERO_TABS.map((tab) => ({
   bundle: buildPrecompiledBundle(tab.code, true),
 }));
 
-const affinePreset = PLAYGROUND_PRESETS.find((p) => p.id === "affine-defer")!;
-const multiShotPreset = PLAYGROUND_PRESETS.find((p) => p.id === "multi-shot-choose")!;
-const recordsPreset = PLAYGROUND_PRESETS.find((p) => p.id === "records-abilities")!;
-const errorPreset = HERO_TABS.find((p) => p.id === "typed-errors")!;
-const diPreset = HERO_TABS.find((p) => p.id === "compile-time-di")!;
+const expCompareSnippet = `effect Database
+    queryUser(id: Int) -> User ! {Fail<UserError[NotFound | Banned]>}
+end
+
+fn loadOrGuest(id: Int)
+    handle loadUser(id) with
+        fail(InvalidId(_) | NotFound(_)) => { id: 0, name: "guest" }
+        fail(Banned(why))                => { id: 0, name: "banned:{why}" }
+    end
+end
+
+fn main()
+    use handle TestDb, QuietLog
+    u = loadOrGuest(1)
+    print(u.name)
+end`;
+
+const effectTsCompareSnippet = `class Database extends Context.Tag("Database")<Database, {
+  readonly queryUser: (id: number) => Effect.Effect<User, NotFound | Banned>;
+}>() {}
+
+const loadOrGuest = (id: number) =>
+  loadUser(id).pipe(
+    Effect.catchTags({
+      InvalidId: () => Effect.succeed({ id: 0, name: "guest" }),
+      NotFound: () => Effect.succeed({ id: 0, name: "guest" }),
+      Banned: (e) => Effect.succeed({ id: 0, name: \`banned:\${e.reason}\` }),
+    })
+  );
+
+// Plus Layer.succeed / Layer.provide / Effect.runPromise at call site`;
 ---
 
 <BaseLayout title="Exp">
-  {/* Hero Section */}
-  <section class="relative overflow-hidden border-b border-[var(--border-hairline)]">
-    <div class="hero-grid pointer-events-none absolute inset-0" aria-hidden="true"></div>
-
-    <div class="relative mx-auto max-w-[1280px] px-4 pt-14 pb-16 sm:px-6 sm:pt-20 sm:pb-24">
-      <div class="mx-auto max-w-3xl text-center">
-        <div class="mb-6 inline-flex items-center gap-2 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1 font-mono text-[11.5px] text-[var(--ink-secondary)] shadow-[var(--shadow-card)]">
-          <span class="h-1.5 w-1.5 rounded-full bg-[var(--accent-pure-solid)]"></span>
-          <span>92/92 features · 193/193 conformance · [concurrency-audit] &amp; NodeNext TS passing</span>
+  {/* 1. Editorial Hero + Side-by-Side Live Compiler Workbench */}
+  <section class="border-b border-[var(--border-hairline)]">
+    <div class="mx-auto max-w-[1360px] px-4 pt-12 pb-16 sm:px-6 sm:pt-16 sm:pb-20">
+      <div class="max-w-3xl">
+        <div class="font-mono text-[11.5px] font-medium uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+          EXP 0.1 · ODIN COMPILER TARGETING ES2022+, STRICT .D.MTS, AND C99
         </div>
 
-        <h1 class="m-0 text-[clamp(2.35rem,5.2vw,4rem)] font-semibold leading-[1.06] tracking-[-0.04em] text-[var(--ink-primary)]">
+        <h1 class="mt-3 m-0 text-[clamp(2.35rem,5vw,3.75rem)] font-semibold leading-[1.06] tracking-[-0.04em] text-[var(--ink-primary)]">
           Algebraic effects that compile away.
         </h1>
 
-        <p class="mx-auto mt-5 max-w-2xl text-[16.5px] leading-[1.6] text-[var(--ink-secondary)] sm:text-[18px]">
-          Exact Hindley–Milner type, error, and effect inference compiling to zero-overhead
-          ES2022+ JavaScript, strict TypeScript <code class="font-mono text-[0.88em] text-[var(--ink-primary)]">.d.ts</code>,
-          and standalone C99 — written in pure Odin.
+        <p class="mt-4 max-w-2xl text-[16px] leading-[1.62] text-[var(--ink-secondary)] sm:text-[17.5px]">
+          Exp infers exact Hindley-Milner types, error constructors, and effect rows, then lowers
+          them directly to plain ES2022+ JavaScript, strict TypeScript declarations, and C99. Pure
+          modules emit 0 runtime bytes, and browser apps outpace Vanilla JS and SolidJS in
+          Chromium.
         </p>
 
-        <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+        <div class="mt-7 flex flex-wrap items-center gap-3">
           <a
             href="/docs/getting-started"
             class="inline-flex h-10 items-center justify-center rounded-lg bg-[var(--ink-primary)] px-5 text-[14px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
           >
-            Read the Docs
+            Get Started
           </a>
           <a
             href="/playground"
-            class="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 text-[14px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-hover)]"
+            class="inline-flex h-10 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 text-[14px] font-medium text-[var(--ink-primary)] shadow-[var(--shadow-card)] transition-colors hover:bg-[var(--bg-hover)]"
           >
-            <span>Open Playground</span>
-            <span class="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent-pure)]">
-              WASM
-            </span>
+            Open Playground
           </a>
           <a
-            href="/docs/effect-ts"
-            class="inline-flex h-10 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-transparent px-4 text-[14px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
+            href="/docs/web-platform"
+            class="inline-flex h-10 items-center justify-center rounded-lg px-3 text-[14px] font-medium text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
           >
-            Compare with Effect-TS →
+            Web Platform Guide -&gt;
           </a>
         </div>
       </div>
 
-      {/* Above-the-fold Interactive Tabbed Code Showcase */}
-      <div class="mx-auto mt-12 max-w-[1040px]">
+      {/* Above-the-fold Split Workbench: Exp on left, compiled JS/.d.ts/C99 on right */}
+      <div class="mt-10">
         <HeroShowcase client:load items={heroItems} />
       </div>
     </div>
   </section>
 
-  {/* Verified Benchmark Strip (B1–B14) */}
+  {/* 2. Architectural Hairline Metric Ledger */}
   <section class="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-    <div class="mx-auto max-w-[1280px] px-4 py-12 sm:px-6">
-      <div class="mb-6 flex flex-wrap items-baseline justify-between gap-2">
-        <div class="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-muted)]">
-          Verified Measurements · Pinned V8 (Node 24) &amp; JSC (Bun 1.3)
-        </div>
-        <a
-          href="/docs/benchmarks"
-          class="font-mono text-[12px] text-[var(--accent-effect)] hover:underline"
-        >
-          Full B1–B14 benchmark suite →
-        </a>
-      </div>
-
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div class="mx-auto max-w-[1360px] px-4 py-10 sm:px-6">
+      <div class="grid grid-cols-1 divide-y divide-[var(--border-hairline)] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x border border-[var(--border-hairline)] rounded-xl bg-[var(--bg-canvas)] overflow-hidden">
         {
           HERO_METRICS.map((m) => (
-            <div class="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 shadow-[var(--shadow-card)]">
+            <div class="p-5">
               <div
-                class={`font-mono text-[2rem] font-semibold leading-none tracking-[-0.03em] tabular-nums ${
+                class={`font-mono text-[1.95rem] font-semibold leading-none tracking-[-0.035em] tabular-nums ${
                   m.accent === "pure"
                     ? "text-[var(--accent-pure)]"
                     : m.accent === "effect"
@@ -105,10 +122,10 @@ const diPreset = HERO_TABS.find((p) => p.id === "compile-time-di")!;
               >
                 {m.value}
               </div>
-              <div class="mt-2.5 text-[14px] font-medium text-[var(--ink-primary)]">
+              <div class="mt-2.5 text-[13.5px] font-semibold text-[var(--ink-primary)]">
                 {m.label}
               </div>
-              <div class="mt-1 font-mono text-[11.5px] text-[var(--ink-muted)]">
+              <div class="mt-1 font-mono text-[11.5px] leading-[1.45] text-[var(--ink-muted)]">
                 {m.detail}
               </div>
             </div>
@@ -116,228 +133,179 @@ const diPreset = HERO_TABS.find((p) => p.id === "compile-time-di")!;
         }
       </div>
 
-      <div class="mt-5 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-[var(--border-hairline)] pt-5 font-mono text-[12px] tabular-nums text-[var(--ink-muted)]">
-        <span><strong class="text-[var(--ink-primary)]">1.64 ms</strong> incremental edit p99 (50k LOC)</span>
-        <span><strong class="text-[var(--ink-primary)]">0.70 ms</strong> no-op rebuild (0 files touched)</span>
-        <span><strong class="text-[var(--ink-primary)]">2.14 MB</strong> stripped Odin binary</span>
-        <span><strong class="text-[var(--ink-primary)]">193/193</strong> conformance tests + <code class="font-mono">[concurrency-audit]</code> oracle &amp; 10k retention gate</span>
+      <div class="mt-4 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 font-mono text-[11.5px] tabular-nums text-[var(--ink-muted)]">
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+          <span>
+            <strong class="text-[var(--ink-primary)]">
+              {VERIFIED_COUNTS.compilerBenchmarksPassing}/{VERIFIED_COUNTS.compilerBenchmarksTotal}
+            </strong>{" "}
+            compiler benchmarks passing
+          </span>
+          <span>
+            <strong class="text-[var(--ink-primary)]">
+              {VERIFIED_COUNTS.browserTestsPassing}/{VERIFIED_COUNTS.browserTestsTotal}
+            </strong>{" "}
+            Playwright tests (Chromium, Firefox, WebKit)
+          </span>
+          <span>
+            <strong class="text-[var(--ink-primary)]">
+              {VERIFIED_COUNTS.webOpaqueTypes.toLocaleString("en-US")}
+            </strong>{" "}
+            Web IDL types / {VERIFIED_COUNTS.webExternDeclarations.toLocaleString("en-US")} externs
+          </span>
+        </div>
+        <a
+          href="/docs/benchmarks"
+          class="text-[var(--accent-effect)] hover:underline"
+        >
+          Full benchmarks &amp; methodology -&gt;
+        </a>
       </div>
     </div>
   </section>
 
-  {/* Stratified Lowering Tier Matrix (Tiers 0–5) */}
+  {/* 3. Live Exp-Compiled Browser DOM Demo */}
   <section class="border-b border-[var(--border-hairline)]">
-    <div class="mx-auto max-w-[1280px] px-4 py-16 sm:px-6 sm:py-20">
-      <div class="max-w-2xl">
+    <div class="mx-auto max-w-[1360px] px-4 py-16 sm:px-6 sm:py-20">
+      <div class="flex flex-wrap items-end justify-between gap-4 mb-8">
+        <div class="max-w-2xl">
+          <div class="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-pure)]">
+            Zero-Overhead Web Platform
+          </div>
+          <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
+            Real browser DOM driven by compiled Exp.
+          </h2>
+          <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
+            The task queue below is written in Exp using <code class="font-mono text-[0.88em]">stdlib/web/</code>
+            ({VERIFIED_COUNTS.webModules} acyclic modules generated from {VERIFIED_COUNTS.webSpecs}{" "}
+            W3C/WHATWG/Khronos/WICG specs), <code class="font-mono text-[0.88em]">mut</code> struct
+            fields, fine-grained signals, and an O(N log N) LIS keyed reconciler. Every DOM call
+            compiles 1:1 to native JavaScript with 0 virtual DOM nodes.
+          </p>
+        </div>
+
+        <a
+          href="/docs/web-platform"
+          class="font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline shrink-0"
+        >
+          Explore 1,200 Web IDL bindings -&gt;
+        </a>
+      </div>
+
+      <LiveWebDemo client:visible />
+    </div>
+  </section>
+
+  {/* 4. Real Chromium Head-to-Head Benchmark Charts */}
+  <section class="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+    <div class="mx-auto max-w-[1360px] px-4 py-16 sm:px-6 sm:py-20 space-y-6">
+      <div class="flex flex-wrap items-end justify-between gap-4">
+        <div class="max-w-2xl">
+          <div class="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-effect)]">
+            Chromium Head-to-Head Benchmarks
+          </div>
+          <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
+            Measured against Vanilla JS, SolidJS 1.9, and Svelte 5.
+          </h2>
+          <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
+            All four apps run identical strict DOM correctness oracles in Chromium 159 across an
+            8-round balanced Latin square with COOP/COEP 5 us timing and CDP HeapProfiler GC before
+            every op. Exp scores a <strong class="text-[var(--ink-primary)]">1.021x</strong>{" "}
+            DOM geometric mean against pre-adopted Vanilla JS (ahead of Svelte 5 at 1.179x),{" "}
+            <strong class="text-[var(--ink-primary)]">3.12 ms</strong> on 10,000 glitch-free
+            reactive diamond updates (2.6x faster than SolidJS, 13.5x faster than Svelte 5),{" "}
+            <strong class="text-[var(--ink-primary)]">+0.82 MB</strong> heap delta at 1k rows,
+            and a <strong class="text-[var(--ink-primary)]">6.3 KB</strong> gzipped production
+            bundle.
+          </p>
+        </div>
+        <a
+          href="/docs/benchmarks#web-benchmarks"
+          class="font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline shrink-0"
+        >
+          Inspect raw Chromium tables -&gt;
+        </a>
+      </div>
+
+      <WebDomComparisonChart client:visible />
+      <ReactiveDiamondChart client:visible />
+      <MemoryAndBundleCharts client:visible />
+    </div>
+  </section>
+
+  {/* 5. Interactive Stratified Lowering Explorer (Tiers 0 to 5) */}
+  <section class="border-b border-[var(--border-hairline)]">
+    <div class="mx-auto max-w-[1360px] px-4 py-16 sm:px-6 sm:py-20">
+      <div class="max-w-2xl mb-8">
         <div class="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-pure)]">
           Pay-for-what-you-use Lowering
         </div>
         <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
-          Six stratified lowering tiers. Zero tax on pure code.
+          Six lowering tiers. Zero runtime tax on pure code.
         </h2>
-        <p class="mt-3 text-[15.5px] leading-[1.65] text-[var(--ink-secondary)]">
-          Exp infers every function's exact effect row, error constructors, escape mode, and
-          linearity qualifier before codegen. Each backend selects the fastest legal lowering tier —
-          so pure modules never import a runtime and synchronous helpers never allocate a <code class="font-mono text-[0.9em]">Promise</code>.
+        <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
+          Before codegen, Exp infers each function's effect row, raised error constructors, escape
+          mode, and linearity qualifier. Select a tier below to inspect the exact JavaScript pattern
+          it emits.
         </p>
       </div>
 
-      <div class="mt-8 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-        <div class="overflow-x-auto">
-          <table class="w-full border-collapse text-left text-[13.5px]">
-            <thead>
-              <tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--ink-muted)]">
-                <th class="px-4 py-3">Tier</th>
-                <th class="px-4 py-3">Inferred Row / Form</th>
-                <th class="px-4 py-3">ES2022+ JavaScript Lowering</th>
-                <th class="px-4 py-3">Runtime Cost</th>
-                <th class="px-4 py-3">Enforced Budget</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-[var(--border-hairline)]">
-              {
-                LOWERING_TIERS.map((t) => (
-                  <tr class="hover:bg-[var(--bg-subtle)] transition-colors">
-                    <td class="px-4 py-3.5 whitespace-nowrap">
-                      <span
-                        class={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11.5px] font-semibold ${
-                          t.tone === "pure"
-                            ? "border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] text-[var(--accent-pure)]"
-                            : t.tone === "effect"
-                              ? "border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] text-[var(--accent-effect)]"
-                              : "border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] text-[var(--accent-error)]"
-                        }`}
-                      >
-                        {t.tier}
-                      </span>
-                      <span class="ml-2.5 font-medium text-[var(--ink-primary)]">{t.name}</span>
-                    </td>
-                    <td class="px-4 py-3.5 font-mono text-[12px] text-[var(--ink-secondary)] whitespace-nowrap">
-                      {t.row}
-                    </td>
-                    <td class="px-4 py-3.5 text-[var(--ink-secondary)]">{t.jsLowering}</td>
-                    <td class="px-4 py-3.5 font-mono text-[12px] text-[var(--ink-primary)] whitespace-nowrap">
-                      {t.runtimeCost}
-                    </td>
-                    <td class="px-4 py-3.5 font-mono text-[12px] tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
-                      {t.budget}
-                    </td>
-                  </tr>
-                ))
-              }
-            </tbody>
-          </table>
+      <TierExplorer client:visible />
+    </div>
+  </section>
+
+  {/* 6. Side-by-Side Exp vs Effect-TS + B5 Chart */}
+  <section class="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+    <div class="mx-auto max-w-[1360px] px-4 py-16 sm:px-6 sm:py-20 space-y-8">
+      <div class="flex flex-wrap items-end justify-between gap-4">
+        <div class="max-w-2xl">
+          <div class="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-error)]">
+            Compile-Time Effects vs Runtime Monads
+          </div>
+          <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
+            Effect-TS guarantees at {EFFECT_TS_B5.v8Speedup} the speed and {EFFECT_TS_B5.bundleReduction} smaller bundles.
+          </h2>
+          <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
+            Effect-TS encodes effects, errors, and service graphs as runtime objects interpreted by
+            a fiber VM because it cannot modify TypeScript's compiler. Exp resolves handlers, error
+            subtraction, and lexical cleanup ahead of time.
+          </p>
         </div>
+        <a
+          href="/docs/effect-ts"
+          class="font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline shrink-0"
+        >
+          Read full Effect-TS comparison -&gt;
+        </a>
       </div>
+
+      <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <CodeBlock
+          lang="exp"
+          title="Exp: direct syntax, static DI, 0 Context map"
+          code={expCompareSnippet}
+        />
+        <CodeBlock
+          lang="ts"
+          title="Effect-TS 3.x: runtime Tag, Layer, and pipe wrappers"
+          code={effectTsCompareSnippet}
+        />
+      </div>
+
+      <EffectTsComparisonChart client:visible />
     </div>
   </section>
 
-  {/* Interactive Guided Language Highlights */}
-  <section class="mx-auto max-w-[1280px] px-4 py-16 sm:px-6 sm:py-20 space-y-16">
-    <div class="max-w-2xl">
-      <div class="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-effect)]">
-        Interactive Guided Tour
-      </div>
-      <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
-        Every Effect-TS guarantee — checked and compiled away.
-      </h2>
-      <p class="mt-3 text-[15.5px] leading-[1.65] text-[var(--ink-secondary)]">
-        Hover any identifier to inspect inferred signatures, effect rows, and error constructor
-        sets. Switch tabs to inspect real compiler output across ES2022+ JavaScript, strict
-        <code class="font-mono text-[0.9em]">.d.ts</code>, and C99 — or press <strong>Run</strong> to
-        execute directly in your browser.
-      </p>
-    </div>
-
-    {/* 1. Typed Errors & Constructor Subtraction */}
-    <div class="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
-      <div class="lg:col-span-4 space-y-3">
-        <span class="inline-flex rounded-md border border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-error)]">
-          01 · Restrictable Fail&lt;E&gt;
-        </span>
-        <h3 class="text-[20px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
-          Exact error constructor subtraction
-        </h3>
-        <p class="text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
-          Raising <code class="font-mono text-[0.88em]">fail(InvalidId(id))</code> records the exact
-          constructor in the inferred row <code class="font-mono text-[0.88em]">Fail&lt;UserError[InvalidId | ...]&gt;</code>.
-          Handling constructors subtracts them from the type; once every <code class="font-mono text-[0.88em]">UserError</code> case
-          is handled, it vanishes completely while <code class="font-mono text-[0.88em]">Fail&lt;DbError&gt;</code> propagates cleanly.
-        </p>
-        <a href="/docs/errors-and-resources" class="inline-block font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline">
-          Read Typed Errors &amp; Resources →
-        </a>
-      </div>
-      <div class="lg:col-span-8">
-        <CodeShowcase code={errorPreset.code} title="errors.exp" compact={true} />
-      </div>
-    </div>
-
-    {/* 2. Compile-Time DI */}
-    <div class="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
-      <div class="lg:col-span-4 space-y-3">
-        <span class="inline-flex rounded-md border border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-effect)]">
-          02 · Compile-Time DI
-        </span>
-        <h3 class="text-[20px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
-          Dependency graphs solved before codegen
-        </h3>
-        <p class="text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
-          <code class="font-mono text-[0.88em]">use handle CachedUsers(db), MemoryCache, StdoutLogger</code> solves
-          handler dependencies topologically at compile time. Missing capabilities propagate into
-          the caller's row; cycles are compile errors (<code class="font-mono text-[0.88em]">E0051</code>);
-          zero runtime <code class="font-mono text-[0.88em]">Context</code> map is ever emitted.
-        </p>
-        <a href="/docs/effects" class="inline-block font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline">
-          Read Algebraic Effects &amp; DI →
-        </a>
-      </div>
-      <div class="lg:col-span-8">
-        <CodeShowcase code={diPreset.code} title="di_wiring.exp" compact={true} />
-      </div>
-    </div>
-
-    {/* 3. Affine Resources + LIFO defer */}
-    <div class="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
-      <div class="lg:col-span-4 space-y-3">
-        <span class="inline-flex rounded-md border border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-error)]">
-          03 · Affine + LIFO defer
-        </span>
-        <h3 class="text-[20px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
-          Deterministic cleanup on every exit path
-        </h3>
-        <p class="text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
-          Any type defining <code class="font-mono text-[0.88em]">fn T.close(self)</code> is automatically affine.
-          Owned handles and <code class="font-mono text-[0.88em]">defer</code> blocks unwind in strict LIFO order
-          across normal return, early <code class="font-mono text-[0.88em]">return</code>, <code class="font-mono text-[0.88em]">Fail</code>,
-          and scope cancellation — lowered directly to lexical <code class="font-mono text-[0.88em]">try / finally</code>.
-        </p>
-        <a href="/docs/errors-and-resources#affine-resources" class="inline-block font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline">
-          Read Affine Ownership &amp; E¹ →
-        </a>
-      </div>
-      <div class="lg:col-span-8">
-        <CodeShowcase code={affinePreset.code} title="resources.exp" compact={true} />
-      </div>
-    </div>
-
-    {/* 4. Multi-shot Control Handlers */}
-    <div class="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
-      <div class="lg:col-span-4 space-y-3">
-        <span class="inline-flex rounded-md border border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-error)]">
-          04 · Tier 5 Control
-        </span>
-        <h3 class="text-[20px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
-          Isolated continuations with multi-shot safety
-        </h3>
-        <p class="text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
-          Non-tail handlers capture deep continuations via <code class="font-mono text-[0.88em]">with resume</code>.
-          Continuation lowering applies strictly to reachable code, and Exp's linearity qualifier
-          (<code class="font-mono text-[0.88em]">E¹</code>) rejects multi-shot handlers whenever an affine
-          resource is live (<code class="font-mono text-[0.88em]">E0049</code>).
-        </p>
-        <a href="/docs/effects#control-handlers" class="inline-block font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline">
-          Read Capability Classes →
-        </a>
-      </div>
-      <div class="lg:col-span-8">
-        <CodeShowcase code={multiShotPreset.code} title="choose.exp" compact={true} />
-      </div>
-    </div>
-
-    {/* 5. Records, Structs & Coherent Traits */}
-    <div class="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
-      <div class="lg:col-span-4 space-y-3">
-        <span class="inline-flex rounded-md border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-pure)]">
-          05 · Structural Rows, Structs &amp; Traits
-        </span>
-        <h3 class="text-[20px] font-semibold tracking-[-0.025em] text-[var(--ink-primary)]">
-          Monomorphic records, structs &amp; traits
-        </h3>
-        <p class="text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
-          Structural records sort fields canonically so V8 hidden classes stay monomorphic.
-          Named <code class="font-mono text-[0.88em]">type = {"{ ... }"}</code> aliases and nominal <code class="font-mono text-[0.88em]">struct</code> types fill defaults and <code class="font-mono text-[0.88em]">Option</code> fields
-          automatically, while single-parameter <code class="font-mono text-[0.88em]">trait</code>s provide zero-boilerplate polymorphism.
-        </p>
-        <a href="/docs/types" class="inline-block font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline">
-          Read Type System &amp; Traits →
-        </a>
-      </div>
-      <div class="lg:col-span-8">
-        <CodeShowcase code={recordsPreset.code} title="records_traits.exp" compact={true} />
-      </div>
-    </div>
-  </section>
-
-  {/* Bottom CTA Banner */}
-  <section class="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-    <div class="mx-auto flex max-w-[1280px] flex-col items-start justify-between gap-6 px-4 py-14 sm:flex-row sm:items-center sm:px-6">
+  {/* Quiet Engineering Footer CTA */}
+  <section>
+    <div class="mx-auto flex max-w-[1360px] flex-col items-start justify-between gap-6 px-4 py-14 sm:flex-row sm:items-center sm:px-6">
       <div>
-        <h2 class="text-[22px] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
-          Start compiling zero-overhead Exp today.
+        <h2 class="text-[21px] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
+          Inspect the compiler output yourself.
         </h2>
         <p class="mt-1.5 text-[14.5px] text-[var(--ink-secondary)]">
-          Explore the interactive browser playground or dive straight into the Getting Started guide.
+          Try the full Odin compiler via WebAssembly in your browser, or build the 2.14 MB native
+          binary from source in under two seconds.
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-3">
@@ -345,13 +313,13 @@ const diPreset = HERO_TABS.find((p) => p.id === "compile-time-di")!;
           href="/playground"
           class="inline-flex h-10 items-center rounded-lg bg-[var(--ink-primary)] px-5 text-[14px] font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
         >
-          Launch Playground
+          Open Playground
         </a>
         <a
           href="/docs/getting-started"
-          class="inline-flex h-10 items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-5 text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+          class="inline-flex h-10 items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
         >
-          Getting Started →
+          Getting Started
         </a>
       </div>
     </div>

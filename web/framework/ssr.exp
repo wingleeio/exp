@@ -1,0 +1,115 @@
+-- Exp Zero-DOM Server-Side Rendering (SSR) & Streaming SSR (100% Exp)
+-- Runs on Node, Bun, Deno, Cloudflare Workers, or browsers with zero DOM dependency.
+
+import col = "web/collections"
+
+#extern(js, method: "replaceAll", raw: true)
+fn strReplaceAll(s: String, search: String, rep: String) -> String
+end
+
+tagNameRe = col.newRegExp("^[a-zA-Z][a-zA-Z0-9-]*$", "")
+attrNameRe = col.newRegExp("^[a-zA-Z_:][a-zA-Z0-9_.:-]*$", "")
+
+export fn isValidTag(tag: String) -> Bool
+    tagNameRe.test(tag)
+end
+
+export fn isValidAttrName(name: String) -> Bool
+    attrNameRe.test(name)
+end
+
+export fn escapeHtml(s: String) -> String
+    a = strReplaceAll(s, "&", "&amp;")
+    b = strReplaceAll(a, "<", "&lt;")
+    c = strReplaceAll(b, ">", "&gt;")
+    d = strReplaceAll(c, "\"", "&quot;")
+    strReplaceAll(d, "'", "&#39;")
+end
+
+export fn escapeAttr(s: String) -> String
+    escapeHtml(s)
+end
+
+export struct SsrAttr
+    name: String
+    value: String
+end
+
+export fn attr(name: String, value: String) -> SsrAttr
+    SsrAttr(name: name, value: value)
+end
+
+export fn ssrEl(tag: String, attrs: List<SsrAttr>, innerHtml: String) -> String
+    if not isValidTag(tag) then
+        return ""
+    end
+    parts: col.MutArray<String> = col.newMutArray()
+    _ = parts.push("<{tag}")
+    for a in attrs do
+        if isValidAttrName(a.name) then
+            _ = parts.push(" {a.name}=\"{escapeAttr(a.value)}\"")
+        end
+    end
+    _ = parts.push(">{innerHtml}</{tag}>")
+    parts.join("")
+end
+
+export fn ssrVoidEl(tag: String, attrs: List<SsrAttr>) -> String
+    if not isValidTag(tag) then
+        return ""
+    end
+    parts: col.MutArray<String> = col.newMutArray()
+    _ = parts.push("<{tag}")
+    for a in attrs do
+        if isValidAttrName(a.name) then
+            _ = parts.push(" {a.name}=\"{escapeAttr(a.value)}\"")
+        end
+    end
+    _ = parts.push(">")
+    parts.join("")
+end
+
+-- Hydration marker wrapping a text or element slot so client hydrate() adopts it in-place
+export fn ssrTextSlot(slotId: Int, text: String) -> String
+    "<!--exp:h:{slotId}-->{escapeHtml(text)}<!--/exp:h:{slotId}-->"
+end
+
+export fn ssrHydrateEl(
+    slotId: Int,
+    tag: String,
+    attrs: List<SsrAttr>,
+    innerHtml: String,
+) -> String
+    if not isValidTag(tag) then
+        return ""
+    end
+    parts: col.MutArray<String> = col.newMutArray()
+    _ = parts.push("<{tag} data-exp-h=\"{slotId}\"")
+    for a in attrs do
+        if isValidAttrName(a.name) then
+            _ = parts.push(" {a.name}=\"{escapeAttr(a.value)}\"")
+        end
+    end
+    _ = parts.push(">{innerHtml}</{tag}>")
+    parts.join("")
+end
+
+export fn renderToString(render: () -> String) -> String
+    render()
+end
+
+-- Progressive streaming SSR: emits shell immediately, awaits each async suspense boundary
+-- using Exp structured Async concurrency, and flushes chunks in order.
+export fn renderToStream(
+    shellHead: String,
+    boundaries: List<() -> String ! {Async}>,
+    shellTail: String,
+    onChunk: (String) -> Unit,
+) ! {Async}
+    onChunk(shellHead)
+    for boundary in boundaries do
+        chunk = boundary()
+        onChunk(chunk)
+    end
+    onChunk(shellTail)
+end

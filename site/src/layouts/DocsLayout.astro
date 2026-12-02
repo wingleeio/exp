@@ -8,9 +8,10 @@ interface Props {
   description: string;
   section?: string;
   headings?: TocHeading[];
+  wide?: boolean;
 }
 
-const { title, description, section = "Documentation", headings = [] } = Astro.props;
+const { title, description, section = "Documentation", headings = [], wide = false } = Astro.props;
 const currentPath = Astro.url.pathname.replace(/\/$/, "") || "/docs";
 const { prev, next } = getPrevNextDocs(currentPath);
 ---
@@ -46,7 +47,7 @@ const { prev, next } = getPrevNextDocs(currentPath);
                         <span>{item.title}</span>
                         {item.badge && (
                           <span
-                            class={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                            class={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
                               active
                                 ? "bg-[var(--accent-pure-bg)] text-[var(--accent-pure)]"
                                 : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
@@ -66,10 +67,10 @@ const { prev, next } = getPrevNextDocs(currentPath);
       </nav>
     </aside>
 
-    {/* Center Main Prose Column */}
-    <main class="min-w-0 flex-1 py-10 lg:px-12 xl:px-14">
-      <article class="docs-prose mx-auto max-w-[72ch]">
-        <div class="mb-3 flex items-center gap-2 font-mono text-[11.5px] font-medium text-[var(--accent-effect)]">
+    {/* Center Main Content Column (68ch prose lines, wider ceiling for tables/charts/side-by-side) */}
+    <main class="min-w-0 flex-1 py-10 lg:px-10 xl:px-12">
+      <article class={`docs-prose mx-auto ${wide ? "max-w-[960px]" : "max-w-[840px]"}`}>
+        <div class="mb-3 flex items-center gap-2 font-mono text-[11.5px] font-medium uppercase tracking-[0.06em] text-[var(--accent-effect)]">
           <span>{section}</span>
         </div>
         <h1>{title}</h1>
@@ -88,7 +89,7 @@ const { prev, next } = getPrevNextDocs(currentPath);
                 href={prev.href}
                 class="group flex flex-col gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 no-underline transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
               >
-                <span class="font-mono text-[11px] text-[var(--ink-muted)]">← Previous</span>
+                <span class="font-mono text-[11px] text-[var(--ink-muted)]">Previous</span>
                 <span class="text-[14.5px] font-semibold text-[var(--ink-primary)] group-hover:text-[var(--accent-effect)] transition-colors">
                   {prev.title}
                 </span>
@@ -101,7 +102,7 @@ const { prev, next } = getPrevNextDocs(currentPath);
                 href={next.href}
                 class="group flex flex-col items-end gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 text-right no-underline transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
               >
-                <span class="font-mono text-[11px] text-[var(--ink-muted)]">Next →</span>
+                <span class="font-mono text-[11px] text-[var(--ink-muted)]">Next</span>
                 <span class="text-[14.5px] font-semibold text-[var(--ink-primary)] group-hover:text-[var(--accent-effect)] transition-colors">
                   {next.title}
                 </span>

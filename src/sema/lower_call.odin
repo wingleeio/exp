@@ -493,6 +493,11 @@ lower_prelude_fn_call :: proc(
 		return id
 	case .Escape:
 		return lower_escape_call_core(lc, res.aux, args, res_ty, sp)
+	case .Ref_Eq:
+		a := lower_expr(lc, base.Node_Id(args[0])) if len(args) > 0 else emit_unit(lc, sp)
+		b := lower_expr(lc, base.Node_Id(args[1])) if len(args) > 1 else emit_unit(lc, sp)
+		id, _ := core_ir.emit_binary(lc.b, .Ref_Eq, a, b, lc.cty_bool, sp)
+		return id
 	case .None, .Test:
 		return emit_unit(lc, sp)
 	}
@@ -649,7 +654,7 @@ lower_prelude_static_call :: proc(
 		return emit_map_op(lc, .From_List, as, res_ty, sp)
 	case .None, .Row_Map, .Row_Fold, .Float_Pi, .Channel_New, .Channel_Bounded, .Semaphore_New,
 		.Async_Scope, .Async_Spawn, .Async_All, .Async_Race, .Async_Timeout, .Async_Retry,
-		.Async_Parallel, .Async_Sleep, .Async_Now, .Async_Yield:
+		.Async_Parallel, .Async_Sleep, .Async_Now, .Async_Yield, .Async_Signal, .Async_On_Cancel:
 		return emit_unit(lc, sp)
 	}
 	return emit_unit(lc, sp)
@@ -1548,7 +1553,8 @@ emit_use_async_static :: proc(
 		return id
 	case .None, .Float_Pi, .Ref_New, .Vector_New, .Vector_From_List, .Bytes_New, .Map_From_List,
 		.String_From_Bytes, .Row_Map, .Row_Fold, .Channel_New, .Channel_Bounded, .Semaphore_New,
-		.Async_Spawn, .Async_All, .Async_Race, .Async_Sleep, .Async_Now, .Async_Yield:
+		.Async_Spawn, .Async_All, .Async_Race, .Async_Sleep, .Async_Now, .Async_Yield,
+		.Async_Signal, .Async_On_Cancel:
 		return emit_unit(lc, sp)
 	}
 	return emit_unit(lc, sp)
@@ -1690,6 +1696,83 @@ compute_use_cont_effects :: proc(
 	return ufl, core_ir.compute_abi_mode(ufl)
 }
 
+@(private = "file")
+collect_used_locals_in_stmts :: proc(
+	lc: ^Lower_Ctx,
+	stmts: []u32,
+	used: []bool,
+) {
+	s := lc.s
+	stack, ok := alloc_zero_slice(lc.scratch, base.Node_Id, base.MAX_NESTING_DEPTH * 4)
+	if !ok {
+		for i := 0; i < len(used); i += 1 {
+			used[i] = true
+		}
+		return
+	}
+	defer free_typed_slice(lc.scratch, stack)
+	sp := u32(0)
+	overflow := false
+	for raw in stmts {
+		if sp < u32(len(stack)) {
+			stack[sp] = base.Node_Id(raw)
+			sp += 1
+		} else {
+			overflow = true
+			break
+		}
+	}
+	for sp > 0 && !overflow {
+		sp -= 1
+		cur := stack[sp]
+		if cur == base.INVALID_NODE || u32(cur) >= u32(len(s.node_res)) {
+			continue
+		}
+		res := s.node_res[u32(cur)]
+		if res.kind == .Local && int(res.id) < len(used) {
+			used[res.id] = true
+		} else if res.kind == .Prelude_Fn && Prelude_Fn_Kind(res.id) == .Escape {
+			if res.aux < s.escape_sites.count {
+				el := s.escape_sites.items[res.aux].exit_local
+				if int(u32(el)) < len(used) {
+					used[u32(el)] = true
+				}
+			}
+		}
+		push_ast_children_for_scan(s.ast_mod, cur, stack, &sp, &overflow)
+	}
+	if overflow {
+		for i := 0; i < len(used); i += 1 {
+			used[i] = true
+		}
+	}
+}
+
+@(private = "file")
+capture_used_use_locals :: proc(
+	lc: ^Lower_Ctx,
+	rest_start: u32,
+	rest_end: u32,
+	cap_exprs: ^Dyn_Buf(base.Core_Id),
+	sp: base.Byte_Span,
+) {
+	used_locs, u_ok := alloc_zero_slice(lc.scratch, bool, u32(len(lc.local_map)))
+	defer if u_ok { free_typed_slice(lc.scratch, used_locs) }
+	if u_ok {
+		stmts := ast.ast_get_extra_slice(lc.s.ast_mod, rest_start, rest_end)
+		collect_used_locals_in_stmts(lc, stmts, used_locs)
+	}
+	for i := u32(1); i < u32(len(lc.local_map)); i += 1 {
+		if lc.local_map[i] != core_ir.INVALID_LOCAL && (!u_ok || used_locs[i]) {
+			cloc := lc.local_map[i]
+			lty := lc.b.locals.items[u32(cloc)].type_id
+			g, _ := core_ir.emit_local_get(lc.b, cloc, lty, sp)
+			_, _ = buf_push(cap_exprs, lc.scratch, g)
+			_, _ = buf_push(&lc.pending_caps, lc.scratch, Local_Sym(i))
+		}
+	}
+}
+
 lower_use_stmt_rest :: proc(
 	lc: ^Lower_Ctx,
 	use_node: base.Node_Id,
@@ -1730,15 +1813,7 @@ lower_use_stmt_rest :: proc(
 	cap_exprs: Dyn_Buf(base.Core_Id)
 	buf_init(&cap_exprs)
 	defer buf_destroy(&cap_exprs, lc.scratch)
-	for i := u32(1); i < u32(len(lc.local_map)); i += 1 {
-		if lc.local_map[i] != core_ir.INVALID_LOCAL {
-			cloc := lc.local_map[i]
-			lty := lc.b.locals.items[u32(cloc)].type_id
-			g, _ := core_ir.emit_local_get(lc.b, cloc, lty, sp)
-			_, _ = buf_push(&cap_exprs, lc.scratch, g)
-			_, _ = buf_push(&lc.pending_caps, lc.scratch, Local_Sym(i))
-		}
-	}
+	capture_used_use_locals(lc, rest_start, rest_end, &cap_exprs, sp)
 	local_caps_len := u16(cap_exprs.count)
 	dicts_start, dicts_len := capture_active_dicts_pub(lc, &cap_exprs, sp)
 	eff_start := lc.pending_eff_caps.count

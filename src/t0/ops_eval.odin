@@ -24,7 +24,7 @@ scan_child_data_ops :: proc(
 		if idx == 0 {
 			return base.Core_Id(mod.extra[d.a]), true
 		}
-	case .Binary_Op, .Record_Extend, .Range_New:
+	case .Binary_Op, .Record_Extend, .Range_New, .Variant_Field_Set:
 		if idx < 2 {
 			return base.Core_Id(mod.extra[d.a + idx]), true
 		}
@@ -120,7 +120,8 @@ scan_child_ctrl_ops :: proc(
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
 		.Record_Get, .Record_Update, .Record_Extend, .Record_Restrict, .Tuple_New, .Tuple_Get,
-		.Variant_New, .Variant_Tag, .Variant_Field, .Option_None, .Option_Some,
+		.Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set, .Option_None,
+		.Option_Some,
 		.Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set, .List_Len,
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
@@ -164,7 +165,8 @@ scan_next_child :: proc(
 			return base.Core_Id(d.a), true
 		}
 		return base.Core_Id(d.b), idx == 1 && base.Core_Id(d.b) != base.INVALID_CORE
-	case .Binary_Op, .Record_Extend, .Range_New, .Record_Get, .Variant_Field, .Record_Update,
+	case .Binary_Op, .Record_Extend, .Range_New, .Record_Get, .Variant_Field, .Variant_Field_Set,
+		.Record_Update,
 		.String_Concat, .Record_New, .Tuple_New, .List_New, .Seq, .Variant_New, .List_Op,
 		.Vector_Op, .Map_Op, .String_Op, .Bytes_Op, .List_Set, .List_Slice, .Map_Set,
 		.Map_New, .If_Branch, .Assert_Eq:
@@ -423,6 +425,7 @@ eval_const_and_leaf :: proc(
 	case .Invalid, .Local_Set, .Unary_Op, .Binary_Op, .String_Concat, .String_Format, .Show_Value,
 		.Eq_Value, .Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
 		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
+		.Variant_Field_Set,
 		.Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set,
 		.List_Len, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get,
 		.Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New,
@@ -489,7 +492,8 @@ eval_bin_int_trapping :: proc(
 		}
 		return val_int(r), true
 	case .Add_Wrap, .Sub_Wrap, .Mul_Wrap, .Add_Float, .Sub_Float, .Mul_Float, .Div_Float,
-		.Rem_Float, .Bit_Or, .Bit_Xor, .Bit_And, .Shl, .Shr, .Ushr, .Eq_Prim, .Neq_Prim, .Lt_Int,
+		.Rem_Float, .Bit_Or, .Bit_Xor, .Bit_And, .Shl, .Shr, .Ushr, .Eq_Prim, .Neq_Prim, .Ref_Eq,
+		.Lt_Int,
 		.Lte_Int, .Gt_Int, .Gte_Int, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float, .Lt_Str,
 		.Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
 		unreachable()
@@ -527,7 +531,8 @@ eval_bin_int_wrap_bit_cmp :: proc(bop: core_ir.Core_Bin_Op, a: i64, b: i64) -> V
 	case .Gte_Int:
 		return val_bool(a >= b)
 	case .Add_Int, .Sub_Int, .Mul_Int, .Div_Int, .Rem_Int, .Add_Float, .Sub_Float, .Mul_Float,
-		.Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim, .Lt_Float, .Lte_Float, .Gt_Float, .Gte_Float,
+		.Div_Float, .Rem_Float, .Eq_Prim, .Neq_Prim, .Ref_Eq, .Lt_Float, .Lte_Float, .Gt_Float,
+		.Gte_Float,
 		.Lt_Str, .Lte_Str, .Gt_Str, .Gte_Str, .And_Bool, .Or_Bool:
 		unreachable()
 	}
@@ -578,6 +583,8 @@ eval_bin_value :: proc(
 		return val_bool(val_eq(vm.mod, lhs, rhs)), true
 	case .Neq_Prim:
 		return val_bool(!val_eq(vm.mod, lhs, rhs)), true
+	case .Ref_Eq:
+		return val_bool(val_ref_eq(lhs, rhs)), true
 	case .And_Bool:
 		return val_bool(lhs.data.bool_val && rhs.data.bool_val), true
 	case .Or_Bool:
@@ -1102,6 +1109,26 @@ step_tuple_and_option :: proc(
 }
 
 @(private = "file")
+step_variant_field_set :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
+	d := vm.mod.data[u32(frame.node_id)]
+	vb := frame.val_base
+	if step_extra_children(vm, f, frame, d.a, 2) {
+		return
+	}
+	vr, ok := as_variant_val(f.vals[vb])
+	if !ok {
+		vm_trap_defect(f, .Unreachable, "expected variant value")
+		return
+	}
+	if int(d.b) >= len(vr.fields) {
+		vm_trap_defect(f, .Index_Bounds, "variant field index out of bounds")
+		return
+	}
+	vr.fields[d.b] = f.vals[vb + 1]
+	finish_eval_node(vm, f, vb, val_unit())
+}
+
+@(private = "file")
 step_variant_ops :: proc(
 	vm: ^T0_VM,
 	f: ^Fiber_State,
@@ -1142,6 +1169,10 @@ step_variant_ops :: proc(
 			return
 		}
 		finish_eval_node(vm, f, vb, val_int(i64(vr.tag)))
+		return
+	}
+	if op == .Variant_Field_Set {
+		step_variant_field_set(vm, f, frame)
 		return
 	}
 	if frame.step == 0 {
@@ -2220,7 +2251,7 @@ step_eval_node :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		step_record_extend_restrict(vm, f, frame, op == .Record_Extend)
 	case .Tuple_New, .Tuple_Get, .Option_Some, .Option_Is_Some, .Option_Unwrap:
 		step_tuple_and_option(vm, f, frame, op)
-	case .Variant_New, .Variant_Tag, .Variant_Field:
+	case .Variant_New, .Variant_Tag, .Variant_Field, .Variant_Field_Set:
 		step_variant_ops(vm, f, frame, op)
 	case .List_New, .List_Get, .List_Len:
 		step_list_new_get_len(vm, f, frame, op)

@@ -345,3 +345,38 @@ test("timeout returns None on virtual clock") do
     assertEq(result, None)
 end
 ```
+
+---
+
+## 10. Zero-overhead Web Platform DOM and structured `AbortSignal` cancellation
+
+```exp
+import dom = "web/dom"
+import html = "web/html"
+import col = "web/collections"
+import net = "web/network"
+
+export fn renderList(root: dom.Element, labels: col.MutArray<String>) -> html.HTMLDivElement
+    doc = dom.document()
+    wrap = html.createDiv(doc, "div")
+    wrap.className = "items"
+    for i in 0..labels.length do
+        row = html.createDiv(doc, "div")
+        row.textContent = labels[i]
+        _ = wrap.appendChild(row)
+    end
+    _ = root.appendChild(wrap)
+    wrap
+end
+
+export fn fetchWithTimeout(url: String, ms: Int) -> Option<String> ! {Async}
+    Async.timeout(ms) do
+        init = col.newJsObject()
+        init["signal"] = Async.signal()
+        resp = net.fetchInit(url, init)
+        resp.text()
+    end
+end
+```
+
+`renderList` compiles to 1:1 native JS (`document.createElement("div")`, `row.textContent = labels[i]`, native `for (i = 0; i < $t0; i++)`) with 0 bytes of emitted runtime helpers and a strict `.d.mts` signature using native DOM types (`Element`, `Array<string>`, `HTMLDivElement`). In `fetchWithTimeout`, `Async.signal()` binds a lazy `AbortController` to the enclosing timeout scope so browser `fetch` aborts immediately when the deadline expires.

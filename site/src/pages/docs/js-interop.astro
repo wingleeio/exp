@@ -3,37 +3,16 @@ import DocsLayout from "../../layouts/DocsLayout.astro";
 import CodeShowcase from "../../components/CodeShowcase.astro";
 import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
+import { HERO_TABS } from "../../data/presets";
 
 const headings = [
-  { id: "extern", text: "Typed foreign bindings (#extern)", depth: 2 as const },
+  { id: "extern", text: "Zero-overhead foreign bindings (#extern)", depth: 2 as const },
   { id: "promise-throws", text: "Promise bridging & exception boundaries", depth: 2 as const },
-  { id: "esm-dts", text: "ES2022+ ESM, Source Map v3 & strict .d.ts", depth: 2 as const },
+  { id: "esm-dts", text: "ES2022+ ESM, Source Map v3 & strict .d.mts", depth: 2 as const },
   { id: "monomorphic-abi", text: "Engine-friendly runtime representation", depth: 2 as const },
 ];
 
-const externExample = `enum FetchError
-    NetworkFailure(String)
-    BadStatus(Int)
-end
-
-type JsResponse = {
-    status: Int
-    ok: Bool
-}
-
-#extern(js, global: "fetch", async: true, throws: FetchError)
-fn jsFetch(url: String) -> JsResponse ! {Async, Fail<FetchError>}
-end
-
-#extern(js, method: "text", async: true, throws: FetchError)
-fn jsResponseText(res: JsResponse) -> String ! {Async, Fail<FetchError>}
-end
-
-export fn getText(url: String) -> String ! {Async, Fail<FetchError>}
-    res = jsFetch(url)
-    if not res.ok then fail(BadStatus(res.status)) end
-    jsResponseText(res)
-end`;
+const webFfiCode = HERO_TABS.find((t) => t.id === "web-ffi-mut")!.code;
 
 const nodeFsExample = `export enum FsError
     MissingFile(String)
@@ -72,78 +51,137 @@ if (res.$ok) {
 
 <DocsLayout
   title="JavaScript & TS Interop"
-  description="Explicit typed #extern boundaries for browser, Node, Bun, and Deno APIs, Promise-to-Async bridging, exception-to-Fail mapping, and strict TypeScript .d.ts emission."
+  description="Zero-overhead #extern bindings for browser, Node, Bun, and Deno APIs, nominal host subtyping, Promise bridging, exception boundaries, and strict .d.mts emission."
   section="Tooling & Backends"
   headings={headings}
 >
-  <h2 id="extern">Typed foreign bindings (<code>#extern</code>)</h2>
+  <h2 id="extern">Zero-overhead foreign bindings (<code>#extern</code>)</h2>
   <p>
-    Exp is not a superset of JavaScript syntax — instead, it interoperates cleanly with the entire
-    npm, browser, Node, Bun, and Deno ecosystem through explicit, typechecked
-    <code>#extern(js, ...)</code> declarations:
+    Exp is not a superset of JavaScript syntax. It interoperates with npm, browsers, Node, Bun, and
+    Deno through explicit, typechecked <code>#extern(js, ...)</code> declarations that compile 1:1
+    to native JS syntax with zero wrapper functions. For all 1,200 pre-generated browser types, see{" "}
+    <a href="/docs/web-platform">Web Platform &amp; Reactive DOM</a>.
   </p>
-  <ul>
-    <li><code>module: "node:fs/promises", name: "readFile"</code> — emits a static ESM <code>import</code> binding.</li>
-    <li><code>global: "fetch"</code> — binds directly to a host global (<code>fetch</code>, <code>crypto</code>, <code>Math</code>, Web APIs).</li>
-    <li><code>method: "text"</code> — calls a method on the first parameter receiver (<code>res.text()</code>).</li>
-  </ul>
 
-  <CodeShowcase code={externExample} title="fetch_interop.exp" runnable={false} />
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Attribute Form</th>
+          <th>Emitted JavaScript</th>
+          <th>Purpose</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>type: "HTMLDivElement", extends: HTMLElement</code></td>
+          <td>Erased at runtime</td>
+          <td>Opaque host type with compile-time nominal subtyping and identity equality (<code>===</code>)</td>
+        </tr>
+        <tr>
+          <td><code>module: "node:fs/promises", name: "readFile"</code></td>
+          <td><code>import {"{ readFile }"} from "node:fs/promises"</code></td>
+          <td>Static ESM import (deduplicated across linked builds)</td>
+        </tr>
+        <tr>
+          <td><code>global: "fetch"</code> / <code>val: "document"</code></td>
+          <td><code>fetch(...)</code> / <code>document</code></td>
+          <td>Direct global function call or host singleton reference</td>
+        </tr>
+        <tr>
+          <td><code>new: "URL", raw: true</code></td>
+          <td><code>new URL(...)</code></td>
+          <td>Direct constructor invocation with zero argument validation shims</td>
+        </tr>
+        <tr>
+          <td><code>get: "textContent"</code> / <code>set: "textContent"</code></td>
+          <td><code>el.textContent</code> / <code>el.textContent = v</code></td>
+          <td>Direct property read and write (add <code>range: "u32"</code> to elide <code>$add64</code>)</td>
+        </tr>
+        <tr>
+          <td><code>method: "append"</code> / <code>instanceof: "URL"</code></td>
+          <td><code>x.append(...)</code> / <code>x instanceof URL</code></td>
+          <td>Direct receiver method call and runtime prototype check</td>
+        </tr>
+        <tr>
+          <td><code>index_get: true</code> / <code>index_set: true</code></td>
+          <td><code>arr[i]</code> / <code>arr[i] = v</code></td>
+          <td>Direct bracket indexing on TypedArrays and <code>MutArray</code></td>
+        </tr>
+        <tr>
+          <td><code>null_none: true</code> / <code>Union2..4&lt;...&gt;</code></td>
+          <td><code>el.insertBefore(n, null)</code></td>
+          <td>Pass JS <code>null</code> for <code>None</code> and pass untagged unions directly</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <CodeShowcase code={webFfiCode} title="web_ffi_zero_overhead.exp" />
 
   <h2 id="promise-throws">Promise bridging &amp; exception boundaries</h2>
   <p>
     Every foreign boundary states its async and error contract explicitly, verified against the
     declared Exp signature (<code>E0055</code> if mismatched):
   </p>
-  <ul>
-    <li>
-      <strong><code>async: true</code>:</strong> bridges a returned JS <code>Promise&lt;T&gt;</code>
-      into Exp's <code>Async</code> effect, emitting a direct <code>await</code> in async JS output
-      and enforcing Exp's Interrupt-Until-Resume cancellation check upon resumption before delivering
-      values to user code.
-    </li>
-    <li>
-      <strong><code>throws: E</code>:</strong> wraps the foreign call in a boundary
-      <code>try/catch</code> converting thrown JS exceptions into typed <code>Fail&lt;E&gt;</code>
-      values that match directly inside <code>fail(Ctor(msg)) =&gt; ...</code> (or explicit
-      <code>Fail.raise(Ctor(msg)) =&gt; ...</code>) handler clauses
-      (preserving constructor tags for single- and multi-variant error types). Without
-      <code>throws</code>, unexpected JS exceptions surface cleanly as defects and run all lexical
-      LIFO cleanups.
-    </li>
-  </ul>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Flag</th>
+          <th>Behavior</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>async: true</code></td>
+          <td>Bridges a returned JS <code>Promise&lt;T&gt;</code> into Exp's <code>Async</code> effect, emitting a direct <code>await</code> and enforcing cancellation checks at the resumption boundary before delivering values.</td>
+        </tr>
+        <tr>
+          <td><code>throws: E</code></td>
+          <td>Wraps the call in a boundary <code>try/catch</code> converting thrown JS exceptions into typed <code>Fail&lt;E&gt;</code> values matched by <code>fail(Ctor(msg)) =&gt; ...</code>. Without <code>throws</code>, unexpected exceptions unwind as defects and run all LIFO cleanups.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
 
   <CodeShowcase code={nodeFsExample} title="node_fs_interop.exp" runnable={false} compact={true} />
 
   <h2 id="esm-dts">ES2022+ ESM, Source Map v3 &amp; strict <code>.d.mts</code> / <code>.d.ts</code></h2>
   <p>
-    Every <code>export</code> declaration in a <code>.exp</code> module emits a clean ES2022+
-    <code>.mjs</code> module, accurate Source Map v3 mappings (<code>.mjs.map</code>), and matching
-    strict TypeScript <code>.d.mts</code> (<code>NodeNext</code> ESM) + <code>.d.ts</code>
-    declarations verified against <code>tsc --noEmit --strict --moduleResolution NodeNext</code>:
+    Every <code>export</code> declaration emits ES2022+ <code>.mjs</code> output, Source Map v3
+    mappings (<code>.mjs.map</code>), and matching strict TypeScript <code>.d.mts</code>{" "}
+    (<code>NodeNext</code> ESM) and <code>.d.ts</code> declarations checked under{" "}
+    <code>tsc --noEmit --strict --moduleResolution NodeNext</code>.
   </p>
-  <ul>
-    <li><strong>Exact 64-bit <code>Int</code> marshaling:</strong> exported functions marshal Exp 64-bit <code>Int</code> values across the TS boundary as exact <code>bigint</code> (range-checked at entry with <code>$inInt</code> / <code>$outInt</code>), preventing silent IEEE-754 53-bit truncation.</li>
-    <li><strong>Typed errors &amp; collections:</strong> fallible exports emit discriminated <code>ExpResult&lt;T, E&gt;</code> (<code>{"{ $ok: true, value } | { $ok: false, error }"}</code>); <code>Map&lt;K, V&gt;</code> marshals to standard JS <code>ReadonlyMap&lt;K, V&gt;</code>; nested options emit lossless <code>ExpOption&lt;T&gt;</code>.</li>
-  </ul>
+  <p>
+    Exported functions marshal 64-bit <code>Int</code> values across the TypeScript boundary as
+    exact <code>bigint</code> (range-checked with <code>$inInt</code> / <code>$outInt</code>),
+    preventing silent 53-bit IEEE-754 truncation. Fallible exports emit discriminated{" "}
+    <code>ExpResult&lt;T, E&gt;</code> (<code>{"{ $ok: true, value } | { $ok: false, error }"}</code>),
+    <code>Map&lt;K, V&gt;</code> marshals to <code>ReadonlyMap&lt;K, V&gt;</code>, and opaque host
+    types emit their real DOM/WebIDL TypeScript interface names (such as <code>URL</code> or{" "}
+    <code>Element</code>).
+  </p>
 
   <CodeBlock lang="ts" title="consumer.mts (NodeNext)" code={tsConsume} />
 
   <h2 id="monomorphic-abi">Engine-friendly runtime representation</h2>
   <p>
-    The JavaScript backend enforces strict engine-friendliness invariants (<code>EXP_STYLE.md §12.5</code>):
+    The JavaScript backend keeps V8 and JSC inline caches monomorphic: canonical record fields are
+    emitted in identical sorted property order, algebraic variants use compact integer tags
+    (<code>$tag: 0, 1, ...</code>), <code>distinct</code> types erase to their underlying value
+    with zero wrapper objects, and emitted output never contains <code>eval</code>,{" "}
+    <code>with</code>, <code>Proxy</code>, <code>arguments</code>, <code>delete</code> on records,
+    or prototype mutation.
   </p>
-  <ul>
-    <li><strong>Monomorphic record shapes:</strong> fields of every canonical row type are emitted in identical sorted property order so V8 hidden classes and JSC structures stay monomorphic.</li>
-    <li><strong>Compact integer variant tags:</strong> algebraic variants use <code>$tag: 0, 1, ...</code>; <code>distinct</code> types erase completely to their underlying value with zero wrapper allocation.</li>
-    <li><strong>Zero deopt patterns:</strong> emitted JS never contains <code>eval</code>, <code>with</code>, <code>Proxy</code>, <code>arguments</code>, <code>delete</code> on records, or prototype mutation.</li>
-  </ul>
 
   <Callout tone="pure" title="Bring your own bundler">
     <p>
-      Exp emits tree-shakeable ES2022+ ESM with zero legacy ES5 downleveling or CommonJS wrappers.
-      Drop emitted <code>.js</code> and <code>.d.ts</code> files directly into Vite, esbuild,
-      Rolldown, Bun, Node, or Cloudflare Workers.
+      Exp emits tree-shakeable ES2022+ ESM marked with <code>/*#__PURE__*/</code> annotations and
+      zero CommonJS wrappers. Drop emitted <code>.mjs</code> and <code>.d.mts</code> files into
+      Vite (with <code>web/vite-plugin-exp</code>), esbuild, Rolldown, Bun, Node, or Cloudflare
+      Workers.
     </p>
   </Callout>
 </DocsLayout>

@@ -1,0 +1,161 @@
+-- Real-World Browser App 03: Rich Code/Text Editor
+-- Selection, Range, Keyboard Shortcuts (Undo/Redo/Indent), and Reactive Stats.
+
+import col = "web/collections"
+import ev = "web/events"
+import dom = "web/dom"
+import html = "web/html"
+import rx = "../../../web/framework/reactive"
+import fdom = "../../../web/framework/dom"
+
+#extern(js, get: "key", raw: true)
+fn evKey(e: ev.Event) -> String
+end
+
+#extern(js, get: "ctrlKey", raw: true)
+fn evCtrl(e: ev.Event) -> Bool
+end
+
+#extern(js, get: "metaKey", raw: true)
+fn evMeta(e: ev.Event) -> Bool
+end
+
+#extern(js, get: "shiftKey", raw: true)
+fn evShift(e: ev.Event) -> Bool
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+fn strLen(s: String) -> Int
+end
+
+#extern(js, method: "split", raw: true)
+fn strSplit(s: String, sep: String) -> col.MutArray<String>
+end
+
+export fn mountApp(root: dom.Element)
+    doc = dom.document()
+    textSig = rx.createSignal("fn main()\n    print(\"hello\")\nend")
+    undoStack: col.MutArray<String> = col.newMutArray()
+    redoStack: col.MutArray<String> = col.newMutArray()
+    selectedTextSig = rx.createSignal("")
+
+    _ = fdom.mount(root, do
+        wrap = html.createDiv(doc, "div")
+        wrap.className = "editor-app"
+
+        toolbar = html.createDiv(doc, "div")
+        undoBtn = html.createButton(doc, "button")
+        undoBtn.id = "btn-undo"
+        undoBtn.textContent = "Undo"
+        redoBtn = html.createButton(doc, "button")
+        redoBtn.id = "btn-redo"
+        redoBtn.textContent = "Redo"
+        selBtn = html.createButton(doc, "button")
+        selBtn.id = "btn-select-first"
+        selBtn.textContent = "Select First Line"
+        _ = toolbar.appendChild(undoBtn)
+        _ = toolbar.appendChild(redoBtn)
+        _ = toolbar.appendChild(selBtn)
+        _ = wrap.appendChild(toolbar)
+
+        editor = html.createHTMLElement(doc, "div")
+        editor.id = "editor"
+        editor.setAttribute("contenteditable", "true")
+        editor.setAttribute("role", "textbox")
+        editor.setAttribute("aria-multiline", "true")
+        editor.textContent = textSig.peek()
+        _ = wrap.appendChild(editor)
+
+        stats = html.createDiv(doc, "div")
+        stats.id = "editor-stats"
+        fdom.bindTextContent(stats, do
+            t = textSig.get()
+            lines = strSplit(t, "\n").length
+            "chars={strLen(t)}:lines={lines}:sel={selectedTextSig.get()}"
+        end)
+        _ = wrap.appendChild(stats)
+
+        commitChange = do |nextText: String|
+            cur = textSig.peek()
+            if cur != nextText then
+                _ = undoStack.push(cur)
+                redoStack.length = 0
+                textSig.set(nextText)
+            end
+        end
+
+        doUndo = do
+            match undoStack.pop() with
+                Some(prev) then
+                    _ = redoStack.push(textSig.peek())
+                    textSig.set(prev)
+                    editor.textContent = prev
+                None then ()
+            end
+        end
+
+        doRedo = do
+            match redoStack.pop() with
+                Some(nxt) then
+                    _ = undoStack.push(textSig.peek())
+                    textSig.set(nxt)
+                    editor.textContent = nxt
+                None then ()
+            end
+        end
+
+        fdom.on(undoBtn, "click", do |_e: ev.Event|
+            doUndo()
+        end)
+        fdom.on(redoBtn, "click", do |_e: ev.Event|
+            doRedo()
+        end)
+
+        -- Use real DOM Range + Selection API to select the first 9 chars ("fn main()")
+        fdom.on(selBtn, "click", do |_e: ev.Event|
+            match editor.firstChild with
+                Some(txtNode) then
+                    rng = doc.createRange()
+                    rng.setStart(txtNode, 0)
+                    rng.setEnd(txtNode, 9)
+                    match html.window().getSelection() with
+                        Some(sel) then
+                            sel.removeAllRanges()
+                            sel.addRange(rng)
+                            selectedTextSig.set(rng.toString())
+                        None then ()
+                    end
+                None then ()
+            end
+        end)
+
+        fdom.on(editor, "input", do |_e: ev.Event|
+            txt = match editor.textContent with
+                Some(s) then s
+                None then ""
+            end
+            commitChange(txt)
+        end)
+
+        fdom.on(editor, "keydown", do |e: ev.Event|
+            k = evKey(e)
+            mod = evCtrl(e) or evMeta(e)
+            if mod and (k == "z" or k == "Z") then
+                e.preventDefault()
+                if evShift(e) then
+                    doRedo()
+                else
+                    doUndo()
+                end
+            else if k == "Tab" then
+                e.preventDefault()
+                cur = textSig.peek()
+                nxt = "    {cur}"
+                commitChange(nxt)
+                editor.textContent = nxt
+            end
+        end)
+
+        fdom.node(wrap)
+    end)
+end

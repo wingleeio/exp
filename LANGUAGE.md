@@ -427,6 +427,7 @@ Functions never carry `async`/`await` syntax. Calling a suspending operation sim
   - `Semaphore.new(n)` with `gate.hold do ... end` (strict permit conservation `available + held + reserved == total` across errors and cancellation, never returning a normal value after cancellation).
   - `Channel.new()` / `Channel.bounded(n)` with `send`, `receive`, `close`, `each`: explicit `OPEN -> CLOSING -> CLOSED/EOF` lifecycle, strict FIFO queued-sender admission (later senders never bypass blocked senders), continuation-linearized in-flight handoff rollback preserving strict FIFO ordering, capacity conservation (`buffered + pending <= capacity`), and terminal non-resurrecting EOF.
   - `Async.sleep(d)`, `Async.now()`, `Async.yield()`, `fiber.cancel()`, `fiber.status()`
+  - `Async.signal() -> AbortSignal ! {Async}` and `Async.onCancel(cb: () -> Unit) -> (() -> Unit) ! {Async}`: lazily allocates a single `AbortController` per enclosing fiber scope on first call and fires `abort()` / cancel callbacks automatically when the scope cancels or times out (zero runtime bytes emitted unless used). If an awaited web API rejects with `AbortError` because its own scope's `AbortSignal` was aborted, the rejection linearizes cleanly as cancellation rather than an uncaught defect.
 - **Determinism:** `exp test` runs with a deterministic virtual clock that advances instantaneously to the next timer deadline, making concurrent and timeout tests fast and reproducible.
 
 ---
@@ -461,23 +462,49 @@ end
 
 ---
 
-## 11. JavaScript / TypeScript interop (`#extern`)
+## 11. Zero-overhead JavaScript, TypeScript, and Web Platform interop
 
-Exp interacts with host JavaScript/TypeScript code through explicit typed `#extern` declarations:
+Exp interacts with host JavaScript, TypeScript, and browser Web Platform APIs through explicit typed `#extern` declarations that compile 1:1 to native JavaScript expressions with zero wrapper objects, zero proxies, zero reflection, and zero runtime bytes:
 
 ```exp
+#extern(js, type: "EventTarget")
+export type EventTarget
+
+#extern(js, type: "Node", extends: EventTarget)
+export type Node
+
+#extern(js, type: "Element", extends: Node)
+export type Element
+
+#extern(js, val: "document", raw: true)
+export fn document() -> Document
+end
+
+#extern(js, get: "textContent", raw: true)
+export fn Node.textContent(self) -> Option<String>
+end
+
+#extern(js, set: "textContent", raw: true)
+export fn Node.setTextContent(self, value: String)
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+export fn MutArray.length<t>(self) -> Int
+end
+
 #extern(js, module: "node:fs/promises", name: "readFile", async: true, throws: JsError)
 fn rawReadFile(path: String, encoding: String) -> String ! {Async, Fail<JsError>}
 end
-
-#extern(js, global: "fetch", async: true, throws: NetworkError)
-fn rawFetch(url: String) -> JsResponse ! {Async, Fail<NetworkError>}
-end
 ```
 
-- `async: true` bridges a returned JS `Promise<T>` into Exp's `Async` effect (lowering directly to `await` in async JS output).
-- `throws: E` wraps the call boundary to catch thrown JS exceptions and convert them into typed `Fail<E>` values; without `throws`, unexpected JS exceptions surface as defects.
-- Every `export` declaration emits an ES module export and a matching strict TypeScript `.d.ts` declaration.
+- **Opaque host types and nominal inheritance:** `#extern(js, type: "HTMLDivElement", extends: HTMLElement)` declares a zero-cost host type whose subtyping hierarchy (`HTMLDivElement <: HTMLElement <: Element <: Node <: EventTarget`) is checked at compile time and erased completely in JS. Opaque types support unboxed `Option<T>` (`T | undefined`), `===` identity equality via `Eq` and `refEq(a, b)`, and user-defined affine `fn Handle.close(self)` destructors.
+- **Zero-overhead binding forms (`raw: true`):** `val:`, `global:`, `new:`, `method:`, `get:`, `set:`, `index_get: true`, `index_set: true`, `instanceof:`, `identity: true` (zero-cost value cast), plus ESM imports (`module:` with `name:`, `default: true`, `namespace: true`, `side_effect:`, and `dynamic_import: true`).
+- **Marshaling and range metadata:** `null_none: true` converts `None` arguments to JS `null` and normalizes `null`/`undefined` returns to unboxed `Option<T>`; `omit_undefined: true` strips trailing `None` optional arguments; `variadic: true` spreads the final array argument; `range: "u32"` or `"i32"` enables safe-int53 range proof so loops like `for i in 0..arr.length do` emit raw `for (i = 0; i < arr.length; i++)` with zero `$add64` calls.
+- **Untagged JS unions:** built-in `Union2<a, b>`, `Union3<a, b, c>`, and `Union4<a, b, c, d>` accept any arm (including subtypes) directly at zero runtime cost and emit `(A | B)` in `.d.mts`.
+- **Opt-in `mut` struct fields:** marking specific fields `mut` inside a `struct` enables in-place mutation (`c.value = next`) across shared references and closures, compiling single-constructor mutable structs to monomorphic zero-`$tag` JS objects (`{ value: 0, version: 0 }`) while preserving value semantics for immutable structs, `List`, `Vector`, and `Map`.
+- **Async and error boundaries:** `async: true` bridges a returned JS `Promise<T>` into Exp's `Async` effect; `throws: E` catches thrown JS exceptions (matching `DOMException.name` / `Error.name` to enum constructors) and converts them into typed `Fail<E>` values.
+- **Authoritative Web Platform bindings and `.d.ts` import:** `stdlib/web/` provides 16 acyclic modules generated from pinned W3C `@webref/idl`, `@mdn/browser-compat-data`, and TypeScript `lib.dom.d.ts` (see `docs/web-api-coverage.md`), importable directly via `import dom = "web/dom"`. Arbitrary third-party `.d.ts` declarations can be converted with `node tools/dts_to_exp.mjs`.
+- **TypeScript output:** every `export` declaration emits an ES module export, a strict `.d.mts` declaration, and multi-source Source Map v3.
 
 ---
 
@@ -489,11 +516,11 @@ item         ::= importDecl | attr* 'export'? (fnDecl | typeDecl | structDecl | 
 importDecl   ::= 'import' (ident '=')? stringLit
 attr         ::= '#' ident ('(' args ')')?
 fnDecl       ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
-typeDecl     ::= 'type' Upper typeParams? '=' ( 'distinct' type | '{' fieldDecl* ('|' ident)? '}' | type )
+typeDecl     ::= 'type' Upper typeParams? ('=' ( 'distinct' type | '{' fieldDecl* ('|' ident)? '}' | type ))?
 structDecl   ::= 'struct' Upper typeParams? fieldDecl* 'end'
 enumDecl     ::= 'enum' Upper typeParams? ctorDecl* 'end'
 traitDecl    ::= 'trait' Upper typeParams? fnSig* 'end'
-fieldDecl    ::= ident ':' type ('=' expr)?
+fieldDecl    ::= 'mut'? ident ':' type ('=' expr)?
 binding      ::= (Upper '.')? ident (':' type)? '=' expr
 effectDecl   ::= 'effect' Upper typeParams? opSig* 'end'
 handlerDecl   ::= 'handler' Upper ('(' params ')')? ':' type block? handlerMethod* 'end'

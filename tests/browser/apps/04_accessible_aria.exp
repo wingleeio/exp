@@ -1,0 +1,317 @@
+-- Real-World Browser App 04: Accessible WAI-ARIA Dialog, Roving Tabs, Combobox & Drag-and-Drop
+-- Verifies keyboard navigation, focus trapping, focus return, ARIA attributes, live announcements,
+-- and drag-and-drop list reordering.
+
+import col = "web/collections"
+import ev = "web/events"
+import dom = "web/dom"
+import html = "web/html"
+import rx = "../../../web/framework/reactive"
+import fdom = "../../../web/framework/dom"
+
+#extern(js, get: "key", raw: true)
+fn evKey(e: ev.Event) -> String
+end
+
+#extern(js, get: "dataTransfer", raw: true)
+fn evDataTransfer(e: ev.Event) -> Option<ev.DataTransfer>
+end
+
+#extern(js, method: "toLowerCase", raw: true)
+fn strLower(s: String) -> String
+end
+
+#extern(js, global: "parseInt", raw: true, range: "i32")
+fn parseInt10(s: String, radix: Int) -> Int
+end
+
+export fn mountApp(root: dom.Element)
+    doc = dom.document()
+    announcer = fdom.createLiveAnnouncer(doc)
+
+    dialogOpen = rx.createSignal(false)
+    activeTab = rx.createSignal(0)
+    comboOpen = rx.createSignal(false)
+    comboQuery = rx.createSignal("")
+    comboActive = rx.createSignal(0)
+    comboChosen = rx.createSignal("")
+
+    allFruits: col.MutArray<String> = col.newMutArray()
+    _ = allFruits.push("Apple")
+    _ = allFruits.push("Apricot")
+    _ = allFruits.push("Banana")
+    _ = allFruits.push("Blueberry")
+
+    dndOrder: col.MutArray<String> = col.newMutArray()
+    _ = dndOrder.push("Alpha")
+    _ = dndOrder.push("Beta")
+    _ = dndOrder.push("Gamma")
+    dndSig: rx.Signal<col.MutArray<String>> = rx.createSignal(dndOrder)
+
+    _ = fdom.mount(root, do
+        wrap = html.createDiv(doc, "div")
+        wrap.className = "aria-app"
+
+        -- 1. Accessible Modal Dialog with Focus Trap & Return Focus
+        openBtn = html.createButton(doc, "button")
+        openBtn.id = "open-dialog"
+        openBtn.textContent = "Open Settings"
+        fdom.on(openBtn, "click", do |_e: ev.Event|
+            dialogOpen.set(true)
+            announcer.announce("Settings dialog opened")
+        end)
+        _ = wrap.appendChild(openBtn)
+
+        fdom.show(
+            wrap,
+            do
+                dialogOpen.get()
+            end,
+            do
+                dlg = html.createHTMLElement(doc, "div")
+                dlg.id = "aria-dialog"
+                dlg.setAttribute("role", "dialog")
+                dlg.setAttribute("aria-modal", "true")
+                dlg.setAttribute("aria-label", "Settings")
+
+                btn1 = html.createButton(doc, "button")
+                btn1.id = "dlg-first"
+                btn1.textContent = "Save"
+                btn2 = html.createButton(doc, "button")
+                btn2.id = "dlg-last"
+                btn2.textContent = "Close"
+                fdom.on(btn2, "click", do |_e: ev.Event|
+                    dialogOpen.set(false)
+                    announcer.announce("Settings dialog closed")
+                end)
+                _ = dlg.appendChild(btn1)
+                _ = dlg.appendChild(btn2)
+
+                -- Attach trap after node enters DOM via microtask/render setup
+                trapDispose = Ref.new(do
+                    ()
+                end)
+                rx.onCleanup(do
+                    d = trapDispose.get()
+                    d()
+                end)
+                -- Synchronously install keyboard listener on dlg; focus moves once appended
+                releaseTrap = fdom.setupFocusTrap(dlg, do
+                    dialogOpen.set(false)
+                end)
+                trapDispose.set(releaseTrap)
+                fdom.node(dlg)
+            end,
+        )
+
+        -- 2. Roving Tabindex Tabs
+        tabList = html.createDiv(doc, "div")
+        tabList.id = "tablist"
+        tabList.setAttribute("role", "tablist")
+        tabEls: col.MutArray<html.HTMLElement> = col.newMutArray()
+        tabNames: col.MutArray<String> = col.newMutArray()
+        _ = tabNames.push("Overview")
+        _ = tabNames.push("Metrics")
+        _ = tabNames.push("Logs")
+
+        for i in 0..tabNames.length do
+            tBtn = html.createButton(doc, "button")
+            tBtn.id = "tab-{i}"
+            tBtn.setAttribute("role", "tab")
+            tBtn.setAttribute("aria-controls", "panel-{i}")
+            tBtn.textContent = tabNames[i]
+            idx = i
+            fdom.on(tBtn, "click", do |_e: ev.Event|
+                activeTab.set(idx)
+                for j in 0..tabEls.length do
+                    if j == idx then
+                        tabEls[j].tabIndex = 0
+                        tabEls[j].setAttribute("aria-selected", "true")
+                    else
+                        tabEls[j].tabIndex = -1
+                        tabEls[j].setAttribute("aria-selected", "false")
+                    end
+                end
+            end)
+            _ = tabEls.push(tBtn)
+            _ = tabList.appendChild(tBtn)
+        end
+        cleanTabs = fdom.setupRovingTabindex(tabList, tabEls, true, activeTab)
+        rx.onCleanup(cleanTabs)
+        _ = wrap.appendChild(tabList)
+
+        tabPanel = html.createDiv(doc, "div")
+        tabPanel.id = "active-tabpanel"
+        tabPanel.setAttribute("role", "tabpanel")
+        fdom.bindTextContent(tabPanel, do
+            "panel:{tabNames[activeTab.get()]}"
+        end)
+        _ = wrap.appendChild(tabPanel)
+
+        -- 3. Accessible ARIA Combobox
+        comboInput = html.createInput(doc, "input")
+        comboInput.id = "combo-input"
+        comboInput.setAttribute("role", "combobox")
+        comboInput.setAttribute("aria-autocomplete", "list")
+        comboInput.setAttribute("aria-controls", "combo-list")
+        fdom.bindAttr(comboInput, "aria-expanded", do
+            if comboOpen.get() then Some("true") else Some("false") end
+        end)
+        _ = wrap.appendChild(comboInput)
+
+        comboList = doc.createElement("ul")
+        comboList.id = "combo-list"
+        comboList.setAttribute("role", "listbox")
+        _ = wrap.appendChild(comboList)
+
+        comboResult = html.createDiv(doc, "div")
+        comboResult.id = "combo-result"
+        fdom.bindTextContent(comboResult, do
+            "chosen:{comboChosen.get()}"
+        end)
+        _ = wrap.appendChild(comboResult)
+
+        filteredFruits = do
+            q = strLower(comboQuery.get())
+            out: col.MutArray<String> = col.newMutArray()
+            for i in 0..allFruits.length do
+                f = allFruits[i]
+                if q == "" or strLower(f).contains(q) then
+                    _ = out.push(f)
+                end
+            end
+            out
+        end
+
+        fdom.reconcileKeyed(
+            comboList,
+            filteredFruits,
+            (s: String) => s,
+            do |fruit: String|
+                li = doc.createElement("li")
+                li.id = "opt-{strLower(fruit)}"
+                li.setAttribute("role", "option")
+                li.textContent = fruit
+                fdom.bindAttr(li, "aria-selected", do
+                    fs = filteredFruits()
+                    act = comboActive.get()
+                    if act >= 0 and act < fs.length and fs[act] == fruit then
+                        Some("true")
+                    else
+                        Some("false")
+                    end
+                end)
+                fdom.node(li)
+            end,
+        )
+
+        fdom.on(comboInput, "input", do |_e: ev.Event|
+            comboQuery.set(comboInput.value)
+            comboOpen.set(true)
+            comboActive.set(0)
+            fs = filteredFruits()
+            if fs.length > 0 then
+                comboInput.setAttribute("aria-activedescendant", "opt-{strLower(fs[0])}")
+            end
+        end)
+        fdom.on(comboInput, "keydown", do |e: ev.Event|
+            k = evKey(e)
+            fs = filteredFruits()
+            if k == "ArrowDown" then
+                e.preventDefault()
+                comboOpen.set(true)
+                if fs.length > 0 then
+                    nxt = (comboActive.peek() + 1) % fs.length
+                    comboActive.set(nxt)
+                    comboInput.setAttribute("aria-activedescendant", "opt-{strLower(fs[nxt])}")
+                end
+            else if k == "ArrowUp" then
+                e.preventDefault()
+                if fs.length > 0 then
+                    nxt = (comboActive.peek() - 1 + fs.length) % fs.length
+                    comboActive.set(nxt)
+                    comboInput.setAttribute("aria-activedescendant", "opt-{strLower(fs[nxt])}")
+                end
+            else if k == "Enter" then
+                e.preventDefault()
+                act = comboActive.peek()
+                if act >= 0 and act < fs.length then
+                    val = fs[act]
+                    comboChosen.set(val)
+                    comboInput.value = val
+                    comboOpen.set(false)
+                    announcer.announce("Selected {val}")
+                end
+            else if k == "Escape" then
+                comboOpen.set(false)
+                comboInput.removeAttribute("aria-activedescendant")
+            end
+        end)
+
+        -- 4. Drag & Drop Reorderable List
+        dndList = doc.createElement("ul")
+        dndList.id = "dnd-list"
+        _ = wrap.appendChild(dndList)
+        dndStatus = html.createDiv(doc, "div")
+        dndStatus.id = "dnd-status"
+        fdom.bindTextContent(dndStatus, do
+            dndSig.get().join(",")
+        end)
+        _ = wrap.appendChild(dndStatus)
+
+        dragFromIdx = Ref.new(-1)
+        fdom.reconcileKeyed(
+            dndList,
+            do
+                dndSig.get()
+            end,
+            (s: String) => s,
+            do |item: String|
+                li = html.createHTMLElement(doc, "li")
+                li.setAttribute("draggable", "true")
+                li.setAttribute("data-item", item)
+                li.textContent = item
+                fdom.on(li, "dragstart", do |e: ev.Event|
+                    cur = dndSig.peek()
+                    idx = cur.indexOf(item)
+                    dragFromIdx.set(idx)
+                    match evDataTransfer(e) with
+                        Some(dt) then dt.setData("text/plain", "{idx}")
+                        None then ()
+                    end
+                end)
+                fdom.on(li, "dragover", do |e: ev.Event|
+                    e.preventDefault()
+                end)
+                fdom.on(li, "drop", do |e: ev.Event|
+                    e.preventDefault()
+                    fromIdx = dragFromIdx.get()
+                    match evDataTransfer(e) with
+                        Some(dt) then
+                            raw = dt.getData("text/plain")
+                            if raw != "" then
+                                fromIdx = parseInt10(raw, 10)
+                            end
+                        None then ()
+                    end
+                    cur = dndSig.peek()
+                    toIdx = cur.indexOf(item)
+                    if fromIdx >= 0 and toIdx >= 0 and fromIdx != toIdx then
+                        next: col.MutArray<String> = col.newMutArray()
+                        for i in 0..cur.length do
+                            if i != fromIdx then
+                                _ = next.push(cur[i])
+                            end
+                        end
+                        moved = cur[fromIdx]
+                        _ = next.spliceInsert(toIdx, 0, moved)
+                        dndSig.setForce(next)
+                    end
+                end)
+                fdom.node(li)
+            end,
+        )
+
+        fdom.node(wrap)
+    end)
+end

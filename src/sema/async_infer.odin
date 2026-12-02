@@ -417,6 +417,21 @@ infer_async_timeout :: proc(
 	return opt
 }
 
+@(private = "file")
+infer_async_on_cancel :: proc(s: ^Sema, args: []u32, span: base.Byte_Span) -> base.Type_Id {
+	add_async_effect(s, span)
+	cb_want, _ := tp_new_fn(&s.tp, nil, TY_UNIT, ROW_EMPTY_EFF, ROW_EMPTY_ERR)
+	if len(args) != 1 {
+		emit_sema_error(s, .E0040_Arity_Mismatch, span, "Async.onCancel expects 1 callback")
+		return cb_want
+	}
+	cb_n := base.Node_Id(args[0])
+	got := infer_expr(s, cb_n, cb_want)
+	emit_unify_diag(s, unify_types(&s.uc, got, cb_want), ast.ast_get_span(s.ast_mod, cb_n))
+	mark_esc_first_class(s, s.node_esc[u32(cb_n)])
+	return cb_want
+}
+
 infer_async_static_call :: proc(
 	s: ^Sema,
 	call_node: base.Node_Id,
@@ -467,6 +482,14 @@ infer_async_static_call :: proc(
 			emit_sema_error(s, .E0040_Arity_Mismatch, span, "Async.yield expects 0 arguments")
 		}
 		return TY_UNIT
+	case .Async_Signal:
+		add_async_effect(s, span)
+		if len(args) != 0 {
+			emit_sema_error(s, .E0040_Arity_Mismatch, span, "Async.signal expects 0 arguments")
+		}
+		return s.ty_abort_signal
+	case .Async_On_Cancel:
+		return infer_async_on_cancel(s, args, span)
 	case .None, .Float_Pi, .Ref_New, .Vector_New, .Vector_From_List, .Bytes_New, .Map_From_List,
 		.String_From_Bytes, .Row_Map, .Row_Fold, .Channel_New, .Channel_Bounded, .Semaphore_New:
 		unreachable()

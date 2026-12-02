@@ -5,15 +5,15 @@ import { DOCS_SIDEBAR } from "../../data/navigation";
 
 <DocsLayout
   title="Exp Documentation"
-  description="Complete specification, architectural guides, Effect-TS migration comparisons, and verified benchmark results for the Exp language."
+  description="Language specification, Web Platform integration guide, Effect-TS comparison, toolchain reference, and verified benchmark results."
   section="Overview"
 >
   <p>
-    Exp is a statically typed, effect-inferred application language using <code>.exp</code> source
-    files. Its pure Odin compiler infers exact Hindley–Milner types, scoped-label record and effect
-    rows, restrictable typed error sets, affine resource ownership, and escape modes — compiling
-    through a single verified Core IR to zero-overhead ES2022+ JavaScript, strict TypeScript
-    <code>.d.ts</code>, and standalone C99.
+    Exp is a statically typed, effect-inferred language using <code>.exp</code> source files. Its
+    Odin compiler infers exact Hindley-Milner types, scoped-label record and effect rows,
+    restrictable typed error sets, affine resource ownership, and escape modes. Every frontend pass
+    lowers into one verified Core IR that targets ES2022+ JavaScript, strict TypeScript{" "}
+    <code>.d.mts</code> declarations, and standalone C99.
   </p>
 
   <div class="mt-8 space-y-8 not-prose">
@@ -35,7 +35,7 @@ import { DOCS_SIDEBAR } from "../../data/navigation";
                       {item.title}
                     </span>
                     {item.badge && (
-                      <span class="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-pure)]">
+                      <span class="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-[var(--accent-pure)]">
                         {item.badge}
                       </span>
                     )}

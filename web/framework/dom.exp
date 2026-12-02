@@ -1,0 +1,783 @@
+-- Exp Zero-Overhead DOM Renderer, O(N log N) LIS Keyed Reconciler & WAI-ARIA Primitives
+-- 100% Exp, compiles to 1:1 native vanilla JS DOM operations with 0 VDOM overhead.
+
+import col = "web/collections"
+import ev = "web/events"
+import css = "web/cssom"
+import dom = "web/dom"
+import html = "web/html"
+import sched = "web/scheduling"
+import rx = "./reactive"
+
+-- Fast <template> cloning (identical strategy to SolidJS / Svelte 5)
+export struct Template
+    htmlStr: String
+    mut proto: Option<dom.Node>
+end
+
+export fn createTemplate(htmlStr: String) -> Template
+    Template(htmlStr: htmlStr, proto: None)
+end
+
+export fn node(n: dom.Node) -> dom.Node
+    n
+end
+
+export fn Template.clone(self) -> dom.Node
+    match self.proto with
+        Some(n) then n.cloneDeep(true)
+        None then
+            tpl = html.createTemplate(dom.document(), "template")
+            tpl.innerHTML = self.htmlStr
+            first = match tpl.content.firstChild with
+                Some(n) then n
+                None then dom.document().createTextNode("")
+            end
+            self.proto = Some(first)
+            first.cloneDeep(true)
+    end
+end
+
+-- Fine-grained DOM bindings (auto-cleaned via active reactive owner)
+#extern(js, set: "data", raw: true)
+fn setTextData(node: dom.Node, v: String)
+end
+
+#extern(js, get: "key", raw: true)
+fn eventKey(e: ev.Event) -> String
+end
+
+#extern(js, get: "shiftKey", raw: true)
+fn eventShiftKey(e: ev.Event) -> Bool
+end
+
+export fn bindText(node: dom.Node, read: () -> String)
+    prev: Ref<Option<String>> = Ref.new(None)
+    _ = rx.createRenderEffect(do
+        next = read()
+        changed = match prev.get() with
+            Some(p) then p != next
+            None then true
+        end
+        if changed then
+            prev.set(Some(next))
+            setTextData(node, next)
+        end
+    end)
+end
+
+export fn bindTextContent(el: dom.Node, read: () -> String)
+    prev: Ref<Option<String>> = Ref.new(None)
+    _ = rx.createRenderEffect(do
+        next = read()
+        changed = match prev.get() with
+            Some(p) then p != next
+            None then true
+        end
+        if changed then
+            prev.set(Some(next))
+            el.textContent = next
+        end
+    end)
+end
+
+export fn bindAttr(el: dom.Element, name: String, read: () -> Option<String>)
+    _ = rx.createRenderEffect(do
+        match read() with
+            Some(v) then el.setAttribute(name, v)
+            None then el.removeAttribute(name)
+        end
+    end)
+end
+
+export fn bindClassName(el: dom.Element, read: () -> String)
+    prev: Ref<Option<String>> = Ref.new(None)
+    _ = rx.createRenderEffect(do
+        next = read()
+        changed = match prev.get() with
+            Some(p) then p != next
+            None then true
+        end
+        if changed then
+            prev.set(Some(next))
+            el.className = next
+        end
+    end)
+end
+
+export fn bindClass(el: dom.Element, cls: String, read: () -> Bool)
+    _ = rx.createRenderEffect(do
+        if read() then
+            el.classList.add(cls)
+        else
+            el.classList.remove(cls)
+        end
+    end)
+end
+
+export fn bindStyle(el: html.HTMLElement, prop: String, read: () -> String)
+    _ = rx.createRenderEffect(do
+        el.style.setProperty(prop, read())
+    end)
+end
+
+export fn on(target: ev.EventTarget, eventName: String, cb: (ev.Event) -> Unit)
+    target.addEventListener(eventName, cb)
+    rx.onCleanup(do
+        target.removeEventListener(eventName, cb)
+    end)
+end
+
+-- Delegated event helper: attaches ONE listener per container, dispatches via target lookup.
+export fn onDelegated(
+    root: dom.Element,
+    eventName: String,
+    cb: (dom.Element, ev.Event) -> Unit,
+)
+    listener = do |e: ev.Event|
+        match e.target with
+            Some(tgt) then
+                if dom.isElement(html.nodeAsHTMLElement(html.targetAsElement(tgt))) then
+                    cb(html.targetAsElement(tgt), e)
+                end
+            None then ()
+        end
+    end
+    root.addEventListener(eventName, listener)
+    rx.onCleanup(do
+        root.removeEventListener(eventName, listener)
+    end)
+end
+
+-- Conditional mounting with automatic root disposal
+export fn show(parent: dom.Node, whenCond: () -> Bool, render: () -> dom.Node)
+    anchor = dom.document().createComment("exp:show")
+    _ = parent.appendChild(anchor)
+    mountedNode: Ref<Option<dom.Node>> = Ref.new(None)
+    mountedDispose: Ref<Option<() -> Unit>> = Ref.new(None)
+    _ = rx.createRenderEffect(do
+        active = whenCond()
+        match mountedNode.get() with
+            Some(curNode) then
+                if not active then
+                    match mountedDispose.get() with
+                        Some(d) then d()
+                        None then ()
+                    end
+                    _ = parent.removeChild(curNode)
+                    mountedNode.set(None)
+                    mountedDispose.set(None)
+                end
+            None then
+                if active then
+                    rx.createRoot(do |disp: () -> Unit|
+                        node = render()
+                        _ = parent.insertBefore(node, Some(anchor))
+                        mountedNode.set(Some(node))
+                        mountedDispose.set(Some(disp))
+                    end)
+                end
+        end
+    end)
+    rx.onCleanup(do
+        match mountedDispose.get() with
+            Some(d) then d()
+            None then ()
+        end
+        match mountedNode.get() with
+            Some(n) then
+                match n.parentNode with
+                    Some(p) then _ = p.removeChild(n)
+                    None then ()
+                end
+            None then ()
+        end
+        mountedNode.set(None)
+        mountedDispose.set(None)
+        match anchor.parentNode with
+            Some(p) then _ = p.removeChild(anchor)
+            None then ()
+        end
+    end)
+end
+
+-- Keyed item record stored per mounted row
+struct KeyedEntry<k>
+    key: k
+    node: dom.Node
+    disposeFn: () -> Unit
+end
+
+-- Compute Longest Increasing Subsequence indices (O(N log N)) into `inLis` flags (1 = keep in place)
+fn computeLisFlags(seq: col.MutArray<Int>, inLis: col.MutArray<Int>)
+    n = seq.length
+    inLis.length = n
+    for i in 0..n do
+        inLis[i] = 0
+    end
+    if n == 0 then
+        return ()
+    end
+    tails: col.MutArray<Int> = col.newMutArray()
+    prevIdx: col.MutArray<Int> = col.newMutArraySized(n)
+    for i in 0..n do
+        v = seq[i]
+        if v < 0 then
+            prevIdx[i] = -1
+            continue
+        end
+        lo = 0
+        hi = tails.length
+        while lo < hi do
+            mid = (lo + hi) / 2
+            if seq[tails[mid]] < v then
+                lo = mid + 1
+            else
+                hi = mid
+            end
+        end
+        if lo > 0 then
+            prevIdx[i] = tails[lo - 1]
+        else
+            prevIdx[i] = -1
+        end
+        if lo == tails.length then
+            _ = tails.push(i)
+        else
+            tails[lo] = i
+        end
+    end
+    if tails.length > 0 then
+        cur = tails[tails.length - 1]
+        while cur >= 0 do
+            inLis[cur] = 1
+            cur = prevIdx[cur]
+        end
+    end
+end
+
+-- General LIS reconciliation helper (handles arbitrary reorder, replace, insert, delete)
+fn reconcileGeneral<t, k>(
+    parent: dom.Node,
+    prev: col.MutArray<KeyedEntry<k>>,
+    nextItems: col.MutArray<t>,
+    start: Int,
+    prevEnd: Int,
+    nextEnd: Int,
+    keyOf: (t) -> k,
+    renderItem: (t) -> dom.Node,
+) -> col.MutArray<KeyedEntry<k>> where k: Eq
+    prevLen = prev.length
+    nextLen = nextItems.length
+    nextSpan = nextEnd - start + 1
+    keyToNextIdx: col.MutMap<k, Int> = col.newMutMap()
+    for i in start..=nextEnd do
+        _ = keyToNextIdx.set(keyOf(nextItems[i]), i)
+    end
+    newIndexToOld: col.MutArray<Int> = col.newMutArraySized(nextSpan)
+    for i in 0..nextSpan do
+        newIndexToOld[i] = -1
+    end
+    nextEntries: col.MutArray<KeyedEntry<k>> = col.newMutArraySized(nextLen)
+    for i in 0..start do
+        nextEntries[i] = prev[i]
+    end
+    sufCopy = prevEnd + 1
+    for i in (nextEnd + 1)..nextLen do
+        nextEntries[i] = prev[sufCopy]
+        sufCopy = sufCopy + 1
+    end
+    prevSpan = prevEnd - start + 1
+    usedOld: col.MutArray<Bool> = col.newMutArraySized(prevSpan)
+    for i in 0..prevSpan do
+        usedOld[i] = false
+    end
+    moved = false
+    maxNewSoFar = 0
+    keptCount = 0
+    for i in start..=prevEnd do
+        oldEnt = prev[i]
+        match keyToNextIdx.get(oldEnt.key) with
+            None then ()
+            Some(newPos) then
+                if newIndexToOld[newPos - start] == -1 then
+                    usedOld[i - start] = true
+                    keptCount = keptCount + 1
+                    nextEntries[newPos] = oldEnt
+                    newIndexToOld[newPos - start] = i
+                    if newPos < maxNewSoFar then
+                        moved = true
+                    else
+                        maxNewSoFar = newPos
+                    end
+                end
+        end
+    end
+    -- Disjoint full replace fast path: single textContent = "" when parent has no other children,
+    -- or sibling-safe per-node removal otherwise, + single DocumentFragment commit!
+    if keptCount == 0 and start == 0 and prevEnd == prevLen - 1 and nextEnd == nextLen - 1 then
+        sameChildren = parent.childNodes.length == prevLen
+        afterAnchor: Option<dom.Node> = if sameChildren then
+            None
+        else
+            prev[prevLen - 1].node.nextSibling
+        end
+        for i in 0..prevLen do
+            d = prev[i].disposeFn
+            d()
+        end
+        if sameChildren then
+            parent.textContent = ""
+        else
+            for i in 0..prevLen do
+                n = prev[i].node
+                match n.parentNode with
+                    Some(p) then
+                        if refEq(p, parent) then
+                            _ = parent.removeChild(n)
+                        end
+                    None then ()
+                end
+            end
+        end
+        frag = dom.document().createDocumentFragment()
+        for i in 0..nextLen do
+            item = nextItems[i]
+            kVal = keyOf(item)
+            entry = rx.createRoot(do |disp: () -> Unit|
+                node = renderItem(item)
+                _ = frag.appendChild(node)
+                KeyedEntry(key: kVal, node: node, disposeFn: disp)
+            end)
+            nextEntries[i] = entry
+        end
+        if sameChildren then
+            _ = parent.appendChild(frag)
+        else
+            _ = parent.insertBefore(frag, afterAnchor)
+        end
+        return nextEntries
+    end
+    for i in start..=prevEnd do
+        if not usedOld[i - start] then
+            oldEnt = prev[i]
+            d = oldEnt.disposeFn
+            d()
+            match oldEnt.node.parentNode with
+                Some(p) then
+                    if refEq(p, parent) then
+                        _ = parent.removeChild(oldEnt.node)
+                    end
+                None then ()
+            end
+        end
+    end
+    inLis: col.MutArray<Int> = col.newMutArray()
+    if moved then
+        computeLisFlags(newIndexToOld, inLis)
+    end
+    j = nextSpan - 1
+    while j >= 0 do
+        pos = start + j
+        anchor: Option<dom.Node> = if pos + 1 < nextLen then
+            Some(nextEntries[pos + 1].node)
+        else
+            None
+        end
+        if newIndexToOld[j] == -1 then
+            item = nextItems[pos]
+            kVal = keyOf(item)
+            entry = rx.createRoot(do |disp: () -> Unit|
+                node = renderItem(item)
+                _ = parent.insertBefore(node, anchor)
+                KeyedEntry(key: kVal, node: node, disposeFn: disp)
+            end)
+            nextEntries[pos] = entry
+        else if moved and inLis[j] == 0 then
+            _ = parent.insertBefore(nextEntries[pos].node, anchor)
+        end
+        j = j - 1
+    end
+    nextEntries
+end
+
+-- O(N log N) Keyed List Reconciler (udomdiff / SolidJS / Svelte 5 minimal DOM moves!)
+export fn reconcileKeyed<t, k>(
+    parent: dom.Node,
+    items: () -> col.MutArray<t>,
+    keyOf: (t) -> k,
+    renderItem: (t) -> dom.Node,
+) where k: Eq
+    prevRef: Ref<col.MutArray<KeyedEntry<k>>> = Ref.new(col.newMutArray())
+
+    _ = rx.createRenderEffect(do
+        nextItems = items()
+        nextLen = nextItems.length
+        prev = prevRef.get()
+        prevLen = prev.length
+
+        -- Fast path 1: Clear all
+        if nextLen == 0 then
+            if prevLen > 0 then
+                sameChildren = parent.childNodes.length == prevLen
+                for i in 0..prevLen do
+                    d = prev[i].disposeFn
+                    d()
+                end
+                if sameChildren then
+                    parent.textContent = ""
+                else
+                    for i in 0..prevLen do
+                        n = prev[i].node
+                        match n.parentNode with
+                            Some(p) then
+                                if refEq(p, parent) then
+                                    _ = parent.removeChild(n)
+                                end
+                            None then ()
+                        end
+                    end
+                end
+                prev.length = 0
+            end
+            ()
+        else if prevLen == 0 then
+            -- Fast path 2: Fresh mount into empty parent via single DocumentFragment commit
+            frag = dom.document().createDocumentFragment()
+            nextEntries: col.MutArray<KeyedEntry<k>> = col.newMutArraySized(nextLen)
+            for i in 0..nextLen do
+                item = nextItems[i]
+                kVal = keyOf(item)
+                entry = rx.createRoot(do |disp: () -> Unit|
+                    node = renderItem(item)
+                    _ = frag.appendChild(node)
+                    KeyedEntry(key: kVal, node: node, disposeFn: disp)
+                end)
+                nextEntries[i] = entry
+            end
+            _ = parent.appendChild(frag)
+            prevRef.set(nextEntries)
+        else
+            start = 0
+            while start < prevLen and start < nextLen and prev[start].key == keyOf(nextItems[start]) do
+                start = start + 1
+            end
+            prevEnd = prevLen - 1
+            nextEnd = nextLen - 1
+            while prevEnd >= start and nextEnd >= start and prev[prevEnd].key == keyOf(nextItems[nextEnd]) do
+                prevEnd = prevEnd - 1
+                nextEnd = nextEnd - 1
+            end
+
+            if start > prevEnd then
+                -- Fast path 3: Pure insertion via DocumentFragment
+                nextEntries: col.MutArray<KeyedEntry<k>> = col.newMutArraySized(nextLen)
+                for i in 0..start do
+                    nextEntries[i] = prev[i]
+                end
+                anchor: Option<dom.Node> = if prevEnd + 1 < prevLen then
+                    Some(prev[prevEnd + 1].node)
+                else
+                    None
+                end
+                frag = dom.document().createDocumentFragment()
+                for i in start..=nextEnd do
+                    item = nextItems[i]
+                    kVal = keyOf(item)
+                    entry = rx.createRoot(do |disp: () -> Unit|
+                        node = renderItem(item)
+                        _ = frag.appendChild(node)
+                        KeyedEntry(key: kVal, node: node, disposeFn: disp)
+                    end)
+                    nextEntries[i] = entry
+                end
+                _ = parent.insertBefore(frag, anchor)
+                sufOff = prevEnd + 1
+                for i in (nextEnd + 1)..nextLen do
+                    nextEntries[i] = prev[sufOff]
+                    sufOff = sufOff + 1
+                end
+                prevRef.set(nextEntries)
+            else if start > nextEnd then
+                -- Fast path 4: Pure removal
+                for i in start..=prevEnd do
+                    ent = prev[i]
+                    d = ent.disposeFn
+                    d()
+                    _ = parent.removeChild(ent.node)
+                end
+                nextEntries: col.MutArray<KeyedEntry<k>> = col.newMutArraySized(nextLen)
+                for i in 0..start do
+                    nextEntries[i] = prev[i]
+                end
+                sufOff = prevEnd + 1
+                for i in start..nextLen do
+                    nextEntries[i] = prev[sufOff]
+                    sufOff = sufOff + 1
+                end
+                prevRef.set(nextEntries)
+            else if prevLen == nextLen and prev[start].key == keyOf(nextItems[nextEnd]) and prev[prevEnd].key == keyOf(nextItems[start]) then
+                -- Fast path 5: Exact 2-element swap -> 2 O(1) insertBefore ops
+                isPureSwap = true
+                for i in (start + 1)..prevEnd do
+                    if prev[i].key != keyOf(nextItems[i]) then
+                        isPureSwap = false
+                        break
+                    end
+                end
+                if isPureSwap then
+                    aEnt = prev[start]
+                    bEnt = prev[prevEnd]
+                    aNext = aEnt.node.nextSibling
+                    bNext = bEnt.node.nextSibling
+                    _ = parent.insertBefore(bEnt.node, aNext)
+                    _ = parent.insertBefore(aEnt.node, bNext)
+                    prev[start] = bEnt
+                    prev[prevEnd] = aEnt
+                else
+                    prevRef.set(reconcileGeneral(parent, prev, nextItems, start, prevEnd, nextEnd, keyOf, renderItem))
+                end
+            else
+                prevRef.set(reconcileGeneral(parent, prev, nextItems, start, prevEnd, nextEnd, keyOf, renderItem))
+            end
+        end
+    end)
+
+    rx.onCleanup(do
+        prev = prevRef.get()
+        for i in 0..prev.length do
+            ent = prev[i]
+            d = ent.disposeFn
+            d()
+            match ent.node.parentNode with
+                Some(p) then
+                    if refEq(p, parent) then
+                        _ = parent.removeChild(ent.node)
+                    end
+                None then ()
+            end
+        end
+        prev.length = 0
+    end)
+end
+
+-- Mount root application cleanly into a DOM container
+export fn mount(container: dom.Element, app: () -> dom.Node) -> () -> Unit
+    rx.createRoot(do |disp: () -> Unit|
+        container.textContent = ""
+        rootNode = app()
+        _ = container.appendChild(rootNode)
+        disp
+    end)
+end
+
+-- =============================================================================
+-- Accessible WAI-ARIA APG Primitives (100% Exp)
+-- =============================================================================
+
+export struct LiveAnnouncer
+    region: html.HTMLElement
+    mut pendingTimer: Option<Int>
+end
+
+export fn createLiveAnnouncer(doc: dom.Document) -> LiveAnnouncer
+    el = html.createHTMLElement(doc, "div")
+    el.setAttribute("role", "status")
+    el.setAttribute("aria-live", "polite")
+    el.setAttribute("aria-atomic", "true")
+    el.style.setProperty("position", "absolute")
+    el.style.setProperty("width", "1px")
+    el.style.setProperty("height", "1px")
+    el.style.setProperty("overflow", "hidden")
+    el.style.setProperty("clip", "rect(0 0 0 0)")
+    _ = html.documentBody().appendChild(el)
+    LiveAnnouncer(region: el, pendingTimer: None)
+end
+
+export fn LiveAnnouncer.announce(self, msg: String)
+    match self.pendingTimer with
+        Some(tid) then sched.clearTimeout(tid)
+        None then ()
+    end
+    self.region.textContent = ""
+    tid = sched.setTimeout(do
+        self.pendingTimer = None
+        self.region.textContent = msg
+    end, 0)
+    self.pendingTimer = Some(tid)
+end
+
+fn isElementFocusable(el: html.HTMLElement) -> Bool
+    if el.inert then
+        return false
+    end
+    match el.closest("[hidden], [inert]") with
+        Some(_) then return false
+        None then ()
+    end
+    st = html.getComputedStyle(el)
+    disp = st.getPropertyValue("display")
+    vis = st.getPropertyValue("visibility")
+    if disp == "none" or vis == "hidden" or vis == "collapse" then
+        return false
+    end
+    if el.isConnected then
+        if el.getClientRects().length == 0 then
+            return false
+        end
+        if st.getPropertyValue("position") != "fixed" then
+            match el.offsetParent with
+                None then return false
+                Some(_) then ()
+            end
+        end
+    end
+    true
+end
+
+fn collectFocusables(container: dom.Element) -> col.MutArray<html.HTMLElement>
+    sel = "button:not([disabled]), [href], input:not([disabled]):not([type=\"hidden\"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"
+    nodes = container.querySelectorAll(sel)
+    out: col.MutArray<html.HTMLElement> = col.newMutArray()
+    for i in 0..nodes.length do
+        match nodes.item(i) with
+            Some(n) then
+                if html.isHTMLElement(n) then
+                    el = html.nodeAsHTMLElement(n)
+                    if isElementFocusable(el) then
+                        _ = out.push(el)
+                    end
+                end
+            None then ()
+        end
+    end
+    out
+end
+
+fn focusContainerFallback(container: dom.Element)
+    if html.isHTMLElement(container) then
+        if not container.hasAttribute("tabindex") then
+            container.setAttribute("tabindex", "-1")
+        end
+        html.nodeAsHTMLElement(container).focus()
+    end
+end
+
+-- WAI-ARIA Focus Trap: wraps Tab / Shift+Tab, handles Escape, restores trigger focus on cleanup
+export fn setupFocusTrap(container: dom.Element, onEscape: () -> Unit) -> () -> Unit
+    prevFocus = html.activeElement()
+    focusables = collectFocusables(container)
+    if focusables.length > 0 then
+        focusables[0].focus()
+    else
+        focusContainerFallback(container)
+    end
+    onKey = do |e: ev.Event|
+        k = eventKey(e)
+        if k == "Escape" then
+            e.preventDefault()
+            onEscape()
+        else if k == "Tab" then
+            items = collectFocusables(container)
+            cnt = items.length
+            if cnt == 0 then
+                e.preventDefault()
+                focusContainerFallback(container)
+            else
+                first = items[0]
+                last = items[cnt - 1]
+                cur = html.activeElement()
+                outsideOrContainer = match cur with
+                    None then true
+                    Some(ae) then refEq(ae, container) or not container.contains(Some(node(ae)))
+                end
+                if eventShiftKey(e) then
+                    isFirst = match cur with
+                        Some(ae) then refEq(ae, first)
+                        None then true
+                    end
+                    if outsideOrContainer or isFirst then
+                        e.preventDefault()
+                        last.focus()
+                    end
+                else
+                    isLast = match cur with
+                        Some(ae) then refEq(ae, last)
+                        None then true
+                    end
+                    if outsideOrContainer or isLast then
+                        e.preventDefault()
+                        first.focus()
+                    end
+                end
+            end
+        end
+    end
+    doc = dom.document()
+    doc.addEventListener("keydown", onKey)
+    do
+        doc.removeEventListener("keydown", onKey)
+        match prevFocus with
+            Some(el) then
+                if html.isHTMLElement(el) then
+                    html.nodeAsHTMLElement(el).focus()
+                end
+            None then ()
+        end
+    end
+end
+
+-- WAI-ARIA Roving Tabindex (Tabs / Toolbars / RadioGroups)
+export fn setupRovingTabindex(
+    container: dom.Element,
+    items: col.MutArray<html.HTMLElement>,
+    horizontal: Bool,
+    selected: rx.Signal<Int>,
+) -> () -> Unit
+    syncTabs = do |idx: Int|
+        n = items.length
+        for i in 0..n do
+            el = items[i]
+            if i == idx then
+                el.tabIndex = 0
+                el.setAttribute("aria-selected", "true")
+            else
+                el.tabIndex = -1
+                el.setAttribute("aria-selected", "false")
+            end
+        end
+    end
+    effNode = rx.createRenderEffect(do
+        syncTabs(selected.get())
+    end)
+    onKey = do |e: ev.Event|
+        k = eventKey(e)
+        n = items.length
+        if n == 0 then
+            ()
+        else
+            cur = selected.peek()
+            next = if (horizontal and k == "ArrowRight") or (not horizontal and k == "ArrowDown") then
+                (cur + 1) % n
+            else if (horizontal and k == "ArrowLeft") or (not horizontal and k == "ArrowUp") then
+                (cur - 1 + n) % n
+            else if k == "Home" then
+                0
+            else if k == "End" then
+                n - 1
+            else
+                -1
+            end
+            if next >= 0 then
+                e.preventDefault()
+                selected.set(next)
+                items[next].focus()
+            end
+        end
+    end
+    container.addEventListener("keydown", onKey)
+    do
+        rx.dispose(effNode)
+        container.removeEventListener("keydown", onKey)
+    end
+end

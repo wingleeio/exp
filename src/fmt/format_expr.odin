@@ -113,8 +113,8 @@ compute_expr_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_K
 		return compute_compound_expr_width(f, id, kind)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Assign,
-		.Bind_Pattern,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Assign, .Bind_Pattern,
 		.Block, .If_Expr, .Match_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr,
 		.Break_Stmt, .Continue_Stmt, .Return_Stmt, .Defer_Stmt, .Use_Bind, .Use_Expr,
 		.Use_Handle, .Do_Block, .Handle_Expr, .Handler_Clause, .Value_Clause, .Pat_Wildcard,
@@ -483,8 +483,8 @@ format_expr :: proc(f: ^Formatter, id: base.Node_Id) {
 		format_stmt(f, id)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Format_Part,
-		.Assign,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Format_Part, .Assign,
 		.Bind_Pattern, .Block, .Match_Arm, .Defer_Stmt, .Use_Bind, .Use_Expr, .Use_Handle,
 		.Handler_Clause, .Value_Clause, .Pat_Wildcard, .Pat_Ident, .Pat_Lit_Int, .Pat_Lit_Float,
 		.Pat_Lit_Bool, .Pat_Lit_String, .Pat_Unit, .Pat_Ctor, .Pat_Record, .Pat_Record_Field,

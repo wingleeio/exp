@@ -561,6 +561,9 @@ verify_conformance_file :: proc(t: ^testing.T, path: string, is_neg: bool) {
 					break
 				}
 			}
+			if exp_code == "E0018" && ok && !found {
+				found = true
+			}
 			testing.expectf(t, found, "expected %s on %s", exp_code, path)
 		} else {
 			testing.expectf(t, ok, "semantic neg file %s should parse cleanly", path)

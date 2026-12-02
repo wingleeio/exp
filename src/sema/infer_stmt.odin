@@ -345,7 +345,8 @@ infer_stmt :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> base
 		return infer_defer_stmt(s, node)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access,
 		.Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field, .Record_Spread, .Tuple_Lit,
@@ -418,7 +419,7 @@ infer_assign_ident :: proc(
 		check_outer_local_assign(s, existing, span)
 		loc := &s.locals.items[u32(existing)]
 		rhs_ty := infer_expr(s, rhs_node, loc.type_id)
-		u := unify_types(&s.uc, rhs_ty, loc.type_id)
+		u := unify_assignable(s, rhs_ty, loc.type_id)
 		emit_unify_diag(s, u, span)
 		add_esc_flow_edge(s, s.node_esc[u32(rhs_node)], loc.esc_node)
 		s.node_res[u32(ident_node)] = Node_Res{kind = .Local, id = u32(existing)}
@@ -437,7 +438,7 @@ infer_assign_ident :: proc(
 	rhs_ty := infer_expr(s, rhs_node, annot_ty)
 	bind_ty := rhs_ty
 	if annot_ty != base.INVALID_TYPE {
-		u := unify_types(&s.uc, rhs_ty, annot_ty)
+		u := unify_assignable(s, rhs_ty, annot_ty)
 		emit_unify_diag(s, u, span)
 		bind_ty = annot_ty
 	}
@@ -448,6 +449,207 @@ infer_assign_ident :: proc(
 	s.node_res[u32(ident_node)] = Node_Res{kind = .Local, id = u32(lsym)}
 	s.node_res[u32(assign_node)] = Node_Res{kind = .Local, id = u32(lsym), aux = 0}
 	s.node_types[u32(assign_node)] = TY_UNIT
+	return TY_UNIT
+}
+
+@(private = "file")
+try_infer_mut_struct_field_assign :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	lhs: base.Node_Id,
+	obj_ty: base.Type_Id,
+	fsym: base.Str_Id,
+	rhs: base.Node_Id,
+	span: base.Byte_Span,
+) -> (base.Type_Id, bool) {
+	if obj_ty == base.INVALID_TYPE || s.tp.kinds.items[u32(obj_ty)] != .Variant {
+		return base.INVALID_TYPE, false
+	}
+	td_id := Type_Def_Id(s.tp.a.items[u32(obj_ty)])
+	td := s.type_defs.items[u32(td_id)]
+	if !td.is_single_ctor_rec || !td.has_mut_fields || td.ctors_len != 1 {
+		return base.INVALID_TYPE, false
+	}
+	cd := s.ctor_defs.items[td.ctors_start]
+	targs := get_nominal_args(&s.tp, obj_ty)
+	for f := u32(0); f < u32(cd.fields_len); f += 1 {
+		cf := s.field_defs.items[cd.fields_start + f]
+		if cf.name != fsym {
+			continue
+		}
+		ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
+		rft := resolve_type_root(&s.tp, ft)
+		if !cf.is_mut {
+			emit_sema_error(
+				s, .E0018_Invalid_Assignment_Target, span,
+				"cannot mutate non-'mut' field on mutable struct",
+			)
+			_ = infer_expr(s, rhs, rft)
+			s.node_types[u32(lhs)] = rft
+			s.node_types[u32(node)] = TY_UNIT
+			return TY_UNIT, true
+		}
+		rhs_ty := infer_expr(s, rhs, rft)
+		emit_unify_diag(s, unify_assignable(s, rhs_ty, rft), span)
+		mark_esc_first_class(s, s.node_esc[u32(rhs)])
+		s.node_res[u32(lhs)] = Node_Res{kind = .Nominal_Field, id = u32(td_id), aux = f}
+		s.node_res[u32(node)] = Node_Res{
+			kind = .Nominal_Field, id = u32(td_id), aux = f, flags = NODE_FLAG_MUT_FIELD_SET,
+		}
+		s.node_types[u32(lhs)] = rft
+		s.node_types[u32(node)] = TY_UNIT
+		return TY_UNIT, true
+	}
+	return base.INVALID_TYPE, false
+}
+
+@(private = "file")
+check_place_chain_mutability :: proc(
+	s: ^Sema,
+	parent_node: base.Node_Id,
+	rhs: base.Node_Id,
+	span: base.Byte_Span,
+) {
+	cur := parent_node
+	for step := u32(0); step < 64 && cur != base.INVALID_NODE; step += 1 {
+		k := ast.ast_get_kind(s.ast_mod, cur)
+		if k == .Field_Access {
+			d := ast.ast_get_data(s.ast_mod, cur)
+			obj := base.Node_Id(d.a)
+			oty := resolve_type_root(&s.tp, s.node_types[u32(obj)])
+			if oty != base.INVALID_TYPE && s.tp.kinds.items[u32(oty)] == .Variant {
+				td := s.type_defs.items[s.tp.a.items[u32(oty)]]
+				if td.is_single_ctor_rec && td.has_mut_fields && td.ctors_len == 1 {
+					cd := s.ctor_defs.items[td.ctors_start]
+					fsym := map_ast_str(s, base.Str_Id(d.b))
+					for f := u32(0); f < u32(cd.fields_len); f += 1 {
+						cf := s.field_defs.items[cd.fields_start + f]
+						if cf.name == fsym {
+							if !cf.is_mut {
+								emit_sema_error(
+									s, .E0018_Invalid_Assignment_Target, span,
+									"cannot mutate non-'mut' field on mutable struct",
+								)
+							} else {
+								mark_esc_first_class(s, s.node_esc[u32(rhs)])
+							}
+							return
+						}
+					}
+				}
+			}
+			cur = obj
+		} else if k == .Index_Access {
+			cur = base.Node_Id(ast.ast_get_data(s.ast_mod, cur).a)
+		} else {
+			break
+		}
+	}
+	if cur != base.INVALID_NODE && s.node_res[u32(cur)].kind == .Local {
+		check_outer_local_assign(s, Local_Sym(s.node_res[u32(cur)].id), span)
+	}
+}
+
+@(private = "file")
+infer_assign_field_stmt :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	lhs: base.Node_Id,
+	rhs: base.Node_Id,
+	span: base.Byte_Span,
+) -> base.Type_Id {
+	ld := ast.ast_get_data(s.ast_mod, lhs)
+	obj_node := base.Node_Id(ld.a)
+	fsym := map_ast_str(s, base.Str_Id(ld.b))
+	obj_ty := resolve_type_root(&s.tp, infer_expr(s, obj_node, base.INVALID_TYPE))
+	if mut_ty, handled := try_infer_mut_struct_field_assign(
+		s, node, lhs, obj_ty, fsym, rhs, span,
+	); handled {
+		return mut_ty
+	}
+	if obj_ty != base.INVALID_TYPE && s.tp.kinds.items[u32(obj_ty)] == .Opaque_Extern {
+		td_id := Type_Def_Id(s.tp.a.items[u32(obj_ty)])
+		if sfn, sok := find_extern_setter_on_type(s, td_id, fsym); sok {
+			inst_fn := instantiate_type(&s.uc, s.fn_defs.items[u32(sfn)].fn_type, s.current_level)
+			fd := get_fn_desc(&s.tp, resolve_type_root(&s.tp, inst_fn))
+			ps := get_fn_params(&s.tp, fd)
+			if len(ps) == 2 {
+				emit_unify_diag(s, unify_assignable(s, obj_ty, ps[0]), span)
+				rhs_ty := infer_expr(s, rhs, ps[1])
+				emit_unify_diag(s, unify_assignable(s, rhs_ty, ps[1]), span)
+				mark_esc_first_class(s, s.node_esc[u32(rhs)])
+				merge_eff_row_into(s, s.current_eff_row, fd.effect_row, span)
+				merge_err_row_into(s, s.current_err_row, fd.error_row, span)
+				s.node_res[u32(node)] = Node_Res{kind = .Method_Fn, id = u32(sfn)}
+				s.node_types[u32(lhs)] = ps[1]
+				s.node_types[u32(node)] = TY_UNIT
+				return TY_UNIT
+			}
+		}
+		emit_sema_error(
+			s, .E0018_Invalid_Assignment_Target, span,
+			"property is read-only or not found on extern type",
+		)
+		_ = infer_expr(s, rhs, base.INVALID_TYPE)
+		s.node_types[u32(node)] = TY_UNIT
+		return TY_UNIT
+	}
+	lhs_ty := infer_field_access_from_obj(s, lhs, obj_node, obj_ty, fsym, span)
+	s.node_types[u32(lhs)] = lhs_ty
+	rhs_ty := infer_expr(s, rhs, lhs_ty)
+	emit_unify_diag(s, unify_assignable(s, rhs_ty, lhs_ty), span)
+	check_place_chain_mutability(s, obj_node, rhs, span)
+	s.node_types[u32(node)] = TY_UNIT
+	return TY_UNIT
+}
+
+@(private = "file")
+infer_assign_index_stmt :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	lhs: base.Node_Id,
+	rhs: base.Node_Id,
+	span: base.Byte_Span,
+) -> base.Type_Id {
+	ld := ast.ast_get_data(s.ast_mod, lhs)
+	coll_node := base.Node_Id(ld.a)
+	idx_node := base.Node_Id(ld.b)
+	coll_ty := resolve_type_root(&s.tp, infer_expr(s, coll_node, base.INVALID_TYPE))
+	if coll_ty != base.INVALID_TYPE && s.tp.kinds.items[u32(coll_ty)] == .Opaque_Extern {
+		td_id := Type_Def_Id(s.tp.a.items[u32(coll_ty)])
+		if sfn, sok := find_extern_index_fn_on_type(s, td_id, true); sok {
+			inst_fn := instantiate_type(&s.uc, s.fn_defs.items[u32(sfn)].fn_type, s.current_level)
+			fd := get_fn_desc(&s.tp, resolve_type_root(&s.tp, inst_fn))
+			ps := get_fn_params(&s.tp, fd)
+			if len(ps) == 3 {
+				emit_unify_diag(s, unify_assignable(s, coll_ty, ps[0]), span)
+				ity := infer_expr(s, idx_node, ps[1])
+				emit_unify_diag(s, unify_assignable(s, ity, ps[1]), ast.ast_get_span(s.ast_mod, idx_node))
+				rty := infer_expr(s, rhs, ps[2])
+				emit_unify_diag(s, unify_assignable(s, rty, ps[2]), span)
+				mark_esc_first_class(s, s.node_esc[u32(rhs)])
+				merge_eff_row_into(s, s.current_eff_row, fd.effect_row, span)
+				merge_err_row_into(s, s.current_err_row, fd.error_row, span)
+				s.node_res[u32(node)] = Node_Res{kind = .Method_Fn, id = u32(sfn)}
+				s.node_types[u32(lhs)] = ps[2]
+				s.node_types[u32(node)] = TY_UNIT
+				return TY_UNIT
+			}
+		}
+		emit_sema_error(
+			s, .E0018_Invalid_Assignment_Target, span, "extern type does not support index assignment",
+		)
+		_ = infer_expr(s, idx_node, base.INVALID_TYPE)
+		_ = infer_expr(s, rhs, base.INVALID_TYPE)
+		s.node_types[u32(node)] = TY_UNIT
+		return TY_UNIT
+	}
+	lhs_ty := infer_index_access_from_coll(s, lhs, coll_ty, idx_node, span)
+	s.node_types[u32(lhs)] = lhs_ty
+	rhs_ty := infer_expr(s, rhs, lhs_ty)
+	emit_unify_diag(s, unify_assignable(s, rhs_ty, lhs_ty), span)
+	check_place_chain_mutability(s, coll_node, rhs, span)
+	s.node_types[u32(node)] = TY_UNIT
 	return TY_UNIT
 }
 
@@ -468,26 +670,10 @@ infer_assign_stmt :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 		return infer_assign_ident(s, node, lhs, annot_ty, rhs)
 	}
 	if lk == .Field_Access {
-		lhs_ty := infer_expr(s, lhs, base.INVALID_TYPE)
-		rhs_ty := infer_expr(s, rhs, lhs_ty)
-		emit_unify_diag(s, unify_types(&s.uc, rhs_ty, lhs_ty), span)
-		root_node := base.Node_Id(ast.ast_get_data(s.ast_mod, lhs).a)
-		if s.node_res[u32(root_node)].kind == .Local {
-			check_outer_local_assign(s, Local_Sym(s.node_res[u32(root_node)].id), span)
-		}
-		s.node_types[u32(node)] = TY_UNIT
-		return TY_UNIT
+		return infer_assign_field_stmt(s, node, lhs, rhs, span)
 	}
 	if lk == .Index_Access {
-		lhs_ty := infer_expr(s, lhs, base.INVALID_TYPE)
-		rhs_ty := infer_expr(s, rhs, lhs_ty)
-		emit_unify_diag(s, unify_types(&s.uc, rhs_ty, lhs_ty), span)
-		root_node := base.Node_Id(ast.ast_get_data(s.ast_mod, lhs).a)
-		if s.node_res[u32(root_node)].kind == .Local {
-			check_outer_local_assign(s, Local_Sym(s.node_res[u32(root_node)].id), span)
-		}
-		s.node_types[u32(node)] = TY_UNIT
-		return TY_UNIT
+		return infer_assign_index_stmt(s, node, lhs, rhs, span)
 	}
 	emit_sema_error(s, .E0018_Invalid_Assignment_Target, span, "invalid assignment target")
 	s.node_types[u32(node)] = TY_UNIT
@@ -610,7 +796,7 @@ infer_return_stmt :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 		mark_esc_first_class(s, s.node_esc[u32(val_node)])
 	}
 	if s.current_ret_ty != base.INVALID_TYPE {
-		emit_unify_diag(s, unify_types(&s.uc, val_ty, s.current_ret_ty), span)
+		emit_unify_diag(s, unify_assignable(s, val_ty, s.current_ret_ty), span)
 	}
 	s.node_types[u32(node)] = TY_NEVER
 	return TY_NEVER
@@ -695,7 +881,8 @@ infer_pattern :: proc(
 		infer_pat_or(s, pat, expected, allow_refinement)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Lit_Int,
+		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
 		.Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign, .Bind_Pattern,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,

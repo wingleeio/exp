@@ -30,6 +30,7 @@ Runtime_Flag :: enum u8 {
 	Async_Comb_Rt,
 	Async_Sem_Rt,
 	Async_Chan_Rt,
+	Async_Signal_Rt,
 	Vclock_Rt,
 	Cps_Rt,
 	Cps_Ctrl_Rt,
@@ -49,7 +50,7 @@ close_runtime_needs :: proc(raw: Runtime_Needs) -> Runtime_Needs {
 	if .Async_Comb_Rt in n || .Async_Chan_Rt in n {
 		n += {.Async_Rt, .Option_Nested}
 	}
-	if .Vclock_Rt in n || .Async_Sem_Rt in n {
+	if .Vclock_Rt in n || .Async_Sem_Rt in n || .Async_Signal_Rt in n {
 		n += {.Async_Rt}
 	}
 	if .Async_Cps_Rt in n {
@@ -524,38 +525,42 @@ rt_emit_async_core :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool
 		return true
 	}
 	cnt^ += 20
+	ab_js := "ab=()=>0,"
+	if .Async_Signal_Rt in n {
+		ab_js = "ab=(s,x)=>{if(x?.name==\"AbortError\"&&s.x)for(;s;s=s.p)if(s.ac)return 1;},"
+	}
 	return js_parts(em, []string{
 		"{let yc=0;const P=Promise,W=g=>new P(g),F=$FAIL,U=Number,V=void 0,ST=()=>new Set,",
 		"mx=v=>(v=U(v))>0?v:0,",
-		"mkF=(p,k)=>({scope:{x:!!p?.x,k:p?p.k:k,c:ST(),h:ST()},errK:0,st:0,j:ST()}),",
+		"mkF=(p,k)=>({scope:{x:!!p?.x,p,k:p?p.k:k,c:ST(),h:ST()},errK:0,st:0,j:ST()}),",
 		"onC=(s,g)=>s.x?(g(),()=>0):(s.h.add(g),()=>s.h.delete(g)),",
 		"wQ=(f,q,o,v,fn)=>W(r=>{o.f=f;o.r=r;o.x=0;q.add(o);",
 		"o.u=onC(f.scope,()=>o.cb&&o.d?o.cb(o):o.x||(o.x=1,q.delete(o),$cF(f),r(v)));fn&&fn();}),",
 		"pop=(q,k)=>{for(const w of q){if(!w.x&&!w.f.scope.x)return k||(q.delete(w),w.x=1,w.u()),w;",
 		"q.delete(w);}},",
-		"wA=q=>{if(q.size){for(const k of[...q])k.x||(k.x=1,k.u(),k.r(V));q.clear();}},",
+		"wA=q=>{for(const k of[...q])k.x||(k.x=1,k.u(),k.r(V));q.clear();},",
 		"fe=(f,k,v)=>(f.errK=k,f.errV=v,F),cn=f=>fe(f,$CANCEL,V),",
 		"ex=(f,r)=>r===F&&f.errK&&f.errK!==$CANCEL?{k:f.errK,v:f.errV}:0,",
 		"re=(f,e)=>{if(e.k)return fe(f,e.k,e.v);throw e.v;},",
 		"fR=(f,c)=>c.st<2?c.res:c.st<3?cn(f):re(f,c.e),",
-		"er=(s,e)=>{s.rc!==1&&(s.e||(s.e=e),$cS(s));},",
-		"dr=async s=>{while(s.c.size)for(const c of[...s.c])await c.p;},",
-		"tm=(g,m)=>{let t,x=0,f=r=>{if(!x){const d=r>2147483647?2147483647:r;",
+		"er=(s,e)=>{s.rc!==1&&(s.e||(s.e=e),$cS(s));},", ab_js,
+		"dr=async s=>{for(;s.c.size;)for(const c of[...s.c])await c.p;},",
+		"tm=(g,m)=>{let t,x=0,f=r=>{if(!x){const d=r>2**31-1?2**31-1:r;",
 		"t=setTimeout(()=>r>d?f(r-d):!x&&g(),d);}};f(mx(m));return()=>{x=1;clearTimeout(t);};},",
 		"aTm=(f,m)=>$cF(f)?P.resolve(F):W(r=>{let d=0,",
 		"c=tm(()=>d||(d=1,u(),r($cF(f)?F:V)),m),",
 		"u=onC(f.scope,()=>d||(d=1,c(),$cF(f),r(F)));});",
 		"var $rootFiber=k=>mkF(0,k),$cF=f=>f.scope.x&&(cn(f),1),",
 		"$ok=(f,r)=>r===F?(f.errK?F:cn(f)):$cF(f)?F:r,",
-		"$cS=s=>{if(!s.x){s.x=1;if(s.c.size)for(const c of[...s.c].reverse())$cS(c.scope);",
-		"if(s.h.size){const hs=[...s.h];s.h.clear();for(const g of hs)g();}}},",
+		"$cS=s=>{if(!s.x){s.x=1;for(const c of[...s.c].reverse())$cS(c.scope);",
+		"const h=[...s.h];s.h.clear();for(const g of h)g();}},",
 		"$aSp=(f,g,on)=>{const s=f.scope,c=mkF(s),cs=c.scope;s.c.add(c);c.p=(async()=>{",
-		"let r,be=0;try{r=$cF(c)?F:await g(c);be=ex(c,r);}catch(x){be={v:x};}",
+		"let r,be=0;try{r=$cF(c)?F:await g(c);be=ex(c,r);}catch(x){ab(cs,x)?r=F:be={v:x};}",
 		"(be||r===F)&&$cS(cs);be&&er(s,be);cs.c.size&&await dr(cs);const e=be||cs.e;",
 		"if(e)c.st=3,c.e=e,er(s,e);else if(r===F||$cF(c))c.st=2,s.rc>1&&(s.cc=1,$cS(s));",
 		"else c.st=1,c.res=r;on&&on(c);s.c.delete(c);wA(c.j);cs.h.clear();})();return c;},",
 		"$aSc=async(f,g,rc)=>{const p=f.scope,sf=mkF(p),s=sf.scope,u=onC(p,()=>$cS(s));",
-		"let r,be=0;s.rc=rc||0;try{r=$cF(sf)?F:await g(sf);be=ex(sf,r);}catch(x){be={v:x};}",
+		"let r,be=0;s.rc=rc||0;try{r=$cF(sf)?F:await g(sf);be=ex(sf,r);}catch(x){ab(s,x)?r=F:be={v:x};}",
 		"(rc===1||be||s.e||p.x||r===F)&&$cS(s);s.c.size&&await dr(s);u();s.h.clear();",
 		"const e=be||s.e;return e?re(f,e):r===F||s.cc||$cF(f)?cn(f):r;},",
 		"$aJn=async(f,c)=>{if($cF(f))return F;if(!c.st)await wQ(f,c.j,{},0);else await 0;",
@@ -648,6 +653,16 @@ rt_emit_async_prims :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> boo
 			"en=(f,l,o)=>{const r=wQ(f,l,o,F);return k(),r;};",
 			"return{now:()=>t,yield:f=>en(f,q,{f}),",
 			"sleep:(f,m)=>en(f,ts,{f,d:t+mx(m),s:++s})};};",
+		}) {
+			return false
+		}
+	}
+	if .Async_Signal_Rt in n {
+		cnt^ += 2
+		if !js_parts(em, []string{
+			"var $aSg=f=>{const s=f.scope;if(!s.ac){const c=new AbortController;",
+			"s.ac=c;onC(s,()=>c.abort());}return s.ac.signal;},",
+			"$aOc=(f,g)=>{const s=f.scope;return onC(s,()=>{try{g();}catch(e){er(s,{v:e});}});};",
 		}) {
 			return false
 		}

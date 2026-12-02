@@ -29,6 +29,7 @@ Core_Op :: enum u8 {
 	Variant_New,
 	Variant_Tag,
 	Variant_Field,
+	Variant_Field_Set,
 	Option_None,
 	Option_Some,
 	Option_Is_Some,
@@ -120,6 +121,7 @@ Core_Bin_Op :: enum u8 {
 	Ushr,
 	Eq_Prim,
 	Neq_Prim,
+	Ref_Eq,
 	Lt_Int,
 	Lte_Int,
 	Gt_Int,
@@ -158,6 +160,8 @@ Async_Prim_Kind :: enum u8 {
 	Chan_Send,
 	Chan_Recv,
 	Chan_Close,
+	Signal,
+	On_Cancel,
 }
 
 Defect_Kind :: enum u8 {
@@ -276,10 +280,11 @@ CORE_OP_NAMES := [Core_Op]string{
 	.Record_Restrict = "record_restrict",
 	.Tuple_New       = "tuple_new",
 	.Tuple_Get       = "tuple_get",
-	.Variant_New     = "variant_new",
-	.Variant_Tag     = "variant_tag",
-	.Variant_Field   = "variant_field",
-	.Option_None     = "option_none",
+	.Variant_New       = "variant_new",
+	.Variant_Tag       = "variant_tag",
+	.Variant_Field     = "variant_field",
+	.Variant_Field_Set = "variant_field_set",
+	.Option_None       = "option_none",
 	.Option_Some     = "option_some",
 	.Option_Is_Some  = "option_is_some",
 	.Option_Unwrap   = "option_unwrap",
@@ -372,6 +377,7 @@ CORE_BIN_OP_NAMES := [Core_Bin_Op]string{
 	.Ushr      = "ushr",
 	.Eq_Prim   = "eq_prim",
 	.Neq_Prim  = "neq_prim",
+	.Ref_Eq    = "ref_eq",
 	.Lt_Int    = "lt_int",
 	.Lte_Int   = "lte_int",
 	.Gt_Int    = "gt_int",
@@ -411,6 +417,8 @@ ASYNC_PRIM_NAMES := [Async_Prim_Kind]string{
 	.Chan_Send    = "chan_send",
 	.Chan_Recv    = "chan_recv",
 	.Chan_Close   = "chan_close",
+	.Signal       = "signal",
+	.On_Cancel    = "on_cancel",
 }
 
 @(rodata)

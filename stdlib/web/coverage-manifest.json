@@ -1,0 +1,639 @@
+{
+  "generator": "tools/gen_web_bindings.mjs",
+  "sources": {
+    "@webref/idl": "3.88.0",
+    "webidl2": "24.5.0",
+    "@mdn/browser-compat-data": "5.7.6",
+    "typescript": "5.9.3"
+  },
+  "corpus": {
+    "webrefSpecs": 349,
+    "webrefInterfaces": 1163,
+    "predeclaredJsCoreTypes": 38,
+    "webrefMixinsFlattened": 99,
+    "webrefIncludesApplied": 272,
+    "webrefDictionariesResolved": 943,
+    "webrefEnumsResolved": 403,
+    "webrefTypedefsResolved": 149,
+    "webrefCallbacksResolved": 79,
+    "webrefNamespaces": 9
+  },
+  "generated": {
+    "modules": 16,
+    "totalOpaqueTypes": 1200,
+    "totalAttributes": 4980,
+    "totalSetters": 2134,
+    "totalMethods": 3374,
+    "totalStaticMethods": 103,
+    "totalConstructors": 661,
+    "totalConstants": 1278,
+    "totalExternDeclarations": 12530
+  },
+  "crossChecks": {
+    "mdnBcdTotalApiEntries": 1063,
+    "mdnBcdMatchedInterfaces": 964,
+    "mdnBcdSupportedAllThreeEngines": 635,
+    "mdnBcdChrome": 928,
+    "mdnBcdFirefox": 693,
+    "mdnBcdSafari": 712,
+    "libDomDtsInterfaces": 1262,
+    "libDomDtsMatchedInWebRef": 672
+  },
+  "unsupported": [
+    {
+      "category": "async_iterable",
+      "count": 2,
+      "samples": [
+        "FileSystemDirectoryHandle",
+        "ReadableStream"
+      ]
+    },
+    {
+      "category": "non_ident_attribute",
+      "count": 56,
+      "samples": [
+        "CSSFontFaceDescriptors.font-family",
+        "CSSFontFaceDescriptors.font-style",
+        "CSSFontFaceDescriptors.font-weight",
+        "CSSFontFaceDescriptors.font-stretch",
+        "CSSFontFaceDescriptors.font-width",
+        "CSSFontFaceDescriptors.font-size",
+        "CSSFontFaceDescriptors.size-adjust",
+        "CSSFontFaceDescriptors.unicode-range",
+        "CSSFontFaceDescriptors.font-feature-settings",
+        "CSSFontFaceDescriptors.font-variation-settings",
+        "CSSFontFaceDescriptors.font-named-instance",
+        "CSSFontFaceDescriptors.font-display"
+      ]
+    },
+    {
+      "category": "maplike",
+      "count": 14,
+      "samples": [
+        "CSSFontFeatureValuesMap",
+        "HighlightRegistry",
+        "NamedFlowMap",
+        "EventCounts",
+        "RTCStatsReport",
+        "AudioParamMap",
+        "AttributionAggregationServices",
+        "BluetoothManufacturerDataFilter",
+        "BluetoothManufacturerDataMap",
+        "BluetoothServiceDataFilter",
+        "BluetoothServiceDataMap",
+        "KeyboardLayoutMap"
+      ]
+    },
+    {
+      "category": "iterable",
+      "count": 15,
+      "samples": [
+        "CSSNumericArray",
+        "CSSTransformValue",
+        "CSSUnparsedValue",
+        "FontFacePalette",
+        "FontFacePalettes",
+        "StylePropertyMapReadOnly",
+        "DOMTokenList",
+        "NodeList",
+        "FormData",
+        "Headers",
+        "URLSearchParams",
+        "MediaKeyStatusMap"
+      ]
+    },
+    {
+      "category": "setlike",
+      "count": 10,
+      "samples": [
+        "FontFaceSet",
+        "FontFaceVariations",
+        "Highlight",
+        "ViewTransitionTypeSet",
+        "CustomStateSet",
+        "GPUSupportedFeatures",
+        "WGSLLanguageFeatures",
+        "XRAnchorSet",
+        "XRMeshSet",
+        "XRPlaneSet"
+      ]
+    },
+    {
+      "category": "anonymous_deleter",
+      "count": 1,
+      "samples": [
+        "DOMStringMap"
+      ]
+    },
+    {
+      "category": "static_attribute",
+      "count": 7,
+      "samples": [
+        "PerformanceObserver.supportedEntryTypes",
+        "WebTransport.supportsReliableOnly",
+        "MediaSource.canConstructInDedicatedWorker",
+        "Notification.permission",
+        "Notification.maxActions",
+        "PressureObserver.knownSources",
+        "PushManager.supportedContentEncodings"
+      ]
+    }
+  ],
+  "modules": [
+    {
+      "module": "stdlib/web/collections.exp",
+      "layer": 0,
+      "deps": [],
+      "bytes": 11961,
+      "lines": 468,
+      "interfaces": 22,
+      "attributes": 0,
+      "setters": 0,
+      "methods": 0,
+      "staticMethods": 0,
+      "constructors": 0,
+      "constants": 0,
+      "sampleInterfaces": []
+    },
+    {
+      "module": "stdlib/web/binary.exp",
+      "layer": 1,
+      "deps": [
+        "collections"
+      ],
+      "bytes": 48440,
+      "lines": 1346,
+      "interfaces": 56,
+      "attributes": 51,
+      "setters": 1,
+      "methods": 113,
+      "staticMethods": 4,
+      "constructors": 36,
+      "constants": 0,
+      "sampleInterfaces": [
+        "Blob",
+        "ByteLengthQueuingStrategy",
+        "CompressionStream",
+        "CountQueuingStrategy",
+        "DecompressionStream",
+        "Exception",
+        "File",
+        "FileList",
+        "FileReaderSync",
+        "FileSystem",
+        "FileSystemEntry",
+        "FileSystemDirectoryEntry"
+      ]
+    },
+    {
+      "module": "stdlib/web/events.exp",
+      "layer": 2,
+      "deps": [
+        "collections"
+      ],
+      "bytes": 47103,
+      "lines": 1271,
+      "interfaces": 45,
+      "attributes": 199,
+      "setters": 12,
+      "methods": 62,
+      "staticMethods": 5,
+      "constructors": 69,
+      "constants": 14,
+      "sampleInterfaces": [
+        "AbortController",
+        "EventTarget",
+        "AbortSignal",
+        "Event",
+        "AnimationEvent",
+        "BeforeUnloadEvent",
+        "BlobEvent",
+        "ClipboardEvent",
+        "CloseEvent",
+        "CommandEvent",
+        "UIEvent",
+        "CompositionEvent"
+      ]
+    },
+    {
+      "module": "stdlib/web/cssom.exp",
+      "layer": 3,
+      "deps": [
+        "collections",
+        "events"
+      ],
+      "bytes": 141038,
+      "lines": 3671,
+      "interfaces": 137,
+      "attributes": 449,
+      "setters": 230,
+      "methods": 237,
+      "staticMethods": 16,
+      "constructors": 91,
+      "constants": 13,
+      "sampleInterfaces": [
+        "Animation",
+        "AnimationEffect",
+        "AnimationNodeList",
+        "AnimationPlaybackEvent",
+        "AnimationTimeline",
+        "AnimationTrigger",
+        "CSSAnimation",
+        "CSSRule",
+        "CSSGroupingRule",
+        "CSSApplyBlockRule",
+        "CSSApplyStatementRule",
+        "CSSStyleValue"
+      ]
+    },
+    {
+      "module": "stdlib/web/dom.exp",
+      "layer": 4,
+      "deps": [
+        "collections",
+        "events",
+        "cssom"
+      ],
+      "bytes": 169354,
+      "lines": 3977,
+      "interfaces": 47,
+      "attributes": 432,
+      "setters": 257,
+      "methods": 504,
+      "staticMethods": 2,
+      "constructors": 18,
+      "constants": 32,
+      "sampleInterfaces": [
+        "AbstractRange",
+        "Node",
+        "Attr",
+        "CharacterData",
+        "Text",
+        "CDATASection",
+        "Comment",
+        "CustomElementRegistry",
+        "DOMImplementation",
+        "DOMParser",
+        "NodeRange",
+        "DOMRange"
+      ]
+    },
+    {
+      "module": "stdlib/web/html.exp",
+      "layer": 5,
+      "deps": [
+        "collections",
+        "binary",
+        "events",
+        "cssom",
+        "dom"
+      ],
+      "bytes": 292728,
+      "lines": 7621,
+      "interfaces": 106,
+      "attributes": 1147,
+      "setters": 833,
+      "methods": 274,
+      "staticMethods": 1,
+      "constructors": 81,
+      "constants": 17,
+      "sampleInterfaces": [
+        "AudioTrack",
+        "AudioTrackList",
+        "BarProp",
+        "CustomStateSet",
+        "External",
+        "FormData",
+        "HTMLElement",
+        "HTMLAnchorElement",
+        "HTMLAreaElement",
+        "HTMLMediaElement",
+        "HTMLAudioElement",
+        "HTMLBRElement"
+      ]
+    },
+    {
+      "module": "stdlib/web/svg.exp",
+      "layer": 6,
+      "deps": [
+        "collections",
+        "events",
+        "cssom",
+        "dom"
+      ],
+      "bytes": 132065,
+      "lines": 3195,
+      "interfaces": 97,
+      "attributes": 518,
+      "setters": 179,
+      "methods": 120,
+      "staticMethods": 0,
+      "constructors": 1,
+      "constants": 120,
+      "sampleInterfaces": [
+        "SVGElement",
+        "SVGGraphicsElement",
+        "SVGAElement",
+        "SVGAngle",
+        "SVGAnimationElement",
+        "SVGAnimateElement",
+        "SVGAnimateMotionElement",
+        "SVGAnimateTransformElement",
+        "SVGAnimatedAngle",
+        "SVGAnimatedBoolean",
+        "SVGAnimatedEnumeration",
+        "SVGAnimatedInteger"
+      ]
+    },
+    {
+      "module": "stdlib/web/mathml.exp",
+      "layer": 7,
+      "deps": [
+        "collections",
+        "events",
+        "cssom",
+        "dom"
+      ],
+      "bytes": 37775,
+      "lines": 802,
+      "interfaces": 2,
+      "attributes": 130,
+      "setters": 126,
+      "methods": 3,
+      "staticMethods": 0,
+      "constructors": 0,
+      "constants": 0,
+      "sampleInterfaces": [
+        "MathMLElement",
+        "MathMLAnchorElement"
+      ]
+    },
+    {
+      "module": "stdlib/web/observers.exp",
+      "layer": 8,
+      "deps": [
+        "collections",
+        "events",
+        "cssom",
+        "dom"
+      ],
+      "bytes": 36831,
+      "lines": 941,
+      "interfaces": 32,
+      "attributes": 196,
+      "setters": 1,
+      "methods": 56,
+      "staticMethods": 0,
+      "constructors": 9,
+      "constants": 4,
+      "sampleInterfaces": [
+        "EventCounts",
+        "IntersectionObserver",
+        "IntersectionObserverEntry",
+        "PerformanceEntry",
+        "LargestContentfulPaint",
+        "LayoutShift",
+        "LayoutShiftAttribution",
+        "Performance",
+        "PerformanceContainerTiming",
+        "PerformanceElementTiming",
+        "PerformanceEventTiming",
+        "PerformanceLongAnimationFrameTiming"
+      ]
+    },
+    {
+      "module": "stdlib/web/scheduling.exp",
+      "layer": 9,
+      "deps": [
+        "collections",
+        "events"
+      ],
+      "bytes": 4048,
+      "lines": 121,
+      "interfaces": 5,
+      "attributes": 4,
+      "setters": 1,
+      "methods": 5,
+      "staticMethods": 1,
+      "constructors": 3,
+      "constants": 0,
+      "sampleInterfaces": [
+        "IdleDeadline",
+        "Scheduler",
+        "TaskController",
+        "TaskPriorityChangeEvent",
+        "TaskSignal"
+      ]
+    },
+    {
+      "module": "stdlib/web/network.exp",
+      "layer": 10,
+      "deps": [
+        "collections",
+        "binary",
+        "events",
+        "html"
+      ],
+      "bytes": 98552,
+      "lines": 2358,
+      "interfaces": 72,
+      "attributes": 308,
+      "setters": 95,
+      "methods": 193,
+      "staticMethods": 14,
+      "constructors": 61,
+      "constants": 12,
+      "sampleInterfaces": [
+        "BackgroundFetchManager",
+        "BackgroundFetchRecord",
+        "BackgroundFetchRegistration",
+        "DeviceChangeEvent",
+        "EventSource",
+        "FetchLaterResult",
+        "Headers",
+        "MediaDeviceInfo",
+        "InputDeviceInfo",
+        "KeyFrameRequestEvent",
+        "MediaDevices",
+        "MediaStream"
+      ]
+    },
+    {
+      "module": "stdlib/web/storage.exp",
+      "layer": 11,
+      "deps": [
+        "collections",
+        "binary",
+        "events"
+      ],
+      "bytes": 26296,
+      "lines": 641,
+      "interfaces": 21,
+      "attributes": 55,
+      "setters": 14,
+      "methods": 98,
+      "staticMethods": 4,
+      "constructors": 4,
+      "constants": 0,
+      "sampleInterfaces": [
+        "Cache",
+        "CacheStorage",
+        "CookieChangeEvent",
+        "CookieStore",
+        "CookieStoreManager",
+        "IDBCursor",
+        "IDBCursorWithValue",
+        "IDBDatabase",
+        "IDBFactory",
+        "IDBIndex",
+        "IDBKeyRange",
+        "IDBObjectStore"
+      ]
+    },
+    {
+      "module": "stdlib/web/workers.exp",
+      "layer": 12,
+      "deps": [
+        "collections",
+        "binary",
+        "events",
+        "network",
+        "storage"
+      ],
+      "bytes": 45872,
+      "lines": 1042,
+      "interfaces": 36,
+      "attributes": 147,
+      "setters": 45,
+      "methods": 87,
+      "staticMethods": 0,
+      "constructors": 17,
+      "constants": 0,
+      "sampleInterfaces": [
+        "WorkletGlobalScope",
+        "AnimationWorkletGlobalScope",
+        "Worklet",
+        "AudioWorklet",
+        "ExtendableEvent",
+        "BackgroundFetchEvent",
+        "BackgroundFetchUpdateUIEvent",
+        "BroadcastChannel",
+        "Client",
+        "Clients",
+        "WorkerGlobalScope",
+        "DedicatedWorkerGlobalScope"
+      ]
+    },
+    {
+      "module": "stdlib/web/graphics.exp",
+      "layer": 13,
+      "deps": [
+        "collections",
+        "binary",
+        "events",
+        "cssom",
+        "dom",
+        "html"
+      ],
+      "bytes": 363429,
+      "lines": 7465,
+      "interfaces": 147,
+      "attributes": 301,
+      "setters": 115,
+      "methods": 783,
+      "staticMethods": 7,
+      "constructors": 33,
+      "constants": 1063,
+      "sampleInterfaces": [
+        "ANGLE_instanced_arrays",
+        "AudioData",
+        "AudioDecoder",
+        "AudioEncoder",
+        "BufferedChangeEvent",
+        "CanvasGradient",
+        "CanvasPattern",
+        "CanvasRenderingContext2D",
+        "DocumentPictureInPicture",
+        "DocumentPictureInPictureEvent",
+        "EXT_blend_minmax",
+        "EXT_clip_control"
+      ]
+    },
+    {
+      "module": "stdlib/web/audio.exp",
+      "layer": 14,
+      "deps": [
+        "collections",
+        "binary",
+        "events"
+      ],
+      "bytes": 39263,
+      "lines": 967,
+      "interfaces": 38,
+      "attributes": 113,
+      "setters": 36,
+      "methods": 74,
+      "staticMethods": 0,
+      "constructors": 46,
+      "constants": 0,
+      "sampleInterfaces": [
+        "AudioNode",
+        "AnalyserNode",
+        "AudioBuffer",
+        "AudioScheduledSourceNode",
+        "AudioBufferSourceNode",
+        "BaseAudioContext",
+        "AudioContext",
+        "AudioDestinationNode",
+        "AudioListener",
+        "AudioParam",
+        "AudioParamMap",
+        "AudioPlaybackStats"
+      ]
+    },
+    {
+      "module": "stdlib/web/platform.exp",
+      "layer": 15,
+      "deps": [
+        "collections",
+        "binary",
+        "events",
+        "cssom",
+        "dom",
+        "html",
+        "svg",
+        "mathml",
+        "observers",
+        "scheduling",
+        "network",
+        "storage",
+        "workers",
+        "graphics",
+        "audio"
+      ],
+      "bytes": 328455,
+      "lines": 7732,
+      "interfaces": 337,
+      "attributes": 930,
+      "setters": 189,
+      "methods": 765,
+      "staticMethods": 49,
+      "constructors": 192,
+      "constants": 3,
+      "sampleInterfaces": [
+        "Sensor",
+        "OrientationSensor",
+        "AbsoluteOrientationSensor",
+        "Accelerometer",
+        "Alarms",
+        "AmbientLightSensor",
+        "Attribution",
+        "AttributionAggregationServices",
+        "AudioWorkletGlobalScope",
+        "AuthenticatorResponse",
+        "AuthenticatorAssertionResponse",
+        "AuthenticatorAttestationResponse"
+      ]
+    }
+  ]
+}

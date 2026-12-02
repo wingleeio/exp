@@ -934,6 +934,62 @@ val_eq :: proc(mod: ^core_ir.Core_Module, a: Val, b: Val) -> bool {
 	return val_eq_depth(mod, a, b, 0)
 }
 
+val_ref_eq :: proc(a: Val, b: Val) -> bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case .Unit, .Option_None:
+		return true
+	case .Bool:
+		return a.data.bool_val == b.data.bool_val
+	case .Int:
+		return a.data.int_val == b.data.int_val
+	case .Float:
+		return a.data.float_val == b.data.float_val
+	case .String:
+		return a.data.str_val == b.data.str_val
+	case .Bytes:
+		return raw_data(a.data.bytes_val) == raw_data(b.data.bytes_val) &&
+			len(a.data.bytes_val) == len(b.data.bytes_val)
+	case .Record:
+		return a.data.record_val == b.data.record_val
+	case .Tuple:
+		return a.data.tuple_val == b.data.tuple_val
+	case .Variant:
+		return a.data.variant_val == b.data.variant_val
+	case .Option_Some:
+		return a.data.opt_val == b.data.opt_val
+	case .List:
+		return a.data.list_val == b.data.list_val
+	case .Vector:
+		return a.data.vec_val == b.data.vec_val
+	case .Map:
+		return a.data.map_val == b.data.map_val
+	case .Ref:
+		return a.data.ref_id == b.data.ref_id
+	case .Range:
+		return a.data.range_val == b.data.range_val
+	case .Closure:
+		return a.data.closure_val == b.data.closure_val
+	case .Handler:
+		return a.data.handler_val == b.data.handler_val
+	case .Error_Val:
+		return a.data.error_val == b.data.error_val
+	case .Fiber:
+		return a.data.fiber_id == b.data.fiber_id
+	case .Channel:
+		return a.data.chan_id == b.data.chan_id
+	case .Semaphore:
+		return a.data.sem_id == b.data.sem_id
+	case .Cont:
+		return a.data.cont_id == b.data.cont_id
+	case .Dict:
+		return a.data.dict_val == b.data.dict_val
+	}
+	unreachable()
+}
+
 @(private = "file")
 cmp_ptr_order :: proc(pa: rawptr, pb: rawptr) -> i64 {
 	ua, ub := uintptr(pa), uintptr(pb)

@@ -8,7 +8,7 @@ export interface SandboxRunResult {
 }
 
 /**
- * Format arbitrary Exp runtime values cleanly (BigInt, records, variants, strings).
+ * Format arbitrary Exp runtime values (BigInt, records, variants, strings).
  */
 export function formatSandboxValue(v: unknown): string {
   if (v === undefined) return "undefined";
@@ -27,7 +27,7 @@ export function formatSandboxValue(v: unknown): string {
 
 /**
  * Format Exp runtime defects (`{ $defect, message }`), unhandled `Fail` values
- * (`{ $ok: false, error }`), or standard JS Error exceptions cleanly.
+ * (`{ $ok: false, error }`), or standard JS Error exceptions.
  */
 export function formatSandboxError(err: unknown): string {
   if (err && typeof err === "object") {
@@ -282,7 +282,7 @@ async function runFallbackDirectImport(
 
 /**
  * Executes compiled ES2022+ Exp JavaScript inside an isolated Blob Web Worker
- * (falling back cleanly to sandboxed dynamic `import(blobUrl)` if Workers are unavailable).
+ * (falling back to sandboxed dynamic `import(blobUrl)` if Workers are unavailable).
  * Enforces a hard execution timeout so infinite loops never freeze the browser tab.
  */
 export function runCompiledJsInSandbox(
