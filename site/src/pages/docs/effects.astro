@@ -1,0 +1,124 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeShowcase from "../../components/CodeShowcase.astro";
+import Callout from "../../components/Callout.astro";
+import { HERO_TABS, PLAYGROUND_PRESETS } from "../../data/presets";
+
+const headings = [
+  { id: "effect-decls", text: "Declaring effects & bidirectional rows", depth: 2 as const },
+  { id: "lexical-capabilities", text: "Lexical capability passing & tunneling", depth: 2 as const },
+  { id: "capability-classes", text: "Three static capability classes", depth: 2 as const },
+  { id: "dependency-wiring", text: "Compile-time dependency wiring (handle ... with)", depth: 2 as const },
+  { id: "control-handlers", text: "Control handlers (with resume) & Tier 5 isolation", depth: 2 as const },
+];
+
+const diCode = HERO_TABS.find((t) => t.id === "compile-time-di")!.code;
+const chooseCode = PLAYGROUND_PRESETS.find((p) => p.id === "multi-shot-choose")!.code;
+---
+
+<DocsLayout
+  title="Algebraic Effects & DI"
+  description="Lexically scoped algebraic effects with capability tunneling, static service specialization, compile-time dependency-graph wiring, and isolated with resume continuations."
+  section="Effects & Concurrency"
+  headings={headings}
+>
+  <h2 id="effect-decls">Declaring effects &amp; bidirectional rows</h2>
+  <p>
+    An <code>effect</code> declaration specifies a named set of operations. Operations may declare
+    their own effect rows (bidirectional effects), making failure contracts visible at every
+    perform site without hidden exceptions:
+  </p>
+  <p>
+    <code>effect Users</code> with
+    <code>find(id: Int) -&gt; User ! {"{Fail<UserError[NotFound]>}"}</code> automatically propagates
+    both <code>Users</code> and <code>Fail&lt;UserError[NotFound]&gt;</code> into any function that
+    calls <code>Users.find(id)</code>.
+  </p>
+
+  <h2 id="lexical-capabilities">Lexical capability passing &amp; tunneling</h2>
+  <p>
+    Unlike dynamically scoped effect systems that search a handler stack at runtime, Exp binds
+    every handler <strong>lexically</strong>:
+  </p>
+  <ol>
+    <li>Each concrete effect <code>E</code> in a function's inferred row lowers to an explicit capability parameter.</li>
+    <li>Polymorphic effect row variables <code>e</code> pass as opaque capability bundles that higher-order helpers forward without intercepting (<strong>tunneling</strong>). Accidental effect capture is impossible.</li>
+    <li>Function values capture capabilities from their lexical definition site, except latent effects declared in an expected parameter type.</li>
+    <li>Pure functions (<code>! {"{}"}</code>) receive zero capability parameters and compile to Tier 0 code with <strong>0 bytes</strong> of effect overhead.</li>
+  </ol>
+
+  <h2 id="capability-classes">Three static capability classes</h2>
+  <p>
+    Every handler is classified statically at its declaration site:
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Class</th>
+        <th>Definition</th>
+        <th>May escape in closures / values?</th>
+        <th>Lowering</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Service</strong></td>
+        <td>All clauses are tail-resumptive (no <code>with resume</code>, no abort)</td>
+        <td><strong>Yes</strong> — first-class value (<code>db = Postgres(url)</code>, <code>db.find(1)</code>)</td>
+        <td>Tier 1: static specialization / direct calls (B3 ≤ 1.05×, 0 allocs)</td>
+      </tr>
+      <tr>
+        <td><strong>Root control</strong></td>
+        <td>Runtime-provided effects (<code>Async</code>, host root effects)</td>
+        <td><strong>Yes</strong> (within fiber / async runtime)</td>
+        <td>Tier 4: native <code>async</code>/<code>await</code> + scope token</td>
+      </tr>
+      <tr>
+        <td><strong>Scoped control</strong></td>
+        <td>Uses non-tail <code>with resume</code>, abort (<code>Never</code>), or multi-shot</td>
+        <td><strong>No</strong> — second-class (<code>E0047</code> if captured in escaping closure)</td>
+        <td>Tier 3 (<code>Fail</code>) or Tier 5 (isolated continuations)</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="dependency-wiring">Compile-time dependency wiring (<code>handle ... with</code>)</h2>
+  <p>
+    Handlers declare their own dependencies simply by performing other effects in their bodies or
+    initialization statements. When you install a set of handlers with
+    <code>handle expr with H1, H2, ... end</code> (or flattened with <code>use handle H1, H2</code>),
+    the compiler runs Kahn's topological sort at compile time to wire every service directly:
+  </p>
+  <ul>
+    <li>Unsatisfied dependencies propagate cleanly into the surrounding expression's effect row.</li>
+    <li>Dependency cycles fail compilation with <code>E0051</code>.</li>
+    <li>Multiple instances of the same service coexist as ordinary values (e.g. <code>primary = Postgres(url1)</code>, <code>replica = Postgres(url2)</code>).</li>
+    <li>Zero runtime service container, tag registry, or dynamic Map lookup is emitted in JS.</li>
+  </ul>
+
+  <CodeShowcase code={diCode} title="compile_time_di.exp" showCoreIr={true} />
+
+  <h2 id="control-handlers">Control handlers (<code>with resume</code>) &amp; Tier 5 isolation</h2>
+  <p>
+    Handlers that need non-local control flow, backtracking, generators, or probabilistic search
+    capture the deep continuation via <code>with resume</code>, plus an optional
+    <code>fn value(x) ... end</code> return-value transformer.
+  </p>
+  <p>
+    Crucially, Exp enforces <strong>Tier 5 isolation</strong>: continuation machinery is emitted
+    exclusively for functions statically reachable beneath a non-tail-resumptive handler. Pure and
+    service-only modules pay zero CPU or bundle-size cost for its existence.
+  </p>
+
+  <CodeShowcase code={chooseCode} title="multi_shot_choose.exp" />
+
+  <Callout tone="warning" title="Multi-shot affine safety (E0049)">
+    <p>
+      If an affine resource (such as a database <code>Connection</code> or file handle) is live
+      across a performed operation like <code>Choose.pick()</code>, the compiler qualifies that
+      effect entry as <strong>linear</strong> (<code>Choose¹</code>). Applying a multi-shot handler
+      to an <code>E¹</code> computation is rejected at compile time (<code>E0049</code>) so a
+      resource can never be double-closed or leaked across multiple resumptions.
+    </p>
+  </Callout>
+</DocsLayout>

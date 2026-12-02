@@ -1,0 +1,120 @@
+---
+import BaseLayout from "./BaseLayout.astro";
+import { OnThisPage, type TocHeading } from "../components/OnThisPage";
+import { DOCS_SIDEBAR, getPrevNextDocs } from "../data/navigation";
+
+interface Props {
+  title: string;
+  description: string;
+  section?: string;
+  headings?: TocHeading[];
+}
+
+const { title, description, section = "Documentation", headings = [] } = Astro.props;
+const currentPath = Astro.url.pathname.replace(/\/$/, "") || "/docs";
+const { prev, next } = getPrevNextDocs(currentPath);
+---
+
+<BaseLayout title={title} description={description}>
+  <div class="mx-auto flex w-full max-w-[1440px] flex-1 px-4 sm:px-6">
+    {/* Sticky Left Sidebar */}
+    <aside class="hidden lg:block w-64 shrink-0 border-r border-[var(--border-hairline)] pr-5">
+      <nav
+        aria-label="Documentation navigation"
+        class="sticky top-14 max-h-[calc(100vh-56px)] overflow-y-auto py-8 space-y-6"
+      >
+        {
+          DOCS_SIDEBAR.map((group) => (
+            <div>
+              <div class="mb-2 px-2.5 font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-muted)]">
+                {group.label}
+              </div>
+              <ul class="space-y-0.5">
+                {group.items.map((item) => {
+                  const active = currentPath === item.href;
+                  return (
+                    <li>
+                      <a
+                        href={item.href}
+                        aria-current={active ? "page" : undefined}
+                        class={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[13.5px] transition-colors ${
+                          active
+                            ? "bg-[var(--bg-active)] font-medium text-[var(--ink-primary)] shadow-[var(--specular-top)]"
+                            : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                        }`}
+                      >
+                        <span>{item.title}</span>
+                        {item.badge && (
+                          <span
+                            class={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                              active
+                                ? "bg-[var(--accent-pure-bg)] text-[var(--accent-pure)]"
+                                : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
+                            }`}
+                          >
+                            {item.badge}
+                          </span>
+                        )}
+                      </a>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))
+        }
+      </nav>
+    </aside>
+
+    {/* Center Main Prose Column */}
+    <main class="min-w-0 flex-1 py-10 lg:px-12 xl:px-14">
+      <article class="docs-prose mx-auto max-w-[72ch]">
+        <div class="mb-3 flex items-center gap-2 font-mono text-[11.5px] font-medium text-[var(--accent-effect)]">
+          <span>{section}</span>
+        </div>
+        <h1>{title}</h1>
+        <p class="lead">{description}</p>
+
+        <slot />
+
+        {/* Prev / Next navigation cards */}
+        {(prev || next) && (
+          <nav
+            aria-label="Pagination"
+            class="mt-14 grid grid-cols-1 gap-3 border-t border-[var(--border-hairline)] pt-7 sm:grid-cols-2"
+          >
+            {prev ? (
+              <a
+                href={prev.href}
+                class="group flex flex-col gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 no-underline transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                <span class="font-mono text-[11px] text-[var(--ink-muted)]">← Previous</span>
+                <span class="text-[14.5px] font-semibold text-[var(--ink-primary)] group-hover:text-[var(--accent-effect)] transition-colors">
+                  {prev.title}
+                </span>
+              </a>
+            ) : (
+              <div />
+            )}
+            {next && (
+              <a
+                href={next.href}
+                class="group flex flex-col items-end gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 text-right no-underline transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                <span class="font-mono text-[11px] text-[var(--ink-muted)]">Next →</span>
+                <span class="text-[14.5px] font-semibold text-[var(--ink-primary)] group-hover:text-[var(--accent-effect)] transition-colors">
+                  {next.title}
+                </span>
+              </a>
+            )}
+          </nav>
+        )}
+      </article>
+    </main>
+
+    {/* Sticky Right TOC */}
+    <div class="py-10">
+      <OnThisPage client:load headings={headings} />
+    </div>
+  </div>
+</BaseLayout>

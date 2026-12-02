@@ -4,8 +4,14 @@ import "core:mem"
 import "core:mem/virtual"
 import "exp:base"
 
-RESERVED_POISON_BYTE     :: byte(0xAA)
-MAX_COMMIT_QUANTUM_BYTES :: uint(256 * 1024)
+RESERVED_POISON_BYTE :: byte(0xAA)
+
+when ODIN_ARCH == .wasm32 {
+	MAX_COMMIT_QUANTUM_BYTES      :: uint(64 * 1024)
+	MAX_WASM_RESERVED_ARRAY_BYTES :: uint(2 * 1024 * 1024)
+} else {
+	MAX_COMMIT_QUANTUM_BYTES :: uint(256 * 1024)
+}
 
 Reserved_Array :: struct($T: typeid) {
 	data:            [^]T,
@@ -91,6 +97,11 @@ reserved_init :: proc(
 	)
 	if !align_ok || aligned_reserve_bytes == 0 {
 		return .Invalid_Argument
+	}
+	when ODIN_ARCH == .wasm32 {
+		if aligned_reserve_bytes > MAX_WASM_RESERVED_ARRAY_BYTES {
+			return .Out_Of_Memory
+		}
 	}
 	reserved, err := virtual.reserve(aligned_reserve_bytes)
 	if err != nil {

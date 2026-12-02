@@ -1,3 +1,4 @@
+#+build !wasm32
 package exp_fmt
 
 import "base:runtime"

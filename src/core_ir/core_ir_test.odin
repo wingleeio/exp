@@ -1,3 +1,4 @@
+#+build !wasm32
 package core_ir
 
 import "core:mem"

@@ -1,3 +1,4 @@
+#+build !wasm32
 package lexer
 
 import "base:runtime"

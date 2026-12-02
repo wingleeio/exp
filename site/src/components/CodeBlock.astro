@@ -1,0 +1,55 @@
+---
+import {
+  escapeHtml,
+  highlightC,
+  highlightCoreIr,
+  highlightDts,
+  highlightJs,
+  highlightShell,
+  highlightSig,
+} from "../lib/highlight-targets";
+
+interface Props {
+  code: string;
+  lang?: "js" | "ts" | "dts" | "c" | "sig" | "ir" | "bash" | "ebnf" | "text";
+  title?: string;
+}
+
+const { code, lang = "text", title } = Astro.props;
+const trimmed = code.replace(/\r\n/g, "\n").trim();
+
+let html: string;
+switch (lang) {
+  case "js":
+  case "ts":
+    html = highlightJs(trimmed);
+    break;
+  case "dts":
+    html = highlightDts(trimmed);
+    break;
+  case "c":
+    html = highlightC(trimmed);
+    break;
+  case "sig":
+    html = highlightSig(trimmed);
+    break;
+  case "ir":
+    html = highlightCoreIr(trimmed);
+    break;
+  case "bash":
+    html = highlightShell(trimmed);
+    break;
+  default:
+    html = escapeHtml(trimmed);
+}
+---
+
+<div class="my-5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+  {title && (
+    <div class="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2">
+      <span class="font-mono text-[11.5px] font-medium text-[var(--ink-secondary)]">{title}</span>
+      <span class="font-mono text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">{lang}</span>
+    </div>
+  )}
+  <pre class="m-0 overflow-x-auto bg-[var(--bg-code)] p-4 font-mono text-[13px] leading-[1.65] text-[var(--ink-primary)]"><code set:html={html} /></pre>
+</div>

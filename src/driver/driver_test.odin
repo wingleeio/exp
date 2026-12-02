@@ -825,3 +825,20 @@ end
 	testing.expect_value(t, base.get_builder_string(&out_buf), want)
 	verify_js_and_c_stdout(t, tmp_dir, chk_path, res.js_bytes, want)
 }
+
+@(test)
+test_cli_inspect_arg_parsing :: proc(t: ^testing.T) {
+	a := parse_cli_args([]string{
+		"exp", "inspect", "--run-t0", "--virtual-clock", "--no-c", "--core-ir", "demo.exp",
+	})
+	testing.expect(t, a.cmd == .Inspect && len(a.parse_error) == 0)
+	testing.expect(t, a.run_t0 && a.virtual_clock && a.no_c && a.core_ir)
+	testing.expect_value(t, a.file_path, "demo.exp")
+
+	b := parse_cli_args([]string{"exp", "inspect", "demo.exp"})
+	testing.expect(t, b.cmd == .Inspect && len(b.parse_error) == 0)
+	testing.expect(t, !b.run_t0 && !b.virtual_clock && !b.no_c && !b.core_ir)
+
+	e := parse_cli_args([]string{"exp", "inspect"})
+	testing.expect(t, len(e.parse_error) > 0)
+}

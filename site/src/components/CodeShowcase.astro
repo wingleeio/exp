@@ -1,0 +1,37 @@
+---
+import { buildPrecompiledBundle } from "../lib/bundle-helper";
+import { ExpPlaygroundCard } from "./ExpPlaygroundCard";
+
+interface Props {
+  code: string;
+  title?: string;
+  caption?: string;
+  runnable?: boolean;
+  showCoreIr?: boolean;
+  defaultTab?: "exp" | "js" | "dts" | "c" | "sig" | "ir";
+  compact?: boolean;
+}
+
+const {
+  code,
+  title,
+  caption,
+  runnable = true,
+  showCoreIr = false,
+  defaultTab = "exp",
+  compact = false,
+} = Astro.props;
+
+const bundle = buildPrecompiledBundle(code, showCoreIr);
+---
+
+<ExpPlaygroundCard
+  client:visible
+  bundle={bundle}
+  title={title}
+  caption={caption}
+  runnable={runnable}
+  showCoreIr={showCoreIr}
+  defaultTab={defaultTab}
+  compact={compact}
+/>

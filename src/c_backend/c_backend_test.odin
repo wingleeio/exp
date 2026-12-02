@@ -1,3 +1,4 @@
+#+build !wasm32
 package c_backend
 
 import "core:mem"

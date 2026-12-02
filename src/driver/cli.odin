@@ -7,6 +7,7 @@ import "exp:base"
 import "exp:core_ir"
 import exp_fmt "exp:fmt"
 import "exp:incremental"
+import "exp:inspect"
 import "exp:server"
 import "exp:t0"
 
@@ -24,6 +25,7 @@ Cli_Command :: enum u8 {
 	Fmt,
 	Fix,
 	Diff,
+	Inspect,
 	Lsp,
 	Mcp,
 }
@@ -38,6 +40,9 @@ Cli_Args :: struct {
 	explain_target: string,
 	json_output:    bool,
 	virtual_clock:  bool,
+	run_t0:         bool,
+	no_c:           bool,
+	core_ir:        bool,
 	print_stats:    bool,
 	check_only:     bool,
 	write_in_place: bool,
@@ -83,6 +88,9 @@ parse_subcommand :: proc(cmd_str: string) -> Cli_Command {
 	}
 	if cmd_str == "diff" {
 		return .Diff
+	}
+	if cmd_str == "inspect" {
+		return .Inspect
 	}
 	if cmd_str == "lsp" {
 		return .Lsp
@@ -165,8 +173,20 @@ parse_cmd_flag :: proc(out: ^Cli_Args, rest: []string, idx: ^int) -> bool {
 		out.target = .C
 		return true
 	}
-	if arg == "--virtual-clock" && out.cmd == .Build {
+	if arg == "--virtual-clock" && (out.cmd == .Build || out.cmd == .Inspect) {
 		out.virtual_clock = true
+		return true
+	}
+	if arg == "--run-t0" && out.cmd == .Inspect {
+		out.run_t0 = true
+		return true
+	}
+	if arg == "--no-c" && out.cmd == .Inspect {
+		out.no_c = true
+		return true
+	}
+	if arg == "--core-ir" && out.cmd == .Inspect {
+		out.core_ir = true
 		return true
 	}
 	if arg == "--stats" && out.cmd == .Build {
@@ -313,6 +333,8 @@ write_help_text :: proc() {
 		"  test <file>                                     Run test(...) blocks via T0\n" +
 		"  explain <code_or_file>                          Explain diagnostic code(s)\n" +
 		"  stats [--incremental] [--out-dir <dir>] <file>  Print JSON work & memory counters\n" +
+		"  inspect [--run-t0] [--virtual-clock] [--no-c] [--core-ir] <file>\n" +
+		"                                                  Print JSON tokens, hovers & outputs\n" +
 		"  lsp                                             Run Language Server over stdio\n" +
 		"  mcp                                             Run MCP tool server over stdio\n" +
 		"  --version | --help                              Show version or help\n",
@@ -990,6 +1012,32 @@ cmd_stats :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 	return 0 if res.ok else 1
 }
 
+@(private = "file")
+cmd_inspect :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
+	comp := sess.lifetimes.compilation
+	scratch := sess.lifetimes.pass_scratch
+	raw, r_err := os.read_entire_file(parsed.file_path, comp)
+	if r_err != nil {
+		_, _ = os.write_string(os.stderr, "error: cannot read source file\n")
+		return 1
+	}
+	opts := inspect.Inspect_Options{
+		virtual_clock = parsed.virtual_clock,
+		run_t0        = parsed.run_t0,
+		emit_c        = !parsed.no_c,
+		emit_core_ir  = parsed.core_ir,
+	}
+	out_buf: base.Byte_Builder
+	base.builder_init(&out_buf, sess.lifetimes.workspace)
+	if !inspect.inspect_source_json(string(raw), opts, &out_buf, comp, scratch) {
+		_, _ = os.write_string(os.stderr, "error: failed to inspect source file\n")
+		return 1
+	}
+	_ = base.push_byte(&out_buf, '\n')
+	write_all_stdout(base.get_bytes(&out_buf))
+	return 0
+}
+
 run_cli :: proc(args: []string) -> int {
 	parsed := parse_cli_args(args)
 	if len(parsed.parse_error) > 0 {
@@ -1042,6 +1090,8 @@ run_cli :: proc(args: []string) -> int {
 		rc = cmd_fix(&sess, parsed)
 	case .Diff:
 		rc = cmd_diff(&sess, parsed)
+	case .Inspect:
+		rc = cmd_inspect(&sess, parsed)
 	case .None, .Help, .Version, .Lsp, .Mcp:
 		rc = 1
 	}

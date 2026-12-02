@@ -1,0 +1,41 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+---
+
+<BaseLayout title="404 — Not Found" description="The requested Exp documentation page could not be found.">
+  <main class="mx-auto flex flex-1 max-w-2xl flex-col items-center justify-center px-6 py-24 text-center">
+    <span class="rounded-md border border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] px-2.5 py-1 font-mono text-[12px] font-semibold text-[var(--accent-error)]">
+      E0029 · Unresolved Route
+    </span>
+    <h1 class="mt-5 text-[clamp(2rem,4vw,3rem)] font-semibold tracking-[-0.035em] text-[var(--ink-primary)]">
+      Page not found.
+    </h1>
+    <p class="mt-3 max-w-md text-[15px] leading-[1.6] text-[var(--ink-secondary)]">
+      The path you requested is not in lexical scope. Press{" "}
+      <kbd class="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--ink-primary)]">
+        ⌘K
+      </kbd>{" "}
+      to jump to any documentation page, language concept, or diagnostic code.
+    </p>
+    <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+      <a
+        href="/"
+        class="inline-flex h-10 items-center rounded-lg bg-[var(--ink-primary)] px-5 text-[14px] font-medium text-[var(--bg-canvas)] hover:opacity-90 transition-opacity"
+      >
+        Back to Home
+      </a>
+      <a
+        href="/docs/getting-started"
+        class="inline-flex h-10 items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+      >
+        Read Docs
+      </a>
+      <a
+        href="/playground"
+        class="inline-flex h-10 items-center rounded-lg border border-[var(--border-hairline)] px-4 text-[14px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+      >
+        Open Playground →
+      </a>
+    </div>
+  </main>
+</BaseLayout>

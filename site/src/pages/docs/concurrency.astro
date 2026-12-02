@@ -1,0 +1,152 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeShowcase from "../../components/CodeShowcase.astro";
+import Callout from "../../components/Callout.astro";
+import { HERO_TABS } from "../../data/presets";
+
+const headings = [
+  { id: "colorless-async", text: "Concurrency without function coloring", depth: 2 as const },
+  { id: "async-scope", text: "Async.scope & fail-fast sibling cancellation", depth: 2 as const },
+  { id: "combinators", text: "Error-polymorphic concurrency combinators", depth: 2 as const },
+  { id: "sync-specialization", text: "Tier 4 sync/async specialization (B6)", depth: 2 as const },
+  { id: "virtual-clock", text: "Deterministic virtual clock in exp test", depth: 2 as const },
+];
+
+const asyncCode = HERO_TABS.find((t) => t.id === "colorless-async")!.code;
+
+const syncPolyCode = `--- Effect-polymorphic helper: works with BOTH pure and Async callbacks.
+fn applyTwice(x: Int, f)
+    f(f(x))
+end
+
+fn main()
+    -- Synchronous instantiation: 0 Promises, 0 async keywords, 0 microtask ticks!
+    syncResult = applyTwice(3, n => n * 2)
+    print("sync={syncResult}")
+end`;
+
+const testClockCode = `test("timeout returns None instantaneously on virtual clock") do
+    result = Async.timeout(100.ms(), =>
+        Async.sleep(500.ms())
+        42
+    )
+    assertEq(result, None)
+end
+
+test("race returns fastest fiber and cancels loser") do
+    winner = Async.race([
+        =>
+            Async.sleep(250.ms())
+            "slow"
+        ,
+        =>
+            Async.sleep(20.ms())
+            "fast"
+        ,
+    ])
+    assertEq(winner, "fast")
+end`;
+---
+
+<DocsLayout
+  title="Colorless Concurrency"
+  description="Structured concurrency without async/await keywords: Async.scope, fail-fast cancellation, row-mapped Async.all, Semaphore, Channel, sync specialization, and deterministic virtual-clock testing."
+  section="Effects & Concurrency"
+  headings={headings}
+>
+  <h2 id="colorless-async">Concurrency without function coloring</h2>
+  <p>
+    Exp has no <code>async</code> or <code>await</code> syntax. Calling any suspending operation
+    simply adds <code>Async</code> to the function's inferred effect row. Higher-order functions
+    like <code>List.map</code>, <code>applyTwice</code>, and <code>Async.retry</code> are
+    effect-polymorphic over an open row variable <code>e</code> — you write them once and call them
+    from both synchronous and suspending code without duplicating APIs.
+  </p>
+
+  <h2 id="async-scope"><code>Async.scope</code> &amp; fail-fast sibling cancellation</h2>
+  <p>
+    <code>Async.scope do ... end</code> introduces a lexical <code>Spawn&lt;E&gt;</code> capability
+    enforcing strict structured concurrency:
+  </p>
+  <ul>
+    <li>Every spawned fiber's error row merges into <code>E</code>.</li>
+    <li>If any child fiber or the scope body fails, all sibling fibers are immediately cancelled and run their LIFO <code>defer</code> and affine cleanups.</li>
+    <li><code>fiber.join()</code> never fails directly — errors surface deterministically at the scope boundary with their exact typed error union.</li>
+    <li>Nothing outlives its enclosing scope; spawning a fallible fiber outside an <code>Async.scope</code> is a compile error.</li>
+  </ul>
+
+  <CodeShowcase code={asyncCode} title="dashboard_async.exp" />
+
+  <h2 id="combinators">Error-polymorphic concurrency combinators</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Combinator</th>
+        <th>Behavior</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>Async.all([=&gt; a(), =&gt; b()])</code></td>
+        <td>Runs thunks concurrently inside a scope; cancels siblings on first failure.</td>
+      </tr>
+      <tr>
+        <td><code>Async.all({"{ user: => ..., posts: => ... }"})</code></td>
+        <td>Row-mapped concurrent record evaluation preserving every field's exact type via <code>Row.map</code>.</td>
+      </tr>
+      <tr>
+        <td><code>Async.race([=&gt; primary(), =&gt; backup()])</code></td>
+        <td>Returns first completion and deterministically cancels all losing fibers.</td>
+      </tr>
+      <tr>
+        <td><code>Async.timeout(500.ms(), =&gt; work())</code></td>
+        <td>Returns <code>Option&lt;T&gt;</code> (<code>None</code> on deadline) while cancelling timed-out work cleanly.</td>
+      </tr>
+      <tr>
+        <td><code>Async.retry(attempts: 3) do ... end</code></td>
+        <td>Error-polymorphic retry preserving the exact union <code>Fail&lt;U&gt;</code>.</td>
+      </tr>
+      <tr>
+        <td><code>Async.parallel(items, limit: 4) do |x| ... end</code></td>
+        <td>Bounded concurrency preserving input order and fail-fast cancellation.</td>
+      </tr>
+      <tr>
+        <td><code>Semaphore.new(n)</code> / <code>gate.hold do ... end</code></td>
+        <td>Scoped permit acquisition guaranteeing release on failure or cancellation.</td>
+      </tr>
+      <tr>
+        <td><code>Channel.new()</code> / <code>Channel.bounded(n)</code></td>
+        <td>Typed concurrent channels supporting <code>send</code>, <code>receive</code>, <code>close</code>, and <code>for msg in ch do</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="sync-specialization">Tier 4 sync/async specialization (B6)</h2>
+  <p>
+    When an effect-polymorphic helper is instantiated without <code>Async</code> in its concrete
+    effect row, the JavaScript backend specializes it to a plain synchronous JS function with
+    <strong>0 <code>Promise</code> allocations</strong> and <strong>0 microtask ticks</strong>.
+    Inspect the <strong>JavaScript</strong> tab below to verify there is zero <code>async</code>
+    keyword or wrapper emitted:
+  </p>
+
+  <CodeShowcase code={syncPolyCode} title="sync_specialization.exp" compact={true} />
+
+  <h2 id="virtual-clock">Deterministic virtual clock in <code>exp test</code></h2>
+  <p>
+    <code>exp test</code> (and <code>exp build --virtual-clock</code>) runs timers on a
+    deterministic virtual clock that advances instantaneously to the next timer deadline. Tests
+    involving <code>Async.sleep</code>, <code>Async.timeout</code>, and <code>Async.race</code>
+    execute in sub-millisecond time with zero flakiness.
+  </p>
+
+  <CodeShowcase code={testClockCode} title="virtual_clock_test.exp" runnable={false} compact={true} />
+
+  <Callout tone="effect" title="Browser & edge runtime compatibility">
+    <p>
+      In single-realm JavaScript runtimes (browsers, Node, Bun, Deno, Cloudflare Workers),
+      <code>Async</code> lowers to native JS <code>async</code>/<code>await</code> + structured
+      cancellation tokens — never requiring <code>SharedArrayBuffer</code> or custom bytecode VMs.
+    </p>
+  </Callout>
+</DocsLayout>

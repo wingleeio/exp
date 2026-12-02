@@ -1,3 +1,4 @@
+#+build !wasm32
 package js_backend
 
 import "core:mem"

@@ -298,9 +298,15 @@ virtual_arena_init :: proc(
 	if reserve_bytes == 0 {
 		return .Invalid_Argument
 	}
+	eff_reserve_bytes := reserve_bytes
+	when ODIN_ARCH == .wasm32 {
+		if eff_reserve_bytes > MAX_WASM_ARENA_RESERVE_BYTES {
+			eff_reserve_bytes = MAX_WASM_ARENA_RESERVE_BYTES
+		}
+	}
 	page_size_bytes := uint(mem.PAGE_SIZE)
 	assert(page_size_bytes > 0 && (page_size_bytes & (page_size_bytes - 1)) == 0)
-	aligned_reserve_bytes, ok := checked_align_up_uint(reserve_bytes, page_size_bytes)
+	aligned_reserve_bytes, ok := checked_align_up_uint(eff_reserve_bytes, page_size_bytes)
 	if !ok || aligned_reserve_bytes == 0 {
 		return .Invalid_Argument
 	}

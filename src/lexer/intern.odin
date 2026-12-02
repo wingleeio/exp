@@ -86,7 +86,7 @@ Local_Intern_Entry :: struct {
 	hash:      u32,
 }
 
-#assert(size_of(Local_Intern_Entry) == 16)
+#assert(size_of(Local_Intern_Entry) == size_of(rawptr) + 8)
 
 Local_Interner :: struct {
 	allocator:       mem.Allocator,

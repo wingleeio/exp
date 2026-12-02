@@ -1,0 +1,20 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import { LivePlayground } from "../components/LivePlayground";
+import { PLAYGROUND_PRESETS } from "../data/presets";
+import { compileExpBuildTime } from "../lib/exp-compile";
+import type { ExpInspectResult } from "../lib/exp-types";
+
+const precompiledPresets: Record<string, ExpInspectResult> = {};
+for (const preset of PLAYGROUND_PRESETS) {
+  precompiledPresets[preset.id] = compileExpBuildTime(preset.code);
+}
+---
+
+<BaseLayout
+  title="Playground"
+  description="Interactive browser playground for Exp powered by exp.wasm — inspect inferred types and effects, compile to ES2022+ JavaScript, strict .d.ts, and C99, and execute in a sandboxed Worker."
+  hideFooter={true}
+>
+  <LivePlayground client:load precompiledPresets={precompiledPresets} />
+</BaseLayout>

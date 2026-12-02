@@ -1,0 +1,243 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeShowcase from "../../components/CodeShowcase.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+
+const headings = [
+  { id: "lexical-rules", text: "Lexical structure & capitalization", depth: 2 as const },
+  { id: "variables-mvs", text: "Values, variables & mutable value semantics", depth: 2 as const },
+  { id: "functions-use", text: "Functions, lambdas & callback flattening (use)", depth: 2 as const },
+  { id: "escape-modes", text: "Inferred escape modes (blocks vs closures)", depth: 2 as const },
+  { id: "control-flow", text: "Match, loops & structured early exit", depth: 2 as const },
+  { id: "operators", text: "Operator precedence & newline rule", depth: 2 as const },
+];
+
+const mvsExample = `type User
+    name: String
+    age: Int
+end
+
+fn birthday(u: User) -> User
+    -- Reassigning a field rebuilds the value with value semantics.
+    -- When uniquely owned, backends update in place with 0 allocation.
+    copy = u
+    copy.age = copy.age + 1
+    copy
+end
+
+fn main()
+    ada = User(name: "Ada", age: 36)
+    older = birthday(ada)
+    -- Original value is never aliased or mutated
+    print("{ada.name}: {ada.age} -> {older.age}")
+end`;
+
+const loopsAndUse = `fn sumPositive(xs: List<Int>) -> Int
+    total = 0
+    for x in xs do
+        if x < 0 then continue end
+        if x == 0 then break end
+        total = total + x
+    end
+    total
+end
+
+fn withDouble(n: Int, k)
+    k(n * 2)
+end
+
+fn compute() -> Int
+    -- 'use' passes the remainder of the block as the trailing do-block callback
+    use a = withDouble(10)
+    use b = withDouble(a + 1)
+    b
+end
+
+fn main()
+    print("sum={sumPositive([4, -2, 7, 0, 99])} compute={compute()}")
+end`;
+
+const ebnfSummary = `module       ::= item*
+item         ::= importDecl | attr* 'export'? (fnDecl | typeDecl | effectDecl | handlerDecl | binding) | expr
+fnDecl       ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
+typeDecl     ::= 'type' Upper typeParams? ( '=' 'distinct'? type | typeBody 'end' )
+effectDecl   ::= 'effect' Upper typeParams? opSig* 'end'
+handlerDecl  ::= 'handler' Upper ('(' params ')')? ':' type block? clause* 'end'
+handleExpr   ::= 'handle' (expr | NEWLINE block) 'with' (handlerRef | valueExpr | clause)* 'end'
+matchExpr    ::= 'match' expr 'with' (pattern ('if' expr)? 'then' block)* 'end'
+forExpr      ::= 'for' pattern 'in' expr 'do' block 'end'
+useStmt      ::= 'use' ( 'handle' handlerItem (','? handlerItem)* | (ident (',' ident)* '=')? expr )
+lambda       ::= ident '=>' expr | '(' params ')' '=>' expr | '=>' expr | '.' ident`;
+---
+
+<DocsLayout
+  title="Syntax & Control Flow"
+  description="Minimal end-delimited blocks, 23 reserved keywords, mutable value semantics, second-class do blocks, use flattening, and native structured loops."
+  section="Language"
+  headings={headings}
+>
+  <h2 id="lexical-rules">Lexical structure &amp; capitalization</h2>
+  <p>
+    Exp has exactly <strong>23 reserved keywords</strong> (<code>fn do end if then else match with
+    type effect handler handle use for in while loop break continue return defer import export</code>)
+    plus 5 reserved literal/operator words (<code>true false and or not</code>). Keywords are legal
+    in record field positions (<code>x.end</code>, <code>{"{ type: 1 }"}</code>).
+  </p>
+  <ul>
+    <li>
+      <strong>Capitalization separates namespaces:</strong> leading <strong>uppercase</strong>
+      names belong to the type namespace (types, effects, constructors, handlers, abilities);
+      leading <strong>lowercase</strong> names belong to the value namespace (functions, locals,
+      modules, fields). Patterns therefore parse cleanly without symbol-table lookup:
+      <code>Some(x)</code> is always a constructor pattern binding <code>x</code>.
+    </li>
+    <li>
+      <strong>Comments:</strong> <code>--</code> starts a line comment; <code>---</code> starts a
+      doc comment attached to the following declaration (surfaced directly in LSP hover and
+      interactive docs).
+    </li>
+    <li>
+      <strong>Literals &amp; format strings:</strong> integer literals support underscores and
+      hex/binary/octal forms (<code>1_000_000</code>, <code>0xff</code>) and adopt <code>Int</code>
+      or <code>Float</code> from context. Double-quoted strings interpolate any <code>Show</code>
+      value via <code>{"{expr}"}</code> with compile-time verified format specs
+      (<code>{"{price:.2}"}</code>, <code>{"{n:08x}"}</code>). Multi-line raw strings use
+      <code>'''...'''</code> with automatic dedent.
+    </li>
+    <li>
+      <strong>Proof attributes:</strong> <code>#tail</code> proves every recursive call is a proper
+      tail call (<code>E0059</code>); <code>#inline_blocks</code> proves every literal-block
+      combinator call allocates zero closures (<code>E0060</code>); <code>#extern(...)</code>
+      declares typed host interop boundaries.
+    </li>
+  </ul>
+
+  <h2 id="variables-mvs">Values, variables &amp; mutable value semantics</h2>
+  <p>
+    Exp has no <code>let</code>, <code>var</code>, or <code>const</code> keywords. Values are
+    immutable, while local variables can be reassigned:
+  </p>
+  <ul>
+    <li>
+      <code>x = expr</code> <strong>assigns</strong> if a local <code>x</code> is already in scope
+      in the current function (or enclosing function inside a second-class <code>do</code> block);
+      otherwise it <strong>declares</strong> <code>x</code>.
+    </li>
+    <li>
+      Local shadowing (<code>E0034</code>) and unused locals (<code>E0035</code>) are compile
+      errors. Discard intentionally with <code>_ = expr</code>.
+    </li>
+    <li>
+      Top-level bindings are pure immutable constants (<code>E0036</code> on reassignment).
+    </li>
+    <li>
+      Field and index updates (<code>user.age = 37</code>, <code>scores[i] = 10</code>) have pure
+      value semantics — no aliasing is ever observable. When Core IR uniqueness analysis proves
+      unique ownership, backends emit an in-place mutation with zero allocation.
+    </li>
+  </ul>
+
+  <CodeShowcase code={mvsExample} title="value_semantics.exp" compact={true} />
+
+  <h2 id="functions-use">Functions, lambdas &amp; callback flattening (<code>use</code>)</h2>
+  <p>
+    Every <code>fn</code> declaration is rank-1 generalized in strongly connected component (SCC)
+    order while local bindings stay monomorphic. The final expression of a block is its implicit
+    return value.
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Form</th>
+        <th>Syntax</th>
+        <th>Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Single-expression lambda</td>
+        <td><code>x =&gt; x * 2</code>, <code>(a, b) =&gt; a + b</code></td>
+        <td>Concise expression-bodied closure or block</td>
+      </tr>
+      <tr>
+        <td>Zero-argument thunk</td>
+        <td><code>=&gt; compute()</code></td>
+        <td>Common in <code>Async.all</code> / <code>Async.timeout</code></td>
+      </tr>
+      <tr>
+        <td>Field accessor</td>
+        <td><code>.name</code></td>
+        <td>Short for <code>r =&gt; r.name</code></td>
+      </tr>
+      <tr>
+        <td>Trailing <code>do</code> block</td>
+        <td><code>xs.each do |x| ... end</code></td>
+        <td>Passed as final argument; second-class when non-escaping</td>
+      </tr>
+      <tr>
+        <td>Callback flattening</td>
+        <td><code>use a, b = expr</code></td>
+        <td>Desugars to <code>expr do |a, b| &lt;rest&gt; end</code></td>
+      </tr>
+      <tr>
+        <td>Handler flattening</td>
+        <td><code>use handle H1, h2</code></td>
+        <td>Desugars to <code>handle &lt;rest&gt; with H1 h2 end</code></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="escape-modes">Inferred escape modes (blocks vs closures)</h2>
+  <p>
+    Every function-typed parameter is inferred automatically as either:
+  </p>
+  <ul>
+    <li>
+      <strong>Second-class (block):</strong> only called or forwarded to other second-class
+      parameters. May assign enclosing locals, may capture scoped-control capabilities, and inlines
+      with zero closure allocation.
+    </li>
+    <li>
+      <strong>First-class (closure):</strong> stored, returned, or captured by an escaping value.
+      Cannot assign enclosing locals (<code>E0048</code> — use <code>Ref&lt;T&gt;</code>) and cannot
+      capture scoped-control capabilities (<code>E0047</code>).
+    </li>
+  </ul>
+
+  <h2 id="control-flow">Match, loops &amp; structured early exit</h2>
+  <p>
+    <code>if/then/else/end</code> and <code>match/with/end</code> are expressions. Pattern matching
+    supports constructors, literals, records (<code>{"{ name, age: a }"}</code>), tuples, list
+    cons (<code>[head, ...tail]</code>), or-patterns (<code>A | B</code>), guards, and
+    <strong>refinement</strong> (unwrapping a local scrutinee by the same name inside an arm).
+  </p>
+  <p>
+    <code>for</code>, <code>while</code>, <code>loop</code>, <code>break</code>,
+    <code>continue</code>, and <code>return</code> are first-class structured control flow that
+    lower directly to native target loops and returns — including native <code>await</code> inside
+    <code>Async</code> loops and LIFO <code>try/finally</code> cleanup on early exit.
+  </p>
+
+  <CodeShowcase code={loopsAndUse} title="loops_use.exp" compact={true} />
+
+  <Callout tone="note" title="Early return vs escape">
+    <p>
+      <code>return</code> is allowed inside <code>fn</code> bodies and disallowed inside lambdas
+      and <code>do</code> blocks (<code>E0052</code>) so it always lowers directly to a native
+      function return with zero hidden exception handlers. Use the prelude <code>escape do |exit| ... end</code>
+      effect for structured non-local exit across nested callbacks.
+    </p>
+  </Callout>
+
+  <h2 id="operators">Operator precedence &amp; newline rule</h2>
+  <p>
+    Exp is free-form with one clean line-continuation rule: a newline ends an expression unless the
+    next line starts with a token that cannot begin an expression (a binary operator, <code>.</code>,
+    <code>then</code>, <code>else</code>, <code>end</code>, <code>with</code>, <code>)</code>,
+    <code>]</code>, <code>{"}"}</code>). Bitwise operators bind tighter than comparisons so
+    <code>x &amp; mask == 0</code> parses as <code>(x &amp; mask) == 0</code>.
+  </p>
+
+  <CodeBlock lang="ebnf" title="Core Grammar Summary (LANGUAGE.md §12)" code={ebnfSummary} />
+</DocsLayout>

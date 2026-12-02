@@ -1,0 +1,52 @@
+{
+  "wasm_path": "/exp.wasm",
+  "target": "js_wasm32",
+  "raw_bytes": 1686766,
+  "gzip_bytes": 578764,
+  "imports": [
+    {
+      "module": "odin_env",
+      "name": "rand_bytes",
+      "kind": "function",
+      "signature": "(ptr: i32, len: i32) => void",
+      "js": "(ptr, len) => { const mem = getMemory(); if (mem) crypto.getRandomValues(new Uint8Array(mem.buffer, ptr, len)); }"
+    },
+    {
+      "module": "odin_env",
+      "name": "write",
+      "kind": "function",
+      "signature": "(fd: i32, ptr: i32, len: i32) => void",
+      "js": "(_fd, _ptr, _len) => {}"
+    },
+    {
+      "module": "odin_env",
+      "name": "sin",
+      "kind": "function",
+      "signature": "(x: f64) => f64",
+      "js": "Math.sin"
+    },
+    {
+      "module": "odin_env",
+      "name": "cos",
+      "kind": "function",
+      "signature": "(x: f64) => f64",
+      "js": "Math.cos"
+    }
+  ],
+  "exports": {
+    "memory": "WebAssembly.Memory",
+    "exp_alloc": "(size: u32) => ptr: u32",
+    "exp_free": "(ptr: u32, size: u32) => void",
+    "exp_result_ptr": "() => ptr: u32",
+    "exp_inspect": "(src_ptr: u32, src_len: u32, flags: u32) => out_len: u32",
+    "exp_format": "(src_ptr: u32, src_len: u32) => out_len: u32",
+    "exp_fix": "(src_ptr: u32, src_len: u32) => out_len: u32"
+  },
+  "inspect_flags": {
+    "virtual_clock": 1,
+    "run_t0": 2,
+    "emit_c": 4,
+    "emit_core_ir": 8,
+    "all": 15
+  }
+}

@@ -1,3 +1,4 @@
+#+build !wasm32
 package t0
 
 import "core:math"

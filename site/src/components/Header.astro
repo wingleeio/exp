@@ -1,0 +1,84 @@
+---
+import ExpLogo from "./ui/ExpLogo.astro";
+import { CommandPalette } from "./CommandPalette";
+import { ThemeToggle } from "./ThemeToggle";
+import { MobileNav } from "./MobileNav";
+import { TOP_NAV } from "../data/navigation";
+
+interface Props {
+  currentPath: string;
+}
+
+const { currentPath } = Astro.props;
+const normalized = currentPath.replace(/\/$/, "") || "/";
+---
+
+<header
+  class="sticky top-0 z-40 h-14 w-full border-b border-[var(--border-hairline)] bg-[var(--bg-glass)] backdrop-blur-md"
+>
+  <div class="mx-auto flex h-full max-w-[1440px] items-center justify-between gap-4 px-4 sm:px-6">
+    <div class="flex items-center gap-6">
+      <div class="flex items-center gap-2.5">
+        <MobileNav client:load currentPath={normalized} />
+        <a
+          href="/"
+          class="inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-effect)] rounded-md"
+        >
+          <ExpLogo />
+        </a>
+      </div>
+
+      <nav aria-label="Primary" class="hidden md:flex items-center gap-1">
+        {
+          TOP_NAV.map((item) => {
+            const active =
+              item.href === "/docs/getting-started"
+                ? normalized.startsWith("/docs") && normalized !== "/docs/benchmarks"
+                : normalized === item.href;
+            return (
+              <a
+                href={item.href}
+                class={`rounded-md px-2.5 py-1.5 text-[13.5px] font-medium transition-colors ${
+                  active
+                    ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                }`}
+              >
+                {item.label}
+              </a>
+            );
+          })
+        }
+        <a
+          href="https://github.com/zeronsh/exp"
+          target="_blank"
+          rel="noreferrer"
+          class="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-[13.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+        >
+          <span>GitHub</span>
+          <svg
+            width="11"
+            height="11"
+            viewBox="0 0 12 12"
+            fill="none"
+            class="opacity-60"
+            aria-hidden="true"
+          >
+            <path
+              d="M3.5 3H9V8.5M8.75 3.25L3 9"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </a>
+      </nav>
+    </div>
+
+    <div class="flex items-center gap-2.5">
+      <CommandPalette client:load />
+      <ThemeToggle client:load />
+    </div>
+  </div>
+</header>

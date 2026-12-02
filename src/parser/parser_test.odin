@@ -1,3 +1,4 @@
+#+build !wasm32
 package parser
 
 import "base:runtime"

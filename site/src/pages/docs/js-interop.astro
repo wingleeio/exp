@@ -1,0 +1,148 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeShowcase from "../../components/CodeShowcase.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+
+const headings = [
+  { id: "extern", text: "Typed foreign bindings (#extern)", depth: 2 as const },
+  { id: "promise-throws", text: "Promise bridging & exception boundaries", depth: 2 as const },
+  { id: "esm-dts", text: "ES2022+ ESM, Source Map v3 & strict .d.ts", depth: 2 as const },
+  { id: "monomorphic-abi", text: "Engine-friendly runtime representation", depth: 2 as const },
+];
+
+const externExample = `type FetchError
+    NetworkFailure(String)
+    BadStatus(Int)
+end
+
+type JsResponse
+    status: Int
+    ok: Bool
+end
+
+#extern(js, global: "fetch", async: true, throws: FetchError)
+fn jsFetch(url: String) -> JsResponse ! {Async, Fail<FetchError>}
+end
+
+#extern(js, method: "text", async: true, throws: FetchError)
+fn jsResponseText(res: JsResponse) -> String ! {Async, Fail<FetchError>}
+end
+
+export fn getText(url: String) -> String ! {Async, Fail<FetchError>}
+    res = jsFetch(url)
+    if not res.ok then fail(BadStatus(res.status)) end
+    jsResponseText(res)
+end`;
+
+const nodeFsExample = `export type FsError
+    MissingFile(String)
+end
+
+#extern(js, module: "node:fs/promises", name: "readFile", async: true, throws: FsError)
+fn readFileUtf8(path: String, encoding: String) -> String ! {Async, Fail<FsError>}
+end
+
+export fn loadConfigOrDefault(path: String) -> String ! {Async}
+    handle readFileUtf8(path, "utf8") with
+        fn Fail.raise(MissingFile(_)) "{}" end
+    end
+end`;
+
+const tsConsume = `// Consuming an Exp .mjs + .d.mts module under strict TypeScript NodeNext
+// (tsc --noEmit --strict --moduleResolution NodeNext passes with 0 errors)
+import { area, totalArea, type Shape } from "./dist/hello.mjs";
+import { buildInvoice, makeCents, type LineItem } from "./dist/billing.mjs";
+
+const shapes: readonly Shape[] = [
+  { $tag: 0, radius: 3.0 },
+  { $tag: 1, w: 4.0, h: 4.0 },
+];
+
+const total: number = totalArea(shapes);
+console.log(area(shapes[0]), total);
+
+// 64-bit Exp Int exports marshal across the TS boundary as exact bigint
+const lines: readonly LineItem[] = [
+  { qty: 2n, sku: "PRO", unitPrice: makeCents(1500n) },
+];
+const res = buildInvoice(101n, "Acme", { $tag: 0, cents: 500n }, lines, new Map());
+if (res.$ok) {
+  console.log(res.value.subtotal); // bigint (exact 64-bit Int)
+}`;
+---
+
+<DocsLayout
+  title="JavaScript & TS Interop"
+  description="Explicit typed #extern boundaries for browser, Node, Bun, and Deno APIs, Promise-to-Async bridging, exception-to-Fail mapping, and strict TypeScript .d.ts emission."
+  section="Tooling & Backends"
+  headings={headings}
+>
+  <h2 id="extern">Typed foreign bindings (<code>#extern</code>)</h2>
+  <p>
+    Exp is not a superset of JavaScript syntax — instead, it interoperates cleanly with the entire
+    npm, browser, Node, Bun, and Deno ecosystem through explicit, typechecked
+    <code>#extern(js, ...)</code> declarations:
+  </p>
+  <ul>
+    <li><code>module: "node:fs/promises", name: "readFile"</code> — emits a static ESM <code>import</code> binding.</li>
+    <li><code>global: "fetch"</code> — binds directly to a host global (<code>fetch</code>, <code>crypto</code>, <code>Math</code>, Web APIs).</li>
+    <li><code>method: "text"</code> — calls a method on the first parameter receiver (<code>res.text()</code>).</li>
+  </ul>
+
+  <CodeShowcase code={externExample} title="fetch_interop.exp" runnable={false} />
+
+  <h2 id="promise-throws">Promise bridging &amp; exception boundaries</h2>
+  <p>
+    Every foreign boundary states its async and error contract explicitly, verified against the
+    declared Exp signature (<code>E0055</code> if mismatched):
+  </p>
+  <ul>
+    <li>
+      <strong><code>async: true</code>:</strong> bridges a returned JS <code>Promise&lt;T&gt;</code>
+      into Exp's <code>Async</code> effect, emitting a direct <code>await</code> in async JS output.
+    </li>
+    <li>
+      <strong><code>throws: E</code>:</strong> wraps the foreign call in a boundary
+      <code>try/catch</code> converting thrown JS exceptions into typed <code>Fail&lt;E&gt;</code>
+      values that match directly inside named <code>fn Fail.raise(Ctor(msg))</code> handlers
+      (preserving constructor tags for single- and multi-variant error types). Without
+      <code>throws</code>, unexpected JS exceptions surface cleanly as defects and run all lexical
+      LIFO cleanups.
+    </li>
+  </ul>
+
+  <CodeShowcase code={nodeFsExample} title="node_fs_interop.exp" runnable={false} compact={true} />
+
+  <h2 id="esm-dts">ES2022+ ESM, Source Map v3 &amp; strict <code>.d.mts</code> / <code>.d.ts</code></h2>
+  <p>
+    Every <code>export</code> declaration in a <code>.exp</code> module emits a clean ES2022+
+    <code>.mjs</code> module, accurate Source Map v3 mappings (<code>.mjs.map</code>), and matching
+    strict TypeScript <code>.d.mts</code> (<code>NodeNext</code> ESM) + <code>.d.ts</code>
+    declarations verified against <code>tsc --noEmit --strict --moduleResolution NodeNext</code>:
+  </p>
+  <ul>
+    <li><strong>Exact 64-bit <code>Int</code> marshaling:</strong> exported functions marshal Exp 64-bit <code>Int</code> values across the TS boundary as exact <code>bigint</code> (range-checked at entry with <code>$inInt</code> / <code>$outInt</code>), preventing silent IEEE-754 53-bit truncation.</li>
+    <li><strong>Typed errors &amp; collections:</strong> fallible exports emit discriminated <code>ExpResult&lt;T, E&gt;</code> (<code>{"{ $ok: true, value } | { $ok: false, error }"}</code>); <code>Map&lt;K, V&gt;</code> marshals to standard JS <code>ReadonlyMap&lt;K, V&gt;</code>; nested options emit lossless <code>ExpOption&lt;T&gt;</code>.</li>
+  </ul>
+
+  <CodeBlock lang="ts" title="consumer.mts (NodeNext)" code={tsConsume} />
+
+  <h2 id="monomorphic-abi">Engine-friendly runtime representation</h2>
+  <p>
+    The JavaScript backend enforces strict engine-friendliness invariants (<code>EXP_STYLE.md §12.5</code>):
+  </p>
+  <ul>
+    <li><strong>Monomorphic record shapes:</strong> fields of every canonical row type are emitted in identical sorted property order so V8 hidden classes and JSC structures stay monomorphic.</li>
+    <li><strong>Compact integer variant tags:</strong> algebraic variants use <code>$tag: 0, 1, ...</code>; <code>distinct</code> types erase completely to their underlying value with zero wrapper allocation.</li>
+    <li><strong>Zero deopt patterns:</strong> emitted JS never contains <code>eval</code>, <code>with</code>, <code>Proxy</code>, <code>arguments</code>, <code>delete</code> on records, or prototype mutation.</li>
+  </ul>
+
+  <Callout tone="pure" title="Bring your own bundler">
+    <p>
+      Exp emits tree-shakeable ES2022+ ESM with zero legacy ES5 downleveling or CommonJS wrappers.
+      Drop emitted <code>.js</code> and <code>.d.ts</code> files directly into Vite, esbuild,
+      Rolldown, Bun, Node, or Cloudflare Workers.
+    </p>
+  </Callout>
+</DocsLayout>
