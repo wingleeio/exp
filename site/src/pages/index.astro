@@ -229,9 +229,11 @@ const loadOrGuest = (id: number) =>
         </a>
       </div>
 
-      <WebDomComparisonChart client:visible />
-      <ReactiveDiamondChart client:visible />
-      <MemoryAndBundleCharts client:visible />
+      <div class="space-y-5 pt-2">
+        <WebDomComparisonChart client:visible />
+        <ReactiveDiamondChart client:visible />
+        <MemoryAndBundleCharts client:visible />
+      </div>
     </div>
   </section>
 

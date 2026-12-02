@@ -28,6 +28,19 @@ function orderedFrameworks(): WebFrameworkResult[] {
   );
 }
 
+function tickAnchor(index: number, total: number): "start" | "middle" | "end" {
+  if (index === 0) return "start";
+  if (index === total - 1) return "end";
+  return "middle";
+}
+
+function legendFrameworkLabel(fw: WebFrameworkResult): string {
+  if (fw.id === "solid") return `SolidJS ${WEB_BENCH_ENV.solidJs}`;
+  if (fw.id === "svelte") return `Svelte ${WEB_BENCH_ENV.svelte}`;
+  if (fw.id === "effect_ui") return `Effect UI ${WEB_BENCH_ENV.effectUi}`;
+  return fw.name;
+}
+
 /**
  * Real Chromium Head-to-Head DOM Benchmark SVG Chart (GeoMean + Key Operations)
  * Sourced directly from /benchmarks/web/results.json.
@@ -49,14 +62,29 @@ export function WebDomComparisonChart() {
     { key: "create10k_ms", label: "Create 10k rows", unit: "ms" },
   ];
 
+  // Shared full-width horizontal rail (aligned with ReactiveDiamondChart)
+  const W = 940;
+  const geoTrackX = 120;
+  const geoTrackW = 680;
+  const geoTrackRight = geoTrackX + geoTrackW; // 800
+  const geoValueX = geoTrackRight + 16; // 816
+  const geoMax = 1.25;
+  const geoTicks = [0, 0.25, 0.5, 0.75, 1.0, 1.25];
+
+  const opsTrackX = 160;
+  const opsTrackW = 712;
+
+  // Compact mobile rail (fits 390px phone cleanly with zero horizontal scroll)
+  const MW = 340;
+
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
         <div>
-          <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+          <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
             Head-to-Head Chromium DOM Benchmarks
           </div>
-          <div className="font-mono text-[11px] text-[var(--ink-muted)]">
+          <div className="mt-0.5 font-mono text-[11px] leading-[1.45] text-[var(--ink-muted)]">
             Chromium {WEB_BENCH_ENV.chromium} · median of {WEB_BENCH_ENV.runs} runs · lower is faster
           </div>
         </div>
@@ -95,132 +123,236 @@ export function WebDomComparisonChart() {
         </div>
       </div>
 
-      <div className="p-4 sm:p-5">
+      <div className="px-4 py-4 sm:px-5 sm:py-5">
         {view === "geomean" ? (
-          <svg
-            viewBox="0 0 680 250"
-            className="w-full h-auto block"
-            role="img"
-            aria-labelledby="dom-geomean-title dom-geomean-desc"
-          >
-            <title id="dom-geomean-title">
-              Chromium DOM Benchmark Geometric Mean vs Optimized Vanilla JS
-            </title>
-            <desc id="dom-geomean-desc">
-              Lower is better.{" "}
-              {frameworks
-                .map((fw) => `${fw.name} scores ${fw.geoMeanVsVanilla.toFixed(3)}x`)
-                .join(", ")}
-              .
-            </desc>
+          <>
+            {/* Desktop / Tablet SVG */}
+            <svg
+              viewBox={`0 0 ${W} 214`}
+              className="hidden h-auto w-full sm:block"
+              role="img"
+              aria-labelledby="dom-geomean-title dom-geomean-desc"
+            >
+              <title id="dom-geomean-title">
+                Chromium DOM Benchmark Geometric Mean vs Optimized Vanilla JS
+              </title>
+              <desc id="dom-geomean-desc">
+                Lower is better.{" "}
+                {frameworks
+                  .map((fw) => `${fw.name} scores ${fw.geoMeanVsVanilla.toFixed(3)}x`)
+                  .join(", ")}
+                .
+              </desc>
 
-            {/* Gridlines at 0.0, 0.5, 1.0, 1.25 */}
-            {[0, 0.5, 1.0, 1.25].map((tick) => {
-              const x = 152 + (tick / 1.35) * 410;
-              const isBaseline = tick === 1.0;
-              return (
-                <g key={tick}>
-                  <line
-                    x1={x}
-                    y1={12}
-                    x2={x}
-                    y2={214}
-                    stroke={isBaseline ? "var(--border-strong)" : "var(--chart-grid)"}
-                    strokeDasharray={isBaseline ? "4 3" : undefined}
-                    strokeWidth={isBaseline ? 1.25 : 1}
-                  />
-                  <text
-                    x={x}
-                    y={234}
-                    textAnchor="middle"
-                    fill={isBaseline ? "var(--ink-secondary)" : "var(--ink-muted)"}
-                    fontSize="11"
-                    fontFamily="var(--font-mono)"
-                  >
-                    {tick.toFixed(2)}x
-                  </text>
-                </g>
-              );
-            })}
+              {geoTicks.map((tick, idx) => {
+                const x = geoTrackX + (tick / geoMax) * geoTrackW;
+                const isBaseline = tick === 1.0;
+                return (
+                  <g key={tick}>
+                    <line
+                      x1={x}
+                      y1={6}
+                      x2={x}
+                      y2={182}
+                      stroke={isBaseline ? "var(--border-strong)" : "var(--chart-grid)"}
+                      strokeDasharray={isBaseline ? "4 3" : undefined}
+                      strokeWidth={isBaseline ? 1.25 : 1}
+                    />
+                    <text
+                      x={x}
+                      y={202}
+                      textAnchor={tickAnchor(idx, geoTicks.length)}
+                      fill={isBaseline ? "var(--ink-secondary)" : "var(--ink-muted)"}
+                      fontSize="10.5"
+                      fontFamily="var(--font-mono)"
+                    >
+                      {tick.toFixed(2)}x
+                    </text>
+                  </g>
+                );
+              })}
 
-            {frameworks.map((fw, idx) => {
-              const y = 24 + idx * 38;
-              const barW = (fw.geoMeanVsVanilla / 1.35) * 410;
-              const isExp = fw.id === "exp";
-              const note =
-                fw.id === "vanilla"
-                  ? "1.000x (baseline)"
-                  : `${fw.geoMeanVsVanilla.toFixed(3)}x`;
-              return (
-                <g key={fw.id}>
-                  <text
-                    x={140}
-                    y={y + 15}
-                    textAnchor="end"
-                    fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
-                    fontSize="12.5"
-                    fontWeight={isExp ? "600" : "500"}
-                    fontFamily="var(--font-sans)"
-                  >
-                    {fw.name}
-                  </text>
-                  <rect
-                    x={152}
-                    y={y}
-                    width={410}
-                    height={22}
-                    rx={4}
-                    fill="var(--chart-track)"
-                  />
-                  <rect
-                    x={152}
-                    y={y}
-                    width={Math.max(4, barW)}
-                    height={22}
-                    rx={4}
-                    fill={FRAMEWORK_COLORS[fw.id]}
-                  />
-                  <text
-                    x={152 + barW + 9}
-                    y={y + 15}
-                    fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
-                    fontSize="11.5"
-                    fontWeight={isExp ? "600" : "500"}
-                    fontFamily="var(--font-mono)"
-                  >
-                    {note}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
+              {frameworks.map((fw, idx) => {
+                const y = 14 + idx * 34;
+                const barH = 20;
+                const midY = y + barH / 2;
+                const barW = Math.min(geoTrackW, (fw.geoMeanVsVanilla / geoMax) * geoTrackW);
+                const isExp = fw.id === "exp";
+                const isVanilla = fw.id === "vanilla";
+                return (
+                  <g key={fw.id}>
+                    <text
+                      x={0}
+                      y={midY}
+                      dy="0.35em"
+                      textAnchor="start"
+                      fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
+                      fontSize="11.5"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-sans)"
+                    >
+                      {fw.name}
+                    </text>
+                    <rect
+                      x={geoTrackX}
+                      y={y}
+                      width={geoTrackW}
+                      height={barH}
+                      rx={4}
+                      fill="var(--chart-track)"
+                    />
+                    <rect
+                      x={geoTrackX}
+                      y={y}
+                      width={Math.max(4, barW)}
+                      height={barH}
+                      rx={4}
+                      fill={FRAMEWORK_COLORS[fw.id]}
+                    />
+                    <text
+                      x={geoValueX}
+                      y={midY}
+                      dy="0.35em"
+                      textAnchor="start"
+                      fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
+                      fontSize="11"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-mono)"
+                    >
+                      {fw.geoMeanVsVanilla.toFixed(3)}x
+                      {isVanilla && (
+                        <tspan fill="var(--ink-muted)" fontWeight="400">
+                          {" "}
+                          (baseline)
+                        </tspan>
+                      )}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+
+            {/* Mobile stacked-label SVG */}
+            <svg
+              viewBox={`0 0 ${MW} 244`}
+              className="block h-auto w-full sm:hidden"
+              role="img"
+              aria-labelledby="dom-geomean-mobile-title dom-geomean-mobile-desc"
+            >
+              <title id="dom-geomean-mobile-title">
+                Chromium DOM Benchmark Geometric Mean vs Optimized Vanilla JS
+              </title>
+              <desc id="dom-geomean-mobile-desc">
+                Lower is better.{" "}
+                {frameworks
+                  .map((fw) => `${fw.name} scores ${fw.geoMeanVsVanilla.toFixed(3)}x`)
+                  .join(", ")}
+                .
+              </desc>
+
+              {[0, 0.5, 1.0, 1.25].map((tick, idx, arr) => {
+                const x = (tick / geoMax) * MW;
+                const isBaseline = tick === 1.0;
+                return (
+                  <g key={tick}>
+                    {frameworks.map((fw, fIdx) => {
+                      const barTop = 4 + fIdx * 42 + 15;
+                      return (
+                        <line
+                          key={fw.id}
+                          x1={x}
+                          y1={barTop}
+                          x2={x}
+                          y2={barTop + 17}
+                          stroke={isBaseline ? "var(--border-strong)" : "var(--chart-grid)"}
+                          strokeDasharray={isBaseline ? "3 2" : undefined}
+                          strokeWidth={isBaseline ? 1.25 : 1}
+                        />
+                      );
+                    })}
+                    <text
+                      x={x}
+                      y={234}
+                      textAnchor={tickAnchor(idx, arr.length)}
+                      fill={isBaseline ? "var(--ink-secondary)" : "var(--ink-muted)"}
+                      fontSize="10"
+                      fontFamily="var(--font-mono)"
+                    >
+                      {tick.toFixed(2)}x
+                    </text>
+                  </g>
+                );
+              })}
+
+              {frameworks.map((fw, idx) => {
+                const y = 4 + idx * 42;
+                const barY = y + 17;
+                const barW = Math.min(MW, (fw.geoMeanVsVanilla / geoMax) * MW);
+                const isExp = fw.id === "exp";
+                const isVanilla = fw.id === "vanilla";
+                return (
+                  <g key={fw.id}>
+                    <text
+                      x={0}
+                      y={y + 11}
+                      textAnchor="start"
+                      fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
+                      fontSize="11.5"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-sans)"
+                    >
+                      {fw.name}
+                    </text>
+                    <text
+                      x={MW}
+                      y={y + 11}
+                      textAnchor="end"
+                      fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
+                      fontSize="11"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-mono)"
+                    >
+                      {fw.geoMeanVsVanilla.toFixed(3)}x
+                      {isVanilla && (
+                        <tspan fill="var(--ink-muted)" fontWeight="400">
+                          {" "}
+                          (baseline)
+                        </tspan>
+                      )}
+                    </text>
+                    <rect x={0} y={barY} width={MW} height={13} rx={3.5} fill="var(--chart-track)" />
+                    <rect
+                      x={0}
+                      y={barY}
+                      width={Math.max(4, barW)}
+                      height={13}
+                      rx={3.5}
+                      fill={FRAMEWORK_COLORS[fw.id]}
+                    />
+                  </g>
+                );
+              })}
+            </svg>
+          </>
         ) : (
           <div className="space-y-4">
             {/* Compact legend */}
-            <div className="flex flex-wrap items-center gap-4 text-[11.5px] font-mono text-[var(--ink-secondary)]">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11.5px] font-mono text-[var(--ink-secondary)]">
               {frameworks.map((fw) => (
                 <span key={fw.id} className="inline-flex items-center gap-1.5">
                   <span
                     className="h-2.5 w-2.5 rounded-[3px]"
                     style={{ backgroundColor: FRAMEWORK_COLORS[fw.id] }}
                   />
-                  <span>
-                    {fw.name}
-                    {fw.id === "solid"
-                      ? ` ${WEB_BENCH_ENV.solidJs}`
-                      : fw.id === "svelte"
-                        ? ` ${WEB_BENCH_ENV.svelte}`
-                        : fw.id === "effect_ui"
-                          ? ` ${WEB_BENCH_ENV.effectUi}`
-                          : ""}
-                  </span>
+                  <span>{legendFrameworkLabel(fw)}</span>
                 </span>
               ))}
             </div>
 
+            {/* Desktop / Tablet SVG */}
             <svg
-              viewBox="0 0 680 412"
-              className="w-full h-auto block"
+              viewBox={`0 0 ${W} 488`}
+              className="hidden h-auto w-full sm:block"
               role="img"
               aria-labelledby="dom-ops-title dom-ops-desc"
             >
@@ -232,7 +364,7 @@ export function WebDomComparisonChart() {
               </desc>
 
               {ops.map((op, opIdx) => {
-                const groupY = 6 + opIdx * 68;
+                const groupY = 6 + opIdx * 82;
                 const vals = frameworks.map((fw) => fw.metrics[op.key]);
                 const maxVal = Math.max(...vals, 0.1);
                 return (
@@ -240,18 +372,19 @@ export function WebDomComparisonChart() {
                     {opIdx > 0 && (
                       <line
                         x1={0}
-                        y1={groupY - 5}
-                        x2={680}
-                        y2={groupY - 5}
+                        y1={groupY - 9}
+                        x2={W}
+                        y2={groupY - 9}
                         stroke="var(--chart-grid)"
                       />
                     )}
                     <text
-                      x={142}
-                      y={groupY + 31}
-                      textAnchor="end"
+                      x={0}
+                      y={groupY + 32}
+                      dy="0.35em"
+                      textAnchor="start"
                       fill="var(--ink-primary)"
-                      fontSize="12"
+                      fontSize="11.5"
                       fontWeight="500"
                       fontFamily="var(--font-sans)"
                     >
@@ -260,30 +393,119 @@ export function WebDomComparisonChart() {
 
                     {frameworks.map((fw, fIdx) => {
                       const v = fw.metrics[op.key];
-                      const barY = groupY + fIdx * 11;
-                      const w = (v / maxVal) * 428;
+                      const barY = groupY + fIdx * 13.5;
+                      const barH = 9;
+                      const w = (v / maxVal) * opsTrackW;
                       const isExp = fw.id === "exp";
                       return (
                         <g key={fw.id}>
                           <rect
-                            x={154}
+                            x={opsTrackX}
                             y={barY}
-                            width={428}
-                            height={8.5}
+                            width={opsTrackW}
+                            height={barH}
                             rx={2.5}
                             fill="var(--chart-track)"
                           />
                           <rect
-                            x={154}
+                            x={opsTrackX}
                             y={barY}
                             width={Math.max(3, w)}
-                            height={8.5}
+                            height={barH}
                             rx={2.5}
                             fill={FRAMEWORK_COLORS[fw.id]}
                           />
                           <text
-                            x={590}
-                            y={barY + 7.5}
+                            x={W}
+                            y={barY + barH / 2}
+                            dy="0.35em"
+                            textAnchor="end"
+                            fill={isExp ? "var(--accent-pure)" : "var(--ink-muted)"}
+                            fontSize="10"
+                            fontWeight={isExp ? "600" : "400"}
+                            fontFamily="var(--font-mono)"
+                          >
+                            {v.toFixed(1)} {op.unit}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })}
+            </svg>
+
+            {/* Mobile stacked-group SVG */}
+            <svg
+              viewBox={`0 0 ${MW} 584`}
+              className="block h-auto w-full sm:hidden"
+              role="img"
+              aria-labelledby="dom-ops-mobile-title dom-ops-mobile-desc"
+            >
+              <title id="dom-ops-mobile-title">
+                Key Chromium DOM Operations Comparison in Milliseconds
+              </title>
+              <desc id="dom-ops-mobile-desc">
+                Grouped horizontal bar chart normalized per operation across 6 DOM operations.
+              </desc>
+
+              {ops.map((op, opIdx) => {
+                const groupY = 6 + opIdx * 97;
+                const vals = frameworks.map((fw) => fw.metrics[op.key]);
+                const maxVal = Math.max(...vals, 0.1);
+                const barTrackW = 276;
+                return (
+                  <g key={op.key}>
+                    {opIdx > 0 && (
+                      <line
+                        x1={0}
+                        y1={groupY - 8}
+                        x2={MW}
+                        y2={groupY - 8}
+                        stroke="var(--chart-grid)"
+                      />
+                    )}
+                    <text
+                      x={0}
+                      y={groupY + 11}
+                      textAnchor="start"
+                      fill="var(--ink-primary)"
+                      fontSize="11.5"
+                      fontWeight="500"
+                      fontFamily="var(--font-sans)"
+                    >
+                      {op.label}
+                    </text>
+
+                    {frameworks.map((fw, fIdx) => {
+                      const v = fw.metrics[op.key];
+                      const barY = groupY + 19 + fIdx * 13.5;
+                      const barH = 8.5;
+                      const w = (v / maxVal) * barTrackW;
+                      const isExp = fw.id === "exp";
+                      return (
+                        <g key={fw.id}>
+                          <rect
+                            x={0}
+                            y={barY}
+                            width={barTrackW}
+                            height={barH}
+                            rx={2.5}
+                            fill="var(--chart-track)"
+                          />
+                          <rect
+                            x={0}
+                            y={barY}
+                            width={Math.max(3, w)}
+                            height={barH}
+                            rx={2.5}
+                            fill={FRAMEWORK_COLORS[fw.id]}
+                          />
+                          <text
+                            x={MW}
+                            y={barY + barH / 2}
+                            dy="0.35em"
+                            textAnchor="end"
                             fill={isExp ? "var(--accent-pure)" : "var(--ink-muted)"}
                             fontSize="10"
                             fontWeight={isExp ? "600" : "400"}
@@ -322,43 +544,57 @@ export function ReactiveDiamondChart() {
       id: "exp" as const,
       label: "Exp Signals",
       ms: expMs,
-      note: `${expMs.toFixed(2)} ms (1.00x)`,
+      valueText: `${expMs.toFixed(2)} ms`,
+      ratioText: "(1.00x)",
     },
     {
       id: "solid" as const,
       label: `SolidJS ${WEB_BENCH_ENV.solidJs}`,
       ms: solidMs,
-      note: `${solidMs.toFixed(2)} ms (${(solidMs / expMs).toFixed(2)}x)`,
+      valueText: `${solidMs.toFixed(2)} ms`,
+      ratioText: `(${(solidMs / expMs).toFixed(2)}x)`,
     },
     {
       id: "effect_ui" as const,
       label: `Effect UI ${WEB_BENCH_ENV.effectUi}`,
       ms: effectUiMs,
-      note: `${effectUiMs.toFixed(2)} ms (${(effectUiMs / expMs).toFixed(2)}x)`,
+      valueText: `${effectUiMs.toFixed(2)} ms`,
+      ratioText: `(${(effectUiMs / expMs).toFixed(2)}x)`,
     },
     {
       id: "svelte" as const,
       label: `Svelte ${WEB_BENCH_ENV.svelte}`,
       ms: svelteMs,
-      note: `${svelteMs.toFixed(2)} ms (${(svelteMs / expMs).toFixed(2)}x)`,
+      valueText: `${svelteMs.toFixed(2)} ms`,
+      ratioText: `(${(svelteMs / expMs).toFixed(2)}x)`,
     },
   ];
+
+  // Shared full-width horizontal rail (aligned with WebDomComparisonChart)
+  const W = 940;
+  const trackX = 120;
+  const trackW = 680;
+  const valueEndX = 874; // ms column right edge (strictly outside trackRight = 800)
   const maxMs = 40;
+  const ticks = [0, 10, 20, 30, 40];
+
+  const MW = 340;
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-      <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
-        <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+      <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
+        <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
           Reactive Diamond Fan-Out (10,000 Glitch-Free Updates)
         </div>
-        <div className="font-mono text-[11px] text-[var(--ink-muted)]">
+        <div className="mt-0.5 font-mono text-[11px] leading-[1.45] text-[var(--ink-muted)]">
           Push-pull dependency propagation (Exp Signals vs SolidJS, Effect Reactivity Atom, and Svelte 5 runes) · lower is faster
         </div>
       </div>
-      <div className="p-4 sm:p-5">
+      <div className="px-4 py-4 sm:px-5 sm:py-5">
+        {/* Desktop / Tablet SVG */}
         <svg
-          viewBox="0 0 680 188"
-          className="w-full h-auto block"
+          viewBox={`0 0 ${W} 180`}
+          className="hidden h-auto w-full sm:block"
           role="img"
           aria-labelledby="diamond-title diamond-desc"
         >
@@ -370,17 +606,17 @@ export function ReactiveDiamondChart() {
             {WEB_BENCH_ENV.svelte} in {svelteMs.toFixed(2)} ms.
           </desc>
 
-          {[0, 10, 20, 30, 40].map((tick) => {
-            const x = 148 + (tick / maxMs) * 400;
+          {ticks.map((tick, idx) => {
+            const x = trackX + (tick / maxMs) * trackW;
             return (
               <g key={tick}>
-                <line x1={x} y1={8} x2={x} y2={156} stroke="var(--chart-grid)" />
+                <line x1={x} y1={6} x2={x} y2={148} stroke="var(--chart-grid)" />
                 <text
                   x={x}
-                  y={176}
-                  textAnchor="middle"
+                  y={168}
+                  textAnchor={tickAnchor(idx, ticks.length)}
                   fill="var(--ink-muted)"
-                  fontSize="11"
+                  fontSize="10.5"
                   fontFamily="var(--font-mono)"
                 >
                   {tick} ms
@@ -390,41 +626,162 @@ export function ReactiveDiamondChart() {
           })}
 
           {rows.map((r, idx) => {
-            const y = 16 + idx * 34;
-            const w = (r.ms / maxMs) * 400;
+            const y = 14 + idx * 34;
+            const barH = 20;
+            const midY = y + barH / 2;
+            const w = Math.min(trackW, (r.ms / maxMs) * trackW);
             const isExp = r.id === "exp";
             return (
               <g key={r.id}>
                 <text
-                  x={136}
-                  y={y + 15}
-                  textAnchor="end"
+                  x={0}
+                  y={midY}
+                  dy="0.35em"
+                  textAnchor="start"
                   fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
-                  fontSize="12.5"
+                  fontSize="11.5"
                   fontWeight={isExp ? "600" : "500"}
                   fontFamily="var(--font-sans)"
                 >
                   {r.label}
                 </text>
-                <rect x={148} y={y} width={400} height={22} rx={4} fill="var(--chart-track)" />
                 <rect
-                  x={148}
+                  x={trackX}
+                  y={y}
+                  width={trackW}
+                  height={barH}
+                  rx={4}
+                  fill="var(--chart-track)"
+                />
+                <rect
+                  x={trackX}
                   y={y}
                   width={Math.max(4, w)}
-                  height={22}
+                  height={barH}
                   rx={4}
                   fill={FRAMEWORK_COLORS[r.id]}
                 />
                 <text
-                  x={148 + w + 9}
-                  y={y + 15}
+                  x={valueEndX}
+                  y={midY}
+                  dy="0.35em"
+                  textAnchor="end"
                   fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
-                  fontSize="11.5"
+                  fontSize="11"
                   fontWeight={isExp ? "600" : "500"}
                   fontFamily="var(--font-mono)"
                 >
-                  {r.note}
+                  {r.valueText}
                 </text>
+                <text
+                  x={W}
+                  y={midY}
+                  dy="0.35em"
+                  textAnchor="end"
+                  fill={isExp ? "var(--accent-pure)" : "var(--ink-muted)"}
+                  fontSize="11"
+                  fontWeight={isExp ? "600" : "400"}
+                  fontFamily="var(--font-mono)"
+                >
+                  {r.ratioText}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+
+        {/* Mobile stacked-label SVG */}
+        <svg
+          viewBox={`0 0 ${MW} 202`}
+          className="block h-auto w-full sm:hidden"
+          role="img"
+          aria-labelledby="diamond-mobile-title diamond-mobile-desc"
+        >
+          <title id="diamond-mobile-title">
+            Reactive Diamond Fan-Out Benchmark (10,000 updates)
+          </title>
+          <desc id="diamond-mobile-desc">
+            Exp completes 10,000 glitch-free diamond signal updates in {expMs.toFixed(2)} ms,
+            SolidJS {WEB_BENCH_ENV.solidJs} in {solidMs.toFixed(2)} ms, Effect UI{" "}
+            {WEB_BENCH_ENV.effectUi} in {effectUiMs.toFixed(2)} ms, and Svelte{" "}
+            {WEB_BENCH_ENV.svelte} in {svelteMs.toFixed(2)} ms.
+          </desc>
+
+          {ticks.map((tick, idx) => {
+            const x = (tick / maxMs) * MW;
+            return (
+              <g key={tick}>
+                {rows.map((r, rIdx) => {
+                  const barTop = 4 + rIdx * 42 + 15;
+                  return (
+                    <line
+                      key={r.id}
+                      x1={x}
+                      y1={barTop}
+                      x2={x}
+                      y2={barTop + 17}
+                      stroke="var(--chart-grid)"
+                    />
+                  );
+                })}
+                <text
+                  x={x}
+                  y={192}
+                  textAnchor={tickAnchor(idx, ticks.length)}
+                  fill="var(--ink-muted)"
+                  fontSize="10"
+                  fontFamily="var(--font-mono)"
+                >
+                  {tick} ms
+                </text>
+              </g>
+            );
+          })}
+
+          {rows.map((r, idx) => {
+            const y = 4 + idx * 42;
+            const barY = y + 17;
+            const w = Math.min(MW, (r.ms / maxMs) * MW);
+            const isExp = r.id === "exp";
+            return (
+              <g key={r.id}>
+                <text
+                  x={0}
+                  y={y + 11}
+                  textAnchor="start"
+                  fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
+                  fontSize="11.5"
+                  fontWeight={isExp ? "600" : "500"}
+                  fontFamily="var(--font-sans)"
+                >
+                  {r.label}
+                </text>
+                <text
+                  x={MW}
+                  y={y + 11}
+                  textAnchor="end"
+                  fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
+                  fontSize="10.5"
+                  fontWeight={isExp ? "600" : "500"}
+                  fontFamily="var(--font-mono)"
+                >
+                  {r.valueText}{" "}
+                  <tspan
+                    fill={isExp ? "var(--accent-pure)" : "var(--ink-muted)"}
+                    fontWeight={isExp ? "600" : "400"}
+                  >
+                    {r.ratioText}
+                  </tspan>
+                </text>
+                <rect x={0} y={barY} width={MW} height={13} rx={3.5} fill="var(--chart-track)" />
+                <rect
+                  x={0}
+                  y={barY}
+                  width={Math.max(4, w)}
+                  height={13}
+                  rx={3.5}
+                  fill={FRAMEWORK_COLORS[r.id]}
+                />
               </g>
             );
           })}
@@ -440,183 +797,216 @@ export function ReactiveDiamondChart() {
 export function MemoryAndBundleCharts() {
   const frameworks = orderedFrameworks();
   const maxHeapDelta = 2.0;
+  const heapTicks = [0, 0.5, 1.0, 1.5, 2.0];
   const maxGzipKb = 100;
+  const gzipTicks = [0, 25, 50, 75, 100];
+
+  const W = 470;
+  const trackX = 76;
+  const trackW = 322; // trackRight = 398; right-aligned values occupy ~415..468
+  const valueEndX = W - 2;
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      {/* Memory Footprint (Heap delta @ 1k rows) */}
-      <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-        <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
-          <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
-            Memory Footprint (Heap Delta at 1k Rows)
+    <div className="@container">
+      <div className="grid grid-cols-1 gap-5 @2xl:grid-cols-2">
+        {/* Memory Footprint (Heap delta @ 1k rows) */}
+        <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+          <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
+            <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+              Memory Footprint (Heap Delta at 1k Rows)
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] leading-[1.45] text-[var(--ink-muted)]">
+              Chromium CDP HeapProfiler post-GC · lower is smaller
+            </div>
           </div>
-          <div className="font-mono text-[11px] text-[var(--ink-muted)]">
-            Chromium CDP HeapProfiler post-GC · lower is smaller
+          <div className="px-4 py-4 sm:px-5 sm:py-5">
+            <svg
+              viewBox={`0 0 ${W} 206`}
+              className="block h-auto w-full"
+              role="img"
+              aria-labelledby="heap-delta-title heap-delta-desc"
+            >
+              <title id="heap-delta-title">Heap Delta at 1,000 Mounted Rows</title>
+              <desc id="heap-delta-desc">
+                {frameworks
+                  .map((fw) => `${fw.name} adds ${fw.metrics.heap_delta_1k_mb.toFixed(2)} MB`)
+                  .join(", ")}
+                .
+              </desc>
+
+              {heapTicks.map((tick, idx) => {
+                const x = trackX + (tick / maxHeapDelta) * trackW;
+                return (
+                  <g key={tick}>
+                    <line x1={x} y1={6} x2={x} y2={177} stroke="var(--chart-grid)" />
+                    <text
+                      x={x}
+                      y={196}
+                      textAnchor={tickAnchor(idx, heapTicks.length)}
+                      fill="var(--ink-muted)"
+                      fontSize="10"
+                      fontFamily="var(--font-mono)"
+                    >
+                      {tick.toFixed(1)} MB
+                    </text>
+                  </g>
+                );
+              })}
+
+              {frameworks.map((fw, idx) => {
+                const y = 14 + idx * 33;
+                const barH = 19;
+                const midY = y + barH / 2;
+                const val = fw.metrics.heap_delta_1k_mb;
+                const w = Math.min(trackW, (val / maxHeapDelta) * trackW);
+                const isExp = fw.id === "exp";
+                return (
+                  <g key={fw.id}>
+                    <text
+                      x={0}
+                      y={midY}
+                      dy="0.35em"
+                      textAnchor="start"
+                      fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
+                      fontSize="11.5"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-sans)"
+                    >
+                      {fw.name}
+                    </text>
+                    <rect
+                      x={trackX}
+                      y={y}
+                      width={trackW}
+                      height={barH}
+                      rx={4}
+                      fill="var(--chart-track)"
+                    />
+                    <rect
+                      x={trackX}
+                      y={y}
+                      width={Math.max(4, w)}
+                      height={barH}
+                      rx={4}
+                      fill={FRAMEWORK_COLORS[fw.id]}
+                    />
+                    <text
+                      x={valueEndX}
+                      y={midY}
+                      dy="0.35em"
+                      textAnchor="end"
+                      fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
+                      fontSize="11"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-mono)"
+                    >
+                      +{val.toFixed(2)} MB
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
           </div>
         </div>
-        <div className="p-4">
-          <svg
-            viewBox="0 0 420 218"
-            className="w-full h-auto block"
-            role="img"
-            aria-labelledby="heap-delta-title heap-delta-desc"
-          >
-            <title id="heap-delta-title">Heap Delta at 1,000 Mounted Rows</title>
-            <desc id="heap-delta-desc">
-              {frameworks
-                .map((fw) => `${fw.name} adds ${fw.metrics.heap_delta_1k_mb.toFixed(2)} MB`)
-                .join(", ")}
-              .
-            </desc>
 
-            {[0, 0.5, 1.0, 1.5, 2.0].map((tick) => {
-              const x = 96 + (tick / maxHeapDelta) * 240;
-              return (
-                <g key={tick}>
-                  <line x1={x} y1={8} x2={x} y2={184} stroke="var(--chart-grid)" />
-                  <text
-                    x={x}
-                    y={204}
-                    textAnchor="middle"
-                    fill="var(--ink-muted)"
-                    fontSize="10.5"
-                    fontFamily="var(--font-mono)"
-                  >
-                    {tick.toFixed(1)} MB
-                  </text>
-                </g>
-              );
-            })}
-
-            {frameworks.map((fw, idx) => {
-              const y = 16 + idx * 33;
-              const val = fw.metrics.heap_delta_1k_mb;
-              const w = (val / maxHeapDelta) * 240;
-              const isExp = fw.id === "exp";
-              return (
-                <g key={fw.id}>
-                  <text
-                    x={86}
-                    y={y + 14}
-                    textAnchor="end"
-                    fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
-                    fontSize="12"
-                    fontWeight={isExp ? "600" : "500"}
-                    fontFamily="var(--font-sans)"
-                  >
-                    {fw.name}
-                  </text>
-                  <rect x={96} y={y} width={240} height={20} rx={4} fill="var(--chart-track)" />
-                  <rect
-                    x={96}
-                    y={y}
-                    width={Math.max(4, w)}
-                    height={20}
-                    rx={4}
-                    fill={FRAMEWORK_COLORS[fw.id]}
-                  />
-                  <text
-                    x={96 + w + 8}
-                    y={y + 14}
-                    fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
-                    fontSize="11"
-                    fontWeight={isExp ? "600" : "500"}
-                    fontFamily="var(--font-mono)"
-                  >
-                    +{val.toFixed(2)} MB
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
-        </div>
-      </div>
-
-      {/* Production Bundle Size (Gzipped KB) */}
-      <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-        <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
-          <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
-            Production Bundle Size (Gzipped)
+        {/* Production Bundle Size (Gzipped KB) */}
+        <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+          <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
+            <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+              Production Bundle Size (Gzipped)
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] leading-[1.45] text-[var(--ink-muted)]">
+              Full benchmark app minified with esbuild {WEB_BENCH_ENV.esbuild} + gzip · lower is smaller
+            </div>
           </div>
-          <div className="font-mono text-[11px] text-[var(--ink-muted)]">
-            Full benchmark app minified with esbuild {WEB_BENCH_ENV.esbuild} + gzip · lower is smaller
+          <div className="px-4 py-4 sm:px-5 sm:py-5">
+            <svg
+              viewBox={`0 0 ${W} 206`}
+              className="block h-auto w-full"
+              role="img"
+              aria-labelledby="bundle-gz-title bundle-gz-desc"
+            >
+              <title id="bundle-gz-title">Production Gzipped Bundle Size Comparison</title>
+              <desc id="bundle-gz-desc">
+                {frameworks
+                  .map((fw) => `${fw.name} is ${(fw.gzipBytes / 1000).toFixed(1)} KB gzipped`)
+                  .join(", ")}
+                .
+              </desc>
+
+              {gzipTicks.map((tick, idx) => {
+                const x = trackX + (tick / maxGzipKb) * trackW;
+                return (
+                  <g key={tick}>
+                    <line x1={x} y1={6} x2={x} y2={177} stroke="var(--chart-grid)" />
+                    <text
+                      x={x}
+                      y={196}
+                      textAnchor={tickAnchor(idx, gzipTicks.length)}
+                      fill="var(--ink-muted)"
+                      fontSize="10"
+                      fontFamily="var(--font-mono)"
+                    >
+                      {tick} KB
+                    </text>
+                  </g>
+                );
+              })}
+
+              {frameworks.map((fw, idx) => {
+                const y = 14 + idx * 33;
+                const barH = 19;
+                const midY = y + barH / 2;
+                const kb = fw.gzipBytes / 1000;
+                const w = Math.min(trackW, (kb / maxGzipKb) * trackW);
+                const isExp = fw.id === "exp";
+                return (
+                  <g key={fw.id}>
+                    <text
+                      x={0}
+                      y={midY}
+                      dy="0.35em"
+                      textAnchor="start"
+                      fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
+                      fontSize="11.5"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-sans)"
+                    >
+                      {fw.name}
+                    </text>
+                    <rect
+                      x={trackX}
+                      y={y}
+                      width={trackW}
+                      height={barH}
+                      rx={4}
+                      fill="var(--chart-track)"
+                    />
+                    <rect
+                      x={trackX}
+                      y={y}
+                      width={Math.max(4, w)}
+                      height={barH}
+                      rx={4}
+                      fill={FRAMEWORK_COLORS[fw.id]}
+                    />
+                    <text
+                      x={valueEndX}
+                      y={midY}
+                      dy="0.35em"
+                      textAnchor="end"
+                      fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
+                      fontSize="11"
+                      fontWeight={isExp ? "600" : "500"}
+                      fontFamily="var(--font-mono)"
+                    >
+                      {kb.toFixed(1)} KB
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
           </div>
-        </div>
-        <div className="p-4">
-          <svg
-            viewBox="0 0 420 218"
-            className="w-full h-auto block"
-            role="img"
-            aria-labelledby="bundle-gz-title bundle-gz-desc"
-          >
-            <title id="bundle-gz-title">Production Gzipped Bundle Size Comparison</title>
-            <desc id="bundle-gz-desc">
-              {frameworks
-                .map((fw) => `${fw.name} is ${(fw.gzipBytes / 1000).toFixed(1)} KB gzipped`)
-                .join(", ")}
-              .
-            </desc>
-
-            {[0, 25, 50, 75, 100].map((tick) => {
-              const x = 96 + (tick / maxGzipKb) * 240;
-              return (
-                <g key={tick}>
-                  <line x1={x} y1={8} x2={x} y2={184} stroke="var(--chart-grid)" />
-                  <text
-                    x={x}
-                    y={204}
-                    textAnchor="middle"
-                    fill="var(--ink-muted)"
-                    fontSize="10.5"
-                    fontFamily="var(--font-mono)"
-                  >
-                    {tick} KB
-                  </text>
-                </g>
-              );
-            })}
-
-            {frameworks.map((fw, idx) => {
-              const y = 16 + idx * 33;
-              const kb = fw.gzipBytes / 1000;
-              const w = (kb / maxGzipKb) * 240;
-              const isExp = fw.id === "exp";
-              return (
-                <g key={fw.id}>
-                  <text
-                    x={86}
-                    y={y + 14}
-                    textAnchor="end"
-                    fill={isExp ? "var(--ink-primary)" : "var(--ink-secondary)"}
-                    fontSize="12"
-                    fontWeight={isExp ? "600" : "500"}
-                    fontFamily="var(--font-sans)"
-                  >
-                    {fw.name}
-                  </text>
-                  <rect x={96} y={y} width={240} height={20} rx={4} fill="var(--chart-track)" />
-                  <rect
-                    x={96}
-                    y={y}
-                    width={Math.max(4, w)}
-                    height={20}
-                    rx={4}
-                    fill={FRAMEWORK_COLORS[fw.id]}
-                  />
-                  <text
-                    x={96 + w + 8}
-                    y={y + 14}
-                    fill={isExp ? "var(--accent-pure)" : "var(--ink-primary)"}
-                    fontSize="11"
-                    fontWeight={isExp ? "600" : "500"}
-                    fontFamily="var(--font-mono)"
-                  >
-                    {kb.toFixed(1)} KB
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
         </div>
       </div>
     </div>
@@ -631,33 +1021,46 @@ export function EffectTsComparisonChart() {
     {
       label: "Wall time (V8, Node 24)",
       expRatio: EFFECT_TS_B5.v8Ratio,
-      summary: `${EFFECT_TS_B5.v8Ratio.toFixed(3)}x (${EFFECT_TS_B5.v8Speedup} faster)`,
+      ratioText: `${EFFECT_TS_B5.v8Ratio.toFixed(3)}x`,
+      deltaText: `(${EFFECT_TS_B5.v8Speedup} faster)`,
     },
     {
       label: "Wall time (JSC, Bun 1.3)",
       expRatio: EFFECT_TS_B5.jscRatio,
-      summary: `${EFFECT_TS_B5.jscRatio.toFixed(3)}x (${EFFECT_TS_B5.jscSpeedup} faster)`,
+      ratioText: `${EFFECT_TS_B5.jscRatio.toFixed(3)}x`,
+      deltaText: `(${EFFECT_TS_B5.jscSpeedup} faster)`,
     },
     {
       label: "JS heap allocations (V8)",
       expRatio: EFFECT_TS_B5.heapRatio,
-      summary: `${EFFECT_TS_B5.heapRatio.toFixed(3)}x (${EFFECT_TS_B5.heapReduction} fewer)`,
+      ratioText: `${EFFECT_TS_B5.heapRatio.toFixed(3)}x`,
+      deltaText: `(${EFFECT_TS_B5.heapReduction} fewer)`,
     },
     {
       label: "Gzipped bundle size",
       expRatio: EFFECT_TS_B5.bundleRatio,
-      summary: `${EFFECT_TS_B5.bundleRatio.toFixed(3)}x (${EFFECT_TS_B5.bundleReduction} smaller)`,
+      ratioText: `${EFFECT_TS_B5.bundleRatio.toFixed(3)}x`,
+      deltaText: `(${EFFECT_TS_B5.bundleReduction} smaller)`,
     },
   ];
 
+  // Shared left rail with CompilerOverheadChart (trackX = 162)
+  const W = 940;
+  const trackX = 162;
+  const trackW = 612; // trackRight = 774
+  const ratioEndX = 834;
+  const ticks = [0, 0.25, 0.5, 0.75, 1.0];
+
+  const MW = 340;
+
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
         <div>
-          <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+          <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
             B5 Parity Workload: Exp vs {EFFECT_TS_B5.baselineVersion}
           </div>
-          <div className="font-mono text-[11px] text-[var(--ink-muted)]">
+          <div className="mt-0.5 font-mono text-[11px] leading-[1.45] text-[var(--ink-muted)]">
             DI layers + typed error narrowing + scoped cleanup + structured concurrency · normalized to Effect v4 = 1.000x
           </div>
         </div>
@@ -673,10 +1076,11 @@ export function EffectTsComparisonChart() {
         </div>
       </div>
 
-      <div className="p-4 sm:p-5">
+      <div className="px-4 py-4 sm:px-5 sm:py-5">
+        {/* Desktop / Tablet SVG */}
         <svg
-          viewBox="0 0 680 218"
-          className="w-full h-auto block"
+          viewBox={`0 0 ${W} 212`}
+          className="hidden h-auto w-full sm:block"
           role="img"
           aria-labelledby="b5-chart-title b5-chart-desc"
         >
@@ -688,15 +1092,15 @@ export function EffectTsComparisonChart() {
             {EFFECT_TS_B5.bundleRatio.toFixed(3)}x gzipped bundle size.
           </desc>
 
-          {[0, 0.25, 0.5, 0.75, 1.0].map((tick) => {
-            const x = 180 + tick * 356;
+          {ticks.map((tick, idx) => {
+            const x = trackX + tick * trackW;
             return (
               <g key={tick}>
-                <line x1={x} y1={10} x2={x} y2={186} stroke="var(--chart-grid)" />
+                <line x1={x} y1={6} x2={x} y2={180} stroke="var(--chart-grid)" />
                 <text
                   x={x}
-                  y={204}
-                  textAnchor="middle"
+                  y={200}
+                  textAnchor={tickAnchor(idx, ticks.length)}
                   fill="var(--ink-muted)"
                   fontSize="10.5"
                   fontFamily="var(--font-mono)"
@@ -708,52 +1112,167 @@ export function EffectTsComparisonChart() {
           })}
 
           {rows.map((r, idx) => {
-            const y = 18 + idx * 42;
-            const expW = Math.max(8, r.expRatio * 356);
+            const y = 14 + idx * 43;
+            const expW = Math.max(6, Math.min(trackW, r.expRatio * trackW));
+            const midY = y + 12;
             return (
               <g key={r.label}>
                 <text
-                  x={168}
-                  y={y + 18}
-                  textAnchor="end"
+                  x={0}
+                  y={midY}
+                  dy="0.35em"
+                  textAnchor="start"
                   fill="var(--ink-primary)"
-                  fontSize="12"
+                  fontSize="11.5"
                   fontWeight="500"
                   fontFamily="var(--font-sans)"
                 >
                   {r.label}
                 </text>
 
+                {/* Exp track + proportional bar */}
+                <rect
+                  x={trackX}
+                  y={y}
+                  width={trackW}
+                  height={11}
+                  rx={3}
+                  fill="var(--chart-track)"
+                />
+                <rect
+                  x={trackX}
+                  y={y}
+                  width={expW}
+                  height={11}
+                  rx={3}
+                  fill="var(--chart-exp)"
+                />
+
                 {/* Effect-TS 1.000x reference bar */}
                 <rect
-                  x={180}
-                  y={y + 16}
-                  width={356}
+                  x={trackX}
+                  y={y + 15}
+                  width={trackW}
                   height={9}
                   rx={3}
                   fill="var(--chart-effectts)"
                   opacity={0.42}
                 />
 
-                {/* Exp bar */}
-                <rect
-                  x={180}
-                  y={y + 2}
-                  width={expW}
-                  height={12}
-                  rx={3}
-                  fill="var(--chart-exp)"
-                />
+                {/* Strictly aligned right-hand value column */}
                 <text
-                  x={180 + expW + 8}
-                  y={y + 12}
+                  x={ratioEndX}
+                  y={midY}
+                  dy="0.35em"
+                  textAnchor="end"
                   fill="var(--accent-pure)"
                   fontSize="11"
                   fontWeight="600"
                   fontFamily="var(--font-mono)"
                 >
-                  {r.summary}
+                  {r.ratioText}
                 </text>
+                <text
+                  x={W}
+                  y={midY}
+                  dy="0.35em"
+                  textAnchor="end"
+                  fill="var(--ink-secondary)"
+                  fontSize="11"
+                  fontWeight="500"
+                  fontFamily="var(--font-mono)"
+                >
+                  {r.deltaText}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+
+        {/* Mobile stacked-label SVG */}
+        <svg
+          viewBox={`0 0 ${MW} 236`}
+          className="block h-auto w-full sm:hidden"
+          role="img"
+          aria-labelledby="b5-chart-mobile-title b5-chart-mobile-desc"
+        >
+          <title id="b5-chart-mobile-title">Exp vs Effect v4 B5 Parity Ratios</title>
+          <desc id="b5-chart-mobile-desc">
+            Relative to {EFFECT_TS_B5.baselineVersion} at 1.000x across V8, JSC, heap, and bundle.
+          </desc>
+
+          {ticks.map((tick, idx) => {
+            const x = tick * MW;
+            return (
+              <g key={tick}>
+                {rows.map((r, rIdx) => {
+                  const barTop = 4 + rIdx * 51 + 15;
+                  return (
+                    <line
+                      key={r.label}
+                      x1={x}
+                      y1={barTop}
+                      x2={x}
+                      y2={barTop + 25}
+                      stroke="var(--chart-grid)"
+                    />
+                  );
+                })}
+                <text
+                  x={x}
+                  y={226}
+                  textAnchor={tickAnchor(idx, ticks.length)}
+                  fill="var(--ink-muted)"
+                  fontSize="10"
+                  fontFamily="var(--font-mono)"
+                >
+                  {Math.round(tick * 100)}%
+                </text>
+              </g>
+            );
+          })}
+
+          {rows.map((r, idx) => {
+            const y = 4 + idx * 51;
+            const expW = Math.max(6, Math.min(MW, r.expRatio * MW));
+            return (
+              <g key={r.label}>
+                <text
+                  x={0}
+                  y={y + 11}
+                  textAnchor="start"
+                  fill="var(--ink-primary)"
+                  fontSize="11"
+                  fontWeight="500"
+                  fontFamily="var(--font-sans)"
+                >
+                  {r.label}
+                </text>
+                <text
+                  x={MW}
+                  y={y + 11}
+                  textAnchor="end"
+                  fill="var(--accent-pure)"
+                  fontSize="10.5"
+                  fontWeight="600"
+                  fontFamily="var(--font-mono)"
+                >
+                  {r.ratioText}{" "}
+                  <tspan fill="var(--ink-secondary)" fontWeight="500">
+                    {r.deltaText}
+                  </tspan>
+                </text>
+                <rect x={0} y={y + 17} width={MW} height={9.5} rx={3} fill="var(--chart-track)" />
+                <rect x={0} y={y + 17} width={expW} height={9.5} rx={3} fill="var(--chart-exp)" />
+                <rect
+                  x={0}
+                  y={y + 30}
+                  width={MW}
+                  height={7.5}
+                  rx={2.5}
+                  fill="var(--chart-effectts)"
+                  opacity={0.42}
+                />
               </g>
             );
           })}
@@ -772,16 +1291,26 @@ export function CompilerOverheadChart() {
     { id: "B3 Service Handler", v8: 1.0, jsc: 1.002, budget: 1.05 },
     { id: "B4 Sync Fail<E>", v8: 0.931, jsc: 0.666, budget: 1.15 },
   ];
+
+  // Shared left rail with EffectTsComparisonChart (trackX = 162)
+  const W = 940;
+  const trackX = 162;
+  const trackW = 682; // trackRight = 844
+  const numEndX = 910;
+  const engineStartX = 920;
   const maxVal = 1.2;
+  const ticks = [0, 0.25, 0.5, 0.75, 1.0, 1.2];
+
+  const MW = 340;
 
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 sm:px-5 sm:py-3.5">
         <div>
-          <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+          <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
             JS Lowering Overhead vs Hand-Written ES2022+ Baseline
           </div>
-          <div className="font-mono text-[11px] text-[var(--ink-muted)]">
+          <div className="mt-0.5 font-mono text-[11px] leading-[1.45] text-[var(--ink-muted)]">
             10 warmed-up runs · dashed vertical rule marks 1.00x hand-written JS floor
           </div>
         </div>
@@ -796,10 +1325,11 @@ export function CompilerOverheadChart() {
           </span>
         </div>
       </div>
-      <div className="p-4 sm:p-5">
+      <div className="px-4 py-4 sm:px-5 sm:py-5">
+        {/* Desktop / Tablet SVG */}
         <svg
-          viewBox="0 0 680 184"
-          className="w-full h-auto block"
+          viewBox={`0 0 ${W} 174`}
+          className="hidden h-auto w-full sm:block"
           role="img"
           aria-labelledby="js-overhead-title js-overhead-desc"
         >
@@ -809,24 +1339,24 @@ export function CompilerOverheadChart() {
             1.002x JSC, and B4 Sync Fail at 0.931x V8 and 0.666x JSC.
           </desc>
 
-          {[0, 0.5, 1.0, 1.15].map((tick) => {
-            const x = 160 + (tick / maxVal) * 410;
+          {ticks.map((tick, idx) => {
+            const x = trackX + (tick / maxVal) * trackW;
             const isFloor = tick === 1.0;
             return (
               <g key={tick}>
                 <line
                   x1={x}
-                  y1={10}
+                  y1={6}
                   x2={x}
-                  y2={150}
+                  y2={142}
                   stroke={isFloor ? "var(--border-strong)" : "var(--chart-grid)"}
                   strokeDasharray={isFloor ? "4 3" : undefined}
                   strokeWidth={isFloor ? 1.25 : 1}
                 />
                 <text
                   x={x}
-                  y={169}
-                  textAnchor="middle"
+                  y={162}
+                  textAnchor={tickAnchor(idx, ticks.length)}
                   fill={isFloor ? "var(--ink-secondary)" : "var(--ink-muted)"}
                   fontSize="10.5"
                   fontFamily="var(--font-mono)"
@@ -838,47 +1368,193 @@ export function CompilerOverheadChart() {
           })}
 
           {rows.map((r, idx) => {
-            const y = 20 + idx * 42;
-            const v8W = (r.v8 / maxVal) * 410;
-            const jscW = (r.jsc / maxVal) * 410;
+            const y = 14 + idx * 44;
+            const v8W = Math.min(trackW, (r.v8 / maxVal) * trackW);
+            const jscW = Math.min(trackW, (r.jsc / maxVal) * trackW);
             return (
               <g key={r.id}>
                 <text
-                  x={148}
-                  y={y + 18}
-                  textAnchor="end"
+                  x={0}
+                  y={y + 13}
+                  dy="0.35em"
+                  textAnchor="start"
                   fill="var(--ink-primary)"
-                  fontSize="12"
+                  fontSize="11.5"
                   fontWeight="500"
                   fontFamily="var(--font-sans)"
                 >
                   {r.id}
                 </text>
-                <rect x={160} y={y + 2} width={410} height={11} rx={3} fill="var(--chart-track)" />
-                <rect x={160} y={y + 2} width={v8W} height={11} rx={3} fill="var(--chart-exp)" />
+
+                <rect
+                  x={trackX}
+                  y={y}
+                  width={trackW}
+                  height={11}
+                  rx={3}
+                  fill="var(--chart-track)"
+                />
+                <rect
+                  x={trackX}
+                  y={y}
+                  width={Math.max(4, v8W)}
+                  height={11}
+                  rx={3}
+                  fill="var(--chart-exp)"
+                />
                 <text
-                  x={578}
-                  y={y + 11}
+                  x={numEndX}
+                  y={y + 5.5}
+                  dy="0.35em"
+                  textAnchor="end"
                   fill="var(--accent-pure)"
                   fontSize="10.5"
                   fontWeight="600"
                   fontFamily="var(--font-mono)"
                 >
-                  {r.v8.toFixed(3)}x V8
+                  {r.v8.toFixed(3)}x
+                </text>
+                <text
+                  x={engineStartX}
+                  y={y + 5.5}
+                  dy="0.35em"
+                  textAnchor="start"
+                  fill="var(--ink-muted)"
+                  fontSize="10.5"
+                  fontWeight="500"
+                  fontFamily="var(--font-mono)"
+                >
+                  V8
                 </text>
 
-                <rect x={160} y={y + 16} width={410} height={11} rx={3} fill="var(--chart-track)" />
-                <rect x={160} y={y + 16} width={jscW} height={11} rx={3} fill="var(--chart-solid)" />
+                <rect
+                  x={trackX}
+                  y={y + 15}
+                  width={trackW}
+                  height={11}
+                  rx={3}
+                  fill="var(--chart-track)"
+                />
+                <rect
+                  x={trackX}
+                  y={y + 15}
+                  width={Math.max(4, jscW)}
+                  height={11}
+                  rx={3}
+                  fill="var(--chart-solid)"
+                />
                 <text
-                  x={578}
-                  y={y + 25}
+                  x={numEndX}
+                  y={y + 20.5}
+                  dy="0.35em"
+                  textAnchor="end"
                   fill="var(--accent-effect)"
                   fontSize="10.5"
                   fontWeight="500"
                   fontFamily="var(--font-mono)"
                 >
-                  {r.jsc.toFixed(3)}x JSC
+                  {r.jsc.toFixed(3)}x
                 </text>
+                <text
+                  x={engineStartX}
+                  y={y + 20.5}
+                  dy="0.35em"
+                  textAnchor="start"
+                  fill="var(--ink-muted)"
+                  fontSize="10.5"
+                  fontWeight="500"
+                  fontFamily="var(--font-mono)"
+                >
+                  JSC
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+
+        {/* Mobile stacked-label SVG */}
+        <svg
+          viewBox={`0 0 ${MW} 196`}
+          className="block h-auto w-full sm:hidden"
+          role="img"
+          aria-labelledby="js-overhead-mobile-title js-overhead-mobile-desc"
+        >
+          <title id="js-overhead-mobile-title">Exp JS Lowering Overhead vs Hand-Written JS</title>
+          <desc id="js-overhead-mobile-desc">
+            B1 Pure Compute runs at 0.992x V8 and 1.006x JSC, B3 Service Handler at 1.000x V8 and
+            1.002x JSC, and B4 Sync Fail at 0.931x V8 and 0.666x JSC.
+          </desc>
+
+          {[0, 0.5, 1.0, 1.2].map((tick, idx, arr) => {
+            const x = (tick / maxVal) * MW;
+            const isFloor = tick === 1.0;
+            return (
+              <g key={tick}>
+                {rows.map((r, rIdx) => {
+                  const barTop = 4 + rIdx * 54 + 15;
+                  return (
+                    <line
+                      key={r.id}
+                      x1={x}
+                      y1={barTop}
+                      x2={x}
+                      y2={barTop + 27}
+                      stroke={isFloor ? "var(--border-strong)" : "var(--chart-grid)"}
+                      strokeDasharray={isFloor ? "3 2" : undefined}
+                      strokeWidth={isFloor ? 1.25 : 1}
+                    />
+                  );
+                })}
+                <text
+                  x={x}
+                  y={186}
+                  textAnchor={tickAnchor(idx, arr.length)}
+                  fill={isFloor ? "var(--ink-secondary)" : "var(--ink-muted)"}
+                  fontSize="10"
+                  fontFamily="var(--font-mono)"
+                >
+                  {tick.toFixed(2)}x
+                </text>
+              </g>
+            );
+          })}
+
+          {rows.map((r, idx) => {
+            const y = 4 + idx * 54;
+            const v8W = Math.min(MW, (r.v8 / maxVal) * MW);
+            const jscW = Math.min(MW, (r.jsc / maxVal) * MW);
+            return (
+              <g key={r.id}>
+                <text
+                  x={0}
+                  y={y + 11}
+                  textAnchor="start"
+                  fill="var(--ink-primary)"
+                  fontSize="11.5"
+                  fontWeight="500"
+                  fontFamily="var(--font-sans)"
+                >
+                  {r.id}
+                </text>
+                <text
+                  x={MW}
+                  y={y + 11}
+                  textAnchor="end"
+                  fontSize="10"
+                  fontFamily="var(--font-mono)"
+                >
+                  <tspan fill="var(--accent-pure)" fontWeight="600">
+                    {r.v8.toFixed(3)}x V8
+                  </tspan>
+                  <tspan fill="var(--ink-muted)"> · </tspan>
+                  <tspan fill="var(--accent-effect)" fontWeight="500">
+                    {r.jsc.toFixed(3)}x JSC
+                  </tspan>
+                </text>
+                <rect x={0} y={y + 17} width={MW} height={9.5} rx={3} fill="var(--chart-track)" />
+                <rect x={0} y={y + 17} width={Math.max(4, v8W)} height={9.5} rx={3} fill="var(--chart-exp)" />
+                <rect x={0} y={y + 30} width={MW} height={9.5} rx={3} fill="var(--chart-track)" />
+                <rect x={0} y={y + 30} width={Math.max(4, jscW)} height={9.5} rx={3} fill="var(--chart-solid)" />
               </g>
             );
           })}
