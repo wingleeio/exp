@@ -22,13 +22,22 @@ Dts_Needs :: bit_set[Dts_Need; u8]
 
 @(private = "file")
 Dts_State :: struct {
-	mod:             ^core_ir.Core_Module,
-	out:             ^base.Byte_Builder,
-	exported_names:  []base.Str_Id,
-	needs:           Dts_Needs,
-	poly_seen:       [64]bool,
-	poly_max:        u16,
-	has_poly:        bool,
+	mod:                  ^core_ir.Core_Module,
+	out:                  ^base.Byte_Builder,
+	exported_names:       []base.Str_Id,
+	sorted_field_indices: []u32,
+	needs:                Dts_Needs,
+	poly_seen:            [64]bool,
+	poly_max:             u16,
+	has_poly:             bool,
+}
+
+@(private = "file")
+dts_sorted_field_idx :: proc(st: ^Dts_State, start: u32, cnt: u32, rank: u32) -> u32 {
+	if int(start + rank) < len(st.sorted_field_indices) {
+		return st.sorted_field_indices[start + rank]
+	}
+	return get_nth_sorted_field_idx(st.mod, start, cnt, rank)
 }
 
 @(private = "file")
@@ -150,6 +159,14 @@ dts_scan_type_needs :: proc(st: ^Dts_State, root: base.Type_Id, collect_poly: bo
 			dts_push_ty(&stack, &top, td.underlying_type)
 			continue
 		}
+		if td.generic_base != base.INVALID_TYPE &&
+			st.exported_names[u32(td.generic_base)] != base.INVALID_STR &&
+			int(td.generic_args_start + u32(td.generic_args_len)) <= len(mod.extra) {
+			for i := u32(0); i < u32(td.generic_args_len); i += 1 {
+				dts_push_ty(&stack, &top, base.Type_Id(mod.extra[td.generic_args_start + i]))
+			}
+			continue
+		}
 		dts_scan_type_step(st, td, collect_poly, &stack, &top)
 	}
 }
@@ -199,7 +216,7 @@ dts_emit_distinct_type :: proc(
 	depth: u32,
 ) -> bool {
 	out := st.out
-	base_ty := td.underlying_type if td.underlying_type != base.INVALID_TYPE else ty_id
+	base_ty := unwrap_distinct_type(st.mod, ty_id)
 	brand := get_str_from_mod(st.mod, td.name)
 	if len(brand) == 0 {
 		brand = "Distinct"
@@ -232,8 +249,11 @@ dts_emit_container_type :: proc(
 		return dts_emit_type(st, td.elem_type, false, base.INVALID_TYPE, depth + 1) &&
 			base.push_string(out, " | undefined")
 	case .List:
+		etd := mod.types_table[u32(td.elem_type)]
+		is_named_gen := etd.generic_base != base.INVALID_TYPE &&
+			st.exported_names[u32(etd.generic_base)] != base.INVALID_STR
 		wrap := dts_type_needs_parens_in_array(mod, td.elem_type) &&
-			st.exported_names[u32(td.elem_type)] == base.INVALID_STR
+			st.exported_names[u32(td.elem_type)] == base.INVALID_STR && !is_named_gen
 		return base.push_string(out, "readonly (" if wrap else "readonly ") &&
 			dts_emit_type(st, td.elem_type, false, base.INVALID_TYPE, depth + 1) &&
 			base.push_string(out, ")[]" if wrap else "[]")
@@ -267,6 +287,43 @@ dts_emit_container_type :: proc(
 }
 
 @(private = "file")
+dts_emit_generic_ref :: proc(
+	st: ^Dts_State,
+	name: string,
+	td: core_ir.Core_Type_Desc,
+	depth: u32,
+) -> bool {
+	out := st.out
+	if !base.push_string(out, name) {
+		return false
+	}
+	if td.generic_args_len == 0 {
+		return true
+	}
+	if !base.push_byte(out, '<') {
+		return false
+	}
+	for i := u32(0); i < u32(td.generic_args_len); i += 1 {
+		if i > 0 && !base.push_string(out, ", ") {
+			return false
+		}
+		if td.generic_base == base.INVALID_TYPE {
+			if !base.push_byte(out, 'T') || !base.push_u64(out, u64(i)) {
+				return false
+			}
+		} else if int(td.generic_args_start + i) < len(st.mod.extra) {
+			arg_ty := base.Type_Id(st.mod.extra[td.generic_args_start + i])
+			if !dts_emit_type(st, arg_ty, false, base.INVALID_TYPE, depth + 1) {
+				return false
+			}
+		} else if !base.push_string(out, "unknown") {
+			return false
+		}
+	}
+	return base.push_byte(out, '>')
+}
+
+@(private = "file")
 dts_emit_type :: proc(
 	st: ^Dts_State,
 	ty_id: base.Type_Id,
@@ -283,10 +340,15 @@ dts_emit_type :: proc(
 	if idx == 0 || int(idx) >= len(mod.types_table) {
 		return base.push_string(out, "unknown")
 	}
-	if ty_id != skip_alias_ty && st.exported_names[idx] != base.INVALID_STR {
-		return base.push_string(out, get_str_from_mod(mod, st.exported_names[idx]))
-	}
 	td := mod.types_table[idx]
+	if ty_id != skip_alias_ty && st.exported_names[idx] != base.INVALID_STR {
+		return dts_emit_generic_ref(st, get_str_from_mod(mod, st.exported_names[idx]), td, depth)
+	}
+	if td.generic_base != base.INVALID_TYPE &&
+		st.exported_names[u32(td.generic_base)] != base.INVALID_STR {
+		gname := get_str_from_mod(mod, st.exported_names[u32(td.generic_base)])
+		return dts_emit_generic_ref(st, gname, td, depth)
+	}
 	if td.is_erased_distinct {
 		return dts_emit_distinct_type(st, ty_id, td, is_ret, depth)
 	}
@@ -365,7 +427,7 @@ dts_emit_record_or_tuple :: proc(
 				return false
 			}
 		} else {
-			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, i)
+			f_idx := dts_sorted_field_idx(st, td.fields_start, cnt, i)
 			fld := mod.fields_table[td.fields_start + f_idx]
 			if !base.push_string(out, "readonly ") || !dts_field_key(mod, fld, out) ||
 				!base.push_string(out, ": ") ||
@@ -611,7 +673,7 @@ dts_emit_exported_type :: proc(st: ^Dts_State, ex: core_ir.Core_Export_Desc) -> 
 		}
 		cnt := u32(td.fields_len)
 		for i := u32(0); i < cnt; i += 1 {
-			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, i)
+			f_idx := dts_sorted_field_idx(st, td.fields_start, cnt, i)
 			fld := mod.fields_table[td.fields_start + f_idx]
 			if !base.push_string(out, "  readonly ") || !dts_field_key(mod, fld, out) ||
 				!base.push_string(out, ": ") ||
@@ -666,7 +728,13 @@ dts_emit_exported_func :: proc(st: ^Dts_State, ex: core_ir.Core_Export_Desc) -> 
 			return false
 		}
 	}
-	return base.push_string(out, "): ") && dts_emit_return_abi(st, fn.ret_type, fn.abi_mode, 0) &&
+	ret_abi := fn.abi_mode
+	if ret_abi == .Cps && .Fail in fn.effect_flags {
+		ret_abi = .Fail
+	} else if ret_abi == .Async_Cps && .Fail in fn.effect_flags {
+		ret_abi = .Async_Fail
+	}
+	return base.push_string(out, "): ") && dts_emit_return_abi(st, fn.ret_type, ret_abi, 0) &&
 		base.push_string(out, ";\n")
 }
 
@@ -681,7 +749,7 @@ dts_scan_exports_needs :: proc(st: ^Dts_State) {
 			dts_scan_type_needs(st, mod.globals[u32(ex.global_id)].type_id, false)
 		case .Func:
 			fn := mod.funcs[u32(ex.func_id)]
-			if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail {
+			if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail || .Fail in fn.effect_flags {
 				st.needs += {.Result}
 			}
 			for i := u32(0); i < u32(fn.params_len) + u32(fn.cap_params_len); i += 1 {
@@ -697,6 +765,7 @@ emit_dts_module :: proc(
 	mod: ^core_ir.Core_Module,
 	dts_out: ^base.Byte_Builder,
 	scratch: mem.Allocator,
+	sorted_fields: []u32 = nil,
 ) -> bool {
 	assert(mod != nil)
 	assert(dts_out != nil)
@@ -709,12 +778,18 @@ emit_dts_module :: proc(
 		return false
 	}
 	defer free_scratch_slice(scratch, exp_names)
-	st := Dts_State{mod = mod, out = dts_out, exported_names = exp_names}
+	st := Dts_State{
+		mod = mod, out = dts_out, exported_names = exp_names, sorted_field_indices = sorted_fields,
+	}
 	for ex in mod.exports {
 		if ex.kind == .Type {
 			idx := u32(ex.type_id)
 			if idx > 0 && idx < ty_n {
-				exp_names[idx] = ex.name
+				etd := mod.types_table[idx]
+				if etd.is_erased_distinct || etd.kind == .Record || etd.kind == .Variant ||
+					etd.kind == .Opaque_Extern {
+					exp_names[idx] = ex.name
+				}
 			}
 		}
 	}

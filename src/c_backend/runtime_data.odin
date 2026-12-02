@@ -515,10 +515,16 @@ static ExpVal exp_list_push(ExpVal lv, ExpVal nv) {
     sq->len = nl; sq->elems = dst;
     ExpVal r; r.tag = VAL_LIST; r.v.p = sq; return r;
 }
-static ExpVal exp_seq_pop_res(const ExpSeq *s, bool as_tuple) {
-    if (!as_tuple) return s->len == 0 ? exp_none() : exp_some(s->elems[s->len - 1]);
+static ExpVal exp_seq_pop_res(const ExpSeq *s, int mode, int tag) {
+    if (mode == 0) return s->len == 0 ? exp_none() : exp_some(s->elems[s->len - 1]);
+    if (mode == 2) {
+        if (s->len == 0) return exp_none();
+        ExpVal rest = exp_seq_make((ExpValKind)tag, s->elems, s->len - 1);
+        ExpVal pair[2] = { rest, s->elems[s->len - 1] };
+        return exp_some(exp_tup_new(pair, 2));
+    }
     size_t nl = s->len > 0 ? s->len - 1 : 0;
-    ExpVal rest = exp_seq_make(VAL_LIST, s->elems, nl);
+    ExpVal rest = exp_seq_make((ExpValKind)tag, s->elems, nl);
     ExpVal popv = s->len > 0 ? exp_some(s->elems[s->len - 1]) : exp_none();
     ExpVal pair[2] = { rest, popv };
     return exp_tup_new(pair, 2);

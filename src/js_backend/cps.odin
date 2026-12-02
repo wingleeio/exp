@@ -423,6 +423,30 @@ emit_cps_switch :: proc(
 }
 
 @(private = "file")
+emit_cps_cf_pop_k :: proc(
+	em: ^Js_Emitter,
+	target_k: i32,
+	has_tf: bool,
+	tf: u32,
+	tp: u32,
+) -> (i32, bool) {
+	wk := next_cps_k(em)
+	if !js_indent(em) || !js_str(em, "const ") || !js_cps_k_name(em, wk) ||
+		!js_str(em, " = ($v, $c2, $d2) => { $cfC = ") || !js_temp_name(em, tp) || !js_str(em, "; ") {
+		return 0, false
+	}
+	if has_tf && (!js_temp_name(em, tf) || !js_str(em, "(); ")) {
+		return 0, false
+	}
+	ok := js_str(em, "return $d2 < 64 ? ") && js_cps_k_name(em, target_k) &&
+		js_str(em, "($v, ") && js_temp_name(em, tp) &&
+		js_str(em, ", $d2 + 1) : { $t: 1, cf: ") && js_temp_name(em, tp) &&
+		js_str(em, ", fn: () => ") && js_cps_k_name(em, target_k) && js_str(em, "($v, ") &&
+		js_temp_name(em, tp) && js_str(em, ", 0) }; };\n")
+	return wk, ok
+}
+
+@(private = "file")
 emit_cps_try_finally :: proc(
 	em: ^Js_Emitter,
 	id: base.Core_Id,
@@ -442,33 +466,43 @@ emit_cps_try_finally :: proc(
 		return false
 	}
 	em.indent -= 1
-	if !js_indent(em) || !js_str(em, "};\n") || !js_indent(em) || !js_str(em, "$cf = { fn: ") ||
+	if !js_indent(em) || !js_str(em, "};\n") || !js_indent(em) ||
+		!js_str(em, "$cfC = $cf = { fn: ") ||
 		!js_temp_name(em, tf) || !js_str(em, ", prev: ") || !js_temp_name(em, tp) ||
 		!js_str(em, " };\n") {
 		return false
 	}
-	ktf := next_cps_k(em)
-	if !js_indent(em) || !js_str(em, "const ") || !js_cps_k_name(em, ktf) ||
-		!js_str(em, " = ($v, $c2, $d2) => { ") || !js_temp_name(em, tf) ||
-		!js_str(em, "(); return $d2 < 64 ? ") || !js_cps_k_name(em, cont_id) ||
-		!js_str(em, "($v, ") || !js_temp_name(em, tp) ||
-		!js_str(em, ", $d2 + 1) : { $t: 1, cf: ") || !js_temp_name(em, tp) ||
-		!js_str(em, ", fn: () => ") || !js_cps_k_name(em, cont_id) || !js_str(em, "($v, ") ||
-		!js_temp_name(em, tp) || !js_str(em, ", 0) }; };\n") {
+	ktf, ok0 := emit_cps_cf_pop_k(em, cont_id, true, tf, tp)
+	if !ok0 {
 		return false
 	}
 	ret_k := ktf
 	if fn_ret_k != cont_id {
-		ret_k = next_cps_k(em)
-		if !js_indent(em) || !js_str(em, "const ") || !js_cps_k_name(em, ret_k) ||
-			!js_str(em, " = ($v, $c2, $d2) => { ") || !js_temp_name(em, tf) ||
-			!js_str(em, "(); return $d2 < 64 ? ") || !js_cps_k_name(em, fn_ret_k) ||
-			!js_str(em, "($v, ") || !js_temp_name(em, tp) ||
-			!js_str(em, ", $d2 + 1) : { $t: 1, cf: ") || !js_temp_name(em, tp) ||
-			!js_str(em, ", fn: () => ") || !js_cps_k_name(em, fn_ret_k) || !js_str(em, "($v, ") ||
-			!js_temp_name(em, tp) || !js_str(em, ", 0) }; };\n") {
+		rk, ok1 := emit_cps_cf_pop_k(em, fn_ret_k, true, tf, tp)
+		if !ok1 {
 			return false
 		}
+		ret_k = rk
+	}
+	saved_bk := em.cps_break_k
+	saved_ck := em.cps_cont_k
+	defer {
+		em.cps_break_k = saved_bk
+		em.cps_cont_k = saved_ck
+	}
+	if saved_bk >= 0 {
+		bk, ok2 := emit_cps_cf_pop_k(em, saved_bk, true, tf, tp)
+		if !ok2 {
+			return false
+		}
+		em.cps_break_k = bk
+	}
+	if saved_ck >= 0 {
+		ck, ok3 := emit_cps_cf_pop_k(em, saved_ck, true, tf, tp)
+		if !ok3 {
+			return false
+		}
+		em.cps_cont_k = ck
 	}
 	return emit_cps_node(em, base.Core_Id(d.a), ktf, ret_k, depth + 1)
 }
@@ -520,6 +554,61 @@ emit_cps_loop_body_scoped :: proc(
 }
 
 @(private = "file")
+emit_cps_for_each_channel :: proc(
+	em: ^Js_Emitter,
+	loc: core_ir.Local_Id,
+	coll_t: u32,
+	body_id: base.Core_Id,
+	cont_id: i32,
+	fn_ret_k: i32,
+	depth: u32,
+) -> bool {
+	lp_id := next_cps_k(em)
+	recv_k := next_cps_k(em)
+	msg_t := next_temp(em)
+	step_k := next_cps_k(em)
+	if !js_indent(em) || !js_str(em, "const $lp") || !js_u64(em, u64(lp_id)) ||
+		!js_str(em, " = ($cf, $d) => {\n") {
+		return false
+	}
+	em.indent += 1
+	if !js_indent(em) || !js_str(em, "const ") || !js_cps_k_name(em, recv_k) ||
+		!js_str(em, " = (") || !js_temp_name(em, msg_t) || !js_str(em, ", $cf, $d) => {\n") {
+		return false
+	}
+	em.indent += 1
+	if !js_indent(em) || !js_str(em, "if (") || !js_temp_name(em, msg_t) ||
+		!js_str(em, " === undefined) {\n") {
+		return false
+	}
+	em.indent += 1
+	if !emit_cps_call_k_lit(em, cont_id, "undefined") {
+		return false
+	}
+	em.indent -= 1
+	if !js_indent(em) || !js_str(em, "}\n") || !js_indent(em) || !js_local_name(em, loc) ||
+		!js_str(em, " = $val(") || !js_temp_name(em, msg_t) || !js_str(em, ");\n") ||
+		!js_indent(em) || !js_str(em, "const ") || !js_cps_k_name(em, step_k) ||
+		!js_str(em, " = ($_, $cf, $d) => $d < 64 ? $lp") || !js_u64(em, u64(lp_id)) ||
+		!js_str(em, "($cf, $d + 1) : { $t: 1, cf: $cf, fn: () => $lp") ||
+		!js_u64(em, u64(lp_id)) || !js_str(em, "($cf, 0) };\n") {
+		return false
+	}
+	if !emit_cps_loop_body_scoped(em, body_id, step_k, cont_id, fn_ret_k, depth) {
+		return false
+	}
+	em.indent -= 1
+	if !js_indent(em) || !js_str(em, "};\n") || !js_indent(em) ||
+		!js_str(em, "return { $t: 2, cf: $cf, p: $cTk($fiber, ") || !js_temp_name(em, coll_t) ||
+		!js_str(em, "), cm: $cCm, k: ") || !js_cps_k_name(em, recv_k) || !js_str(em, " };\n") {
+		return false
+	}
+	em.indent -= 1
+	return js_indent(em) && js_str(em, "};\n") && js_indent(em) && js_str(em, "return $lp") &&
+		js_u64(em, u64(lp_id)) && js_str(em, "($cf, 0);\n")
+}
+
+@(private = "file")
 emit_cps_for_each_loop :: proc(
 	em: ^Js_Emitter,
 	loc: core_ir.Local_Id,
@@ -530,6 +619,10 @@ emit_cps_for_each_loop :: proc(
 	fn_ret_k: i32,
 	depth: u32,
 ) -> bool {
+	ct := unwrap_distinct_type(em.mod, em.mod.types[u32(coll_id)])
+	if em.mod.types_table[u32(ct)].kind == .Channel {
+		return emit_cps_for_each_channel(em, loc, coll_t, body_id, cont_id, fn_ret_k, depth)
+	}
 	arr_t := next_temp(em)
 	if !emit_cps_coll_to_arr(em, coll_id, coll_t, arr_t) {
 		return false
@@ -734,6 +827,248 @@ emit_cps_loops :: proc(
 }
 
 @(private = "file")
+emit_cps_fail_clause_call :: proc(
+	em: ^Js_Emitter,
+	fail_cap: core_ir.Local_Id,
+	ci: u32,
+	cls_fn: core_ir.Core_Func,
+	wrap_union: bool,
+	ek_t: u32,
+	ev_t: u32,
+	cont_id: i32,
+	tp: u32,
+) -> bool {
+	clr := "$fiber.errK = 0; $fiber.errV = undefined; " if is_cur_fn_async(em) else
+		"$err.k = 0; $err.v = undefined; "
+	if !js_str(em, clr) {
+		return false
+	}
+	cabi := effective_fn_abi(em, cls_fn)
+	is_as := cabi == .Async || cabi == .Async_Fail || cabi == .Async_Cps
+	is_cps := cabi == .Cps || cabi == .Async_Cps
+	skip := int(u32(fail_cap)) < len(em.local_hdl_skip_bind) && em.local_hdl_skip_bind[u32(fail_cap)]
+	if is_cps {
+		if !js_str(em, "return ") {
+			return false
+		}
+	} else if is_as {
+		if !js_str(em, "return { $t: 2, cf: ") || !js_temp_name(em, tp) || !js_str(em, ", p: ") {
+			return false
+		}
+	} else if !js_str(em, "const $r = ") {
+		return false
+	}
+	if skip {
+		if !js_fn_name(em, cls_fn.id) || !js_byte(em, '(') {
+			return false
+		}
+	} else if !js_local_name(em, fail_cap) || !js_str(em, ".cl") || !js_u64(em, u64(ci)) ||
+		!js_byte(em, '(') {
+		return false
+	}
+	if is_as && !js_str(em, "$fiber, ") {
+		return false
+	}
+	if wrap_union {
+		if !js_str(em, "{ $etag: ") || !js_temp_name(em, ek_t) || !js_str(em, ", $ev: ") ||
+			!js_temp_name(em, ev_t) || !js_str(em, " }") {
+			return false
+		}
+	} else if !js_temp_name(em, ev_t) {
+		return false
+	}
+	if is_cps {
+		return js_str(em, ", ") && js_cps_k_name(em, cont_id) && js_str(em, ", ") &&
+			js_temp_name(em, tp) && js_str(em, ", 0); }\n")
+	}
+	if is_as {
+		return js_str(em, "), k: ") && js_cps_k_name(em, cont_id) && js_str(em, " }; }\n")
+	}
+	if !js_str(em, "); ") {
+		return false
+	}
+	if cabi == .Fail {
+		if !js_str(em, "if ($r === $FAIL) return $failCps(") || !js_temp_name(em, tp) ||
+			!js_str(em, "); ") {
+			return false
+		}
+	}
+	return js_str(em, "return ") && js_cps_k_name(em, cont_id) && js_str(em, "($r, ") &&
+		js_temp_name(em, tp) && js_str(em, ", 0); }\n")
+}
+
+@(private = "file")
+emit_cps_fail_pass :: proc(
+	em: ^Js_Emitter,
+	fail_cap: core_ir.Local_Id,
+	hdl: core_ir.Core_Handler_Desc,
+	ek_t: u32,
+	ev_t: u32,
+	cont_id: i32,
+	tp: u32,
+	ca_pass: bool,
+	emitted_any: ^bool,
+	emitted_uncond: ^bool,
+) -> bool {
+	mod := em.mod
+	for ci := u32(0); ci < u32(hdl.clauses_len); ci += 1 {
+		if emitted_uncond^ {
+			break
+		}
+		cls := mod.handler_clauses[hdl.clauses_start + ci]
+		cls_fn := mod.funcs[u32(cls.clause_fn)]
+		p0_ty := mod.locals[cls_fn.params_start].type_id if cls_fn.params_len > 0 else base.INVALID_TYPE
+		real_ty := unwrap_distinct_type(mod, p0_ty)
+		td := core_ir.Core_Type_Desc{kind = .Poly_Var}
+		if u32(real_ty) > 0 {
+			td = mod.types_table[u32(real_ty)]
+		}
+		is_ca := cls.op_index == 0xffff || td.kind == .Error_Union || td.kind == .Poly_Var ||
+			p0_ty == base.INVALID_TYPE
+		if is_ca != ca_pass {
+			continue
+		}
+		uncond := ca_pass &&
+			(td.kind == .Error_Union || td.kind == .Poly_Var || p0_ty == base.INVALID_TYPE)
+		if !js_indent(em) {
+			return false
+		}
+		if emitted_any^ && !js_str(em, "else ") {
+			return false
+		}
+		if !uncond {
+			if !js_str(em, "if (") {
+				return false
+			}
+			_, ok := emit_fail_clause_cond(em, cls, p0_ty, td, ek_t, ev_t, ca_pass)
+			if !ok || !js_str(em, ") ") {
+				return false
+			}
+		} else {
+			emitted_uncond^ = true
+		}
+		emitted_any^ = true
+		if !js_str(em, "{ ") || !emit_cps_fail_clause_call(
+			em, fail_cap, ci, cls_fn, td.kind == .Error_Union, ek_t, ev_t, cont_id, tp,
+		) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+emit_cps_fail_catch_frame :: proc(
+	em: ^Js_Emitter,
+	fail_cap: core_ir.Local_Id,
+	fail_hid: base.Handler_Id,
+	has_fail_bind: bool,
+	cont_id: i32,
+) -> (u32, bool) {
+	tp := next_temp(em)
+	fc := next_temp(em)
+	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, tp) || !js_str(em, " = $cf;\n") ||
+		!js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, fc) || !js_str(em, " = () => {\n") {
+		return 0, false
+	}
+	em.indent += 1
+	as_mode := is_cur_fn_async(em)
+	if as_mode {
+		if !js_indent(em) || !js_str(em, "if ($fiber.errK === $CANCEL) return $failCps(") ||
+			!js_temp_name(em, tp) || !js_str(em, ");\n") {
+			return 0, false
+		}
+	}
+	if !has_fail_bind {
+		clr := "$fiber.errK = 0; $fiber.errV = undefined;\n" if as_mode else
+			"$err.k = 0; $err.v = undefined;\n"
+		if !js_indent(em) || !js_str(em, clr) || !js_indent(em) || !js_str(em, "return ") ||
+			!js_cps_k_name(em, cont_id) || !js_str(em, "(undefined, ") || !js_temp_name(em, tp) ||
+			!js_str(em, ", 0);\n") {
+			return 0, false
+		}
+	} else {
+		ek_t := next_temp(em)
+		ev_t := next_temp(em)
+		ek_src := " = $fiber.errK, " if as_mode else " = $err.k, "
+		ev_src := " = $fiber.errV;\n" if as_mode else " = $err.v;\n"
+		if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, ek_t) || !js_str(em, ek_src) ||
+			!js_temp_name(em, ev_t) || !js_str(em, ev_src) {
+			return 0, false
+		}
+		hdl := em.mod.handlers[u32(fail_hid)]
+		emitted_any, emitted_uncond := false, false
+		if !emit_cps_fail_pass(
+			em, fail_cap, hdl, ek_t, ev_t, cont_id, tp, false, &emitted_any, &emitted_uncond,
+		) || !emit_cps_fail_pass(
+			em, fail_cap, hdl, ek_t, ev_t, cont_id, tp, true, &emitted_any, &emitted_uncond,
+		) {
+			return 0, false
+		}
+		if !emitted_uncond {
+			if !js_indent(em) || !js_str(em, "return $failCps(") || !js_temp_name(em, tp) ||
+				!js_str(em, ");\n") {
+				return 0, false
+			}
+		}
+	}
+	em.indent -= 1
+	ok := js_indent(em) && js_str(em, "};\n") && js_indent(em) && js_str(em, "$cfC = $cf = { fc: ") &&
+		js_temp_name(em, fc) && js_str(em, ", prev: ") && js_temp_name(em, tp) && js_str(em, " };\n")
+	return tp, ok
+}
+
+@(private = "file")
+emit_cps_handle_body_with_fail :: proc(
+	em: ^Js_Emitter,
+	body_id: base.Core_Id,
+	fail_cap: core_ir.Local_Id,
+	fail_hid: base.Handler_Id,
+	has_fail_bind: bool,
+	cont_id: i32,
+	body_k: i32,
+	fn_ret_k: i32,
+	depth: u32,
+) -> bool {
+	tp, fc_ok := emit_cps_fail_catch_frame(em, fail_cap, fail_hid, has_fail_bind, cont_id)
+	if !fc_ok {
+		return false
+	}
+	pop_k, ok0 := emit_cps_cf_pop_k(em, body_k, false, 0, tp)
+	if !ok0 {
+		return false
+	}
+	pop_ret := pop_k
+	if fn_ret_k != body_k {
+		rk, ok1 := emit_cps_cf_pop_k(em, fn_ret_k, false, 0, tp)
+		if !ok1 {
+			return false
+		}
+		pop_ret = rk
+	}
+	saved_bk, saved_ck := em.cps_break_k, em.cps_cont_k
+	defer {
+		em.cps_break_k = saved_bk
+		em.cps_cont_k = saved_ck
+	}
+	if saved_bk >= 0 {
+		bk, ok2 := emit_cps_cf_pop_k(em, saved_bk, false, 0, tp)
+		if !ok2 {
+			return false
+		}
+		em.cps_break_k = bk
+	}
+	if saved_ck >= 0 {
+		ck, ok3 := emit_cps_cf_pop_k(em, saved_ck, false, 0, tp)
+		if !ok3 {
+			return false
+		}
+		em.cps_cont_k = ck
+	}
+	return emit_cps_node(em, body_id, pop_k, pop_ret, depth + 1)
+}
+
+@(private = "file")
 emit_cps_handle_scope :: proc(
 	em: ^Js_Emitter,
 	id: base.Core_Id,
@@ -746,8 +1081,12 @@ emit_cps_handle_scope :: proc(
 	body_id := base.Core_Id(mod.extra[d.a])
 	bc := mod.extra[d.a + 1]
 	ret_fn := base.Func_Id(mod.extra[d.a + 2 + bc * 2])
+	ret_cap, has_ret_cap := find_ret_fn_cap_loc(mod, d, bc, ret_fn)
 	shape := core_ir.Handler_Shape(d.b)
 	is_ctrl := shape == .One_Shot_Control || shape == .Multi_Shot_Control
+	fail_cap, fail_hid, has_fail_bind := find_fail_binding_in_handle_scope(mod, d, bc)
+	catches_fail := !is_ctrl && (has_fail_bind || (shape == .Service &&
+		(.Fail in mod.eff_flags[u32(body_id)]) && !(.Fail in mod.eff_flags[u32(id)])))
 	saved_pt := em.active_ctrl_prompt_t
 	pt: u32 = 0
 	if is_ctrl {
@@ -760,6 +1099,9 @@ emit_cps_handle_scope :: proc(
 	}
 	for i := u32(0); i < bc; i += 1 {
 		cap_loc := core_ir.Local_Id(mod.extra[d.a + 2 + i * 2])
+		if int(u32(cap_loc)) < len(em.local_hdl_skip_bind) && em.local_hdl_skip_bind[u32(cap_loc)] {
+			continue
+		}
 		hdl_expr := base.Core_Id(mod.extra[d.a + 2 + i * 2 + 1])
 		if !emit_stmt_tree(em, hdl_expr, Emit_Dest{kind = .Assign_Local, local_id = cap_loc}) {
 			em.active_ctrl_prompt_t = saved_pt
@@ -769,18 +1111,7 @@ emit_cps_handle_scope :: proc(
 	em.active_ctrl_prompt_t = saved_pt
 	if is_ctrl {
 		kbt := next_cps_k(em)
-		if !js_indent(em) || !js_str(em, "const ") || !js_cps_k_name(em, kbt) ||
-			!js_str(em, " = ($v, $cf0, $d0) => ") || !js_temp_name(em, pt) || !js_str(em, ".k(") {
-			return false
-		}
-		if ret_fn != base.INVALID_FUNC {
-			if !js_fn_name(em, ret_fn) || !js_str(em, "($v)") {
-				return false
-			}
-		} else if !js_str(em, "$v") {
-			return false
-		}
-		if !js_str(em, ", $cf0, $d0);\n") {
+		if !emit_cps_ret_fn_k(em, false, kbt, true, pt, 0, ret_fn, has_ret_cap, ret_cap) {
 			return false
 		}
 		return emit_cps_node(em, body_id, kbt, fn_ret_k, depth + 1)
@@ -788,14 +1119,119 @@ emit_cps_handle_scope :: proc(
 	body_k := cont_id
 	if ret_fn != base.INVALID_FUNC {
 		body_k = next_cps_k(em)
-		if !js_indent(em) || !js_str(em, "const ") || !js_cps_k_name(em, body_k) ||
-			!js_str(em, " = ($v, $cf, $d) => { const $r = ") || !js_fn_name(em, ret_fn) ||
-			!js_str(em, "($v); return ") || !js_cps_k_name(em, cont_id) ||
-			!js_str(em, "($r, $cf, $d + 1); };\n") {
+		if !emit_cps_ret_fn_k(em, false, body_k, false, 0, cont_id, ret_fn, has_ret_cap, ret_cap) {
 			return false
 		}
 	}
+	if catches_fail {
+		return emit_cps_handle_body_with_fail(
+			em, body_id, fail_cap, fail_hid, has_fail_bind, cont_id, body_k, fn_ret_k, depth,
+		)
+	}
 	return emit_cps_node(em, body_id, body_k, fn_ret_k, depth + 1)
+}
+
+@(private = "file")
+emit_ret_k_forward :: proc(
+	em: ^Js_Emitter,
+	has_prompt: bool,
+	pt: u32,
+	cont_id: i32,
+	val_s: string,
+) -> bool {
+	if has_prompt {
+		return js_temp_name(em, pt) && js_str(em, ".k(") && js_str(em, val_s) &&
+			js_str(em, ", $cf0, $d0)")
+	}
+	return js_str(em, "$d0 < 64 ? ") && js_cps_k_name(em, cont_id) && js_byte(em, '(') &&
+		js_str(em, val_s) && js_str(em, ", $cf0, $d0 + 1) : { $t: 1, cf: $cf0, fn: () => ") &&
+		js_cps_k_name(em, cont_id) && js_byte(em, '(') && js_str(em, val_s) &&
+		js_str(em, ", $cf0, 0) }")
+}
+
+@(private = "file")
+emit_ret_k_cont_expr :: proc(
+	em: ^Js_Emitter,
+	has_prompt: bool,
+	pt: u32,
+	cont_id: i32,
+) -> bool {
+	if has_prompt {
+		return js_str(em, "($r, $c, $d) => ") && js_temp_name(em, pt) && js_str(em, ".k($r, $c, $d)")
+	}
+	return js_cps_k_name(em, cont_id)
+}
+
+@(private = "file")
+emit_ret_fn_target :: proc(
+	em: ^Js_Emitter,
+	ret_fn: base.Func_Id,
+	has_ret_cap: bool,
+	ret_cap: core_ir.Local_Id,
+) -> bool {
+	if has_ret_cap {
+		return js_local_name(em, ret_cap) && js_str(em, ".$val")
+	}
+	return js_fn_name(em, ret_fn)
+}
+
+@(private = "package")
+emit_cps_ret_fn_k :: proc(
+	em: ^Js_Emitter,
+	use_temp_name: bool,
+	k_id: i32,
+	has_prompt: bool,
+	pt: u32,
+	cont_id: i32,
+	ret_fn: base.Func_Id,
+	has_ret_cap := false,
+	ret_cap := core_ir.INVALID_LOCAL,
+) -> bool {
+	if !js_indent(em) || !js_str(em, "const ") {
+		return false
+	}
+	if use_temp_name {
+		if !js_temp_name(em, u32(k_id)) {
+			return false
+		}
+	} else if !js_cps_k_name(em, k_id) {
+		return false
+	}
+	if !js_str(em, " = ($v, $cf0, $d0) => ") {
+		return false
+	}
+	if ret_fn == base.INVALID_FUNC {
+		return emit_ret_k_forward(em, has_prompt, pt, cont_id, "$v") && js_str(em, ";\n")
+	}
+	rabi := effective_fn_abi(em, em.mod.funcs[u32(ret_fn)])
+	if rabi == .Async || rabi == .Async_Fail {
+		return js_str(em, "({ $t: 2, cf: $cf0, p: ") &&
+			emit_ret_fn_target(em, ret_fn, has_ret_cap, ret_cap) &&
+			js_str(em, "($fiber, $v), k: ") && emit_ret_k_cont_expr(em, has_prompt, pt, cont_id) &&
+			js_str(em, " });\n")
+	}
+	if rabi == .Cps || rabi == .Async_Cps {
+		farg := "$fiber, $v, " if rabi == .Async_Cps else "$v, "
+		return js_str(em, "$d0 < 64 ? ") &&
+			emit_ret_fn_target(em, ret_fn, has_ret_cap, ret_cap) && js_byte(em, '(') &&
+			js_str(em, farg) && emit_ret_k_cont_expr(em, has_prompt, pt, cont_id) &&
+			js_str(em, ", $cf0, $d0 + 1) : { $t: 1, cf: $cf0, fn: () => ") &&
+			emit_ret_fn_target(em, ret_fn, has_ret_cap, ret_cap) && js_byte(em, '(') &&
+			js_str(em, farg) && emit_ret_k_cont_expr(em, has_prompt, pt, cont_id) &&
+			js_str(em, ", $cf0, 0) };\n")
+	}
+	if rabi == .Fail {
+		bridge := "$fiber.errK = $err.k; $fiber.errV = $err.v; $err.k = 0; $err.v = undefined; " if
+			is_cur_fn_async(em) else ""
+		return js_str(em, "{ const $r = ") &&
+			emit_ret_fn_target(em, ret_fn, has_ret_cap, ret_cap) &&
+			js_str(em, "($v); if ($r === $FAIL) { ") && js_str(em, bridge) &&
+			js_str(em, "return $failCps($cf0); } return ") &&
+			emit_ret_k_forward(em, has_prompt, pt, cont_id, "$r") && js_str(em, "; };\n")
+	}
+	return js_str(em, "{ const $r = ") &&
+		emit_ret_fn_target(em, ret_fn, has_ret_cap, ret_cap) && js_str(em, "($v); return ") &&
+		emit_ret_k_forward(em, has_prompt, pt, cont_id, "$r") && js_str(em, "; };\n")
 }
 
 @(private = "file")
@@ -906,7 +1342,8 @@ emit_cps_extern_call :: proc(
 				return false
 			}
 			em.indent += 1
-			if !js_indent(em) || !js_str(em, "$fiber.errK = ") ||
+			if !js_indent(em) || !js_str(em, "if ($cF($fiber)) return $FAIL;\n") ||
+				!js_indent(em) || !js_str(em, "$fiber.errK = ") ||
 				!js_u64(em, u64(meta.throws_fail_ty)) || !js_str(em, "; $fiber.errV = ") ||
 				!emit_extern_throws_value(em, meta) || !js_str(em, "; return $FAIL;\n") {
 				return false
@@ -996,9 +1433,11 @@ emit_cps_finish_ctrl_call :: proc(
 		if .Is_Extern in callee.flags {
 			return emit_cps_extern_call(em, core_ir.Extern_Id(callee.extern_idx), ts, cont_id)
 		}
-		return emit_cps_async_call_step(em, callee.id, false, 0, 0, callee.abi_mode, ts, cont_id)
+		return emit_cps_async_call_step(
+			em, callee.id, false, 0, 0, effective_fn_abi(em, callee), ts, cont_id,
+		)
 	}
-	abi := mod.abi_modes[u32(id)]
+	abi := effective_node_abi(em, id)
 	if op == .Call_Indirect && (abi == .Cps || abi == .Async_Cps) {
 		return emit_cps_tail_call_bounce(
 			em, ts[1:], cont_id, true, false, abi == .Async_Cps,
@@ -1050,12 +1489,24 @@ emit_cps_perform_service :: proc(
 ) -> bool {
 	cap_loc := core_ir.Local_Id(em.mod.extra[d.a])
 	abi := em.mod.abi_modes[u32(id)]
-	if em.cur_fn.abi_mode == .Async_Cps && (abi == .Async || abi == .Async_Fail) {
-		return js_indent(em) && js_str(em, "return { $t: 2, cf: $cf, p: ") &&
-			js_local_name(em, cap_loc) && js_str(em, ".op") && js_u64(em, u64(d.b)) &&
-			js_str(em, "($fiber") && (js_str(em, ", ") if len(ts) > 0 else true) &&
-			emit_temp_list_args(em, ts) && js_str(em, "), k: ") &&
-			js_cps_k_name(em, cont_id) && js_str(em, " };\n")
+	if em.cur_fn.abi_mode == .Async_Cps &&
+		(abi == .Async || abi == .Async_Fail || abi == .Async_Cps) {
+		cls_fn_id, extra_off, in_cap, devirt := find_devirt_service_clause(em, id, cap_loc, d.b)
+		if devirt {
+			cls_abi := em.mod.funcs[u32(cls_fn_id)].abi_mode
+			if cls_abi == .Async || cls_abi == .Async_Fail {
+				return js_indent(em) && js_str(em, "return { $t: 2, cf: $cf, p: ") &&
+					js_fn_name(em, cls_fn_id) && js_str(em, "($fiber") &&
+					emit_devirt_service_args(em, ts, extra_off, in_cap, true) &&
+					js_str(em, "), k: ") && js_cps_k_name(em, cont_id) && js_str(em, " };\n")
+			}
+		} else {
+			return js_indent(em) && js_str(em, "return { $t: 2, cf: $cf, p: ") &&
+				js_local_name(em, cap_loc) && js_str(em, ".op") && js_u64(em, u64(d.b)) &&
+				js_str(em, "($fiber") && (js_str(em, ", ") if len(ts) > 0 else true) &&
+				emit_temp_list_args(em, ts) && js_str(em, "), k: ") &&
+				js_cps_k_name(em, cont_id) && js_str(em, " };\n")
+		}
 	}
 	rt := next_temp(em)
 	dest := Emit_Dest{kind = .Assign_Temp, temp_id = rt}
@@ -1119,14 +1570,16 @@ emit_cps_finish_side_eff :: proc(
 	}
 	err_ty := unwrap_distinct_type(mod, base.Type_Id(d.b))
 	is_eu := u32(err_ty) > 0 && mod.types_table[u32(err_ty)].kind == .Error_Union
+	k_lhs := "$fiber.errK = " if is_cur_fn_async(em) else "$err.k = "
+	v_lhs := "; $fiber.errV = " if is_cur_fn_async(em) else "; $err.v = "
 	if is_eu {
-		return js_indent(em) && js_str(em, "$err.k = ") && js_temp_name(em, ts[0]) &&
-			js_str(em, ".$etag; $err.v = ") && js_temp_name(em, ts[0]) &&
-			js_str(em, ".$ev; $unwind($cf, null); return $FAIL;\n")
+		return js_indent(em) && js_str(em, k_lhs) && js_temp_name(em, ts[0]) &&
+			js_str(em, ".$etag") && js_str(em, v_lhs) && js_temp_name(em, ts[0]) &&
+			js_str(em, ".$ev; return $failCps($cf);\n")
 	}
-	return js_indent(em) && js_str(em, "$err.k = ") && js_u64(em, u64(d.b)) &&
-		js_str(em, "; $err.v = ") && js_temp_name(em, ts[0]) &&
-		js_str(em, "; $unwind($cf, null); return $FAIL;\n")
+	return js_indent(em) && js_str(em, k_lhs) && js_u64(em, u64(d.b)) &&
+		js_str(em, v_lhs) && js_temp_name(em, ts[0]) &&
+		js_str(em, "; return $failCps($cf);\n")
 }
 
 @(private = "file")

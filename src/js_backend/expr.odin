@@ -401,6 +401,8 @@ expr_step_unary_and_fmt :: proc(em: ^Js_Emitter, frame: ^Expr_Frame, top: ^u32) 
 				ok = js_str(em, "(!(")
 			case .Bit_Not:
 				ok = js_str(em, "(~(" if core_ir.is_range_int32(r) else "$bnot64(")
+			case .Int_To_Float:
+				ok = true if core_ir.is_range_safe_int53(r) else js_str(em, "Number(")
 			}
 			return ok && expr_push(em, top, child)
 		}
@@ -415,6 +417,8 @@ expr_step_unary_and_fmt :: proc(em: ^Js_Emitter, frame: ^Expr_Frame, top: ^u32) 
 			return js_str(em, "))")
 		case .Bit_Not:
 			return js_str(em, "))" if core_ir.is_range_int32(r) else ")")
+		case .Int_To_Float:
+			return true if core_ir.is_range_safe_int53(r) else js_byte(em, ')')
 		}
 	case .String_Format, .Show_Value:
 		return expr_step_show_or_fmt(em, frame, top)
@@ -895,7 +899,7 @@ expr_step_record_tuple_list :: proc(em: ^Js_Emitter, frame: ^Expr_Frame, top: ^u
 			if rank > 0 && !js_str(em, ", ") {
 				return false
 			}
-			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, rank)
+			f_idx := em_sorted_field_idx(em, td.fields_start, cnt, rank)
 			f := mod.fields_table[td.fields_start + f_idx]
 			return js_field_key(em, f) && js_str(em, ": ") &&
 				expr_push(em, top, base.Core_Id(mod.extra[d.a + f_idx]))
@@ -1106,8 +1110,9 @@ expr_step_list_prim :: proc(em: ^Js_Emitter, frame: ^Expr_Frame, top: ^u32) -> b
 	case .Pop:
 		if frame.step == 0 {
 			frame.step = 1
-			return js_str(em, "(($a) => $a.length === 0 ? undefined : $a[$a.length - 1])(") &&
-				expr_push(em, top, base.Core_Id(mod.extra[d.a + 1]))
+			return js_str(
+				em, "(($a) => $a.length === 0 ? undefined : { _0: $a.slice(0, -1), _1: $a[$a.length - 1] })(",
+			) && expr_push(em, top, base.Core_Id(mod.extra[d.a + 1]))
 		}
 		top^ -= 1
 		return js_byte(em, ')')
@@ -1327,7 +1332,7 @@ expr_step_str_prim :: proc(em: ^Js_Emitter, frame: ^Expr_Frame, top: ^u32) -> bo
 	case .Join:
 		return expr_step_str_method(em, frame, top, "join", d.a + 1, cnt)
 	case .Replace:
-		return expr_step_str_method(em, frame, top, "replaceAll", d.a + 1, cnt)
+		return expr_step_prim_call_args(em, frame, top, "$strRep(", d.a + 1, cnt)
 	case .To_Int:
 		return expr_step_prim_call_args(em, frame, top, "$strToInt(", d.a + 1, cnt)
 	case .To_Float:

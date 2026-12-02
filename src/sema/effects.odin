@@ -521,6 +521,59 @@ infer_escape_call_full :: proc(
 	return resolve_type_root(&s.tp, res_ty)
 }
 
+infer_use_escape_full :: proc(
+	s: ^Sema,
+	use_node: base.Node_Id,
+	pat_slice: []u32,
+	rest: []u32,
+	expected: base.Type_Id,
+	span: base.Byte_Span,
+) -> base.Type_Id {
+	res_ty := expected
+	if res_ty == base.INVALID_TYPE {
+		res_ty, _ = tp_new_var(&s.tp, s.current_level)
+	}
+	esc := new_esc_node(s, .Second_Class)
+	s.node_esc[u32(use_node)] = esc
+	if len(pat_slice) != 1 {
+		emit_sema_error(s, .E0040_Arity_Mismatch, span, "use escape expects 1 exit binding")
+		return res_ty
+	}
+	exit_pn := base.Node_Id(pat_slice[0])
+	reg := next_sema_region(s)
+	ep := [1]base.Type_Id{res_ty}
+	exit_ty, _ := tp_new_fn(&s.tp, ep[:], TY_NEVER, ROW_EMPTY_EFF, ROW_EMPTY_ERR)
+	push_scope_frame(s, Scope_Frame{region_id = reg})
+	infer_pattern(s, exit_pn, exit_ty, false)
+	exit_loc := INVALID_LOCAL
+	if s.node_res[u32(exit_pn)].kind == .Local {
+		exit_loc = Local_Sym(s.node_res[u32(exit_pn)].id)
+		loc := &s.locals.items[u32(exit_loc)]
+		loc.is_scoped_cap = true
+		loc.scoped_region = reg
+		loc.is_escape_exit = true
+	}
+	bty := infer_stmt_slice(s, rest, res_ty)
+	emit_unify_diag(s, unify_types(&s.uc, bty, res_ty), span)
+	if len(rest) > 0 {
+		connect_block_tail_esc(s, base.Node_Id(rest[len(rest) - 1]), esc)
+	}
+	pop_scope_frame(s, true)
+	site_idx, _ := buf_push(&s.escape_sites, s.comp_alloc, Escape_Site{
+		call_node  = use_node,
+		exit_local = exit_loc,
+		region_id  = reg,
+		ret_ty     = resolve_type_root(&s.tp, res_ty),
+	})
+	s.node_res[u32(use_node)] = Node_Res{
+		kind  = .Prelude_Fn,
+		id    = u32(Prelude_Fn_Kind.Escape),
+		aux   = site_idx,
+		flags = NODE_FLAG_ESCAPE_CALL,
+	}
+	return resolve_type_root(&s.tp, res_ty)
+}
+
 connect_block_tail_esc :: proc(s: ^Sema, node: base.Node_Id, dst_esc: Esc_Node_Id) {
 	if node == base.INVALID_NODE || dst_esc == INVALID_ESC_NODE {
 		return
@@ -812,6 +865,8 @@ check_handler_clause_def :: proc(
 	s.current_eff_row, s.current_err_row, s.current_ret_ty = saved_eff, saved_err, saved_ret
 	pop_scope_frame(s, false)
 	ctor_set_solve_all(&s.tp)
+	s.hdl_clauses.items[cl_idx].eff_row = cl_eff
+	s.hdl_clauses.items[cl_idx].err_row = cl_err
 	subtract_op_bidir_rows(s, cl_eff, cl_err, op.effect_row, op.error_row, req_eff, req_err, sp)
 }
 
@@ -878,6 +933,9 @@ check_handler_body :: proc(s: ^Sema, hdl_id: Hdl_Def_Id) {
 	body_ret, _ := tp_new_var(&s.tp, 1)
 	out_ret := body_ret
 	if hd.has_value_clause {
+		val_eff, _ := tp_new_row_var(&s.tp, .Effect, 1)
+		val_err, _ := tp_new_row_var(&s.tp, .Error, 1)
+		s.current_eff_row, s.current_err_row = val_eff, val_err
 		out_ret, _ = tp_new_var(&s.tp, 1)
 		vd := ast.ast_get_data(s.ast_mod, hd.value_clause_node)
 		push_scope_frame(s, Scope_Frame{
@@ -891,6 +949,10 @@ check_handler_body :: proc(s: ^Sema, hdl_id: Hdl_Def_Id) {
 		vty := infer_block(s, base.Node_Id(vd.a), out_ret)
 		emit_unify_diag(s, unify_types(&s.uc, vty, out_ret), hd.span)
 		pop_scope_frame(s, false)
+		s.hdl_defs.items[u32(hdl_id)].val_eff_row = val_eff
+		s.hdl_defs.items[u32(hdl_id)].val_err_row = val_err
+		merge_eff_row_into(s, req_eff, val_eff, hd.span)
+		merge_err_row_into(s, req_err, val_err, hd.span)
 	}
 	for ci := u32(0); ci < u32(s.hdl_defs.items[u32(hdl_id)].clauses_len); ci += 1 {
 		check_handler_clause_def(

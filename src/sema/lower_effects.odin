@@ -188,7 +188,7 @@ reserve_all_handlers :: proc(lc: ^Lower_Ctx) {
 			ret_ty := lower_type(lc, hd.out_ret_ty) if cl.has_resume else lower_type(lc, op_ret)
 			is_ms := hd.shape == .Multi_Shot_Control
 			cfl, cabi := clause_eff_flags_and_abi(
-				s, cl.has_resume, is_ms, op.effect_row, hd.req_eff_row, op.error_row, hd.req_err_row,
+				s, cl.has_resume, is_ms, op.effect_row, cl.eff_row, op.error_row, cl.err_row,
 			)
 			cfn, _ := core_ir.reserve_func(
 				lc.b, make_synth_sym(lc, "__hcl_"), ret_ty, cfl, cabi, {}, hd.span,
@@ -211,7 +211,7 @@ reserve_all_handlers :: proc(lc: ^Lower_Ctx) {
 		if hd.has_value_clause {
 			vty := lower_type(lc, hd.out_ret_ty)
 			vfl, vabi := clause_eff_flags_and_abi(
-				s, false, false, hd.req_eff_row, base.INVALID_ROW, hd.req_err_row, base.INVALID_ROW,
+				s, false, false, hd.val_eff_row, base.INVALID_ROW, hd.val_err_row, base.INVALID_ROW,
 			)
 			ret_fn, _ = core_ir.reserve_func(
 				lc.b, make_synth_sym(lc, "__hval_"), vty, vfl, vabi, {}, hd.span,
@@ -491,8 +491,8 @@ lower_effect_op_call :: proc(
 	op := s.eff_ops.items[ed.ops_start + u32(op_idx)]
 	op_can_fail := row_has_fail_flag(s, op.error_row)
 	op_is_async := row_has_effect_sym(s, op.effect_row, s.prelude.s_async_eff)
-	if sh == .One_Shot_Control || sh == .Multi_Shot_Control || lc.eff_is_control[u32(eff_id)] {
-		is_ms := sh == .Multi_Shot_Control || lc.eff_is_multi[u32(eff_id)]
+	if sh == .One_Shot_Control || sh == .Multi_Shot_Control {
+		is_ms := sh == .Multi_Shot_Control
 		fl: core_ir.Effect_Flags = {.Multi_Shot} if is_ms else {.One_Shot}
 		if op_can_fail {
 			fl += {.Fail}
@@ -620,25 +620,21 @@ lower_escape_exit_call :: proc(
 	return id
 }
 
-lower_escape_call_core :: proc(
+lower_escape_body_core :: proc(
 	lc: ^Lower_Ctx,
 	site_idx: u32,
-	args: []u32,
+	body_node: base.Node_Id,
+	rest_start: u32,
+	rest_end: u32,
+	is_use: bool,
 	res_ty: base.Type_Id,
 	sp: base.Byte_Span,
 ) -> base.Core_Id {
 	s := lc.s
-	if int(site_idx) >= int(s.escape_sites.count) || len(args) != 1 {
+	if int(site_idx) >= int(s.escape_sites.count) {
 		return emit_unit(lc, sp)
 	}
 	site := s.escape_sites.items[site_idx]
-	cb := base.Node_Id(args[0])
-	cd := ast.ast_get_data(s.ast_mod, cb)
-	citems := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
-	if len(citems) < 2 {
-		return emit_unit(lc, sp)
-	}
-	body_node := base.Node_Id(citems[0])
 	if !site.captured_in_closure {
 		lc.next_label_id += 1
 		lbl := lc.next_label_id
@@ -646,7 +642,7 @@ lower_escape_call_core :: proc(
 			exit_local = site.exit_local, is_abortive = false, label_id = lbl,
 		})
 		lc.tail_barrier += 1
-		body := lower_block(lc, body_node)
+		body := lower_stmt_slice(lc, rest_start, rest_end, sp) if is_use else lower_block(lc, body_node)
 		lc.tail_barrier -= 1
 		lc.escape_routes.count -= 1
 		id, _ := core_ir.emit_node(
@@ -676,7 +672,7 @@ lower_escape_call_core :: proc(
 	})
 	hnew, _ := core_ir.emit_handler_new(lc.b, hid, nil, hty, sp)
 	lc.tail_barrier += 1
-	body := lower_block(lc, body_node)
+	body := lower_stmt_slice(lc, rest_start, rest_end, sp) if is_use else lower_block(lc, body_node)
 	lc.tail_barrier -= 1
 	lc.escape_routes.count -= 1
 	binds := [1]core_ir.Handle_Binding{{cap_local = cap_loc, handler_expr = hnew}}
@@ -684,6 +680,26 @@ lower_escape_call_core :: proc(
 		lc.b, .Abortive, body, binds[:], base.INVALID_FUNC, res_ty, {}, .Pure, sp,
 	)
 	return id
+}
+
+lower_escape_call_core :: proc(
+	lc: ^Lower_Ctx,
+	site_idx: u32,
+	args: []u32,
+	res_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
+	if int(site_idx) >= int(s.escape_sites.count) || len(args) != 1 {
+		return emit_unit(lc, sp)
+	}
+	cb := base.Node_Id(args[0])
+	cd := ast.ast_get_data(s.ast_mod, cb)
+	citems := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
+	if len(citems) < 2 {
+		return emit_unit(lc, sp)
+	}
+	return lower_escape_body_core(lc, site_idx, base.Node_Id(citems[0]), 0, 0, false, res_ty, sp)
 }
 
 lower_pending_escape_abort_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {

@@ -139,7 +139,16 @@ infer_ident_lower :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 	}
 	if fn_id, found := find_local_fn_def(s, name); found {
 		s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
-		return instantiate_type(&s.uc, s.fn_defs.items[u32(fn_id)].fn_type, s.current_level)
+		fd := s.fn_defs.items[u32(fn_id)]
+		if s.current_fn != INVALID_FN_DEF && !fd.is_imported &&
+			fd.scc_id == s.fn_defs.items[u32(s.current_fn)].scc_id {
+			s.fn_defs.items[u32(s.current_fn)].has_recursive_call = true
+		}
+		if !fd.is_imported && fd.gen_ty_count == 0 && fd.gen_row_count == 0 &&
+			row_is_closed_empty(&s.tp, fd.body_err_row) {
+			return resolve_type_root(&s.tp, fd.fn_type)
+		}
+		return instantiate_type(&s.uc, fd.fn_type, s.current_level)
 	}
 	if bd_id, found := find_local_bind_def(s, name); found {
 		s.node_res[u32(node)] = Node_Res{kind = .Bind, id = u32(bd_id)}
@@ -209,7 +218,16 @@ infer_ident_upper :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) 
 	}
 	if fn_id, found := find_local_fn_def(s, name); found {
 		s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
-		return instantiate_type(&s.uc, s.fn_defs.items[u32(fn_id)].fn_type, s.current_level)
+		fd := s.fn_defs.items[u32(fn_id)]
+		if s.current_fn != INVALID_FN_DEF && !fd.is_imported &&
+			fd.scc_id == s.fn_defs.items[u32(s.current_fn)].scc_id {
+			s.fn_defs.items[u32(s.current_fn)].has_recursive_call = true
+		}
+		if !fd.is_imported && fd.gen_ty_count == 0 && fd.gen_row_count == 0 &&
+			row_is_closed_empty(&s.tp, fd.body_err_row) {
+			return resolve_type_root(&s.tp, fd.fn_type)
+		}
+		return instantiate_type(&s.uc, fd.fn_type, s.current_level)
 	}
 	if hdl_id, hfound := find_hdl_def(s, name); hfound {
 		return infer_handler_ref_expr(s, node, hdl_id, false)
@@ -218,13 +236,30 @@ infer_ident_upper :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) 
 		cd := s.ctor_defs.items[u32(cid)]
 		if cd.fields_len == 0 {
 			s.node_res[u32(node)] = Node_Res{kind = .Ctor, id = u32(cid)}
-			vty, _ := tp_new_nominal(&s.tp, .Variant, cd.owner_type, nil)
-			return vty
+			return instantiate_zero_arg_ctor_type(s, cd.owner_type)
 		}
 		emit_sema_error(s, .E0040_Arity_Mismatch, span, "constructor requires arguments")
 		return base.INVALID_TYPE
 	}
 	return base.INVALID_TYPE
+}
+
+@(private = "file")
+instantiate_zero_arg_ctor_type :: proc(s: ^Sema, td_id: Type_Def_Id) -> base.Type_Id {
+	td := s.type_defs.items[u32(td_id)]
+	if td.tparams_len == 0 {
+		vty, _ := tp_new_nominal(&s.tp, .Variant, td_id, nil)
+		return vty
+	}
+	targs: Dyn_Buf(base.Type_Id)
+	buf_init(&targs, u32(td.tparams_len))
+	defer buf_destroy(&targs, s.scratch_alloc)
+	for i := u16(0); i < td.tparams_len; i += 1 {
+		v, _ := tp_new_var(&s.tp, s.current_level)
+		_, _ = buf_push(&targs, s.scratch_alloc, v)
+	}
+	vty, _ := tp_new_nominal(&s.tp, .Variant, td_id, buf_slice(&targs))
+	return vty
 }
 
 @(private = "file")
@@ -533,16 +568,20 @@ infer_record_lit_against_named :: proc(
 	node: base.Node_Id,
 	def_id: Type_Def_Id,
 	named_ty: base.Type_Id,
+	targs: []base.Type_Id = nil,
 ) -> base.Type_Id {
 	d := ast.ast_get_data(s.ast_mod, node)
 	span := ast.ast_get_span(s.ast_mod, node)
 	items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
 	td := s.type_defs.items[u32(def_id)]
 	seen_mask: u64 = 0
+	explicit_mask: u64 = 0
 	for raw in items {
 		it := base.Node_Id(raw)
 		if ast.ast_get_kind(s.ast_mod, it) == .Record_Spread {
-			_ = infer_expr(s, base.Node_Id(ast.ast_get_data(s.ast_mod, it).a), named_ty)
+			base_node := base.Node_Id(ast.ast_get_data(s.ast_mod, it).a)
+			base_ty := infer_expr(s, base_node, named_ty)
+			emit_unify_diag(s, unify_types(&s.uc, base_ty, named_ty), ast.ast_get_span(s.ast_mod, base_node))
 			seen_mask = max(u64)
 			continue
 		}
@@ -554,10 +593,18 @@ infer_record_lit_against_named :: proc(
 			df := s.field_defs.items[td.fields_start + f]
 			if df.name == fname {
 				if f < 64 {
+					if (explicit_mask & (u64(1) << f)) != 0 {
+						emit_sema_error(
+							s, .E0033_Duplicate_Definition, ast.ast_get_span(s.ast_mod, it),
+							"duplicate field in record literal",
+						)
+					}
+					explicit_mask |= (u64(1) << f)
 					seen_mask |= (u64(1) << f)
 				}
-				vty := infer_expr(s, val, df.type_id)
-				emit_unify_diag(s, unify_types(&s.uc, vty, df.type_id), ast.ast_get_span(s.ast_mod, val))
+				ft := subst_gen_args(s, df.type_id, targs) if len(targs) > 0 else df.type_id
+				vty := infer_expr(s, val, ft)
+				emit_unify_diag(s, unify_types(&s.uc, vty, ft), ast.ast_get_span(s.ast_mod, val))
 				mark_esc_first_class(s, s.node_esc[u32(val)])
 				matched = true
 				break
@@ -755,8 +802,7 @@ try_infer_imported_member :: proc(
 	if cid, cnt := find_imported_ctor(s, imp.module_id, fsym); cnt == 1 {
 		s.node_res[u32(node)] = Node_Res{kind = .Ctor, id = u32(cid)}
 		td_id := s.ctor_defs.items[u32(cid)].owner_type
-		vty, _ := tp_new_nominal(&s.tp, .Variant, td_id, nil)
-		return vty, true
+		return instantiate_zero_arg_ctor_type(s, td_id), true
 	} else if cnt > 1 {
 		emit_sema_error(
 			s, .E0032_Ambiguous_Constructor, span,
@@ -795,8 +841,7 @@ try_infer_static_field_access :: proc(
 				if td_id, tok := find_imported_type(s, imp.module_id, tsym); tok {
 					if cid, cok := find_ctor_in_type(s, td_id, fsym); cok {
 						s.node_res[u32(node)] = Node_Res{kind = .Ctor, id = u32(cid)}
-						vty, _ := tp_new_nominal(&s.tp, .Variant, td_id, nil)
-						return vty, true
+						return instantiate_zero_arg_ctor_type(s, td_id), true
 					}
 				}
 			}
@@ -811,8 +856,7 @@ try_infer_static_field_access :: proc(
 		if td_id, tok := find_local_type_def(s, tsym); tok {
 			if cid, cok := find_ctor_in_type(s, td_id, fsym); cok {
 				s.node_res[u32(node)] = Node_Res{kind = .Ctor, id = u32(cid)}
-				vty, _ := tp_new_nominal(&s.tp, .Variant, td_id, nil)
-				return vty, true
+				return instantiate_zero_arg_ctor_type(s, td_id), true
 			}
 		}
 	}
@@ -830,6 +874,9 @@ infer_field_access :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id)
 	}
 	obj_ty := resolve_type_root(&s.tp, infer_expr(s, obj, base.INVALID_TYPE))
 	if obj_ty == base.INVALID_TYPE {
+		if s.node_res[u32(obj)].kind == .Type_Ref {
+			emit_sema_error(s, .E0029_Unresolved_Name, span, "unresolved static member on type")
+		}
 		return base.INVALID_TYPE
 	}
 	ok := s.tp.kinds.items[u32(obj_ty)]

@@ -104,6 +104,7 @@ Workspace :: struct {
 	last_counters:      base.Work_Counters,
 	check_gen:          u64,
 	graph_dirty:        bool,
+	emit_js:            bool,
 	emit_source_map:    bool,
 	emit_dts:           bool,
 	initialized:        bool,
@@ -149,6 +150,7 @@ workspace_init :: proc(
 		persistent_alloc = persistent_alloc,
 		workspace_alloc  = workspace_alloc,
 		graph_dirty      = true,
+		emit_js          = true,
 		emit_source_map  = true,
 		emit_dts         = true,
 	}
@@ -791,8 +793,10 @@ compute_deps_sig_hash :: proc(ws: ^Workspace, mod_idx: u32) -> u64 {
 		}
 		need := 1 + 8 + len(e.raw_path) + 1
 		if pos + need > len(buf) {
-			acc = xxhash.XXH3_64(buf[:pos], acc)
-			pos = 0
+			if pos > 0 {
+				acc = xxhash.XXH3_64(buf[:pos], acc)
+				pos = 0
+			}
 		}
 		if need <= len(buf) {
 			buf[pos] = has_valid
@@ -804,7 +808,7 @@ compute_deps_sig_hash :: proc(ws: ^Workspace, mod_idx: u32) -> u64 {
 			pos += len(e.raw_path)
 			buf[pos] = 0
 			pos += 1
-		} else {
+		} else if len(e.raw_path) > 0 {
 			acc = xxhash.XXH3_64(transmute([]u8)e.raw_path, acc ~ dep_hash)
 		}
 	}
@@ -1048,7 +1052,8 @@ clone_export_sema_decls :: proc(
 		f_idx, ok := sema.buf_push(&dst.fn_defs, c, sema.Fn_Def{
 			name = sf.name, recv_type_name = sf.recv_type_name, recv_type_def = rdef,
 			origin_module = sf.origin_module, is_exported = true, is_method = sf.is_method,
-			is_static_fn = sf.is_static_fn, fn_type = cty, params_len = sf.params_len,
+			is_static_fn = sf.is_static_fn, is_synth_default = sf.is_synth_default,
+			fn_type = cty, params_len = sf.params_len,
 		})
 		if !ok {
 			return false
@@ -1458,12 +1463,15 @@ run_module_frontend_and_emit :: proc(
 	) {
 		return false
 	}
-	if !sema.check_module(&s) {
+	if !sema.check_module(&s, false) {
 		return false
 	}
 	ok_slab := populate_slab_exports_and_hashes(cand, &s, comp, pass_scratch)
 	ok_slab = ok_slab && populate_slab_imports(cand, &ast_mod, m.source)
 	ok_slab = ok_slab && build_export_sema_in_slab(cand, &s, &ws.interner, pass_scratch)
+	if !ws.emit_js && !ws.emit_source_map && !ws.emit_dts {
+		return ok_slab
+	}
 	return ok_slab && lower_and_emit_into_slab(ws, m, &s, cand, comp, pass_scratch, counters)
 }
 
@@ -1480,8 +1488,12 @@ compile_module_atomic :: proc(
 	defer {
 		base.virtual_arena_reset(&ws.pass_scratch_arena)
 		base.virtual_arena_reset(&ws.compilation_arena)
-		base.virtual_arena_decommit_unused(&ws.pass_scratch_arena)
-		base.virtual_arena_decommit_unused(&ws.compilation_arena)
+		if ws.pass_scratch_arena.committed_bytes > 4 * 1024 * 1024 {
+			base.virtual_arena_decommit_unused(&ws.pass_scratch_arena)
+		}
+		if ws.compilation_arena.committed_bytes > 4 * 1024 * 1024 {
+			base.virtual_arena_decommit_unused(&ws.compilation_arena)
+		}
 	}
 	comp := base.virtual_arena_allocator(&ws.compilation_arena)
 	pass_scratch := base.virtual_arena_allocator(&ws.pass_scratch_arena)

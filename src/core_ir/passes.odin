@@ -1310,6 +1310,28 @@ init_uip_state :: proc(
 	return ok
 }
 
+@(private = "file")
+module_needs_uip_scan :: proc(mod: ^Core_Module) -> bool {
+	any_fn := false
+	for i := 1; i < len(mod.funcs); i += 1 {
+		fn := mod.funcs[i]
+		if !(.Is_Extern in fn.flags) && fn.body != base.INVALID_CORE && !fn.no_uip_ops {
+			any_fn = true
+			break
+		}
+	}
+	if !any_fn {
+		return false
+	}
+	for i := 1; i < len(mod.ops); i += 1 {
+		op := mod.ops[i]
+		if op == .Record_Update || op == .List_Set {
+			return true
+		}
+	}
+	return false
+}
+
 compute_uniqueness_flags :: proc(mod: ^Core_Module, scratch_alloc: mem.Allocator) -> bool {
 	assert(mod != nil)
 	assert(scratch_alloc.procedure != nil)
@@ -1319,13 +1341,17 @@ compute_uniqueness_flags :: proc(mod: ^Core_Module, scratch_alloc: mem.Allocator
 	for i := 1; i < len(mod.flags); i += 1 {
 		mod.flags[i] -= {.Unique_In_Place}
 	}
+	if !module_needs_uip_scan(mod) {
+		_, probe_ok := scratch_alloc_slice(scratch_alloc, u8, 1)
+		return probe_ok
+	}
 	st: Uip_State
 	if !init_uip_state(&st, mod, scratch_alloc) {
 		return false
 	}
 	for i := 1; i < len(mod.funcs); i += 1 {
 		fn := mod.funcs[i]
-		if .Is_Extern in fn.flags || fn.body == base.INVALID_CORE {
+		if .Is_Extern in fn.flags || fn.body == base.INVALID_CORE || fn.no_uip_ops {
 			continue
 		}
 		if !run_uip_on_func(&st, fn) {

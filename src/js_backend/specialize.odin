@@ -133,6 +133,18 @@ scan_handle_scope_bindings :: proc(
 }
 
 @(private = "file")
+hdl_has_async_clause :: proc(mod: ^core_ir.Core_Module, hdl: core_ir.Core_Handler_Desc) -> bool {
+	end := hdl.clauses_start + u32(hdl.clauses_len)
+	for c := hdl.clauses_start; c < end; c += 1 {
+		fn := mod.funcs[u32(mod.handler_clauses[c].clause_fn)]
+		if fn.abi_mode == .Async || fn.abi_mode == .Async_Fail || fn.abi_mode == .Async_Cps {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
 scan_initial_bindings_and_tags :: proc(
 	em: ^Js_Emitter,
 	fn_escapes: []bool,
@@ -140,7 +152,7 @@ scan_initial_bindings_and_tags :: proc(
 ) {
 	mod := em.mod
 	for loc, i in mod.locals {
-		if loc.is_mutated {
+		if loc.is_mutated || em.local_mutated[i] {
 			em.local_hdl_state[i] = HDL_CONFLICT
 		}
 	}
@@ -151,8 +163,11 @@ scan_initial_bindings_and_tags :: proc(
 	}
 	for i := 1; i < len(mod.handlers); i += 1 {
 		hdl := mod.handlers[i]
-		if hdl.shape != .Service || is_fail_handler(mod, base.Handler_Id(i)) {
+		is_non_svc := hdl.shape != .Service || is_fail_handler(mod, base.Handler_Id(i))
+		if is_non_svc || (is_mixed_ctrl_service_hdl(mod, hdl) && hdl_has_async_clause(mod, hdl)) {
 			hdl_not_hoistable[i] = true
+		}
+		if is_non_svc {
 			end := hdl.clauses_start + u32(hdl.clauses_len)
 			for c := hdl.clauses_start; c < end; c += 1 {
 				fn_escapes[u32(mod.handler_clauses[c].clause_fn)] = true
@@ -172,8 +187,6 @@ scan_initial_bindings_and_tags :: proc(
 			}
 		} else if op == .Fn_Ref {
 			fn_escapes[d.a] = true
-		} else if op == .Closure_New {
-			fn_escapes[d.b] = true
 		} else if op == .Dict_Make {
 			for k := u32(0); k < d.b; k += 1 {
 				fn_escapes[mod.extra[d.a + k]] = true
@@ -221,6 +234,55 @@ propagate_handler_new_to_cand :: proc(
 }
 
 @(private = "file")
+propagate_closure_new_to_cand :: proc(
+	em: ^Js_Emitter,
+	node_id: base.Core_Id,
+	d: core_ir.Core_Node_Data,
+	fn_escapes: []bool,
+	cand_state: []u8,
+	cand_hid: []base.Handler_Id,
+) {
+	mod := em.mod
+	if d.b == 0 || int(d.b) >= len(mod.funcs) || fn_escapes[d.b] {
+		return
+	}
+	callee := mod.funcs[d.b]
+	cap_cnt := mod.extra[d.a + 1]
+	in_cap := closure_caps_in_cap_params(mod, node_id, callee, cap_cnt)
+	if in_cap {
+		for p := u32(0); p < u32(callee.params_len); p += 1 {
+			cand_state[callee.params_start + p] = HDL_CONFLICT
+		}
+		for k := u32(0); k < u32(callee.cap_params_len); k += 1 {
+			ploc := callee.cap_params_start + k
+			if k < cap_cnt {
+				merge_stateless_arg_to_cand(
+					em, cand_state, cand_hid, ploc, base.Core_Id(mod.extra[d.a + 2 + k]),
+				)
+			} else {
+				cand_state[ploc] = HDL_CONFLICT
+			}
+		}
+		return
+	}
+	for k := u32(0); k < u32(callee.cap_params_len); k += 1 {
+		cand_state[callee.cap_params_start + k] = HDL_CONFLICT
+	}
+	if cap_cnt > u32(callee.params_len) {
+		return
+	}
+	for k := u32(0); k < cap_cnt; k += 1 {
+		ploc := callee.params_start + k
+		merge_stateless_arg_to_cand(
+			em, cand_state, cand_hid, ploc, base.Core_Id(mod.extra[d.a + 2 + k]),
+		)
+	}
+	for p := cap_cnt; p < u32(callee.params_len); p += 1 {
+		cand_state[callee.params_start + p] = HDL_CONFLICT
+	}
+}
+
+@(private = "file")
 propagate_known_handler_params_round :: proc(
 	em: ^Js_Emitter,
 	fn_escapes: []bool,
@@ -234,9 +296,17 @@ propagate_known_handler_params_round :: proc(
 		d := mod.data[i]
 		if op == .Handler_New {
 			propagate_handler_new_to_cand(em, d, fn_escapes, cand_state, cand_hid)
+		} else if op == .Closure_New {
+			propagate_closure_new_to_cand(em, base.Core_Id(i), d, fn_escapes, cand_state, cand_hid)
 		} else if op == .Call_Direct {
 			callee := mod.funcs[d.b]
-			if fn_escapes[d.b] || callee.cap_params_len == 0 {
+			if fn_escapes[d.b] {
+				continue
+			}
+			for p := u32(0); p < u32(callee.params_len); p += 1 {
+				cand_state[callee.params_start + p] = HDL_CONFLICT
+			}
+			if callee.cap_params_len == 0 {
 				continue
 			}
 			a_cnt := mod.extra[d.a]
@@ -259,6 +329,15 @@ propagate_known_handler_params_round :: proc(
 			continue
 		}
 		fn := mod.funcs[i]
+		for p := u32(0); p < u32(fn.params_len); p += 1 {
+			ploc := fn.params_start + p
+			if cand_state[ploc] == HDL_KNOWN && em.local_hdl_state[ploc] == HDL_UNSEEN {
+				em.local_hdl_state[ploc] = HDL_KNOWN
+				em.local_hdl_id[ploc] = cand_hid[ploc]
+				em.local_hdl_extra[ploc] = 0
+				changed = true
+			}
+		}
 		for k := u32(0); k < u32(fn.cap_params_len); k += 1 {
 			ploc := fn.cap_params_start + k
 			if cand_state[ploc] == HDL_KNOWN && em.local_hdl_state[ploc] == HDL_UNSEEN {
@@ -306,7 +385,7 @@ find_devirt_service_clause :: proc(
 	}
 	perf_abi := mod.abi_modes[u32(node_id)]
 	cls_is_as := cls_fn.abi_mode == .Async || cls_fn.abi_mode == .Async_Fail
-	perf_is_as := perf_abi == .Async || perf_abi == .Async_Fail
+	perf_is_as := perf_abi == .Async || perf_abi == .Async_Fail || perf_abi == .Async_Cps
 	if cls_is_as && !perf_is_as {
 		return base.INVALID_FUNC, 0, false, false
 	}
@@ -360,6 +439,10 @@ finalize_skipped_and_hoisted :: proc(
 			continue
 		}
 		bc := mod.extra[d.a + 1]
+		ret_fn := base.Func_Id(mod.extra[d.a + 2 + bc * 2])
+		if ret_cap, has_ret := find_ret_fn_cap_loc(mod, d, bc, ret_fn); has_ret {
+			local_used_raw[u32(ret_cap)] = true
+		}
 		for bi := u32(0); bi < bc; bi += 1 {
 			cap_loc := mod.extra[d.a + 2 + bi * 2]
 			hdl_expr := base.Core_Id(mod.extra[d.a + 2 + bi * 2 + 1])
@@ -585,6 +668,7 @@ emit_hoisted_module_consts :: proc(em: ^Js_Emitter) -> bool {
 			continue
 		}
 		hdl := mod.handlers[i]
+		is_mixed := !is_fail_handler(mod, base.Handler_Id(i)) && is_mixed_ctrl_service_hdl(mod, hdl)
 		if !js_str(em, "const $H") || !js_u64(em, u64(i)) || !js_str(em, " = { ") {
 			return false
 		}
@@ -594,8 +678,14 @@ emit_hoisted_module_consts :: proc(em: ^Js_Emitter) -> bool {
 			if c > hdl.clauses_start && !js_str(em, ", ") {
 				return false
 			}
-			if !js_str(em, "op") || !js_u64(em, u64(cls.op_index)) || !js_str(em, ": ") ||
-				!js_fn_name(em, cls.clause_fn) {
+			if !js_str(em, "op") || !js_u64(em, u64(cls.op_index)) || !js_str(em, ": ") {
+				return false
+			}
+			if is_mixed {
+				if !emit_dual_service_cps_clause(em, cls.clause_fn, nil, false) {
+					return false
+				}
+			} else if !js_fn_name(em, cls.clause_fn) {
 				return false
 			}
 		}

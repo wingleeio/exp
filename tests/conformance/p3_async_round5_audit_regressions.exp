@@ -1,0 +1,303 @@
+-- feature: p3.async.scope_cancellation, p3.async.channel, p3.async.timeout
+-- expect-stdout: r2_indirect_cps:2:42
+-- expect-stdout: r2_async_cps_defer:1
+-- expect-stdout: r2_chan_fifo:r2:1;r3:2;
+-- expect-stdout: r2_async_cps_fail:caught:async-arg-err
+-- expect-stdout: r2_cps_handle_fail:caught:inner-20
+-- expect-stdout: r2_dual_fail:11:caught:from-svc-5
+-- expect-stdout: r2_dual_async:42:106:27
+-- expect-stdout: r2_value_clauses:105:21:27:105
+-- expect-stdout: r2_scope_cancel:caught:outer-child-failed|caught:fast-child-failed
+-- expect-stdout: r2_spawn_drain:A;B;after_join;
+-- expect-stdout: r2_cps_loop_defer:1:2
+-- expect-stdout: r2_long_timeout:ok:42
+effect Step
+    step(x: Int) -> Int
+end
+
+effect Outer
+    ask(x: Int) -> Int
+end
+
+effect AsyncSvc
+    fetch(x: Int) -> Int ! {Async}
+end
+
+enum AuditErr
+    Boom(msg: String)
+end
+
+handler AddBonus(bonus: Int): Step
+    fn step(x) => x
+    fn value(v)
+        Async.yield()
+        v + bonus
+    end
+end
+
+fn useStep(x: Int) -> Int ! {Step}
+    Step.step(x) + 1
+end
+
+fn callViaSvc(cb: (Int) -> Int ! {Step}) -> Int
+    handle cb(41) with Step.step(x) => x
+end
+
+fn makeAsyncErr() -> AuditErr ! {Async}
+    Async.yield()
+    Boom("async-arg-err")
+end
+
+fn cpsFail() -> Int ! {Async, Fail<AuditErr>}
+    handle
+        _ = Step.step(1)
+        fail(makeAsyncErr())
+        0
+    with
+        Step.step(x) with resume => resume(x)
+    end
+end
+
+fn cpsInnerFail() -> String
+    handle
+        _ = Step.step(1)
+        handle
+            a = Step.step(2)
+            fail(Boom("inner-{a}"))
+            "ok"
+        with
+            fail(Boom(m)) => "caught:{m}"
+        end
+    with
+        Step.step(x) with resume => resume(x * 10)
+    end
+end
+
+fn dualFailSvc() -> Int ! {Fail<AuditErr>}
+    handle useStep(5) with
+        Step.step(x) =>
+            fail(Boom("from-svc-{x}"))
+            x
+    end
+end
+
+fn dualAsyncCtrl() -> Int ! {Async}
+    handle useStep(41) with
+        Step.step(x) with resume =>
+            Async.yield()
+            resume(x)
+    end
+end
+
+fn dualAsyncSvc() -> Int ! {Async}
+    handle useStep(5) with
+        Step.step(x) =>
+            Async.yield()
+            x + 100
+    end
+end
+
+fn asyncSvcInCps() -> Int ! {Async}
+    handle
+        a = Outer.ask(10)
+        handle AsyncSvc.fetch(a) + 5 with
+            AsyncSvc.fetch(x) =>
+                Async.yield()
+                x * 2
+        end
+    with
+        Outer.ask(x) with resume => resume(x + 1)
+    end
+end
+
+fn valCapture(bonus: Int) -> Int
+    handle Step.step(5) with
+        Step.step(x) => x
+        value(v) => v + bonus
+    end
+end
+
+fn valOuterSvc() -> Int
+    handle
+        handle Step.step(10) with
+            Step.step(x) => x
+            value(v) => Outer.ask(v) + 1
+        end
+    with
+        Outer.ask(x) => x * 2
+    end
+end
+
+fn valOuterCtrl() -> Int
+    handle
+        handle Step.step(10) with
+            Step.step(x) => x + 1
+            value(v) => Outer.ask(v) + 5
+        end
+    with
+        Outer.ask(x) with resume => resume(x * 2)
+    end
+end
+
+fn valNamedAsync() -> Int ! {Async}
+    handle Step.step(5) with AddBonus(100)
+end
+
+fn runNestedCancel() -> Int ! {Async, Fail<AuditErr>}
+    Async.scope do
+        ch: Channel<Int> = Channel.bounded(1)
+        Async.spawn do
+            Async.yield()
+            fail(Boom("outer-child-failed"))
+        end
+        Async.scope do
+            _ = ch.receive()
+            1
+        end
+    end
+end
+
+fn runReadyCancel() -> Int ! {Async, Fail<AuditErr>}
+    Async.scope do
+        ch: Channel<Int> = Channel.bounded(1)
+        Async.spawn do fail(Boom("fast-child-failed")) end
+        Async.yield()
+        _ = ch.receive()
+        1
+    end
+end
+
+export fn main()
+    dCtrl = handle useStep(1) with Step.step(x) with resume => resume(x)
+    f: (Int) -> Int ! {Step} = x => x + 1
+    print("r2_indirect_cps:{dCtrl}:{callViaSvc(f)}")
+
+    deferCnt = Ref.new(0)
+    Async.scope do
+        fib = Async.spawn do
+            handle
+                if true then
+                    defer deferCnt.set(deferCnt.get() + 1)
+                    _ = Step.step(1)
+                    Async.yield()
+                end
+                Async.sleep(50.ms())
+                0
+            with
+                Step.step(x) with resume => resume(x)
+            end
+        end
+        Async.sleep(10.ms())
+        fib.cancel()
+    end
+    print("r2_async_cps_defer:{deferCnt.get()}")
+
+    Async.scope do
+        ch: Channel<Int> = Channel.new()
+        log = Ref.new("")
+        r1 = Async.spawn do
+            match ch.receive() with
+                Some(v) then log.set("{log.get()}r1:{v};")
+                None then ()
+            end
+        end
+        r2 = Async.spawn do
+            match ch.receive() with
+                Some(v) then log.set("{log.get()}r2:{v};")
+                None then ()
+            end
+        end
+        Async.yield()
+        s1 = Async.spawn do ch.send(1) end
+        s2 = Async.spawn do ch.send(2) end
+        r1.cancel()
+        s1.join()
+        s2.join()
+        r2.join()
+        ch.close()
+        match ch.receive() with
+            Some(v) then log.set("{log.get()}r3:{v};")
+            None then ()
+        end
+        print("r2_chan_fifo:{log.get()}")
+    end
+
+    r5 = handle cpsFail() with
+        fail(Boom(m)) => "caught:{m}"
+        value(v) => "ok:{v}"
+    end
+    print("r2_async_cps_fail:{r5}")
+
+    print("r2_cps_handle_fail:{cpsInnerFail()}")
+
+    dCtrl5 = handle useStep(5) with Step.step(x) with resume => resume(x * 2)
+    r7 = handle dualFailSvc() with
+        fail(Boom(m)) => "caught:{m}"
+        value(v) => "ok:{v}"
+    end
+    print("r2_dual_fail:{dCtrl5}:{r7}")
+
+    print("r2_dual_async:{dualAsyncCtrl()}:{dualAsyncSvc()}:{asyncSvcInCps()}")
+
+    print("r2_value_clauses:{valCapture(100)}:{valOuterSvc()}:{valOuterCtrl()}:{valNamedAsync()}")
+
+    r10a = handle runNestedCancel() with
+        fail(Boom(m)) => "caught:{m}"
+        value(v) => "ok:{v}"
+    end
+    r10b = handle runReadyCancel() with
+        fail(Boom(m)) => "caught:{m}"
+        value(v) => "ok:{v}"
+    end
+    print("r2_scope_cancel:{r10a}|{r10b}")
+
+    drainLog = Ref.new("")
+    Async.scope do
+        a = Async.spawn do
+            Async.spawn do
+                Async.sleep(15.ms())
+                drainLog.set("{drainLog.get()}B;")
+            end
+            drainLog.set("{drainLog.get()}A;")
+        end
+        a.join()
+        drainLog.set("{drainLog.get()}after_join;")
+    end
+    print("r2_spawn_drain:{drainLog.get()}")
+
+    cleaned = Ref.new(0)
+    Async.scope do
+        ch = Channel.bounded(4)
+        ch.send(1)
+        ch.send(2)
+        ch.send(3)
+        ch.close()
+        accRes = handle
+            acc = 0
+            for x in ch do
+                defer cleaned.set(cleaned.get() + 1)
+                v = Step.step(x)
+                if v == 1 then
+                    acc = acc + v
+                    continue
+                end
+                if v == 2 then break end
+                acc = acc + v
+            end
+            acc
+        with
+            Step.step(x) with resume => resume(x)
+        end
+        print("r2_cps_loop_defer:{accRes}:{cleaned.get()}")
+    end
+
+    longM = Async.timeout(2592000000.ms()) do
+        Async.sleep(10.ms())
+        42
+    end
+    longStr = match longM with
+        Some(v) then "ok:{v}"
+        None then "FALSE_TIMEOUT"
+    end
+    print("r2_long_timeout:{longStr}")
+end

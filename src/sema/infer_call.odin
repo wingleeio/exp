@@ -194,6 +194,12 @@ infer_ctor_record_arg :: proc(
 			cf := s.field_defs.items[cd.fields_start + f]
 			if cf.name == fname {
 				if f < 64 {
+					if (seen_mask & (u64(1) << f)) != 0 {
+						emit_sema_error(
+							s, .E0033_Duplicate_Definition, ast.ast_get_span(s.ast_mod, it),
+							"duplicate field in constructor call",
+						)
+					}
 					seen_mask |= (u64(1) << f)
 				}
 				ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
@@ -273,6 +279,12 @@ infer_ctor_regular_args :: proc(
 				cf := s.field_defs.items[cd.fields_start + f]
 				if cf.name == fname {
 					if f < 64 {
+						if (seen_mask & (u64(1) << f)) != 0 {
+							emit_sema_error(
+								s, .E0033_Duplicate_Definition, ast.ast_get_span(s.ast_mod, an),
+								"duplicate named argument in constructor call",
+							)
+						}
 						seen_mask |= (u64(1) << f)
 					}
 					ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
@@ -344,13 +356,21 @@ infer_named_record_ctor_call :: proc(
 	args: []u32,
 ) -> base.Type_Id {
 	span := ast.ast_get_span(s.ast_mod, call_node)
-	rec_ty := build_named_record_type(s, def_id, nil)
+	td := s.type_defs.items[u32(def_id)]
+	targs: Dyn_Buf(base.Type_Id)
+	buf_init(&targs, max(u32(1), u32(td.tparams_len)))
+	defer buf_destroy(&targs, s.scratch_alloc)
+	for i := u16(0); i < td.tparams_len; i += 1 {
+		v, _ := tp_new_var(&s.tp, s.current_level)
+		_, _ = buf_push(&targs, s.scratch_alloc, v)
+	}
+	ta_slice := buf_slice(&targs)
+	rec_ty := build_named_record_type(s, def_id, ta_slice)
 	s.node_res[u32(call_node)] = Node_Res{kind = .Named_Record_Ctor, id = u32(def_id)}
 	if len(args) == 1 && ast.ast_get_kind(s.ast_mod, base.Node_Id(args[0])) == .Record_Lit {
-		_ = infer_record_lit_against_named(s, base.Node_Id(args[0]), def_id, rec_ty)
+		_ = infer_record_lit_against_named(s, base.Node_Id(args[0]), def_id, rec_ty, ta_slice)
 		return rec_ty
 	}
-	td := s.type_defs.items[u32(def_id)]
 	seen_mask: u64 = 0
 	for raw in args {
 		an := base.Node_Id(raw)
@@ -366,10 +386,17 @@ infer_named_record_ctor_call :: proc(
 			fd := s.field_defs.items[td.fields_start + f]
 			if fd.name == fname {
 				if f < 64 {
+					if (seen_mask & (u64(1) << f)) != 0 {
+						emit_sema_error(
+							s, .E0033_Duplicate_Definition, ast.ast_get_span(s.ast_mod, an),
+							"duplicate named field",
+						)
+					}
 					seen_mask |= (u64(1) << f)
 				}
-				vty := infer_expr(s, val_node, fd.type_id)
-				emit_unify_diag(s, unify_types(&s.uc, vty, fd.type_id), ast.ast_get_span(s.ast_mod, val_node))
+				ft := subst_gen_args(s, fd.type_id, ta_slice) if len(ta_slice) > 0 else fd.type_id
+				vty := infer_expr(s, val_node, ft)
+				emit_unify_diag(s, unify_types(&s.uc, vty, ft), ast.ast_get_span(s.ast_mod, val_node))
 				matched = true
 				break
 			}
@@ -1013,6 +1040,25 @@ infer_prelude_method_call :: proc(
 }
 
 @(private = "file")
+inst_fn_def_for_call :: proc(
+	s: ^Sema,
+	call_node: base.Node_Id,
+	fd: Fn_Def,
+	span: base.Byte_Span,
+) -> base.Type_Id {
+	if s.current_fn != INVALID_FN_DEF && !fd.is_imported &&
+		fd.scc_id == s.fn_defs.items[u32(s.current_fn)].scc_id {
+		s.fn_defs.items[u32(s.current_fn)].has_recursive_call = true
+	}
+	if !fd.is_imported && fd.gen_ty_count == 0 && fd.gen_row_count == 0 && fd.abil_params_len == 0 {
+		return resolve_type_root(&s.tp, fd.fn_type)
+	}
+	inst_fn := instantiate_type(&s.uc, fd.fn_type, s.current_level)
+	check_instantiated_fn_abilities(s, call_node, fd, span)
+	return resolve_type_root(&s.tp, inst_fn)
+}
+
+@(private = "file")
 infer_fn_def_call :: proc(
 	s: ^Sema,
 	call_node: base.Node_Id,
@@ -1026,9 +1072,7 @@ infer_fn_def_call :: proc(
 ) -> base.Type_Id {
 	span := ast.ast_get_span(s.ast_mod, call_node)
 	fd := s.fn_defs.items[u32(fn_id)]
-	inst_fn := instantiate_type(&s.uc, fd.fn_type, s.current_level)
-	check_instantiated_fn_abilities(s, call_node, fd, span)
-	rfn := resolve_type_root(&s.tp, inst_fn)
+	rfn := inst_fn_def_for_call(s, call_node, fd, span)
 	if rfn == base.INVALID_TYPE || s.tp.kinds.items[u32(rfn)] != .Fn {
 		return base.INVALID_TYPE
 	}
@@ -1077,10 +1121,32 @@ infer_fn_def_call :: proc(
 	merge_eff_row_into(s, s.current_eff_row, fdesc.effect_row, span)
 	merge_err_row_into(s, s.current_err_row, fdesc.error_row, span)
 	record_row_eff_uses_in_closures(s, fdesc.effect_row, span)
-	_, _ = buf_push(&s.call_inst_effs, s.comp_alloc, Call_Inst_Eff{
-		call_node = call_node, eff_row = fdesc.effect_row, err_row = fdesc.error_row,
-	})
+	record_call_inst_eff(s, call_node, fdesc.effect_row, fdesc.error_row)
 	return resolve_type_root(&s.tp, fdesc.ret_type)
+}
+
+row_is_closed_empty :: proc(tp: ^Type_Pool, raw: base.Row_Id) -> bool {
+	if raw == base.INVALID_ROW || raw == ROW_EMPTY_EFF || raw == ROW_EMPTY_ERR {
+		return true
+	}
+	r := resolve_row_root(tp, raw)
+	rd := tp.row_descs.items[u32(r)]
+	return rd.kind == .Closed && rd.entry_len == 0
+}
+
+@(private = "file")
+record_call_inst_eff :: proc(
+	s: ^Sema,
+	call_node: base.Node_Id,
+	eff_row: base.Row_Id,
+	err_row: base.Row_Id,
+) {
+	if row_is_closed_empty(&s.tp, eff_row) && row_is_closed_empty(&s.tp, err_row) {
+		return
+	}
+	_, _ = buf_push(&s.call_inst_effs, s.comp_alloc, Call_Inst_Eff{
+		call_node = call_node, eff_row = eff_row, err_row = err_row,
+	})
 }
 
 @(private = "file")
@@ -1278,9 +1344,7 @@ infer_use_fn_def_call :: proc(
 	span: base.Byte_Span,
 ) -> base.Type_Id {
 	fd := s.fn_defs.items[u32(fn_id)]
-	inst_fn := instantiate_type(&s.uc, fd.fn_type, s.current_level)
-	check_instantiated_fn_abilities(s, rhs_node, fd, span)
-	rfn := resolve_type_root(&s.tp, inst_fn)
+	rfn := inst_fn_def_for_call(s, rhs_node, fd, span)
 	if rfn == base.INVALID_TYPE || s.tp.kinds.items[u32(rfn)] != .Fn {
 		_, _, _, _, _ = infer_use_body_as_cb(s, use_node, pat_slice, rest, nil, base.INVALID_TYPE)
 		return base.INVALID_TYPE
@@ -1318,9 +1382,7 @@ infer_use_fn_def_call :: proc(
 	merge_eff_row_into(s, s.current_eff_row, fdesc.effect_row, span)
 	merge_err_row_into(s, s.current_err_row, fdesc.error_row, span)
 	record_row_eff_uses_in_closures(s, fdesc.effect_row, span)
-	_, _ = buf_push(&s.call_inst_effs, s.comp_alloc, Call_Inst_Eff{
-		call_node = rhs_node, eff_row = fdesc.effect_row, err_row = fdesc.error_row,
-	})
+	record_call_inst_eff(s, rhs_node, fdesc.effect_row, fdesc.error_row)
 	return resolve_type_root(&s.tp, fdesc.ret_type)
 }
 
@@ -1365,6 +1427,73 @@ infer_use_prelude_method :: proc(
 }
 
 @(private = "file")
+find_callable_struct_field :: proc(
+	s: ^Sema,
+	obj_ty: base.Type_Id,
+	m_sym: base.Str_Id,
+) -> (Type_Def_Id, u32, base.Type_Id, bool) {
+	td_id := Type_Def_Id(s.tp.a.items[u32(obj_ty)])
+	td := s.type_defs.items[u32(td_id)]
+	if !td.is_single_ctor_rec || td.ctors_len != 1 {
+		return INVALID_TYPE_DEF, 0, base.INVALID_TYPE, false
+	}
+	cd := s.ctor_defs.items[td.ctors_start]
+	targs := get_nominal_args(&s.tp, obj_ty)
+	for f := u32(0); f < u32(cd.fields_len); f += 1 {
+		cf := s.field_defs.items[cd.fields_start + f]
+		if cf.name == m_sym {
+			ft := subst_gen_args(s, cf.type_id, targs) if len(targs) > 0 else cf.type_id
+			return td_id, f, ft, true
+		}
+	}
+	return INVALID_TYPE_DEF, 0, base.INVALID_TYPE, false
+}
+
+@(private = "file")
+try_infer_use_mod_type_static :: proc(
+	s: ^Sema,
+	use_node: base.Node_Id,
+	rhs_node: base.Node_Id,
+	obj_node: base.Node_Id,
+	m_sym: base.Str_Id,
+	args: []u32,
+	pat_slice: []u32,
+	rest: []u32,
+	span: base.Byte_Span,
+) -> (base.Type_Id, bool) {
+	sub_d := ast.ast_get_data(s.ast_mod, obj_node)
+	sub_obj := base.Node_Id(sub_d.a)
+	if ast.ast_get_kind(s.ast_mod, sub_obj) != .Ident_Lower {
+		return base.INVALID_TYPE, false
+	}
+	asym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, sub_obj).a))
+	imp, found := find_import_by_alias(s, asym)
+	if !found {
+		return base.INVALID_TYPE, false
+	}
+	tsym := map_ast_str(s, base.Str_Id(sub_d.b))
+	td_id, tok := find_imported_type(s, imp.module_id, tsym)
+	if !tok {
+		return base.INVALID_TYPE, false
+	}
+	s.node_res[u32(sub_obj)] = Node_Res{kind = .Import_Module, id = u32(imp.module_id)}
+	s.node_res[u32(obj_node)] = Node_Res{kind = .Type_Ref, id = u32(td_id)}
+	if sfn, sok := find_static_on_type(s, td_id, m_sym); sok {
+		s.node_res[u32(rhs_node)] = Node_Res{kind = .Fn, id = u32(sfn)}
+		return infer_use_fn_def_call(
+			s, use_node, rhs_node, sfn, base.INVALID_TYPE, false, args, pat_slice, rest, span,
+		), true
+	}
+	if mfn, mok := find_method_on_type(s, td_id, m_sym); mok {
+		s.node_res[u32(rhs_node)] = Node_Res{kind = .Fn, id = u32(mfn)}
+		return infer_use_fn_def_call(
+			s, use_node, rhs_node, mfn, base.INVALID_TYPE, false, args, pat_slice, rest, span,
+		), true
+	}
+	return base.INVALID_TYPE, false
+}
+
+@(private = "file")
 infer_use_field_target :: proc(
 	s: ^Sema,
 	use_node: base.Node_Id,
@@ -1399,6 +1528,13 @@ infer_use_field_target :: proc(
 			}
 		}
 	}
+	if ok_k == .Field_Access {
+		if ty, handled := try_infer_use_mod_type_static(
+			s, use_node, rhs_node, obj_node, m_sym, args, pat_slice, rest, span,
+		); handled {
+			return ty, true
+		}
+	}
 	if ok_k == .Ident_Lower {
 		asym := map_ast_str(s, base.Str_Id(od.a))
 		if imp, found := find_import_by_alias(s, asym); found {
@@ -1412,7 +1548,7 @@ infer_use_field_target :: proc(
 		}
 	}
 	return infer_use_instance_method(
-		s, use_node, rhs_node, obj_node, m_sym, args, pat_slice, rest, span,
+		s, use_node, rhs_node, fa_node, obj_node, m_sym, args, pat_slice, rest, span,
 	)
 }
 
@@ -1421,6 +1557,7 @@ infer_use_instance_method :: proc(
 	s: ^Sema,
 	use_node: base.Node_Id,
 	rhs_node: base.Node_Id,
+	fa_node: base.Node_Id,
 	obj_node: base.Node_Id,
 	m_sym: base.Str_Id,
 	args: []u32,
@@ -1440,6 +1577,13 @@ infer_use_instance_method :: proc(
 			if e.label_sym == m_sym {
 				return infer_use_indirect_ty(s, use_node, e.payload, args, pat_slice, rest, span), true
 			}
+		}
+	}
+	if ok == .Variant {
+		if td_id, f, ft, fok := find_callable_struct_field(s, obj_ty, m_sym); fok {
+			s.node_res[u32(fa_node)] = Node_Res{kind = .Nominal_Field, id = u32(td_id), aux = f}
+			s.node_types[u32(fa_node)] = ft
+			return infer_use_indirect_ty(s, use_node, ft, args, pat_slice, rest, span), true
 		}
 	}
 	if ok == .Variant || ok == .Distinct || (ok == .Record && s.tp.b.items[u32(obj_ty)] != 0) {
@@ -1555,6 +1699,13 @@ infer_use_target :: proc(
 	if ck == .Ident_Lower {
 		name := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, callee).a))
 		if _, _, is_loc := find_local_in_scopes(s, name); !is_loc {
+			if pfk := find_prelude_fn(&s.prelude, name); pfk != .None {
+				if pfk == .Escape && len(args) == 0 {
+					return infer_use_escape_full(s, use_node, pat_slice, rest, expected, span)
+				}
+				emit_sema_error(s, .E0038_Type_Mismatch, span, "prelude function cannot be used with 'use'")
+				return base.INVALID_TYPE
+			}
 			if fn_id, ok := find_local_fn_def(s, name); ok {
 				s.node_res[u32(callee)] = Node_Res{kind = .Fn, id = u32(fn_id)}
 				s.node_res[u32(rhs_node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
@@ -1593,14 +1744,10 @@ infer_method_call_4step :: proc(
 	if ok == .Handler {
 		return infer_handler_method_call(s, call_node, obj_ty, m_sym, args, expected)
 	}
-	if ok == .Record {
-		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(obj_ty)]))
-		for e in get_row_entries(&s.tp, row_id) {
-			if e.label_sym == m_sym {
-				s.node_res[u32(fa_node)] = Node_Res{kind = .Record_Field, id = u32(m_sym)}
-				return infer_indirect_call_args(s, call_node, e.payload, args, span)
-			}
-		}
+	if rty, rok := try_infer_field_call(
+		s, call_node, fa_node, obj_ty, ok, m_sym, args, span,
+	); rok {
+		return rty
 	}
 	if ok == .Variant || ok == .Distinct || (ok == .Record && s.tp.b.items[u32(obj_ty)] != 0) {
 		td_id := Type_Def_Id(s.tp.b.items[u32(obj_ty)] if ok == .Record else s.tp.a.items[u32(obj_ty)])
@@ -1636,6 +1783,34 @@ infer_method_call_4step :: proc(
 	}
 	emit_sema_error(s, .E0029_Unresolved_Name, span, "unresolved method call")
 	return base.INVALID_TYPE
+}
+
+@(private = "file")
+try_infer_field_call :: proc(
+	s: ^Sema,
+	call_node, fa_node: base.Node_Id,
+	obj_ty: base.Type_Id,
+	ok: Type_Kind,
+	m_sym: base.Str_Id,
+	args: []u32,
+	span: base.Byte_Span,
+) -> (base.Type_Id, bool) {
+	if ok == .Record {
+		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(obj_ty)]))
+		for e in get_row_entries(&s.tp, row_id) {
+			if e.label_sym == m_sym {
+				s.node_res[u32(fa_node)] = Node_Res{kind = .Record_Field, id = u32(m_sym)}
+				return infer_indirect_call_args(s, call_node, e.payload, args, span), true
+			}
+		}
+	}
+	if ok == .Variant {
+		if td_id, f, ft, fok := find_callable_struct_field(s, obj_ty, m_sym); fok {
+			s.node_res[u32(fa_node)] = Node_Res{kind = .Nominal_Field, id = u32(td_id), aux = f}
+			return infer_indirect_call_args(s, call_node, ft, args, span), true
+		}
+	}
+	return base.INVALID_TYPE, false
 }
 
 @(private = "file")
@@ -1694,6 +1869,17 @@ try_infer_import_member_call :: proc(
 	}
 	if td_id, tok := find_imported_type(s, imp.module_id, m_sym); tok {
 		td := s.type_defs.items[u32(td_id)]
+		if td.kind == .Distinct {
+			s.node_res[u32(call_node)] = Node_Res{kind = .Distinct_Ctor, id = u32(td_id)}
+			if len(args) != 1 {
+				emit_sema_error(s, .E0040_Arity_Mismatch, span, "distinct constructor expects 1 arg")
+			} else {
+				aty := infer_expr(s, base.Node_Id(args[0]), td.underlying_type)
+				emit_unify_diag(s, unify_types(&s.uc, aty, td.underlying_type), span)
+			}
+			dty, _ := tp_new_nominal(&s.tp, .Distinct, td_id, nil)
+			return dty
+		}
 		if td.kind == .Record {
 			return infer_named_record_ctor_call(s, call_node, td_id, args)
 		}
@@ -1747,8 +1933,24 @@ try_infer_qualified_or_static_call :: proc(
 			if imp, found := find_import_by_alias(s, asym); found {
 				tsym := map_ast_str(s, base.Str_Id(sub_d.b))
 				if td_id, tok := find_imported_type(s, imp.module_id, tsym); tok {
+					s.node_res[u32(sub_obj)] = Node_Res{kind = .Import_Module, id = u32(imp.module_id)}
+					s.node_res[u32(obj_node)] = Node_Res{kind = .Type_Ref, id = u32(td_id)}
 					if cid, cok := find_ctor_in_type(s, td_id, m_sym); cok {
 						return infer_ctor_call(s, call_node, cid, args, expected), true
+					}
+					if sfn, sok := find_static_on_type(s, td_id, m_sym); sok {
+						s.node_res[u32(call_node)] = Node_Res{kind = .Fn, id = u32(sfn)}
+						return infer_fn_def_call(
+							s, call_node, sfn, base.INVALID_TYPE, false, args,
+							base.INVALID_TYPE, INVALID_ESC_NODE, false,
+						), true
+					}
+					if mfn, mok := find_method_on_type(s, td_id, m_sym); mok {
+						s.node_res[u32(call_node)] = Node_Res{kind = .Fn, id = u32(mfn)}
+						return infer_fn_def_call(
+							s, call_node, mfn, base.INVALID_TYPE, false, args,
+							base.INVALID_TYPE, INVALID_ESC_NODE, false,
+						), true
 					}
 				}
 			}

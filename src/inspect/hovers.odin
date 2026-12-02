@@ -561,7 +561,10 @@ rich_fmt_eff_and_err_rows :: proc(
 		tail_rd := s.tp.row_descs.items[u32(eff_tail)]
 		t_id := tail_rd.entries_start if tail_rd.kind == .Gen else u32(eff_tail)
 		eidx := rich_intern_var(f, &f.eff_rows, (u64(tail_rd.kind) << 32) | u64(t_id))
-		ok = ok && base.push_string(f.out, " | ") && rich_push_row_var(f.out, 'e', eidx)
+		if printed > 0 {
+			ok = ok && base.push_string(f.out, " | ")
+		}
+		ok = ok && rich_push_row_var(f.out, 'e', eidx)
 	}
 	return ok && base.push_byte(f.out, '}')
 }
@@ -751,7 +754,7 @@ format_rich_fn_sig :: proc(
 format_module_sigs :: proc(s: ^sema.Sema, out: ^base.Byte_Builder, scratch: mem.Allocator) -> bool {
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported {
+		if fd.is_imported || fd.is_synth_default {
 			continue
 		}
 		if format_rich_fn_sig(s, fd.id, out, scratch) {

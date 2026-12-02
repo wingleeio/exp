@@ -487,7 +487,7 @@ local_interner_grow_slots :: proc(it: ^Local_Interner, needed_count: u32) -> boo
 	return true
 }
 
-intern_slice_hashed :: proc(
+intern_slice_local_only :: proc(
 	it: ^Local_Interner,
 	src: string,
 	start: u32,
@@ -498,9 +498,6 @@ intern_slice_hashed :: proc(
 	end_bytes, add_ok := base.checked_add_u32(start, length)
 	assert(add_ok && int(end_bytes) <= len(src))
 	text := src[start:end_bytes]
-	if persistent_id, found := find_persistent_str(text); found {
-		return persistent_id, true
-	}
 	if existing_id, found := find_local_hashed(it, text, hash); found {
 		return existing_id, true
 	}
@@ -528,6 +525,23 @@ intern_slice_hashed :: proc(
 	local_insert_slot_unchecked(it.slots, hash, new_id)
 	it.entry_count = new_count
 	return new_id, true
+}
+
+intern_slice_hashed :: proc(
+	it: ^Local_Interner,
+	src: string,
+	start: u32,
+	length: u32,
+	hash: u32,
+) -> (base.Str_Id, bool) {
+	assert(it != nil)
+	end_bytes, add_ok := base.checked_add_u32(start, length)
+	assert(add_ok && int(end_bytes) <= len(src))
+	text := src[start:end_bytes]
+	if persistent_id, found := find_persistent_str(text); found {
+		return persistent_id, true
+	}
+	return intern_slice_local_only(it, src, start, length, hash)
 }
 
 intern_slice :: proc(

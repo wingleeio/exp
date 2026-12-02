@@ -130,6 +130,8 @@ Hdl_Clause_Def :: struct {
 	params_len:   u16,
 	eff_flags:    core_ir.Effect_Flags,
 	abi_mode:     core_ir.Abi_Mode,
+	eff_row:      base.Row_Id,
+	err_row:      base.Row_Id,
 	clause_fn:    base.Func_Id,
 }
 
@@ -159,6 +161,8 @@ Hdl_Def :: struct {
 	req_err_row:       base.Row_Id,
 	init_eff_row:      base.Row_Id,
 	init_err_row:      base.Row_Id,
+	val_eff_row:       base.Row_Id,
+	val_err_row:       base.Row_Id,
 	handler_type:      base.Type_Id,
 	body_ret_ty:       base.Type_Id,
 	out_ret_ty:        base.Type_Id,
@@ -198,6 +202,8 @@ Inline_Clause_Plan :: struct {
 	fail_catch_all: bool,
 	fail_irrefut:   bool,
 	fail_pat_node:  base.Node_Id,
+	body_eff_row:   base.Row_Id,
+	body_err_row:   base.Row_Id,
 }
 
 Handle_Bind_Plan :: struct {
@@ -230,6 +236,8 @@ Handle_Plan :: struct {
 	region_id:         Region_Id,
 	body_eff_row:      base.Row_Id,
 	body_err_row:      base.Row_Id,
+	val_eff_row:       base.Row_Id,
+	val_err_row:       base.Row_Id,
 }
 
 Escape_Site :: struct {
@@ -283,6 +291,8 @@ Fn_Def :: struct {
 	is_imported:        bool,
 	is_method:          bool,
 	is_static_fn:       bool,
+	is_synth_default:   bool,
+	has_recursive_call: bool,
 	has_type_annots:    bool,
 	has_eff_annot:      bool,
 	has_ret_annot:      bool,
@@ -720,9 +730,11 @@ Sema :: struct {
 	local_fn_idx:     Sym_Index,
 	local_bind_idx:   Sym_Index,
 	ctor_name_idx:    Sym_Index,
-	indices_built:    bool,
-	has_any_methods:  bool,
-	has_any_statics:  bool,
+	indices_built:       bool,
+	has_any_methods:     bool,
+	has_any_statics:     bool,
+	has_any_affine_type: bool,
+	has_any_defer:       bool,
 }
 
 @(private = "file")
@@ -1016,7 +1028,7 @@ sema_init :: proc(
 	if !type_pool_init(&s.tp, comp_alloc, interner, counters) {
 		return false
 	}
-	unify_ctx_init(&s.uc, &s.tp, scratch_alloc)
+	unify_ctx_init(&s.uc, &s.tp, comp_alloc, scratch_alloc)
 	if !build_local_str_map(s) || !init_sema_tables(s) || !seed_builtin_abilities(s) ||
 	   !seed_builtin_effects(s) || !seed_builtin_types(s) {
 		sema_destroy(s)

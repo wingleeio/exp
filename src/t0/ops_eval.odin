@@ -638,6 +638,8 @@ step_unary_op :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		finish_eval_node(vm, f, frame.val_base, val_bool(!v.data.bool_val))
 	case .Bit_Not:
 		finish_eval_node(vm, f, frame.val_base, val_int(~v.data.int_val))
+	case .Int_To_Float:
+		finish_eval_node(vm, f, frame.val_base, val_float(f64(v.data.int_val)))
 	}
 }
 

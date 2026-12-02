@@ -341,6 +341,7 @@ infer_stmt :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> base
 	case .Return_Stmt:
 		return infer_return_stmt(s, node)
 	case .Defer_Stmt:
+		s.has_any_defer = true
 		return infer_defer_stmt(s, node)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,

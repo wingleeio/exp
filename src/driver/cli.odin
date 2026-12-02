@@ -1095,6 +1095,5 @@ run_cli :: proc(args: []string) -> int {
 	case .None, .Help, .Version, .Lsp, .Mcp:
 		rc = 1
 	}
-	session_reset_compilation(&sess, true)
 	return rc
 }

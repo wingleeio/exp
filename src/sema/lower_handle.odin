@@ -217,7 +217,9 @@ lower_inline_eff_bind_new :: proc(
 		op := s.eff_ops.items[ed.ops_start + u32(ic.op_index)]
 		op_ret := subst_gen_args(s, op.ret_type, targs) if len(targs) > 0 else op.ret_type
 		ret_ty := lower_type(lc, hp.result_ty) if any_res else lower_type(lc, op_ret)
-		cfl := clause_eff_flags_from_op(s, op, any_res, is_ms)
+		cfl := clause_eff_flags_for_group(
+			lc, op, bp.clauses_start, bp.clauses_len, ic.op_index, any_res, is_ms,
+		)
 		cfn, _ := core_ir.reserve_func(
 			lc.b, make_synth_sym(lc, "__icl_"), ret_ty, cfl, core_ir.compute_abi_mode(cfl), {}, sp,
 		)
@@ -241,6 +243,61 @@ lower_inline_eff_bind_new :: proc(
 	hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{kind = .Handler, handler_effect_id = ceff})
 	hnew, _ := core_ir.emit_handler_new(lc.b, hid, buf_slice(&state_inits), hty, sp)
 	return hnew
+}
+
+@(private = "file")
+row_eff_flags :: proc(
+	lc: ^Lower_Ctx,
+	eff_row: base.Row_Id,
+	err_row: base.Row_Id,
+) -> core_ir.Effect_Flags {
+	s := lc.s
+	fl: core_ir.Effect_Flags = {}
+	if eff_row != base.INVALID_ROW {
+		es: Dyn_Buf(Row_Entry)
+		buf_init(&es, u32(MAX_ROW_LEN))
+		defer buf_destroy(&es, lc.scratch)
+		_, _, _ = flatten_row(&s.uc, eff_row, &es)
+		for e in buf_slice(&es) {
+			if eid, ok := find_eff_def(s, e.label_sym); ok {
+				if eid == s.eff_async_id {
+					fl += {.Async}
+				} else if int(u32(eid)) < len(lc.eff_is_multi) && lc.eff_is_multi[u32(eid)] {
+					fl += {.Multi_Shot}
+				} else if int(u32(eid)) < len(lc.eff_is_control) && lc.eff_is_control[u32(eid)] {
+					fl += {.One_Shot}
+				}
+			}
+		}
+	}
+	if err_row != base.INVALID_ROW && row_has_fail_flag(s, err_row) {
+		fl += {.Fail}
+	}
+	return fl
+}
+
+@(private = "file")
+clause_eff_flags_for_group :: proc(
+	lc: ^Lower_Ctx,
+	op: Eff_Op_Def,
+	cl_start: u32,
+	cl_len: u16,
+	op_index: u16,
+	any_res: bool,
+	is_ms: bool,
+) -> core_ir.Effect_Flags {
+	s := lc.s
+	cfl := row_eff_flags(lc, op.effect_row, op.error_row)
+	if any_res {
+		cfl += {.Multi_Shot} if is_ms else {.One_Shot}
+	}
+	for ci := u32(0); ci < u32(cl_len); ci += 1 {
+		jc := s.inline_clauses.items[cl_start + ci]
+		if jc.op_index == op_index {
+			cfl |= row_eff_flags(lc, jc.body_eff_row, jc.body_err_row)
+		}
+	}
+	return cfl
 }
 
 @(private = "file")
@@ -736,10 +793,11 @@ emit_lifted_cps_handle_body :: proc(
 	eff_len := u16(lc.pending_eff_caps.count - eff_start)
 	bfl: core_ir.Effect_Flags = {.Multi_Shot} if is_multi else {.One_Shot}
 	if (.Async in lc.cur_fn_eff_flags) ||
-	   row_has_effect_sym(s, hp.body_eff_row, s.prelude.s_async_eff) {
+	   row_has_effect_sym(s, hp.body_eff_row, s.prelude.s_async_eff) ||
+	   row_has_effect_sym(s, hp.val_eff_row, s.prelude.s_async_eff) {
 		bfl += {.Async}
 	}
-	if row_has_fail_flag(s, hp.body_err_row) {
+	if row_has_fail_flag(s, hp.body_err_row) || row_has_fail_flag(s, hp.val_err_row) {
 		bfl += {.Fail}
 	}
 	babi := core_ir.compute_abi_mode(bfl)
@@ -807,6 +865,74 @@ lower_handle_bind_expr :: proc(
 }
 
 @(private = "file")
+collect_single_node_captures :: proc(
+	lc: ^Lower_Ctx,
+	cnode: base.Node_Id,
+	state_inits: ^Dyn_Buf(base.Core_Id),
+	sp: base.Byte_Span,
+) -> (u32, u16, u32, u16, u32, u16) {
+	s := lc.s
+	caps_start := lc.pending_caps.count
+	for cap in buf_slice(&s.captures) {
+		if cap.closure_node != cnode {
+			continue
+		}
+		dup := false
+		for j := caps_start; j < lc.pending_caps.count; j += 1 {
+			if lc.pending_caps.items[j] == cap.local_sym {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			cloc := ensure_local_slot(lc, cap.local_sym)
+			g, _ := core_ir.emit_local_get(lc.b, cloc, lc.b.locals.items[u32(cloc)].type_id, sp)
+			_, _ = buf_push(state_inits, lc.scratch, g)
+			_, _ = buf_push(&lc.pending_caps, lc.scratch, cap.local_sym)
+		}
+	}
+	caps_len := u16(lc.pending_caps.count - caps_start)
+	dicts_start, dicts_len := capture_active_dicts_pub(lc, state_inits, sp)
+	eff_start := lc.pending_eff_caps.count
+	for u in buf_slice(&s.closure_eff_uses) {
+		if u.closure_node == cnode {
+			append_unique_eff_cap_init(lc, eff_start, u.eff_def, nil, nil, state_inits, sp)
+		}
+	}
+	eff_len := u16(lc.pending_eff_caps.count - eff_start)
+	return caps_start, caps_len, dicts_start, dicts_len, eff_start, eff_len
+}
+
+@(private = "file")
+reserve_inline_value_clause :: proc(
+	lc: ^Lower_Ctx,
+	hp: Handle_Plan,
+	plan_idx: u32,
+	state_inits: ^Dyn_Buf(base.Core_Id),
+	sp: base.Byte_Span,
+) -> (base.Func_Id, core_ir.Effect_Flags, core_ir.Abi_Mode) {
+	cs, cl, ds, dl, es, el := collect_single_node_captures(lc, hp.value_clause_node, state_inits, sp)
+	rty := lower_type(lc, hp.result_ty)
+	vfl, vabi := value_clause_eff_flags_and_abi(lc, hp)
+	ret_fn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__val_"), rty, vfl, vabi, {}, sp)
+	_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
+		kind = .Inline_Value_Clause, core_fn = ret_fn, plan_idx = plan_idx,
+		caps_start = cs, caps_len = cl, dicts_start = ds, dicts_len = dl,
+		eff_caps_start = es, eff_caps_len = el,
+	})
+	return ret_fn, vfl, vabi
+}
+
+@(private = "file")
+value_clause_eff_flags_and_abi :: proc(
+	lc: ^Lower_Ctx,
+	hp: Handle_Plan,
+) -> (core_ir.Effect_Flags, core_ir.Abi_Mode) {
+	vfl := row_eff_flags(lc, hp.val_eff_row, hp.val_err_row)
+	return vfl, core_ir.compute_abi_mode(vfl)
+}
+
+@(private = "file")
 lower_handle_innermost_body :: proc(
 	lc: ^Lower_Ctx,
 	hp: Handle_Plan,
@@ -816,16 +942,11 @@ lower_handle_innermost_body :: proc(
 	rest_start: u32,
 	rest_end: u32,
 	is_use_handle: bool,
+	preset_ret_fn: base.Func_Id,
 	sp: base.Byte_Span,
 ) -> (base.Core_Id, base.Func_Id) {
-	ret_fn := base.INVALID_FUNC
-	if hp.has_value_clause {
-		rty := lower_type(lc, hp.result_ty)
-		ret_fn, _ = core_ir.reserve_func(lc.b, make_synth_sym(lc, "__val_"), rty, {}, .Pure, {}, sp)
-		_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
-			kind = .Inline_Value_Clause, core_fn = ret_fn, plan_idx = plan_idx,
-		})
-	} else {
+	ret_fn := preset_ret_fn
+	if ret_fn == base.INVALID_FUNC {
 		for bi := u32(0); bi < u32(hp.binds_len); bi += 1 {
 			bp := lc.s.handle_binds.items[hp.binds_start + bi]
 			if (bp.kind == .Hdl_Ref || bp.kind == .Hdl_Call) && bp.hdl_def != INVALID_HDL_DEF {
@@ -859,13 +980,45 @@ handle_scope_eff_and_abi :: proc(
 	s := lc.s
 	hfl: core_ir.Effect_Flags = {.Fail} if hp.residual_has_fail else {}
 	if (.Async in lc.cur_fn_eff_flags) ||
-	   row_has_effect_sym(s, hp.body_eff_row, s.prelude.s_async_eff) {
+	   row_has_effect_sym(s, hp.body_eff_row, s.prelude.s_async_eff) ||
+	   row_has_effect_sym(s, hp.val_eff_row, s.prelude.s_async_eff) {
 		hfl += {.Async}
 	}
 	if lc.cur_fn_is_cps {
 		return hfl, .Async_Cps if .Async in hfl else .Cps
 	}
 	return hfl, core_ir.compute_abi_mode(hfl)
+}
+
+@(private = "file")
+append_inline_val_binding :: proc(
+	lc: ^Lower_Ctx,
+	hp: Handle_Plan,
+	plan_idx: u32,
+	binds: ^Dyn_Buf(core_ir.Handle_Binding),
+	sp: base.Byte_Span,
+) -> base.Func_Id {
+	val_inits: Dyn_Buf(base.Core_Id)
+	buf_init(&val_inits)
+	defer buf_destroy(&val_inits, lc.scratch)
+	ret_fn, _, _ := reserve_inline_value_clause(lc, hp, plan_idx, &val_inits, sp)
+	if val_inits.count > 0 {
+		ceff := lc.eff_def_to_core[u32(lc.s.eff_async_id)]
+		vhid, _ := core_ir.add_handler(
+			lc.b, make_synth_sym(lc, "__vh_"), ceff, .Service, nil, ret_fn, sp,
+		)
+		hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+			kind = .Handler, handler_effect_id = ceff,
+		})
+		vloc, _ := core_ir.add_func_local(lc.b, lc.cur_core_fn, core_ir.Core_Local{
+			name = make_synth_sym(lc, "__vcap_"), type_id = hty, is_cap = true,
+		})
+		vhnew, _ := core_ir.emit_handler_new(lc.b, vhid, buf_slice(&val_inits), hty, sp)
+		_, _ = buf_push(binds, lc.scratch, core_ir.Handle_Binding{
+			cap_local = vloc, handler_expr = vhnew,
+		})
+	}
+	return ret_fn
 }
 
 @(private = "file")
@@ -891,10 +1044,14 @@ lower_handle_layer :: proc(
 		end_idx += 1
 	}
 	binds: Dyn_Buf(core_ir.Handle_Binding)
-	buf_init(&binds, end_idx - bind_idx)
+	buf_init(&binds, end_idx - bind_idx + 1)
 	defer buf_destroy(&binds, lc.scratch)
 	layer_shape: core_ir.Handler_Shape = .Service
 	saved_caps := lc.active_caps.count
+	preset_ret_fn := base.INVALID_FUNC
+	if end_idx == total && hp.has_value_clause {
+		preset_ret_fn = append_inline_val_binding(lc, hp, plan_idx, &binds, sp)
+	}
 	for bi := bind_idx; bi < end_idx; bi += 1 {
 		bp := s.handle_binds.items[hp.binds_start + bi]
 		hexpr := lower_handle_bind_expr(lc, bp, hp, layer_caps, sp)
@@ -920,7 +1077,8 @@ lower_handle_layer :: proc(
 		)
 	} else {
 		inner_body, ret_fn = lower_handle_innermost_body(
-			lc, hp, plan_idx, layer_shape, body_node, rest_start, rest_end, is_use_handle, sp,
+			lc, hp, plan_idx, layer_shape, body_node, rest_start, rest_end, is_use_handle,
+			preset_ret_fn, sp,
 		)
 	}
 	lc.active_caps.count = saved_caps
@@ -956,12 +1114,14 @@ lower_handle_plan :: proc(
 			return body
 		}
 		rty := lower_type(lc, hp.result_ty)
-		ret_fn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__val_"), rty, {}, .Pure, {}, sp)
-		_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
-			kind = .Inline_Value_Clause, core_fn = ret_fn, plan_idx = plan_idx,
-		})
+		val_inits: Dyn_Buf(base.Core_Id)
+		buf_init(&val_inits)
+		defer buf_destroy(&val_inits, lc.scratch)
+		ret_fn, vfl, vabi := reserve_inline_value_clause(lc, hp, plan_idx, &val_inits, sp)
 		args := [1]base.Core_Id{body}
-		call, _ := core_ir.emit_call_direct(lc.b, ret_fn, args[:], nil, rty, {}, {}, .Pure, sp)
+		call, _ := core_ir.emit_call_direct(
+			lc.b, ret_fn, args[:], buf_slice(&val_inits), rty, {}, vfl, vabi, sp,
+		)
 		return call
 	}
 	layer_caps, _ := alloc_zero_slice(lc.scratch, core_ir.Local_Id, u32(hp.binds_len))

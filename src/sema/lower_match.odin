@@ -130,6 +130,15 @@ find_record_field_slot :: proc(s: ^Sema, raw_ty: base.Type_Id, field: base.Str_I
 		return core_ir.OPEN_FIELD_INDEX
 	}
 	row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(ty)]))
+	rd := s.tp.row_descs.items[u32(row_id)]
+	if rd.kind == .Closed {
+		for e, idx in get_row_entries(&s.tp, row_id) {
+			if e.label_sym == field {
+				return u32(idx)
+			}
+		}
+		return core_ir.OPEN_FIELD_INDEX
+	}
 	entries: Dyn_Buf(Row_Entry)
 	buf_init(&entries, 64)
 	defer buf_destroy(&entries, s.scratch_alloc)
@@ -402,7 +411,7 @@ build_pat_lit_cond :: proc(
 	if k == .Pat_Lit_Int {
 		lit := get_ast_int_val(s, pat)
 		c := base.INVALID_CORE
-		if val_ty == lc.cty_float {
+		if core_type_kind(lc, val_ty) == .Float {
 			c, _ = core_ir.emit_const_float(lc.b, lc.cty_float, f64(lit), sp)
 		} else {
 			c, _ = core_ir.emit_const_int(lc.b, lc.cty_int, lit, sp)

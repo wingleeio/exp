@@ -95,48 +95,67 @@ parse_delim_block :: proc(p: ^Parser) -> base.Node_Id {
 }
 
 @(private = "file")
-peek_is_use_bind :: proc(p: ^Parser) -> bool {
-	p0 := peek_tok(p, 0)
-	if p0.kind == .Ident_Lower || p0.kind == .Wildcard {
-		idx: u32 = 1
-		for idx < lexer.MAX_LOOKAHEAD_TOKENS - 2 {
-			t := peek_tok(p, idx)
-			if t.kind == .Eq && !tok_has_newline(t) {
-				return true
-			}
-			if t.kind != .Comma {
-				return false
-			}
-			nxt := peek_tok(p, idx + 1)
-			if nxt.kind != .Ident_Lower && nxt.kind != .Wildcard {
-				return false
-			}
-			idx += 2
-		}
-		return false
+scan_use_bind_pat_end :: proc(p: ^Parser, start: u32) -> (u32, bool) {
+	lim := lexer.MAX_LOOKAHEAD_TOKENS - 2
+	if start >= lim {
+		return start, false
 	}
-	if p0.kind == .LParen || p0.kind == .LBrace {
-		open_k := p0.kind
-		close_k := lexer.Token_Kind.RParen if open_k == .LParen else lexer.Token_Kind.RBrace
-		depth: u32 = 1
-		idx: u32 = 1
-		for idx < lexer.MAX_LOOKAHEAD_TOKENS - 2 && depth > 0 {
-			k := peek_tok(p, idx).kind
-			if k == .Eof {
-				return false
-			}
-			if k == open_k {
-				depth += 1
-			} else if k == close_k {
-				depth -= 1
-			}
-			idx += 1
+	t0 := peek_tok(p, start)
+	if t0.kind == .Ident_Lower || t0.kind == .Wildcard {
+		return start + 1, true
+	}
+	if t0.kind == .Ident_Upper {
+		if peek_tok(p, start + 1).kind != .LParen {
+			return start + 1, true
 		}
-		if depth != 0 {
+		return scan_delimited_pat_end(p, start + 1, .LParen, .RParen)
+	}
+	if t0.kind == .LParen {
+		return scan_delimited_pat_end(p, start, .LParen, .RParen)
+	}
+	if t0.kind == .LBrace {
+		return scan_delimited_pat_end(p, start, .LBrace, .RBrace)
+	}
+	return start, false
+}
+
+@(private = "file")
+scan_delimited_pat_end :: proc(
+	p: ^Parser,
+	start: u32,
+	open_k, close_k: lexer.Token_Kind,
+) -> (u32, bool) {
+	lim := lexer.MAX_LOOKAHEAD_TOKENS - 2
+	depth: u32 = 1
+	idx := start + 1
+	for idx < lim && depth > 0 {
+		k := peek_tok(p, idx).kind
+		if k == .Eof {
+			return idx, false
+		}
+		if k == open_k {
+			depth += 1
+		} else if k == close_k {
+			depth -= 1
+		}
+		idx += 1
+	}
+	return idx, depth == 0
+}
+
+@(private = "file")
+peek_is_use_bind :: proc(p: ^Parser) -> bool {
+	lim := lexer.MAX_LOOKAHEAD_TOKENS - 2
+	idx, ok := scan_use_bind_pat_end(p, 0)
+	for ok && idx < lim {
+		t := peek_tok(p, idx)
+		if t.kind == .Eq && !tok_has_newline(t) {
+			return true
+		}
+		if t.kind != .Comma {
 			return false
 		}
-		after := peek_tok(p, idx)
-		return after.kind == .Eq && !tok_has_newline(after)
+		idx, ok = scan_use_bind_pat_end(p, idx + 1)
 	}
 	return false
 }

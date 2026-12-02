@@ -45,6 +45,20 @@ type_satisfies_ability :: proc(
 	abil: Abil_Def_Id,
 	depth: u32 = 0,
 ) -> bool {
+	vis: [MAX_TYPE_DEPTH]Type_Def_Id
+	vis_len: u32 = 0
+	return type_satisfies_ability_rec(s, raw_ty, abil, depth, &vis, &vis_len)
+}
+
+@(private = "file")
+type_satisfies_ability_rec :: proc(
+	s: ^Sema,
+	raw_ty: base.Type_Id,
+	abil: Abil_Def_Id,
+	depth: u32,
+	vis: ^[MAX_TYPE_DEPTH]Type_Def_Id,
+	vis_len: ^u32,
+) -> bool {
 	if raw_ty == base.INVALID_TYPE || depth >= MAX_TYPE_DEPTH {
 		return true
 	}
@@ -58,7 +72,7 @@ type_satisfies_ability :: proc(
 		return var_has_ability(s, ty, abil)
 	}
 	if abil == ABIL_SHOW || abil == ABIL_EQ || abil == ABIL_ORD {
-		return type_satisfies_structural_abil(s, ty, k, abil, depth)
+		return type_satisfies_structural_abil(s, ty, k, abil, depth, vis, vis_len)
 	}
 	if abil >= ABIL_ADD && abil <= ABIL_NEG {
 		if k == .Prim_Int || k == .Prim_Float || k == .Int_Lit_Poly {
@@ -80,12 +94,52 @@ type_satisfies_ability :: proc(
 }
 
 @(private = "file")
+variant_satisfies_structural_abil :: proc(
+	s: ^Sema,
+	ty: base.Type_Id,
+	td_id: Type_Def_Id,
+	abil: Abil_Def_Id,
+	depth: u32,
+	vis: ^[MAX_TYPE_DEPTH]Type_Def_Id,
+	vis_len: ^u32,
+) -> bool {
+	if type_has_explicit_impl(s, td_id, abil) {
+		return true
+	}
+	for i := u32(0); i < vis_len^; i += 1 {
+		if vis[i] == td_id {
+			return true
+		}
+	}
+	if vis_len^ < MAX_TYPE_DEPTH {
+		vis[vis_len^] = td_id
+		vis_len^ += 1
+	}
+	defer if vis_len^ > 0 && vis[vis_len^ - 1] == td_id { vis_len^ -= 1 }
+	targs := get_nominal_args(&s.tp, ty)
+	td := s.type_defs.items[u32(td_id)]
+	for c := u32(0); c < u32(td.ctors_len); c += 1 {
+		cd := s.ctor_defs.items[td.ctors_start + c]
+		for f := u32(0); f < u32(cd.fields_len); f += 1 {
+			raw_ft := s.field_defs.items[cd.fields_start + f].type_id
+			ft := subst_gen_args(s, raw_ft, targs) if len(targs) > 0 else raw_ft
+			if !type_satisfies_ability_rec(s, ft, abil, depth + 1, vis, vis_len) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
 type_satisfies_structural_abil :: proc(
 	s: ^Sema,
 	ty: base.Type_Id,
 	k: Type_Kind,
 	abil: Abil_Def_Id,
 	depth: u32,
+	vis: ^[MAX_TYPE_DEPTH]Type_Def_Id,
+	vis_len: ^u32,
 ) -> bool {
 	idx := u32(ty)
 	switch k {
@@ -95,13 +149,16 @@ type_satisfies_structural_abil :: proc(
 	case .Fn, .Handler, .Ref, .Channel, .Semaphore, .Opaque_Extern, .Fiber:
 		return false
 	case .Option, .List, .Vector:
-		return type_satisfies_ability(s, base.Type_Id(s.tp.a.items[idx]), abil, depth + 1)
+		elem := base.Type_Id(s.tp.a.items[idx])
+		return type_satisfies_ability_rec(s, elem, abil, depth + 1, vis, vis_len)
 	case .Map:
-		return type_satisfies_ability(s, base.Type_Id(s.tp.a.items[idx]), abil, depth + 1) &&
-			type_satisfies_ability(s, base.Type_Id(s.tp.b.items[idx]), abil, depth + 1)
+		kt := base.Type_Id(s.tp.a.items[idx])
+		vt := base.Type_Id(s.tp.b.items[idx])
+		return type_satisfies_ability_rec(s, kt, abil, depth + 1, vis, vis_len) &&
+			type_satisfies_ability_rec(s, vt, abil, depth + 1, vis, vis_len)
 	case .Tuple:
 		for e in get_tuple_elems(&s.tp, ty) {
-			if !type_satisfies_ability(s, e, abil, depth + 1) {
+			if !type_satisfies_ability_rec(s, e, abil, depth + 1, vis, vis_len) {
 				return false
 			}
 		}
@@ -109,7 +166,7 @@ type_satisfies_structural_abil :: proc(
 	case .Record:
 		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[idx]))
 		for e in get_row_entries(&s.tp, row_id) {
-			if !type_satisfies_ability(s, e.payload, abil, depth + 1) {
+			if !type_satisfies_ability_rec(s, e.payload, abil, depth + 1, vis, vis_len) {
 				return false
 			}
 		}
@@ -119,23 +176,13 @@ type_satisfies_structural_abil :: proc(
 		if type_has_explicit_impl(s, td_id, abil) {
 			return true
 		}
-		return type_satisfies_ability(s, s.type_defs.items[u32(td_id)].underlying_type, abil, depth + 1)
+		return type_satisfies_ability_rec(
+			s, s.type_defs.items[u32(td_id)].underlying_type, abil, depth + 1, vis, vis_len,
+		)
 	case .Variant:
-		td_id := Type_Def_Id(s.tp.a.items[idx])
-		if type_has_explicit_impl(s, td_id, abil) {
-			return true
-		}
-		td := s.type_defs.items[u32(td_id)]
-		for c := u32(0); c < u32(td.ctors_len); c += 1 {
-			cd := s.ctor_defs.items[td.ctors_start + c]
-			for f := u32(0); f < u32(cd.fields_len); f += 1 {
-				ft := s.field_defs.items[cd.fields_start + f].type_id
-				if !type_satisfies_ability(s, ft, abil, depth + 1) {
-					return false
-				}
-			}
-		}
-		return true
+		return variant_satisfies_structural_abil(
+			s, ty, Type_Def_Id(s.tp.a.items[idx]), abil, depth, vis, vis_len,
+		)
 	case .Var, .Link, .Gen, .Rigid, .App, .Error_Union, .Fail_Set:
 		return true
 	}
@@ -150,6 +197,49 @@ check_all_ability_tasks :: proc(s: ^Sema) {
 				s, .E0058_Missing_Ability_Instance, task.span,
 				"type does not satisfy required trait constraint",
 			)
+		}
+	}
+}
+
+make_synth_default_sym :: proc(s: ^Sema, td_name, fld_name: base.Str_Id) -> base.Str_Id {
+	bb: base.Byte_Builder
+	base.builder_init(&bb, s.scratch_alloc)
+	defer base.builder_destroy(&bb)
+	_ = base.push_string(&bb, "$def_")
+	_ = base.push_string(&bb, get_sym_text(s, td_name))
+	_ = base.push_byte(&bb, '$')
+	_ = base.push_string(&bb, get_sym_text(s, fld_name))
+	sym, _ := base.intern_string(s.interner, base.get_builder_string(&bb))
+	return sym
+}
+
+@(private = "file")
+register_exported_default_fns :: proc(s: ^Sema) {
+	for i := u32(1); i < s.type_defs.count; i += 1 {
+		td := s.type_defs.items[i]
+		if td.is_imported || !td.is_exported || (td.kind != .Record && td.kind != .Struct) {
+			continue
+		}
+		for f := u32(0); f < u32(td.fields_len); f += 1 {
+			fd := s.field_defs.items[td.fields_start + f]
+			if !fd.has_default || fd.default_node == base.INVALID_NODE {
+				continue
+			}
+			sym := make_synth_default_sym(s, td.name, fd.name)
+			fn_ty, _ := tp_new_fn(&s.tp, nil, fd.type_id, ROW_EMPTY_EFF, ROW_EMPTY_ERR)
+			f_idx, ok := buf_push(&s.fn_defs, s.comp_alloc, Fn_Def{
+				name             = sym,
+				ast_node         = fd.default_node,
+				span             = ast.ast_get_span(s.ast_mod, fd.default_node),
+				origin_module    = s.module_id,
+				is_exported      = true,
+				is_synth_default = true,
+				fn_type          = fn_ty,
+				abi_mode         = .Pure,
+			})
+			if ok {
+				s.fn_defs.items[f_idx].id = Fn_Def_Id(f_idx)
+			}
 		}
 	}
 }
@@ -251,6 +341,36 @@ bind_fn_type_params_and_where :: proc(
 }
 
 @(private = "file")
+bind_method_recv_tparams :: proc(
+	s: ^Sema,
+	fd: Fn_Def,
+	tp_binds: ^Dyn_Buf(Ty_Param_Binding),
+	recv_targs: ^Dyn_Buf(base.Type_Id),
+) {
+	if !fd.is_method || fd.recv_type_def == INVALID_TYPE_DEF {
+		return
+	}
+	rtd := s.type_defs.items[u32(fd.recv_type_def)]
+	for ti := u32(0); ti < u32(rtd.tparams_len); ti += 1 {
+		tsym := s.tparam_syms.items[rtd.tparams_start + ti]
+		found_tv := base.INVALID_TYPE
+		for b in buf_slice(tp_binds) {
+			if b.name == tsym && !b.is_row {
+				found_tv = b.type_id
+				break
+			}
+		}
+		if found_tv == base.INVALID_TYPE {
+			found_tv, _ = tp_new_rigid(&s.tp, tsym, s.current_level)
+			_, _ = buf_push(
+				tp_binds, s.scratch_alloc, Ty_Param_Binding{name = tsym, type_id = found_tv},
+			)
+		}
+		_, _ = buf_push(recv_targs, s.scratch_alloc, found_tv)
+	}
+}
+
+@(private = "file")
 setup_fn_sig :: proc(s: ^Sema, fn_id: Fn_Def_Id, tp_binds: ^Dyn_Buf(Ty_Param_Binding)) {
 	fd := &s.fn_defs.items[u32(fn_id)]
 	d := ast.ast_get_data(s.ast_mod, fd.ast_node)
@@ -260,6 +380,10 @@ setup_fn_sig :: proc(s: ^Sema, fn_id: Fn_Def_Id, tp_binds: ^Dyn_Buf(Ty_Param_Bin
 	p_cnt := ex[7]
 	p_base := 9 + ex[5] + ex[6]
 	bind_fn_type_params_and_where(s, ex, tp_binds)
+	recv_targs: Dyn_Buf(base.Type_Id)
+	buf_init(&recv_targs, 8)
+	defer buf_destroy(&recv_targs, s.scratch_alloc)
+	bind_method_recv_tparams(s, fd^, tp_binds, &recv_targs)
 	env := Ty_Env{bindings = buf_slice(tp_binds), level = s.current_level}
 	ptys: Dyn_Buf(base.Type_Id)
 	buf_init(&ptys, 64)
@@ -274,7 +398,7 @@ setup_fn_sig :: proc(s: ^Sema, fn_id: Fn_Def_Id, tp_binds: ^Dyn_Buf(Ty_Param_Bin
 			pty = lower_type_node(s, base.Node_Id(pd.b), &env)
 			fd.has_type_annots = true
 		} else if i == 0 && fd.is_method && fd.recv_type_def != INVALID_TYPE_DEF {
-			pty = instantiate_type_def(s, fd.recv_type_def, nil, fd.span)
+			pty = instantiate_type_def(s, fd.recv_type_def, buf_slice(&recv_targs), fd.span)
 		} else {
 			pty, _ = tp_new_var(&s.tp, s.current_level)
 		}
@@ -565,10 +689,10 @@ check_fn_sccs :: proc(s: ^Sema) {
 	if s.scc_starts.count < 2 {
 		return
 	}
-	tp_binds: Dyn_Buf(Ty_Param_Binding)
-	buf_init(&tp_binds, 32)
-	defer buf_destroy(&tp_binds, s.scratch_alloc)
 	for scc_i := u32(0); scc_i + 1 < s.scc_starts.count; scc_i += 1 {
+		scc_mark := base.scratch_mark_save(s.scratch_alloc)
+		tp_binds: Dyn_Buf(Ty_Param_Binding)
+		buf_init(&tp_binds, 32)
 		if s.counters != nil {
 			s.counters.scc_passes += 1
 		}
@@ -578,6 +702,7 @@ check_fn_sccs :: proc(s: ^Sema) {
 		for k := start; k < end; k += 1 {
 			setup_fn_sig(s, s.scc_order.items[k], &tp_binds)
 		}
+		buf_destroy(&tp_binds, s.scratch_alloc)
 		for k := start; k < end; k += 1 {
 			infer_fn_body(s, s.scc_order.items[k])
 		}
@@ -594,6 +719,7 @@ check_fn_sccs :: proc(s: ^Sema) {
 		for k := start; k < end; k += 1 {
 			verify_fn_attributes(s, s.scc_order.items[k])
 		}
+		base.scratch_mark_restore(scc_mark)
 	}
 }
 
@@ -603,11 +729,18 @@ verify_fn_attributes :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
 	if .Extern in fd.attrs || fd.ast_node == base.INVALID_NODE {
 		return
 	}
+	need_tail := fd.has_recursive_call || (.Tail in fd.attrs)
+	need_inl := .Inline_Blocks in fd.attrs
+	if !need_tail && !need_inl {
+		return
+	}
 	d := ast.ast_get_data(s.ast_mod, fd.ast_node)
 	ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
 	body := base.Node_Id(ex[4])
-	check_tail_calls_walk(s, fn_id, fd.scc_id, .Tail in fd.attrs, body, true, 0)
-	if .Inline_Blocks in fd.attrs {
+	if need_tail {
+		check_tail_calls_walk(s, fn_id, fd.scc_id, .Tail in fd.attrs, body, true, 0)
+	}
+	if need_inl {
 		check_inline_blocks_walk(s, body, 0)
 	}
 }
@@ -812,12 +945,14 @@ solve_escape_modes :: proc(s: ^Sema) {
 	}
 }
 
-check_module :: proc(s: ^Sema) -> bool {
+check_module :: proc(s: ^Sema, compute_hashes := true) -> bool {
 	assert(s != nil)
 	if s.counters != nil {
 		s.counters.modules_checked += 1
 	}
+	res_mark := base.scratch_mark_save(s.scratch_alloc)
 	resolve_module_decls(s)
+	base.scratch_mark_restore(res_mark)
 	setup_all_handler_sigs(s)
 	check_default_field_exprs(s)
 	check_top_level_bindings(s)
@@ -830,7 +965,12 @@ check_module :: proc(s: ^Sema) -> bool {
 	check_all_ability_tasks(s)
 	solve_escape_modes(s)
 	finalize_effects_and_escapes(s)
+	aff_mark := base.scratch_mark_save(s.scratch_alloc)
 	check_affine_and_defer(s)
-	compute_module_hashes(s)
+	base.scratch_mark_restore(aff_mark)
+	register_exported_default_fns(s)
+	if compute_hashes {
+		compute_module_hashes(s)
+	}
 	return !s.error_occurred && (s.diags == nil || !base.has_errors(s.diags))
 }

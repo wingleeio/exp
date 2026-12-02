@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -589,6 +589,157 @@ export async function runCompositionalAudit(rt, opts = {}) {
         assert.equal(resumed.v, false, "Async_Cps channel receive resumed after cancel");
         assert.equal(cleaned.v, true, "Async_Cps defer cleanup must unwind");
         assert.equal(m.$val(await recvOne(sender, ch)), 55n, "Async_Cps channel receive lost message!");
+      }
+    });
+
+    // Round 4 (C16, C17, C18, C19): compiled end-to-end regressions across JS and T0.
+    test("C16_C17_C18_C19_round4_compiled_regressions", async () => {
+      const r4Dir = path.join(opts.tmpDir, "round4_regressions");
+      fs.mkdirSync(r4Dir, { recursive: true });
+
+      // C18 runtime-level: body cleanup defect > earlier child typed failure;
+      // body typed failure > earlier child defect; child failure > clean body cancellation.
+      {
+        const root = $rootFiber();
+        let caught = null;
+        try {
+          await $aSc(root, async (sf) => {
+            $aSp(sf, async (c) => {
+              await $aSl(c, 1);
+              c.errK = 9;
+              c.errV = "child-failure";
+              return FAIL;
+            });
+            try {
+              return await $aSl(sf, 50);
+            } finally {
+              throw { $defect: "Panic", message: "body-cleanup-defect" };
+            }
+          });
+        } catch (e) {
+          caught = e;
+        }
+        assert.ok(caught && caught.$defect === "Panic" && caught.message === "body-cleanup-defect");
+        assert.equal(root.scope.c.size, 0);
+      }
+      {
+        const root = $rootFiber();
+        const res = await $aSc(root, async (sf) => {
+          $aSp(sf, async (c) => {
+            await $aSl(c, 1);
+            throw new Error("child-defect");
+          });
+          await $aSl(sf, 50);
+          sf.errK = 11;
+          sf.errV = "body-typed-failure";
+          return FAIL;
+        });
+        assert.equal(res, FAIL);
+        assert.equal(root.errK, 11);
+        assert.equal(root.errV, "body-typed-failure");
+      }
+
+      // C18 compiled JS AND T0 parity: body cleanup defect must beat earlier child failure.
+      {
+        const c18Dir = path.join(r4Dir, "c18");
+        const c18Out = path.join(c18Dir, "out");
+        fs.mkdirSync(c18Dir, { recursive: true });
+        const c18Exp = path.join(c18Dir, "c18.exp");
+        fs.writeFileSync(
+          c18Exp,
+          `enum Err\n    ChildFail(msg: String)\nend\n\n` +
+            `fn run()\n    Async.scope do\n        Async.spawn do\n` +
+            `            Async.yield()\n            fail(ChildFail("child-failure"))\n` +
+            `        end\n        defer panic("body-cleanup-defect")\n` +
+            `        Async.sleep(50.ms())\n        1\n    end\nend\n\n` +
+            `export fn main()\n    res = handle run() with\n` +
+            `        fail(ChildFail(e)) =>\n            print("caught:{e}")\n            0\n` +
+            `    end\n    print(res)\nend\n`,
+          "utf8"
+        );
+        execFileSync(opts.compilerBin, ["build", c18Exp, "--out-dir", c18Out, "--no-cache"], {
+          cwd: opts.repoRoot,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const mod = await import(`${pathToFileURL(path.join(c18Out, "c18.mjs")).href}?t=${Date.now()}`);
+        let jsCaught = null;
+        try {
+          await mod.main();
+        } catch (e) {
+          jsCaught = e;
+        }
+        assert.ok(
+          jsCaught && jsCaught.$defect === "panic" && jsCaught.message === "body-cleanup-defect",
+          `C18 JS expected body-cleanup-defect, got ${JSON.stringify(jsCaught)}`
+        );
+        const t0 = spawnSync(opts.compilerBin, ["eval", c18Exp], {
+          cwd: opts.repoRoot,
+          encoding: "utf8",
+          timeout: 10000,
+        });
+        assert.notEqual(t0.status, 0, "C18 T0 must exit non-zero on body cleanup defect");
+        assert.ok(
+          t0.stderr.includes("body-cleanup-defect") && !t0.stdout.includes("caught:child-failure"),
+          `C18 T0 expected body-cleanup-defect, got stdout=${t0.stdout} stderr=${t0.stderr}`
+        );
+      }
+
+      // C19 compiled: direct + CPS cancelled async extern rejection -> Cancelled;
+      // uncancelled CPS rejection -> typed error; cancelled CPS resolution -> Cancelled.
+      {
+        const c19Dir = path.join(r4Dir, "c19");
+        const c19Out = path.join(c19Dir, "out");
+        fs.mkdirSync(c19Dir, { recursive: true });
+        const helperSrc =
+          `export function rejectLater(ms) {\n` +
+          `  return new Promise((_, reject) => setTimeout(() => reject(new Error("boom")), Number(ms)));\n` +
+          `}\n` +
+          `export function resolveLater(ms) {\n` +
+          `  return new Promise((resolve) => setTimeout(() => resolve(7), Number(ms)));\n` +
+          `}\n`;
+        fs.writeFileSync(path.join(c19Dir, "helper.mjs"), helperSrc, "utf8");
+        const c19Exp = path.join(c19Dir, "c19.exp");
+        fs.writeFileSync(
+          c19Exp,
+          `enum ExtErr\n    Boom(message: String)\nend\n\n` +
+            `#extern(js, module: "./helper.mjs", name: "rejectLater", async: true, throws: ExtErr)\n` +
+            `fn reject_later(ms: Int) -> Int ! {Async, Fail<ExtErr>}\nend\n\n` +
+            `#extern(js, module: "./helper.mjs", name: "resolveLater", async: true, throws: ExtErr)\n` +
+            `fn resolve_later(ms: Int) -> Int ! {Async, Fail<ExtErr>}\nend\n\n` +
+            `effect Step\n    step(x: Int) -> Int\nend\n\n` +
+            `fn statusLabel(s: FiberStatus) -> String\n    match s with\n` +
+            `        Running then "Running"\n        Completed then "Completed"\n` +
+            `        Cancelled then "Cancelled"\n        Failed then "Failed"\n    end\nend\n\n` +
+            `fn cpsReject(ms: Int)\n    handle\n        _ = Step.step(1)\n        reject_later(ms)\n` +
+            `    with\n        Step.step(x) with resume => resume(x)\n    end\nend\n\n` +
+            `fn cpsResolve(ms: Int)\n    handle\n        _ = Step.step(1)\n        resolve_later(ms)\n` +
+            `    with\n        Step.step(x) with resume => resume(x)\n    end\nend\n\n` +
+            `export fn runC19() -> String ! {Async}\n` +
+            `    caughtDirect = Ref.new(false)\n    caughtCps = Ref.new(false)\n` +
+            `    f1 = Async.scope do\n        f = Async.spawn do\n` +
+            `            handle reject_later(35) with\n                fail(Boom(_)) =>\n` +
+            `                    caughtDirect.set(true)\n                    -1\n            end\n` +
+            `        end\n        Async.sleep(10.ms())\n        f.cancel()\n        f\n    end\n` +
+            `    f2 = Async.scope do\n        f = Async.spawn do\n` +
+            `            handle cpsReject(35) with\n                fail(Boom(_)) =>\n` +
+            `                    caughtCps.set(true)\n                    -1\n            end\n` +
+            `        end\n        Async.sleep(10.ms())\n        f.cancel()\n        f\n    end\n` +
+            `    r3 = handle cpsReject(10) with\n        fail(Boom(msg)) => "caught:{msg}"\n` +
+            `        value(_) => "ok"\n    end\n` +
+            `    f4 = Async.scope do\n        f = Async.spawn do\n` +
+            `            handle cpsResolve(35) with\n                fail(Boom(_)) => -1\n            end\n` +
+            `        end\n        Async.sleep(10.ms())\n        f.cancel()\n        f\n    end\n` +
+            `    "{statusLabel(f1.status())}:{caughtDirect.get()}:{statusLabel(f2.status())}:{caughtCps.get()}:{r3}:{statusLabel(f4.status())}"\nend\n`,
+          "utf8"
+        );
+        execFileSync(opts.compilerBin, ["build", c19Exp, "--out-dir", c19Out, "--no-cache"], {
+          cwd: opts.repoRoot,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        fs.writeFileSync(path.join(c19Out, "helper.mjs"), helperSrc, "utf8");
+        const mod = await import(`${pathToFileURL(path.join(c19Out, "c19.mjs")).href}?t=${Date.now()}`);
+        const out = await mod.runC19();
+        assert.equal(out, "Cancelled:false:Cancelled:false:caught:boom:Cancelled");
       }
     });
   }

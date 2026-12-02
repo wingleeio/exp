@@ -1,0 +1,26 @@
+-- feature: p2.lin.affine_resources
+-- expect-error: E0050
+struct Res
+    id: Int
+end
+
+fn Res.close(self)
+    ()
+end
+
+fn consume(r: Res) -> Int
+    r.close()
+    1
+end
+
+fn withStep(f: (Int) -> Int) -> Int
+    f(1)
+end
+
+export fn main()
+    r = Res(id: 1)
+    use _ = withStep()
+    _ = consume(r)
+    _ = consume(r)
+    ()
+end

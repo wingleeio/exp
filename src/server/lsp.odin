@@ -15,8 +15,10 @@ LSP_SCRATCH_ARENA_RESERVE :: uint(16 * 1024 * 1024)
 LSP_IO_ARENA_RESERVE      :: uint(16 * 1024 * 1024)
 
 Lsp_Open_Doc :: struct {
-	uri:  string,
-	path: string,
+	uri:               string,
+	path:              string,
+	idiom_clean_hash:  u64,
+	idiom_clean_valid: bool,
 }
 
 Lsp_Memory_Stats :: struct {
@@ -60,6 +62,7 @@ lsp_server_init :: proc(
 		srv^ = {}
 		return false
 	}
+	srv.ws.emit_js = false
 	srv.ws.emit_source_map = false
 	srv.ws.emit_dts = false
 	if base.virtual_arena_init(&srv.req_arena, LSP_REQ_ARENA_RESERVE) != nil {
@@ -255,7 +258,26 @@ build_doc_diags_with_edits :: proc(
 	for dg in incremental.get_module_diagnostics(&srv.ws, mod_idx) {
 		_ = base.push_diag(out_diags, dg)
 	}
-	_ = exp_fmt.collect_foreign_idiom_edits(srv.ws.modules[mod_idx].source, out_diags, scratch)
+	m := &srv.ws.modules[mod_idx]
+	before_cnt := out_diags.count
+	doc_idx := u32(0)
+	has_doc := false
+	for i := u32(0); i < srv.open_doc_count; i += 1 {
+		if srv.open_docs[i].path == m.path {
+			doc_idx = i
+			has_doc = true
+			break
+		}
+	}
+	if has_doc && before_cnt == 0 && srv.open_docs[doc_idx].idiom_clean_valid &&
+		srv.open_docs[doc_idx].idiom_clean_hash == m.content_hash {
+		return
+	}
+	_ = exp_fmt.collect_foreign_idiom_edits(m.source, out_diags, scratch)
+	if has_doc {
+		srv.open_docs[doc_idx].idiom_clean_hash = m.content_hash
+		srv.open_docs[doc_idx].idiom_clean_valid = (before_cnt == 0 && out_diags.count == 0)
+	}
 }
 
 @(private = "file")

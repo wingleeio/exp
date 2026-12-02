@@ -296,7 +296,7 @@ mcp_tool_sig :: proc(
 	base.builder_init(&bb, scratch)
 	for i := u32(1); i < env.s.fn_defs.count; i += 1 {
 		fd := env.s.fn_defs.items[i]
-		if fd.is_imported {
+		if fd.is_imported || fd.is_synth_default {
 			continue
 		}
 		if sema.format_fn_signature(&env.s, fd.id, &bb) {

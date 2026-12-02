@@ -61,6 +61,206 @@ get_or_create_close_fn :: proc(
 	return cfn
 }
 
+@(private = "file")
+emit_agg_drop_call :: proc(
+	lc: ^Lower_Ctx,
+	sema_ty: base.Type_Id,
+	val_core: base.Core_Id,
+	stmts: ^Dyn_Buf(base.Core_Id),
+) {
+	if !type_is_affine(lc.s, sema_ty) {
+		return
+	}
+	cty := lower_type(lc, sema_ty)
+	cfn := get_or_create_close_fn(lc, sema_ty, cty, {})
+	if cfn == base.INVALID_FUNC {
+		return
+	}
+	args := [1]base.Core_Id{val_core}
+	call, _ := core_ir.emit_call_direct(lc.b, cfn, args[:], nil, lc.cty_unit, {}, {}, .Pure, {})
+	_, _ = buf_push(stmts, lc.scratch, call)
+}
+
+@(private = "file")
+emit_agg_drop_variant :: proc(
+	lc: ^Lower_Ctx,
+	ploc: core_ir.Local_Id,
+	pc: Pending_Closure,
+	stmts: ^Dyn_Buf(base.Core_Id),
+) {
+	s := lc.s
+	td_id := Type_Def_Id(s.tp.a.items[u32(pc.fn_type)])
+	td := s.type_defs.items[u32(td_id)]
+	targs := get_nominal_args(&s.tp, pc.fn_type)
+	if td.ctors_len == 1 {
+		cd := s.ctor_defs.items[td.ctors_start]
+		for f := i32(cd.fields_len) - 1; f >= 0; f -= 1 {
+			raw_ft := s.field_defs.items[cd.fields_start + u32(f)].type_id
+			ft := subst_gen_args(s, raw_ft, targs) if len(targs) > 0 else raw_ft
+			if !type_is_affine(s, ft) {
+				continue
+			}
+			vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+			fv, _ := core_ir.emit_variant_field(lc.b, vg, u32(cd.tag), u32(f), lower_type(lc, ft), {})
+			emit_agg_drop_call(lc, ft, fv, stmts)
+		}
+		return
+	}
+	arms: Dyn_Buf(core_ir.Switch_Tag_Arm)
+	buf_init(&arms, u32(td.ctors_len))
+	defer buf_destroy(&arms, lc.scratch)
+	for ci := u32(0); ci < u32(td.ctors_len); ci += 1 {
+		cd := s.ctor_defs.items[td.ctors_start + ci]
+		arm_stmts: Dyn_Buf(base.Core_Id)
+		buf_init(&arm_stmts, 4)
+		defer buf_destroy(&arm_stmts, lc.scratch)
+		for f := i32(cd.fields_len) - 1; f >= 0; f -= 1 {
+			raw_ft := s.field_defs.items[cd.fields_start + u32(f)].type_id
+			ft := subst_gen_args(s, raw_ft, targs) if len(targs) > 0 else raw_ft
+			if !type_is_affine(s, ft) {
+				continue
+			}
+			vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+			fv, _ := core_ir.emit_variant_field(lc.b, vg, u32(cd.tag), u32(f), lower_type(lc, ft), {})
+			emit_agg_drop_call(lc, ft, fv, &arm_stmts)
+		}
+		_, _ = buf_push(&arm_stmts, lc.scratch, emit_unit(lc, {}))
+		abody, _ := core_ir.emit_seq(lc.b, buf_slice(&arm_stmts), lc.cty_unit, {})
+		_, _ = buf_push(&arms, lc.scratch, core_ir.Switch_Tag_Arm{tag = u32(cd.tag), body = abody})
+	}
+	vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+	sw, _ := core_ir.emit_switch_tag(lc.b, vg, buf_slice(&arms), emit_unit(lc, {}), lc.cty_unit, {})
+	_, _ = buf_push(stmts, lc.scratch, sw)
+}
+
+@(private = "file")
+emit_agg_drop_option :: proc(
+	lc: ^Lower_Ctx,
+	ploc: core_ir.Local_Id,
+	pc: Pending_Closure,
+	stmts: ^Dyn_Buf(base.Core_Id),
+) {
+	elem := base.Type_Id(lc.s.tp.a.items[u32(pc.fn_type)])
+	if !type_is_affine(lc.s, elem) {
+		return
+	}
+	vg1, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+	is_s, _ := core_ir.emit_node(
+		lc.b, .Option_Is_Some, lc.cty_bool, core_ir.Core_Node_Data{a = u32(vg1)}, {}, {}, .Pure, {},
+	)
+	vg2, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+	uw, _ := core_ir.emit_node(
+		lc.b, .Option_Unwrap, lower_type(lc, elem), core_ir.Core_Node_Data{a = u32(vg2)},
+		{}, {}, .Pure, {},
+	)
+	then_s: Dyn_Buf(base.Core_Id)
+	buf_init(&then_s, 2)
+	defer buf_destroy(&then_s, lc.scratch)
+	emit_agg_drop_call(lc, elem, uw, &then_s)
+	_, _ = buf_push(&then_s, lc.scratch, emit_unit(lc, {}))
+	tb, _ := core_ir.emit_seq(lc.b, buf_slice(&then_s), lc.cty_unit, {})
+	br, _ := core_ir.emit_if(lc.b, is_s, tb, emit_unit(lc, {}), lc.cty_unit, {})
+	_, _ = buf_push(stmts, lc.scratch, br)
+}
+
+@(private = "file")
+emit_agg_drop_map :: proc(
+	lc: ^Lower_Ctx,
+	ploc: core_ir.Local_Id,
+	pc: Pending_Closure,
+	stmts: ^Dyn_Buf(base.Core_Id),
+) {
+	s := lc.s
+	kt := base.Type_Id(s.tp.a.items[u32(pc.fn_type)])
+	vt := base.Type_Id(s.tp.b.items[u32(pc.fn_type)])
+	if !type_is_affine(s, kt) && !type_is_affine(s, vt) {
+		return
+	}
+	pair := [2]base.Type_Id{kt, vt}
+	pair_sema, _ := tp_new_tuple(&s.tp, pair[:])
+	pair_cty := lower_type(lc, pair_sema)
+	iloc, _ := core_ir.add_func_local(lc.b, pc.core_fn, core_ir.Core_Local{
+		name = make_synth_sym(lc, "__dm"), type_id = pair_cty,
+	})
+	bs: Dyn_Buf(base.Core_Id)
+	buf_init(&bs, 4)
+	defer buf_destroy(&bs, lc.scratch)
+	if type_is_affine(s, vt) {
+		ig, _ := core_ir.emit_local_get(lc.b, iloc, pair_cty, {})
+		ev, _ := core_ir.emit_node(
+			lc.b, .Tuple_Get, lower_type(lc, vt), core_ir.Core_Node_Data{a = u32(ig), b = 1},
+			{}, {}, .Pure, {},
+		)
+		emit_agg_drop_call(lc, vt, ev, &bs)
+	}
+	if type_is_affine(s, kt) {
+		ig, _ := core_ir.emit_local_get(lc.b, iloc, pair_cty, {})
+		ek, _ := core_ir.emit_node(
+			lc.b, .Tuple_Get, lower_type(lc, kt), core_ir.Core_Node_Data{a = u32(ig), b = 0},
+			{}, {}, .Pure, {},
+		)
+		emit_agg_drop_call(lc, kt, ek, &bs)
+	}
+	_, _ = buf_push(&bs, lc.scratch, emit_unit(lc, {}))
+	lb, _ := core_ir.emit_seq(lc.b, buf_slice(&bs), lc.cty_unit, {})
+	vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+	ex := [3]u32{u32(iloc), u32(vg), u32(lb)}
+	es, _ := core_ir.push_extra(lc.b, ex[:])
+	lp, _ := core_ir.emit_node(
+		lc.b, .Loop_For_Each, lc.cty_unit, core_ir.Core_Node_Data{a = es}, {}, {}, .Pure, {},
+	)
+	_, _ = buf_push(stmts, lc.scratch, lp)
+}
+
+@(private = "file")
+emit_agg_drop_coll :: proc(
+	lc: ^Lower_Ctx,
+	ploc: core_ir.Local_Id,
+	pc: Pending_Closure,
+	k: Type_Kind,
+	stmts: ^Dyn_Buf(base.Core_Id),
+) {
+	s := lc.s
+	if k == .Option {
+		emit_agg_drop_option(lc, ploc, pc, stmts)
+		return
+	}
+	if k == .Distinct {
+		td := s.type_defs.items[s.tp.a.items[u32(pc.fn_type)]]
+		vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+		emit_agg_drop_call(lc, td.underlying_type, vg, stmts)
+		return
+	}
+	if k == .List || k == .Vector {
+		elem := base.Type_Id(s.tp.a.items[u32(pc.fn_type)])
+		if !type_is_affine(s, elem) {
+			return
+		}
+		ecty := lower_type(lc, elem)
+		iloc, _ := core_ir.add_func_local(lc.b, pc.core_fn, core_ir.Core_Local{
+			name = make_synth_sym(lc, "__di"), type_id = ecty,
+		})
+		ig, _ := core_ir.emit_local_get(lc.b, iloc, ecty, {})
+		bs: Dyn_Buf(base.Core_Id)
+		buf_init(&bs, 2)
+		defer buf_destroy(&bs, lc.scratch)
+		emit_agg_drop_call(lc, elem, ig, &bs)
+		_, _ = buf_push(&bs, lc.scratch, emit_unit(lc, {}))
+		lb, _ := core_ir.emit_seq(lc.b, buf_slice(&bs), lc.cty_unit, {})
+		vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
+		ex := [3]u32{u32(iloc), u32(vg), u32(lb)}
+		es, _ := core_ir.push_extra(lc.b, ex[:])
+		lp, _ := core_ir.emit_node(
+			lc.b, .Loop_For_Each, lc.cty_unit, core_ir.Core_Node_Data{a = es}, {}, {}, .Pure, {},
+		)
+		_, _ = buf_push(stmts, lc.scratch, lp)
+		return
+	}
+	if k == .Map {
+		emit_agg_drop_map(lc, ploc, pc, stmts)
+	}
+}
+
 lower_pending_agg_drop_fn :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	s := lc.s
 	ploc, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
@@ -76,18 +276,12 @@ lower_pending_agg_drop_fn :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 			if !type_is_affine(s, elems[i]) {
 				continue
 			}
-			ecty := lower_type(lc, elems[i])
-			cfn := get_or_create_close_fn(lc, elems[i], ecty, {})
-			if cfn == base.INVALID_FUNC {
-				continue
-			}
 			vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
 			eg, _ := core_ir.emit_node(
-				lc.b, .Tuple_Get, ecty, core_ir.Core_Node_Data{a = u32(vg), b = u32(i)}, {}, {}, .Pure, {},
+				lc.b, .Tuple_Get, lower_type(lc, elems[i]),
+				core_ir.Core_Node_Data{a = u32(vg), b = u32(i)}, {}, {}, .Pure, {},
 			)
-			args := [1]base.Core_Id{eg}
-			call, _ := core_ir.emit_call_direct(lc.b, cfn, args[:], nil, lc.cty_unit, {}, {}, .Pure, {})
-			_, _ = buf_push(&stmts, lc.scratch, call)
+			emit_agg_drop_call(lc, elems[i], eg, &stmts)
 		}
 	} else if k == .Record {
 		row := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(pc.fn_type)]))
@@ -100,17 +294,16 @@ lower_pending_agg_drop_fn :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 			if !type_is_affine(s, sl[i].payload) {
 				continue
 			}
-			fcty := lower_type(lc, sl[i].payload)
-			cfn := get_or_create_close_fn(lc, sl[i].payload, fcty, {})
-			if cfn == base.INVALID_FUNC {
-				continue
-			}
 			vg, _ := core_ir.emit_local_get(lc.b, ploc, pc.body_ty, {})
-			fg, _ := core_ir.emit_record_get(lc.b, vg, sl[i].label_sym, u32(i), fcty, {})
-			args := [1]base.Core_Id{fg}
-			call, _ := core_ir.emit_call_direct(lc.b, cfn, args[:], nil, lc.cty_unit, {}, {}, .Pure, {})
-			_, _ = buf_push(&stmts, lc.scratch, call)
+			fg, _ := core_ir.emit_record_get(
+				lc.b, vg, sl[i].label_sym, u32(i), lower_type(lc, sl[i].payload), {},
+			)
+			emit_agg_drop_call(lc, sl[i].payload, fg, &stmts)
 		}
+	} else if k == .Variant {
+		emit_agg_drop_variant(lc, ploc, pc, &stmts)
+	} else {
+		emit_agg_drop_coll(lc, ploc, pc, k, &stmts)
 	}
 	_, _ = buf_push(&stmts, lc.scratch, emit_unit(lc, {}))
 	body, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), lc.cty_unit, {})

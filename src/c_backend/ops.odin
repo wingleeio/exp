@@ -121,6 +121,8 @@ emit_unary_expr :: proc(em: ^C_Emitter, uop: core_ir.Core_Unary_Op, tid: u32) ->
 		return c_str(em, "exp_bool(!") && c_temp_name(em, tid) && c_str(em, ".v.b)")
 	case .Bit_Not:
 		return c_str(em, "exp_int(~") && c_temp_name(em, tid) && c_str(em, ".v.i)")
+	case .Int_To_Float:
+		return c_str(em, "exp_float((double)") && c_temp_name(em, tid) && c_str(em, ".v.i)")
 	}
 	unreachable()
 }
@@ -457,9 +459,17 @@ emit_list_op_from_temps :: proc(em: ^C_Emitter, id: base.Core_Id, ts: []u32) -> 
 		return c_str(em, "exp_list_push(") && c_temp_name(em, ts[0]) && c_str(em, ", ") &&
 			c_temp_name(em, ts[1]) && c_byte(em, ')')
 	case .Pop:
-		as_t := "true" if ty_kind == .Tuple else "false"
+		pm := "0"
+		if ty_kind == .Tuple {
+			pm = "1"
+		} else if ty_kind == .Option {
+			et := mod.types_table[u32(node_ty)].elem_type
+			if int(u32(et)) < len(mod.types_table) && mod.types_table[u32(et)].kind == .Tuple {
+				pm = "2"
+			}
+		}
 		return c_str(em, "exp_seq_pop_res(exp_as_list(") && c_temp_name(em, ts[0]) &&
-			c_str(em, "), ") && c_str(em, as_t) && c_byte(em, ')')
+			c_str(em, "), ") && c_str(em, pm) && c_str(em, ", VAL_LIST)")
 	case .Append:
 		return c_str(em, "exp_list_concat(") && c_temp_name(em, ts[0]) && c_str(em, ", ") &&
 			c_temp_name(em, ts[1]) && c_byte(em, ')')
@@ -533,9 +543,17 @@ emit_vec_op_from_temps :: proc(em: ^C_Emitter, id: base.Core_Id, ts: []u32) -> b
 		return c_str(em, "exp_vec_push(") && c_temp_name(em, ts[0]) && c_str(em, ", ") &&
 			c_temp_name(em, ts[1]) && c_byte(em, ')')
 	case .Pop:
-		as_t := "true" if ty_kind == .Tuple else "false"
+		pm := "0"
+		if ty_kind == .Tuple {
+			pm = "1"
+		} else if ty_kind == .Option {
+			et := mod.types_table[u32(node_ty)].elem_type
+			if int(u32(et)) < len(mod.types_table) && mod.types_table[u32(et)].kind == .Tuple {
+				pm = "2"
+			}
+		}
 		return c_str(em, "exp_seq_pop_res(exp_as_vec(") && c_temp_name(em, ts[0]) &&
-			c_str(em, "), ") && c_str(em, as_t) && c_byte(em, ')')
+			c_str(em, "), ") && c_str(em, pm) && c_str(em, ", VAL_VEC)")
 	case .Len:
 		return c_str(em, "exp_int((int64_t)exp_as_vec(") && c_temp_name(em, ts[0]) &&
 			c_str(em, ")->len)")

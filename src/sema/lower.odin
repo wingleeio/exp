@@ -53,6 +53,13 @@ Agg_Drop_Entry :: struct {
 	drop_fn: base.Func_Id,
 }
 
+Inst_Variant_Entry :: struct {
+	td_id:      u32,
+	args_start: u32,
+	args_len:   u16,
+	core_ty:    base.Type_Id,
+}
+
 Pending_Closure :: struct {
 	kind:           Pending_Closure_Kind,
 	core_fn:        base.Func_Id,
@@ -92,7 +99,7 @@ Lower_Ctx :: struct {
 	cty_range:         base.Type_Id,
 	cty_poly:          base.Type_Id,
 	cty_error_union:   base.Type_Id,
-	sema_to_core_type: []base.Type_Id,
+	sema_to_core_type: Dyn_Buf(base.Type_Id),
 	type_def_to_core:  []base.Type_Id,
 	eff_def_to_core:   []base.Effect_Id,
 	hdl_def_to_core:   []base.Handler_Id,
@@ -124,8 +131,13 @@ Lower_Ctx :: struct {
 	active_caps:       Dyn_Buf(Active_Eff_Cap),
 	escape_routes:     Dyn_Buf(Active_Escape_Route),
 	agg_drop_fns:      Dyn_Buf(Agg_Drop_Entry),
-	depth:             u32,
-	failed:            bool,
+	inst_variants:      Dyn_Buf(Inst_Variant_Entry),
+	inst_variant_args:  Dyn_Buf(base.Type_Id),
+	call_inst_eff_idx:  Sym_Index,
+	call_dict_site_idx: Sym_Index,
+	cur_tparam_syms:    []base.Str_Id,
+	depth:              u32,
+	failed:             bool,
 }
 
 lc_set_local :: proc(lc: ^Lower_Ctx, idx: u32, cloc: core_ir.Local_Id) {
@@ -208,10 +220,15 @@ lower_type :: proc(lc: ^Lower_Ctx, raw_ty: base.Type_Id, depth: u32 = 0) -> base
 	s := lc.s
 	ty := resolve_type_root(&s.tp, raw_ty)
 	idx := u32(ty)
-	if int(idx) >= len(lc.sema_to_core_type) {
+	if idx >= s.tp.kinds.count {
 		return lc.cty_poly
 	}
-	if cached := lc.sema_to_core_type[idx]; cached != base.INVALID_TYPE {
+	for lc.sema_to_core_type.count <= idx {
+		if _, ok := buf_push(&lc.sema_to_core_type, lc.scratch, base.INVALID_TYPE); !ok {
+			return lc.cty_poly
+		}
+	}
+	if cached := lc.sema_to_core_type.items[idx]; cached != base.INVALID_TYPE {
 		return cached
 	}
 	k := s.tp.kinds.items[idx]
@@ -219,8 +236,33 @@ lower_type :: proc(lc: ^Lower_Ctx, raw_ty: base.Type_Id, depth: u32 = 0) -> base
 	if res == base.INVALID_TYPE {
 		res = lc.cty_poly
 	}
-	lc.sema_to_core_type[idx] = res
+	lc.sema_to_core_type.items[idx] = res
 	return res
+}
+
+@(private = "file")
+lower_fn_type_abi :: proc(lc: ^Lower_Ctx, fd: Fn_Type_Desc) -> core_ir.Abi_Mode {
+	s := lc.s
+	fl: core_ir.Effect_Flags = {}
+	es: Dyn_Buf(Row_Entry)
+	buf_init(&es, u32(MAX_ROW_LEN))
+	defer buf_destroy(&es, lc.scratch)
+	_, _, _ = flatten_row(&s.uc, fd.effect_row, &es)
+	for e in buf_slice(&es) {
+		if eid, ok := find_eff_def(s, e.label_sym); ok {
+			if eid == s.eff_async_id {
+				fl += {.Async}
+			} else if int(u32(eid)) < len(lc.eff_is_multi) && lc.eff_is_multi[u32(eid)] {
+				fl += {.Multi_Shot}
+			} else if int(u32(eid)) < len(lc.eff_is_control) && lc.eff_is_control[u32(eid)] {
+				fl += {.One_Shot}
+			}
+		}
+	}
+	if row_has_fail_flag(s, fd.error_row) {
+		fl += {.Fail}
+	}
+	return core_ir.compute_abi_mode(fl)
 }
 
 @(private = "file")
@@ -249,8 +291,8 @@ lower_type_uncached :: proc(
 		return lc.cty_bytes
 	case .Range:
 		return lc.cty_range
-	case .Var, .Gen, .Rigid, .Link:
-		return lc.cty_poly
+	case .Var, .Link, .Gen, .Rigid:
+		return lower_poly_type(lc, idx, k)
 	case .Option:
 		el := lower_type(lc, base.Type_Id(s.tp.a.items[idx]), depth + 1)
 		t, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{kind = .Option, elem_type = el})
@@ -274,19 +316,115 @@ lower_type_uncached :: proc(
 			kind = .Map, elem_type = kt, value_type = vt,
 		})
 		return t
-	case .Distinct:
-		td := s.type_defs.items[s.tp.a.items[idx]]
-		return lower_type(lc, td.underlying_type, depth + 1)
-	case .Variant, .Opaque_Extern, .App:
+	case .Distinct, .Opaque_Extern, .App:
 		td_id := s.tp.a.items[idx]
 		if int(td_id) < len(lc.type_def_to_core) && lc.type_def_to_core[td_id] != base.INVALID_TYPE {
 			return lc.type_def_to_core[td_id]
 		}
 		return lc.cty_poly
+	case .Variant:
+		return lower_variant_type(lc, ty, depth)
 	case .Tuple, .Record, .Fn, .Handler, .Error_Union, .Fail_Set, .Fiber, .Channel, .Semaphore:
 		return lower_compound_type(lc, ty, k, depth)
 	}
 	unreachable()
+}
+
+@(private = "file")
+lower_poly_type :: proc(lc: ^Lower_Ctx, idx: u32, k: Type_Kind) -> base.Type_Id {
+	if k == .Gen {
+		return lower_poly_var_index(lc, u16(lc.s.tp.a.items[idx]))
+	}
+	if k == .Rigid {
+		rsym := base.Str_Id(lc.s.tp.a.items[idx])
+		for sym, pi in lc.cur_tparam_syms {
+			if sym == rsym {
+				return lower_poly_var_index(lc, u16(pi))
+			}
+		}
+	}
+	return lc.cty_poly
+}
+
+@(private = "package")
+core_type_kind :: proc(lc: ^Lower_Ctx, ty: base.Type_Id) -> core_ir.Core_Type_Kind {
+	if u32(ty) == 0 || u32(ty) >= lc.b.types_table.count {
+		return .Unit
+	}
+	return lc.b.types_table.items[u32(ty)].kind
+}
+
+@(private = "file")
+lower_poly_var_index :: proc(lc: ^Lower_Ctx, idx: u16) -> base.Type_Id {
+	if idx == 0 {
+		return lc.cty_poly
+	}
+	t, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{kind = .Poly_Var, poly_var_index = idx})
+	return t
+}
+
+@(private = "file")
+lower_variant_type :: proc(lc: ^Lower_Ctx, ty: base.Type_Id, depth: u32) -> base.Type_Id {
+	s := lc.s
+	td_id := s.tp.a.items[u32(ty)]
+	if int(td_id) >= len(lc.type_def_to_core) || lc.type_def_to_core[td_id] == base.INVALID_TYPE {
+		return lc.cty_poly
+	}
+	args := get_nominal_args(&s.tp, ty)
+	td := s.type_defs.items[td_id]
+	if len(args) == 0 || td.tparams_len == 0 {
+		return lc.type_def_to_core[td_id]
+	}
+	has_concrete := false
+	cargs: Dyn_Buf(base.Type_Id)
+	buf_init(&cargs, u32(len(args)))
+	defer buf_destroy(&cargs, lc.scratch)
+	for a in args {
+		ct := lower_type(lc, a, depth + 1)
+		_, _ = buf_push(&cargs, lc.scratch, ct)
+		if lc.b.types_table.items[u32(ct)].kind != .Poly_Var {
+			has_concrete = true
+		}
+	}
+	if !has_concrete {
+		return lc.type_def_to_core[td_id]
+	}
+	csl := buf_slice(&cargs)
+	for entry in buf_slice(&lc.inst_variants) {
+		if entry.td_id != td_id || int(entry.args_len) != len(csl) {
+			continue
+		}
+		match := true
+		for j := 0; j < len(csl); j += 1 {
+			if lc.inst_variant_args.items[entry.args_start + u32(j)] != csl[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return entry.core_ty
+		}
+	}
+	cfn := lc.fn_def_to_core[u32(td.close_fn)] if td.close_fn != INVALID_FN_DEF else base.INVALID_FUNC
+	gstart, glen, _ := core_ir.add_type_id_list(lc.b, csl)
+	tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+		kind               = .Variant,
+		name               = td.name,
+		is_affine          = td.is_affine,
+		close_fn           = cfn,
+		generic_base       = lc.type_def_to_core[td_id],
+		generic_args_start = gstart,
+		generic_args_len   = glen,
+	})
+	astart := lc.inst_variant_args.count
+	for ct in csl {
+		_, _ = buf_push(&lc.inst_variant_args, lc.scratch, ct)
+	}
+	_, _ = buf_push(&lc.inst_variants, lc.scratch, Inst_Variant_Entry{
+		td_id = td_id, args_start = astart, args_len = u16(len(csl)), core_ty = tid,
+	})
+	populate_core_variant_ctors(lc, tid, td, args, depth + 1)
+	return tid
 }
 
 @(private = "file")
@@ -325,8 +463,10 @@ lower_compound_type :: proc(
 		}
 		p_start, p_len, _ := core_ir.add_type_id_list(lc.b, buf_slice(&ps))
 		ret := lower_type(lc, fd.ret_type, depth + 1)
+		fn_abi := lower_fn_type_abi(lc, fd)
 		t, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
 			kind = .Fn, fn_params_start = p_start, fn_params_len = p_len, fn_ret = ret,
+			fn_abi_mode = fn_abi,
 		})
 		return t
 	case .Fiber:
@@ -361,6 +501,13 @@ lower_compound_type :: proc(
 lower_record_type :: proc(lc: ^Lower_Ctx, ty: base.Type_Id, depth: u32) -> base.Type_Id {
 	s := lc.s
 	idx := u32(ty)
+	if td_id := s.tp.b.items[idx]; td_id != 0 {
+		td := s.type_defs.items[td_id]
+		if td.tparams_len == 0 && int(td_id) < len(lc.type_def_to_core) &&
+			lc.type_def_to_core[td_id] != base.INVALID_TYPE {
+			return lc.type_def_to_core[td_id]
+		}
+	}
 	row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[idx]))
 	entries: Dyn_Buf(Row_Entry)
 	buf_init(&entries, 64)
@@ -394,23 +541,37 @@ reserve_nominal_types :: proc(lc: ^Lower_Ctx) {
 		switch td.kind {
 		case .Variant, .Struct:
 			tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
-				kind = .Variant, name = td.name, is_affine = td.is_affine,
+				kind             = .Variant,
+				name             = td.name,
+				is_affine        = td.is_affine,
+				generic_args_len = td.tparams_len,
 			})
 			lc.type_def_to_core[i] = tid
 		case .Record:
-			tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{kind = .Record, name = td.name})
+			tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+				kind = .Record, name = td.name, generic_args_len = td.tparams_len,
+			})
 			lc.type_def_to_core[i] = tid
 		case .Opaque_Extern:
 			tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
 				kind = .Opaque_Extern, name = td.name, is_host_handle = true,
 			})
 			lc.type_def_to_core[i] = tid
-		case .Invalid, .Alias, .Distinct:
+		case .Distinct:
+			tid, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+				kind = .Int, name = td.name, is_erased_distinct = true, is_affine = td.is_affine,
+			})
+			lc.type_def_to_core[i] = tid
+		case .Invalid, .Alias:
 		}
 	}
+	dist_done := make([]bool, s.type_defs.count, lc.scratch)
+	defer delete(dist_done, lc.scratch)
 	for i := u32(1); i < s.type_defs.count; i += 1 {
 		td := s.type_defs.items[i]
-		if td.kind == .Distinct || td.kind == .Alias {
+		if td.kind == .Distinct {
+			populate_distinct_type_def(lc, i, dist_done, 0)
+		} else if td.kind == .Alias {
 			lc.type_def_to_core[i] = lower_type(lc, td.underlying_type)
 		} else if td.kind == .Record {
 			populate_core_record_type_def(lc, i, td)
@@ -418,6 +579,29 @@ reserve_nominal_types :: proc(lc: ^Lower_Ctx) {
 			populate_core_variant_type_def(lc, i, td)
 		}
 	}
+}
+
+@(private = "file")
+populate_distinct_type_def :: proc(lc: ^Lower_Ctx, idx: u32, done: []bool, depth: u32) {
+	if idx == 0 || int(idx) >= len(done) || done[idx] || depth >= 32 {
+		return
+	}
+	done[idx] = true
+	td := lc.s.type_defs.items[idx]
+	if td.kind != .Distinct {
+		return
+	}
+	ut := resolve_type_root(&lc.s.tp, td.underlying_type)
+	if ut != base.INVALID_TYPE && lc.s.tp.kinds.items[u32(ut)] == .Distinct {
+		populate_distinct_type_def(lc, lc.s.tp.a.items[u32(ut)], done, depth + 1)
+	}
+	under := lower_type(lc, td.underlying_type)
+	udesc := lc.b.types_table.items[u32(under)]
+	udesc.name = td.name
+	udesc.underlying_type = under
+	udesc.is_erased_distinct = true
+	udesc.is_affine = td.is_affine || udesc.is_affine
+	lc.b.types_table.items[u32(lc.type_def_to_core[idx])] = udesc
 }
 
 sort_field_def_indices :: proc(lc: ^Lower_Ctx, td: Type_Def, out: ^Dyn_Buf(u32)) {
@@ -447,6 +631,11 @@ sort_field_def_indices :: proc(lc: ^Lower_Ctx, td: Type_Def, out: ^Dyn_Buf(u32))
 @(private = "file")
 populate_core_record_type_def :: proc(lc: ^Lower_Ctx, idx: u32, td: Type_Def) {
 	s := lc.s
+	prev_tp := lc.cur_tparam_syms
+	if td.tparams_len > 0 && td.tparams_start + u32(td.tparams_len) <= s.tparam_syms.count {
+		lc.cur_tparam_syms = s.tparam_syms.items[td.tparams_start:td.tparams_start + u32(td.tparams_len)]
+	}
+	defer lc.cur_tparam_syms = prev_tp
 	order: Dyn_Buf(u32)
 	buf_init(&order, u32(td.fields_len))
 	defer buf_destroy(&order, lc.scratch)
@@ -467,7 +656,13 @@ populate_core_record_type_def :: proc(lc: ^Lower_Ctx, idx: u32, td: Type_Def) {
 }
 
 @(private = "file")
-populate_core_variant_type_def :: proc(lc: ^Lower_Ctx, idx: u32, td: Type_Def) {
+populate_core_variant_ctors :: proc(
+	lc: ^Lower_Ctx,
+	core_tid: base.Type_Id,
+	td: Type_Def,
+	subst_args: []base.Type_Id,
+	depth: u32,
+) {
 	s := lc.s
 	ctors: Dyn_Buf(core_ir.Core_Ctor_Desc)
 	buf_init(&ctors, 32)
@@ -480,8 +675,9 @@ populate_core_variant_type_def :: proc(lc: ^Lower_Ctx, idx: u32, td: Type_Def) {
 		buf_clear(&fs)
 		for f := u32(0); f < u32(cd.fields_len); f += 1 {
 			fd := s.field_defs.items[cd.fields_start + f]
+			fty := subst_gen_args(s, fd.type_id, subst_args) if len(subst_args) > 0 else fd.type_id
 			_, _ = buf_push(&fs, lc.scratch, core_ir.Core_Type_Field{
-				name = fd.name, type_id = lower_type(lc, fd.type_id),
+				name = fd.name, type_id = lower_type(lc, fty, depth),
 			})
 		}
 		fstart, flen, _ := core_ir.add_type_fields(lc.b, buf_slice(&fs))
@@ -491,9 +687,19 @@ populate_core_variant_type_def :: proc(lc: ^Lower_Ctx, idx: u32, td: Type_Def) {
 		})
 	}
 	cstart, clen, _ := core_ir.add_type_ctors(lc.b, buf_slice(&ctors))
-	tid := u32(lc.type_def_to_core[idx])
-	lc.b.types_table.items[tid].ctors_start = cstart
-	lc.b.types_table.items[tid].ctors_len = clen
+	lc.b.types_table.items[u32(core_tid)].ctors_start = cstart
+	lc.b.types_table.items[u32(core_tid)].ctors_len = clen
+}
+
+@(private = "file")
+populate_core_variant_type_def :: proc(lc: ^Lower_Ctx, idx: u32, td: Type_Def) {
+	s := lc.s
+	prev_tp := lc.cur_tparam_syms
+	if td.tparams_len > 0 && td.tparams_start + u32(td.tparams_len) <= s.tparam_syms.count {
+		lc.cur_tparam_syms = s.tparam_syms.items[td.tparams_start:td.tparams_start + u32(td.tparams_len)]
+	}
+	defer lc.cur_tparam_syms = prev_tp
+	populate_core_variant_ctors(lc, lc.type_def_to_core[idx], td, nil, 0)
 }
 
 @(private = "file")
@@ -555,11 +761,23 @@ reserve_all_funcs_and_globals :: proc(lc: ^Lower_Ctx) {
 		gid, _ := core_ir.add_global(lc.b, bd.name, gty, base.INVALID_CORE, gflags, bd.span)
 		lc.bind_def_to_core[i] = gid
 	}
+	bind_type_close_fns(lc)
+}
+
+@(private = "file")
+bind_type_close_fns :: proc(lc: ^Lower_Ctx) {
+	s := lc.s
 	for i := u32(1); i < s.type_defs.count; i += 1 {
 		td := s.type_defs.items[i]
 		if td.close_fn != INVALID_FN_DEF && lc.type_def_to_core[i] != base.INVALID_TYPE {
 			ctid := u32(lc.type_def_to_core[i])
 			lc.b.types_table.items[ctid].close_fn = lc.fn_def_to_core[u32(td.close_fn)]
+		}
+	}
+	for iv in buf_slice(&lc.inst_variants) {
+		td := s.type_defs.items[iv.td_id]
+		if td.close_fn != INVALID_FN_DEF {
+			lc.b.types_table.items[u32(iv.core_ty)].close_fn = lc.fn_def_to_core[u32(td.close_fn)]
 		}
 	}
 }
@@ -579,7 +797,7 @@ try_lower_simple_const :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> (base.Core
 	case .Lit_Int:
 		ty := lower_type(lc, s.node_types[u32(node)])
 		val := get_ast_int_val(s, node)
-		if ty == lc.cty_float {
+		if core_type_kind(lc, ty) == .Float {
 			id, _ := core_ir.emit_const_float(lc.b, lc.cty_float, f64(val), sp)
 			return id, true
 		}
@@ -657,6 +875,18 @@ add_fn_dict_cap_params :: proc(lc: ^Lower_Ctx, cfn: base.Func_Id, fd: Fn_Def) {
 }
 
 @(private = "file")
+mark_fn_no_uip_if_clean :: proc(lc: ^Lower_Ctx, cfn: base.Func_Id, start_op: u32) {
+	end_op := lc.b.node_count
+	for i := start_op; i < end_op; i += 1 {
+		op := lc.b.ops[i]
+		if op == .Record_Update || op == .List_Set {
+			return
+		}
+	}
+	lc.b.funcs.items[u32(cfn)].no_uip_ops = true
+}
+
+@(private = "file")
 lower_single_local_fn :: proc(
 	lc: ^Lower_Ctx,
 	fn_id: Fn_Def_Id,
@@ -666,6 +896,7 @@ lower_single_local_fn :: proc(
 ) {
 	s := lc.s
 	fd := s.fn_defs.items[u32(fn_id)]
+	start_op := lc.b.node_count
 	lc.cur_core_fn = cfn
 	fn_desc := lc.b.funcs.items[u32(cfn)]
 	lc.cur_fn_is_cps = fn_desc.abi_mode == .Cps || fn_desc.abi_mode == .Async_Cps
@@ -717,6 +948,26 @@ lower_single_local_fn :: proc(
 		body_core, _ = core_ir.emit_seq(lc.b, buf_slice(&box_stmts), rty, fd.span)
 	}
 	core_ir.set_func_body(lc.b, cfn, body_core)
+	mark_fn_no_uip_if_clean(lc, cfn, start_op)
+}
+
+@(private = "file")
+lower_synth_default_fn :: proc(lc: ^Lower_Ctx, fd: Fn_Def, cfn: base.Func_Id) {
+	start_op := lc.b.node_count
+	lc.cur_core_fn = cfn
+	lc.cur_fn_is_cps = false
+	lc.cur_fn_eff_flags = {}
+	lc.cur_spec_async = false
+	lc.cur_spec_fail = false
+	lc.tail_barrier = 0
+	buf_clear(&lc.cur_dict_params)
+	buf_clear(&lc.active_caps)
+	buf_clear(&lc.escape_routes)
+	lc_reset_locals(lc)
+	core_ir.begin_func_locals(lc.b, cfn)
+	body := lower_expr(lc, fd.ast_node)
+	core_ir.set_func_body(lc.b, cfn, body)
+	mark_fn_no_uip_if_clean(lc, cfn, start_op)
 }
 
 @(private = "file")
@@ -725,6 +976,10 @@ lower_all_local_fns :: proc(lc: ^Lower_Ctx) {
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
 		if fd.is_imported || (.Extern in fd.attrs) || fd.ast_node == base.INVALID_NODE {
+			continue
+		}
+		if fd.is_synth_default {
+			lower_synth_default_fn(lc, fd, lc.fn_def_to_core[i])
 			continue
 		}
 		lower_single_local_fn(lc, Fn_Def_Id(i), lc.fn_def_to_core[i], false, false)
@@ -890,9 +1145,13 @@ init_lower_ctx_bufs :: proc(lc: ^Lower_Ctx, s: ^Sema, scratch_alloc: mem.Allocat
 	buf_init(&lc.escape_routes)
 	buf_init(&lc.agg_drop_fns)
 	buf_init(&lc.touched_locals)
-	ok0, ok1, ok2, ok3, ok4, ok5, ok6: bool
+	buf_init(&lc.sema_to_core_type, max(u32(64), s.tp.kinds.count * 2 + 64))
+	_, ok0 := buf_reserve(&lc.sema_to_core_type, scratch_alloc, s.tp.kinds.count)
+	if ok0 {
+		mem.zero_slice(buf_slice(&lc.sema_to_core_type))
+	}
+	ok1, ok2, ok3, ok4, ok5, ok6: bool
 	ok7, ok8, ok9, ok10, ok11, ok12, ok13: bool
-	lc.sema_to_core_type, ok0 = alloc_zero_slice(scratch_alloc, base.Type_Id, s.tp.kinds.count)
 	lc.type_def_to_core, ok1 = alloc_zero_slice(scratch_alloc, base.Type_Id, s.type_defs.count)
 	lc.fn_def_to_core, ok2 = alloc_zero_slice(scratch_alloc, base.Func_Id, s.fn_defs.count)
 	lc.spec_async_fn, ok12 = alloc_zero_slice(scratch_alloc, base.Func_Id, s.fn_defs.count)
@@ -908,13 +1167,25 @@ init_lower_ctx_bufs :: proc(lc: ^Lower_Ctx, s: ^Sema, scratch_alloc: mem.Allocat
 	lc.eff_is_multi, ok10 = alloc_zero_slice(scratch_alloc, bool, n_eff)
 	n_hdl := max(u32(1), s.hdl_defs.count)
 	lc.hdl_def_to_core, ok11 = alloc_zero_slice(scratch_alloc, base.Handler_Id, n_hdl)
+	if s.call_inst_effs.count > 0 &&
+		sym_index_init(&lc.call_inst_eff_idx, scratch_alloc, s.call_inst_effs.count) {
+		for site, si in buf_slice(&s.call_inst_effs) {
+			sym_index_insert(&lc.call_inst_eff_idx, base.Str_Id(site.call_node), u32(si) + 1)
+		}
+	}
+	if s.call_dict_sites.count > 0 &&
+		sym_index_init(&lc.call_dict_site_idx, scratch_alloc, s.call_dict_sites.count) {
+		for site, si in buf_slice(&s.call_dict_sites) {
+			sym_index_insert(&lc.call_dict_site_idx, base.Str_Id(site.call_node), u32(si) + 1)
+		}
+	}
 	return ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 &&
 		ok12 && ok13
 }
 
 @(private = "file")
 destroy_lower_ctx_bufs :: proc(lc: ^Lower_Ctx, scratch_alloc: mem.Allocator) {
-	free_typed_slice(scratch_alloc, lc.sema_to_core_type)
+	buf_destroy(&lc.sema_to_core_type, scratch_alloc)
 	free_typed_slice(scratch_alloc, lc.type_def_to_core)
 	free_typed_slice(scratch_alloc, lc.fn_def_to_core)
 	free_typed_slice(scratch_alloc, lc.spec_async_fn)
@@ -928,6 +1199,8 @@ destroy_lower_ctx_bufs :: proc(lc: ^Lower_Ctx, scratch_alloc: mem.Allocator) {
 	free_typed_slice(scratch_alloc, lc.eff_is_control)
 	free_typed_slice(scratch_alloc, lc.eff_is_multi)
 	free_typed_slice(scratch_alloc, lc.hdl_def_to_core)
+	sym_index_destroy(&lc.call_inst_eff_idx, scratch_alloc)
+	sym_index_destroy(&lc.call_dict_site_idx, scratch_alloc)
 	buf_destroy(&lc.pending, scratch_alloc)
 	buf_destroy(&lc.pending_caps, scratch_alloc)
 	buf_destroy(&lc.pending_dicts, scratch_alloc)
@@ -936,6 +1209,8 @@ destroy_lower_ctx_bufs :: proc(lc: ^Lower_Ctx, scratch_alloc: mem.Allocator) {
 	buf_destroy(&lc.active_caps, scratch_alloc)
 	buf_destroy(&lc.escape_routes, scratch_alloc)
 	buf_destroy(&lc.agg_drop_fns, scratch_alloc)
+	buf_destroy(&lc.inst_variants, scratch_alloc)
+	buf_destroy(&lc.inst_variant_args, scratch_alloc)
 	buf_destroy(&lc.touched_locals, scratch_alloc)
 }
 
@@ -943,6 +1218,7 @@ lower_to_core_ir :: proc(
 	s: ^Sema,
 	b: ^core_ir.Core_Builder,
 	scratch_alloc: mem.Allocator,
+	run_analyses := true,
 ) -> (core_ir.Core_Module, core_ir.Verify_Result, bool) {
 	assert(s != nil && b != nil)
 	assert(scratch_alloc.procedure != nil)
@@ -970,8 +1246,14 @@ lower_to_core_ir :: proc(
 	drain_pending_closures(&lc)
 	populate_exports(&lc)
 	mod := core_ir.builder_finish(b)
-	_ = core_ir.compute_may_touch_sync_fail(&mod, scratch_alloc)
-	_ = core_ir.compute_uniqueness_flags(&mod, scratch_alloc)
-	vres := core_ir.verify_module(&mod, scratch_alloc)
-	return mod, vres, vres.ok
+	if run_analyses {
+		_ = core_ir.compute_may_touch_sync_fail(&mod, scratch_alloc)
+		_ = core_ir.compute_uniqueness_flags(&mod, scratch_alloc)
+	}
+	when ODIN_DEBUG || ODIN_TEST {
+		vres := core_ir.verify_module(&mod, scratch_alloc)
+		return mod, vres, vres.ok
+	} else {
+		return mod, core_ir.Verify_Result{ok = true}, true
+	}
 }

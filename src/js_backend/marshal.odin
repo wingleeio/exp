@@ -151,7 +151,12 @@ marshal_push_children :: proc(
 	switch td.kind {
 	case .Int, .Map:
 		return true, true
-	case .Option, .List, .Vector, .Ref:
+	case .Option:
+		if option_needs_box(mod, td.elem_type) {
+			return true, true
+		}
+		return false, marshal_push_ty(mod, visited, stack, top, td.elem_type)
+	case .List, .Vector, .Ref:
 		return false, marshal_push_ty(mod, visited, stack, top, td.elem_type)
 	case .Record, .Tuple:
 		end, ok := base.checked_add_u32(td.fields_start, u32(td.fields_len))
@@ -385,7 +390,12 @@ plan_marshal_fn_item :: proc(
 		}
 	}
 	enqueue_marshal_item(em, queue, tail, td.fn_ret, dir)
-	if dir == MARSHAL_OUT {
+	if dir == MARSHAL_IN {
+		if td.fn_abi_mode == .Async || td.fn_abi_mode == .Async_Fail ||
+			td.fn_abi_mode == .Async_Cps {
+			em.needs += {.Async_Rt, .Fail_Sync}
+		}
+	} else if dir == MARSHAL_OUT {
 		switch td.fn_abi_mode {
 		case .Pure:
 		case .Fail:
@@ -416,7 +426,11 @@ plan_marshal_item_step :: proc(
 	td := mod.types_table[u32(item.ty_id)]
 	switch td.kind {
 	case .Int:
-		em.needs += {.Int_Boundary}
+		if item.dir == MARSHAL_IN {
+			em.needs += {.Int_In}
+		} else {
+			em.needs += {.Int_Out}
+		}
 	case .Map:
 		em.needs += {.Map_Boundary}
 		enqueue_marshal_item(em, queue, tail, td.elem_type, item.dir)
@@ -589,7 +603,7 @@ emit_marshal_rec_tuple_body :: proc(
 				return false
 			}
 		} else {
-			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, i)
+			f_idx := em_sorted_field_idx(em, td.fields_start, cnt, i)
 			fld := mod.fields_table[td.fields_start + f_idx]
 			if !js_field_key(em, fld) || !js_str(em, ": ") ||
 				!emit_marshal_prop_val(em, fld.type_id, is_in, false, f_idx, fld) {
@@ -725,18 +739,28 @@ emit_marshal_container_body :: proc(
 ) -> bool {
 	switch td.kind {
 	case .Option:
+		elem_needs := em_type_needs_marshal(em, td.elem_type)
 		if !option_needs_box(em.mod, td.elem_type) {
 			return js_str(em, "  return v === undefined ? undefined : ") &&
 				emit_marshal_fn_name(em, td.elem_type, is_in) && js_str(em, "(v);\n")
 		}
 		if !is_in {
+			if !elem_needs {
+				return js_str(em, "  return v;\n")
+			}
 			return js_str(em, "  return v === undefined || v instanceof $Opt ? v : ") &&
 				emit_marshal_fn_name(em, td.elem_type, false) && js_str(em, "(v);\n")
 		}
-		return js_str(em, "  if (v === undefined || v instanceof $Opt) return v;\n") &&
-			js_str(em, "  if (v && typeof v === \"object\" && typeof v.d === \"number\" && ") &&
-			js_str(em, "Object.keys(v).length === 1) return new $Opt(v.d);\n  return ") &&
-			emit_marshal_fn_name(em, td.elem_type, true) && js_str(em, "(v);\n")
+		if !js_str(em, "  if (v === undefined || v instanceof $Opt) return v;\n") ||
+			!js_str(em, "  if (v && typeof v === \"object\" && typeof v.d === \"number\" && ") ||
+			!js_str(em, "Object.keys(v).length === 1) return new $Opt(v.d);\n") {
+			return false
+		}
+		if !elem_needs {
+			return js_str(em, "  return v;\n")
+		}
+		return js_str(em, "  return ") && emit_marshal_fn_name(em, td.elem_type, true) &&
+			js_str(em, "(v);\n")
 	case .List:
 		if is_in && !js_str(em, "  if (!Array.isArray(v)) $defect(\"Extern_Contract\", \"List\");\n") {
 			return false

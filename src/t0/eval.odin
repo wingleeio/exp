@@ -181,9 +181,10 @@ Async_Comb_State :: struct {
 	sem_id:        Sem_Id,
 	sem_acquired:  bool,
 	par_fn:        Val,
-	timeout_dur:   i64,
-	timeout_fiber: Fiber_Id,
-	timer_idx:     u32,
+	timeout_dur:    i64,
+	timeout_fiber:  Fiber_Id,
+	timer_idx:      u32,
+	is_fiber_scope: bool,
 }
 
 @(private = "package")
@@ -238,23 +239,25 @@ Wait_Kind :: enum u8 {
 
 @(private = "package")
 Fiber_State :: struct {
-	id:           Fiber_Id,
-	status:       Fiber_Status,
-	scope_id:     u32,
-	frames:       []Eval_Frame,
-	frame_len:    u32,
-	vals:         []Val,
-	val_len:      u32,
-	call_depth:   u32,
-	unwind:       Unwind_State,
-	result_val:   Val,
-	fail_type:    base.Type_Id,
-	fail_tag:     u32,
-	fail_val:     Val,
-	defect_kind:  core_ir.Defect_Kind,
-	defect_msg:   string,
-	cancelled:        bool,
-	cancel_delivered: bool,
+	id:                 Fiber_Id,
+	status:             Fiber_Status,
+	scope_id:           u32,
+	parent_scope_id:    u32,
+	frames:             []Eval_Frame,
+	frame_len:          u32,
+	vals:               []Val,
+	val_len:            u32,
+	call_depth:         u32,
+	unwind:             Unwind_State,
+	result_val:         Val,
+	fail_type:          base.Type_Id,
+	fail_tag:           u32,
+	fail_val:           Val,
+	defect_kind:        core_ir.Defect_Kind,
+	defect_msg:         string,
+	cancelled:          bool,
+	cancel_delivered:   bool,
+	resumed_from_async: bool,
 	wait_kind:        Wait_Kind,
 	wait_target:      u32,
 	wait_payload:     Val,
@@ -869,6 +872,18 @@ step_fiber_once :: proc(vm: ^T0_VM, f: ^Fiber_State) -> bool {
 		return false
 	}
 	vm.steps += 1
+	if f.resumed_from_async {
+		f.resumed_from_async = false
+		if f.unwind.kind == .None && is_fiber_or_scope_cancelled(vm, f) {
+			if f.has_handoff {
+				rollback_chan_handoff(vm, f)
+			}
+			if f.cancelled {
+				f.cancel_delivered = true
+			}
+			f.unwind = Unwind_State{kind = .Cancel}
+		}
+	}
 	if f.cancelled && !f.cancel_delivered && f.unwind.kind == .None {
 		if f.has_handoff {
 			rollback_chan_handoff(vm, f)

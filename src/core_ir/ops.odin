@@ -95,6 +95,7 @@ Core_Unary_Op :: enum u8 {
 	Neg_Float,
 	Not_Bool,
 	Bit_Not,
+	Int_To_Float,
 }
 
 Core_Bin_Op :: enum u8 {
@@ -341,10 +342,11 @@ CORE_OP_NAMES := [Core_Op]string{
 
 @(rodata)
 CORE_UNARY_OP_NAMES := [Core_Unary_Op]string{
-	.Neg_Int   = "neg_int",
-	.Neg_Float = "neg_float",
-	.Not_Bool  = "not_bool",
-	.Bit_Not   = "bit_not",
+	.Neg_Int      = "neg_int",
+	.Neg_Float    = "neg_float",
+	.Not_Bool     = "not_bool",
+	.Bit_Not      = "bit_not",
+	.Int_To_Float = "int_to_float",
 }
 
 @(rodata)

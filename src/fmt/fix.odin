@@ -853,7 +853,7 @@ scan_foreign_dotted_call :: proc(
 	}
 	tok := toks[i]
 	op := tok_text(source, toks[i + 2])
-	if txt == "Effect" {
+	if txt == "Effect" && !is_decl_introducer(source, toks, i) {
 		if op == "fail" {
 			del := base.make_byte_span(tok.start_bytes, toks[i + 2].start_bytes)
 			sp := base.make_byte_span(tok.start_bytes, toks[i + 2].end_bytes)
@@ -924,7 +924,8 @@ scan_foreign_ident :: proc(
 		}
 	}
 	if txt == "await" && !is_decl_introducer(source, toks, i) && i + 1 < len(toks) &&
-	   !toks[i + 1].line_start && is_await_operand_start(source, toks[i + 1]) {
+	   !toks[i + 1].line_start && is_await_operand_start(source, toks[i + 1]) &&
+	   !(toks[i + 1].kind == .LParen && toks[i + 1].start_bytes == tok.end_bytes) {
 		del := base.make_byte_span(tok.start_bytes, toks[i + 1].start_bytes)
 		push_foreign_diag_edit(
 			edits, links, diags, base.Text_Edit{del, ""}, del,
@@ -1117,6 +1118,12 @@ scan_fix_paren_end :: proc(toks: []Fix_Tok, lparen_idx: int) -> (int, bool) {
 @(private = "file")
 is_fix_block_opener :: proc(source: string, toks: []Fix_Tok, i: int) -> bool {
 	if toks[i].kind != .Ident {
+		return false
+	}
+	if i > 0 && toks[i - 1].kind == .Dot {
+		return false
+	}
+	if i + 1 < len(toks) && toks[i + 1].kind == .Other && tok_text(source, toks[i + 1]) == ":" {
 		return false
 	}
 	txt := tok_text(source, toks[i])

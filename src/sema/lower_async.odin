@@ -368,8 +368,17 @@ row_has_poly_tail :: proc(s: ^Sema, raw_row: base.Row_Id) -> bool {
 }
 
 @(private = "file")
-find_call_inst_eff :: proc(s: ^Sema, call_node: base.Node_Id) -> (Call_Inst_Eff, bool) {
-	for site in buf_slice(&s.call_inst_effs) {
+find_call_inst_eff :: proc(lc: ^Lower_Ctx, call_node: base.Node_Id) -> (Call_Inst_Eff, bool) {
+	if lc.s.call_inst_effs.count == 0 {
+		return {}, false
+	}
+	if len(lc.call_inst_eff_idx.entries) > 0 {
+		if val, ok := sym_index_find(&lc.call_inst_eff_idx, base.Str_Id(call_node)); ok && val > 0 {
+			return lc.s.call_inst_effs.items[val - 1], true
+		}
+		return {}, false
+	}
+	for site in buf_slice(&lc.s.call_inst_effs) {
 		if site.call_node == call_node {
 			return site, true
 		}
@@ -424,7 +433,7 @@ emit_call_sema_fn_at :: proc(
 	}
 	need_async := false
 	need_fail := .Fail in fd.effect_flags
-	if site, found := find_call_inst_eff(s, call_node); found {
+	if site, found := find_call_inst_eff(lc, call_node); found {
 		if row_has_effect_sym(s, site.eff_row, s.prelude.s_async_eff) {
 			need_async = true
 		} else if lc.cur_spec_async && row_has_poly_tail(s, site.eff_row) {

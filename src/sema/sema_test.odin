@@ -339,7 +339,9 @@ end
 	testing.expect_value(t, e1.sema_ctx.module_sig_hash, e2.sema_ctx.module_sig_hash)
 	testing.expect(t, e1.sema_ctx.module_sig_hash != e3.sema_ctx.module_sig_hash)
 	for i := u32(1); i < e1.sema_ctx.fn_defs.count; i += 1 {
-		verify_sig_roundtrip(t, &e1.sema_ctx, Fn_Def_Id(i))
+		if !e1.sema_ctx.fn_defs.items[i].is_synth_default {
+			verify_sig_roundtrip(t, &e1.sema_ctx, Fn_Def_Id(i))
+		}
 	}
 }
 
@@ -460,7 +462,7 @@ check_conformance_positive_list :: proc(
 		} else {
 			for i := u32(1); i < e.sema_ctx.fn_defs.count; i += 1 {
 				fd := e.sema_ctx.fn_defs.items[i]
-				if !fd.is_imported && fd.is_exported {
+				if !fd.is_imported && fd.is_exported && !fd.is_synth_default {
 					verify_sig_roundtrip(t, &e.sema_ctx, fd.id)
 				}
 			}

@@ -385,6 +385,8 @@ infer_inline_eff_bind_clauses :: proc(
 		emit_unify_diag(s, unify_types(&s.uc, bty, want_ret), sp)
 		s.current_eff_row, s.current_err_row = saved_eff, saved_err
 		pop_scope_frame(s, false)
+		ic.body_eff_row = cl_eff
+		ic.body_err_row = cl_err
 		merge_eff_row_into(s, item.req_eff_row, cl_eff, sp)
 		merge_err_row_into(s, item.req_err_row, cl_err, sp)
 	}
@@ -970,6 +972,37 @@ resolve_named_handler_value_ret :: proc(
 }
 
 @(private = "file")
+infer_handle_val_clause :: proc(
+	s: ^Sema,
+	val_clause: base.Node_Id,
+	body_ty: base.Type_Id,
+	expected: base.Type_Id,
+	esc: Esc_Node_Id,
+	saved_eff: base.Row_Id,
+	saved_err: base.Row_Id,
+	span: base.Byte_Span,
+) -> (base.Type_Id, Local_Sym, base.Row_Id, base.Row_Id) {
+	val_eff, _ := tp_new_row_var(&s.tp, .Effect, s.current_level)
+	val_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
+	s.current_eff_row, s.current_err_row = val_eff, val_err
+	vd := ast.ast_get_data(s.ast_mod, val_clause)
+	push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = val_clause})
+	vpat := base.Node_Id(vd.b)
+	infer_pattern(s, vpat, body_ty, false)
+	val_param := INVALID_LOCAL
+	if vpat != base.INVALID_NODE && s.node_res[u32(vpat)].kind == .Local {
+		val_param = Local_Sym(s.node_res[u32(vpat)].id)
+	}
+	out_ty := infer_block(s, base.Node_Id(vd.a), expected)
+	connect_block_tail_esc(s, base.Node_Id(vd.a), esc)
+	pop_scope_frame(s, false)
+	s.current_eff_row, s.current_err_row = saved_eff, saved_err
+	merge_eff_row_into(s, saved_eff, val_eff, span)
+	merge_err_row_into(s, saved_err, val_err, span)
+	return out_ty, val_param, val_eff, val_err
+}
+
+@(private = "file")
 infer_handle_common :: proc(
 	s: ^Sema,
 	handle_node: base.Node_Id,
@@ -1014,17 +1047,11 @@ infer_handle_common :: proc(
 	s.current_eff_row, s.current_err_row = saved_eff, saved_err
 	out_ty := body_ty
 	val_param := INVALID_LOCAL
+	val_eff, val_err := base.INVALID_ROW, base.INVALID_ROW
 	if val_clause != base.INVALID_NODE {
-		vd := ast.ast_get_data(s.ast_mod, val_clause)
-		push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = val_clause})
-		vpat := base.Node_Id(vd.b)
-		infer_pattern(s, vpat, body_ty, false)
-		if vpat != base.INVALID_NODE && s.node_res[u32(vpat)].kind == .Local {
-			val_param = Local_Sym(s.node_res[u32(vpat)].id)
-		}
-		out_ty = infer_block(s, base.Node_Id(vd.a), expected)
-		connect_block_tail_esc(s, base.Node_Id(vd.a), esc)
-		pop_scope_frame(s, false)
+		out_ty, val_param, val_eff, val_err = infer_handle_val_clause(
+			s, val_clause, body_ty, expected, esc, saved_eff, saved_err, span,
+		)
 	} else {
 		out_ty = resolve_named_handler_value_ret(s, buf_slice(&raw_items), body_ty, span)
 		if !is_use_handle {
@@ -1035,7 +1062,7 @@ infer_handle_common :: proc(
 	}
 	return finish_handle_plan(
 		s, handle_node, plan_idx, &raw_items, buf_slice(&fail_cls), &subs,
-		val_clause, val_param, body_ty, out_ty, body_eff, body_err, span,
+		val_clause, val_param, body_ty, out_ty, body_eff, body_err, val_eff, val_err, span,
 	)
 }
 
@@ -1053,6 +1080,8 @@ finish_handle_plan :: proc(
 	out_ty: base.Type_Id,
 	body_eff: base.Row_Id,
 	body_err: base.Row_Id,
+	val_eff: base.Row_Id,
+	val_err: base.Row_Id,
 	span: base.Byte_Span,
 ) -> base.Type_Id {
 	for i := u32(0); i < raw_items.count; i += 1 {
@@ -1074,6 +1103,7 @@ finish_handle_plan :: proc(
 	rem_fail := propagate_handle_residuals(
 		s, body_eff, body_err, buf_slice(raw_items), buf_slice(subs), has_catch_all, span,
 	)
+	val_fail := val_err != base.INVALID_ROW && row_has_fail_flag(s, val_err)
 	hp := &s.handle_plans.items[plan_idx]
 	hp.binds_start = b_start
 	hp.binds_len = b_len
@@ -1084,9 +1114,11 @@ finish_handle_plan :: proc(
 	hp.result_ty = resolve_type_root(&s.tp, out_ty)
 	hp.scope_shape = scope_shape
 	hp.handles_fail = fail_cl_len > 0
-	hp.residual_has_fail = rem_fail || cl_fail
+	hp.residual_has_fail = rem_fail || cl_fail || val_fail
 	hp.body_eff_row = body_eff
 	hp.body_err_row = body_err
+	hp.val_eff_row = val_eff
+	hp.val_err_row = val_err
 	s.node_res[u32(handle_node)] = Node_Res{kind = .None, id = plan_idx}
 	return resolve_type_root(&s.tp, out_ty)
 }

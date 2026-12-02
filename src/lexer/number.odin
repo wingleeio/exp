@@ -106,9 +106,56 @@ scan_radix_int :: proc(lx: ^Lexer, start: u32, flags: Token_Flags, radix: u8) ->
 	return make_stream_token(lx, .Int_Lit, tok_flags, start, pos, value)
 }
 
+@(private = "file", rodata)
+POW10_EXACT := [23]f64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+	1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+}
+
+@(private = "file")
+try_parse_float_fast :: proc(text: string) -> (f64, bool) {
+	raw := transmute([]byte)text
+	mant: u64 = 0
+	sig_digits: u32 = 0
+	frac_digits: u32 = 0
+	seen_dot := false
+	seen_nonzero := false
+	for ch in raw {
+		if ch == '.' {
+			if seen_dot {
+				return 0, false
+			}
+			seen_dot = true
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		if seen_dot {
+			frac_digits += 1
+		}
+		if ch != '0' || seen_nonzero {
+			seen_nonzero = true
+			sig_digits += 1
+			if sig_digits > 15 {
+				return 0, false
+			}
+		}
+		mant = mant * 10 + u64(ch - '0')
+	}
+	if !seen_dot || frac_digits > 22 {
+		return 0, false
+	}
+	val := f64(mant) / POW10_EXACT[frac_digits]
+	return base.canonicalize_f64(val), true
+}
+
 @(private = "file")
 parse_float_exact :: proc(text: string, has_underscore: bool) -> (f64, bool) {
 	if !has_underscore {
+		if fast_v, fast_ok := try_parse_float_fast(text); fast_ok {
+			return fast_v, true
+		}
 		val, ok := strconv.parse_f64(text)
 		if !ok {
 			return 0, false

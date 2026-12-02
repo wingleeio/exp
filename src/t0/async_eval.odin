@@ -8,6 +8,23 @@ is_fiber_terminal :: proc(s: Fiber_Status) -> bool {
 	return s == .Completed || s == .Failed || s == .Cancelled || s == .Defected
 }
 
+@(private = "package")
+is_scope_cancelled :: proc(vm: ^T0_VM, scope_id: u32) -> bool {
+	sid := scope_id
+	for sid > 0 && sid < vm.scope_len {
+		if vm.scopes[sid].cancelled {
+			return true
+		}
+		sid = vm.scopes[sid].parent_id
+	}
+	return false
+}
+
+@(private = "package")
+is_fiber_or_scope_cancelled :: proc(vm: ^T0_VM, f: ^Fiber_State) -> bool {
+	return f.cancelled || is_scope_cancelled(vm, f.scope_id)
+}
+
 @(private = "file")
 ready_enqueue :: proc(vm: ^T0_VM, fid: Fiber_Id) -> bool {
 	if fid == INVALID_FIBER || u32(fid) >= vm.fiber_len {
@@ -121,19 +138,52 @@ vm_spawn_raw_fiber :: proc(vm: ^T0_VM, scope_id: u32) -> (Fiber_Id, bool) {
 	if !f_ok {
 		return INVALID_FIBER, false
 	}
-	fobj^ = Fiber_State{id = fid, status = .Suspended, scope_id = scope_id}
+	fobj^ = Fiber_State{
+		id              = fid,
+		status          = .Suspended,
+		scope_id        = scope_id,
+		parent_scope_id = scope_id,
+	}
 	vm.fibers[vm.fiber_len] = fobj
 	vm.fiber_len += 1
 	if scope_id > 0 && scope_id < vm.scope_len {
-		sc := &vm.scopes[scope_id]
-		if sc.cancelled {
+		if is_scope_cancelled(vm, scope_id) {
 			fobj.cancelled = true
 		}
+		sc := &vm.scopes[scope_id]
 		if !append_fiber_id(vm, &sc.children, &sc.child_len, fid) {
 			return INVALID_FIBER, false
 		}
 	}
 	return fid, true
+}
+
+@(private = "file")
+push_fiber_own_scope :: proc(vm: ^T0_VM, child: ^Fiber_State, parent_sid: u32) -> bool {
+	own_sid, ok := alloc_async_scope(vm, parent_sid, child.id)
+	if !ok {
+		return false
+	}
+	if is_scope_cancelled(vm, parent_sid) {
+		vm.scopes[own_sid].cancelled = true
+	}
+	st, st_ok := t0_alloc_one(vm.eval_alloc, Async_Comb_State)
+	if !st_ok {
+		return false
+	}
+	st^ = Async_Comb_State{
+		kind           = .Scope,
+		scope_id       = own_sid,
+		prev_scope_id  = parent_sid,
+		is_fiber_scope = true,
+	}
+	child.scope_id = own_sid
+	return fiber_push_frame(vm, child, Eval_Frame{
+		kind     = .Async_Comb,
+		step     = 1,
+		val_base = 0,
+		async_st = st,
+	})
 }
 
 @(private = "file")
@@ -148,6 +198,9 @@ spawn_callable_fiber :: proc(
 		return INVALID_FIBER, false
 	}
 	child := vm.fibers[u32(fid)]
+	if !push_fiber_own_scope(vm, child, scope_id) {
+		return INVALID_FIBER, false
+	}
 	if !vm_invoke_callable(vm, child, callee, args, nil, false) {
 		return INVALID_FIBER, false
 	}
@@ -267,11 +320,37 @@ cancel_scope_children_lifo :: proc(vm: ^T0_VM, scope_id: u32, skip: Fiber_Id = I
 		return
 	}
 	vm.scopes[scope_id].cancelled = true
+	if vm.scopes[scope_id].timeout_waiter != INVALID_FIBER &&
+		vm.scopes[scope_id].timeout_timer < vm.timer_len {
+		vm.timers[vm.scopes[scope_id].timeout_timer].active = false
+	}
 	count := vm.scopes[scope_id].child_len
 	for i := count; i > 0; i -= 1 {
 		cid := vm.scopes[scope_id].children[i - 1]
 		if cid != skip {
 			cancel_fiber(vm, cid)
+		}
+	}
+	for s := vm.scope_len; s > 1; s -= 1 {
+		csid := s - 1
+		if vm.scopes[csid].parent_id == scope_id && !vm.scopes[csid].cancelled &&
+			vm.scopes[csid].owner_fiber != skip {
+			cancel_scope_children_lifo(vm, csid, INVALID_FIBER)
+		}
+	}
+	owner_id := vm.scopes[scope_id].owner_fiber
+	if owner_id != INVALID_FIBER && owner_id != skip && u32(owner_id) < vm.fiber_len {
+		owner := vm.fibers[u32(owner_id)]
+		if owner.scope_id == scope_id && !is_fiber_terminal(owner.status) {
+			if owner.has_handoff {
+				rollback_chan_handoff(vm, owner)
+			}
+			if owner.status == .Suspended && owner.wait_kind != .Scope_Wait &&
+				owner.wait_kind != .Race_Wait && owner.wait_kind != .Timeout_Wait {
+				detach_suspended_fiber(vm, owner)
+				owner.unwind = Unwind_State{kind = .Cancel}
+				_ = ready_enqueue(vm, owner_id)
+			}
 		}
 	}
 }
@@ -291,11 +370,12 @@ cancel_fiber :: proc(vm: ^T0_VM, fid: Fiber_Id) {
 	}
 	for s := vm.scope_len; s > 1; s -= 1 {
 		if vm.scopes[s - 1].owner_fiber == fid && !vm.scopes[s - 1].cancelled {
-			cancel_scope_children_lifo(vm, s - 1, INVALID_FIBER)
+			cancel_scope_children_lifo(vm, s - 1, fid)
 		}
 	}
 	f = vm.fibers[u32(fid)]
-	if f.status == .Suspended {
+	if f.status == .Suspended && f.wait_kind != .Scope_Wait &&
+		f.wait_kind != .Race_Wait && f.wait_kind != .Timeout_Wait {
 		detach_suspended_fiber(vm, f)
 		f.cancel_delivered = true
 		f.unwind = Unwind_State{kind = .Cancel}
@@ -305,7 +385,7 @@ cancel_fiber :: proc(vm: ^T0_VM, fid: Fiber_Id) {
 
 @(private = "file")
 notify_scope_on_child_done :: proc(vm: ^T0_VM, f: ^Fiber_State) {
-	sid := f.scope_id
+	sid := f.parent_scope_id
 	if sid == 0 || sid >= vm.scope_len {
 		return
 	}
@@ -408,6 +488,7 @@ finish_fiber :: proc(vm: ^T0_VM, fid: Fiber_Id) {
 		if wf.status == .Suspended && wf.wait_kind == .Join_Fiber {
 			wf.wait_kind = .None
 			deliver_join_outcome(vm, wf, f)
+			wf.resumed_from_async = true
 			_ = ready_enqueue(vm, wid)
 		}
 	}
@@ -459,6 +540,7 @@ advance_virtual_clock :: proc(vm: ^T0_VM) -> bool {
 			if tf.status == .Suspended && tf.wait_kind == .Timer {
 				tf.wait_kind = .None
 				_ = fiber_push_val(vm, tf, val_unit())
+				tf.resumed_from_async = true
 				_ = ready_enqueue(vm, t.target_fiber)
 			}
 		}
@@ -568,7 +650,7 @@ chan_peek_live_waiter :: proc(vm: ^T0_VM, buf: []Fiber_Id, count: ^u32) -> (Fibe
 	for count^ > 0 {
 		fid := buf[0]
 		f := vm.fibers[u32(fid)]
-		if !f.cancelled && !is_fiber_terminal(f.status) {
+		if !is_fiber_or_scope_cancelled(vm, f) && !is_fiber_terminal(f.status) {
 			return fid, true
 		}
 		remove_fiber_id(buf, count, fid)
@@ -612,6 +694,7 @@ chan_assign_delivery :: proc(vm: ^T0_VM, cid: Chan_Id, d_idx: u32) -> (bool, boo
 		}
 		_ = fiber_push_val(vm, rf, ov)
 	}
+	rf.resumed_from_async = true
 	_ = ready_enqueue(vm, rid)
 	return true, true
 }
@@ -619,14 +702,8 @@ chan_assign_delivery :: proc(vm: ^T0_VM, cid: Chan_Id, d_idx: u32) -> (bool, boo
 @(private = "file")
 chan_flush :: proc(vm: ^T0_VM, cid: Chan_Id) {
 	ch := &vm.chans[u32(cid)]
-	for i := u32(0); i < ch.pending_len; i += 1 {
-		if ch.pending[i].state != 2 {
-			break
-		}
-		assigned, _ := chan_assign_delivery(vm, cid, i)
-		if !assigned {
-			break
-		}
+	if ch.pending_len > 0 && ch.pending[0].state == 2 {
+		_, _ = chan_assign_delivery(vm, cid, 0)
 	}
 	for !ch.closed && ch.send_len > 0 && (ch.unbounded || ch.buf_len + ch.pending_len < ch.capacity) {
 		sid, has_s := chan_peek_live_waiter(vm, ch.send_waiters, &ch.send_len)
@@ -638,6 +715,7 @@ chan_flush :: proc(vm: ^T0_VM, cid: Chan_Id) {
 		sf.wait_kind = .None
 		_ = chan_buf_push(vm, ch, sf.wait_payload)
 		_ = fiber_push_val(vm, sf, val_unit())
+		sf.resumed_from_async = true
 		_ = ready_enqueue(vm, sid)
 	}
 	for ch.pending_len == 0 && ch.buf_len > 0 && ch.recv_len > 0 {
@@ -667,6 +745,7 @@ chan_flush :: proc(vm: ^T0_VM, cid: Chan_Id) {
 			_, _ = chan_assign_delivery(vm, cid, d_idx)
 		}
 		_ = fiber_push_val(vm, sf, val_unit())
+		sf.resumed_from_async = true
 		_ = ready_enqueue(vm, sid)
 	}
 	if ch.closed && ch.pending_len == 0 && ch.buf_len == 0 {
@@ -677,6 +756,7 @@ chan_flush :: proc(vm: ^T0_VM, cid: Chan_Id) {
 			if !(rf.frame_len > 0 && rf.frames[rf.frame_len - 1].kind == .Loop_For_Each) {
 				_ = fiber_push_val(vm, rf, val_option_none())
 			}
+			rf.resumed_from_async = true
 			_ = ready_enqueue(vm, rid)
 		}
 		ch.recv_len = 0
@@ -811,7 +891,7 @@ sem_release_one :: proc(vm: ^T0_VM, sem_id: Sem_Id) {
 		wid := sm.waiters[0]
 		remove_fiber_id(sm.waiters, &sm.waiter_len, wid)
 		wf := vm.fibers[u32(wid)]
-		if wf.cancelled || is_fiber_terminal(wf.status) {
+		if is_fiber_or_scope_cancelled(vm, wf) || is_fiber_terminal(wf.status) {
 			continue
 		}
 		wf.wait_kind = .None
@@ -821,6 +901,7 @@ sem_release_one :: proc(vm: ^T0_VM, sem_id: Sem_Id) {
 				ast.sem_acquired = true
 			}
 		}
+		wf.resumed_from_async = true
 		_ = ready_enqueue(vm, wid)
 		return
 	}
@@ -829,13 +910,19 @@ sem_release_one :: proc(vm: ^T0_VM, sem_id: Sem_Id) {
 
 @(private = "file")
 eval_chan_send :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id, payload: Val) {
+	if is_fiber_or_scope_cancelled(vm, f) {
+		f.val_len = vb
+		f.frame_len -= 1
+		f.unwind = Unwind_State{kind = .Cancel}
+		return
+	}
 	ch := &vm.chans[u32(cid)]
 	if ch.closed {
 		finish_eval_node(vm, f, vb, val_unit())
 		return
 	}
 	_, has_queued_sender := chan_peek_live_waiter(vm, ch.send_waiters, &ch.send_len)
-	if !has_queued_sender && ch.buf_len == 0 && ch.rb_count == 0 {
+	if !has_queued_sender && ch.buf_len == 0 && ch.pending_len == 0 {
 		if _, has_r := chan_peek_live_waiter(vm, ch.recv_waiters, &ch.recv_len); has_r {
 			d_idx, p_ok := chan_pending_push(vm, ch, payload)
 			if !p_ok {
@@ -893,6 +980,7 @@ chan_try_take_ready :: proc(vm: ^T0_VM, cid: Chan_Id) -> (Val, bool, bool) {
 			sf.wait_kind = .None
 			item := sf.wait_payload
 			_ = fiber_push_val(vm, sf, val_unit())
+			sf.resumed_from_async = true
 			_ = ready_enqueue(vm, sid)
 			return item, true, false
 		}
@@ -905,6 +993,12 @@ chan_try_take_ready :: proc(vm: ^T0_VM, cid: Chan_Id) -> (Val, bool, bool) {
 
 @(private = "file")
 eval_chan_recv :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id) {
+	if is_fiber_or_scope_cancelled(vm, f) {
+		f.val_len = vb
+		f.frame_len -= 1
+		f.unwind = Unwind_State{kind = .Cancel}
+		return
+	}
 	ch := &vm.chans[u32(cid)]
 	item, got, is_eof := chan_try_take_ready(vm, cid)
 	if got {
@@ -930,6 +1024,10 @@ eval_chan_recv :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id) {
 
 @(private = "package")
 chan_try_recv_for_each :: proc(vm: ^T0_VM, f: ^Fiber_State, cid: Chan_Id) -> (Val, bool, bool) {
+	if is_fiber_or_scope_cancelled(vm, f) {
+		f.unwind = Unwind_State{kind = .Cancel}
+		return val_unit(), false, false
+	}
 	if u32(cid) == 0 || u32(cid) >= vm.chan_len {
 		vm_trap_defect(f, .Unreachable, "invalid channel handle")
 		return val_unit(), false, false
@@ -964,6 +1062,7 @@ eval_chan_close :: proc(vm: ^T0_VM, f: ^Fiber_State, vb: u32, cid: Chan_Id) {
 		sf := vm.fibers[u32(sid)]
 		sf.wait_kind = .None
 		_ = fiber_push_val(vm, sf, val_unit())
+		sf.resumed_from_async = true
 		_ = ready_enqueue(vm, sid)
 	}
 	ch.send_len = 0
@@ -1116,6 +1215,16 @@ launch_async_combinator :: proc(
 	if !init_async_combinator_state(vm, f, nid, kind, args, st) {
 		return
 	}
+	if kind == .Race && len(st.thunks) == 0 {
+		vm_trap_defect(f, .Panic, "Async.race on empty list")
+		return
+	}
+	if is_fiber_or_scope_cancelled(vm, f) {
+		f.val_len = vb
+		f.frame_len -= 1
+		f.unwind = Unwind_State{kind = .Cancel}
+		return
+	}
 	f.val_len = vb
 	f.frame_len -= 1
 	_ = fiber_push_frame(vm, f, Eval_Frame{
@@ -1216,6 +1325,12 @@ step_async_fiber_prim :: proc(
 		finish_eval_node(vm, f, vb, sv)
 		return
 	}
+	if is_fiber_or_scope_cancelled(vm, f) {
+		f.val_len = vb
+		f.frame_len -= 1
+		f.unwind = Unwind_State{kind = .Cancel}
+		return
+	}
 	if is_fiber_terminal(tf.status) {
 		f.val_len = vb
 		f.frame_len -= 1
@@ -1245,11 +1360,22 @@ step_async_leaf_prim :: proc(
 	case .Yield:
 		f.val_len = vb
 		f.frame_len -= 1
+		if is_fiber_or_scope_cancelled(vm, f) {
+			f.unwind = Unwind_State{kind = .Cancel}
+			return
+		}
 		_ = fiber_push_val(vm, f, val_unit())
+		f.resumed_from_async = true
 		_ = ready_enqueue(vm, f.id)
 	case .Sleep:
 		if len(args) < 1 {
 			vm_trap_defect(f, .Unreachable, "async sleep missing duration")
+			return
+		}
+		if is_fiber_or_scope_cancelled(vm, f) {
+			f.val_len = vb
+			f.frame_len -= 1
+			f.unwind = Unwind_State{kind = .Cancel}
 			return
 		}
 		tidx, ok := register_timer(vm, args[0].data.int_val, false, f.id, 0)
@@ -1309,6 +1435,10 @@ complete_scope_frame :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 	vb := frame.val_base
 	f.val_len = vb
 	f.frame_len -= 1
+	if st.body_unwind.kind == .Defect || st.body_unwind.kind == .Fail {
+		f.unwind = st.body_unwind
+		return
+	}
 	if sc.has_failure {
 		f.unwind = Unwind_State{
 			kind      = .Fail,
@@ -1326,7 +1456,7 @@ complete_scope_frame :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		f.unwind = st.body_unwind
 		return
 	}
-	if f.cancelled {
+	if f.cancelled || is_scope_cancelled(vm, st.prev_scope_id) {
 		f.unwind = Unwind_State{kind = .Cancel}
 		return
 	}
@@ -1393,6 +1523,10 @@ spawn_parallel_pool :: proc(
 		}
 		wst^ = Async_Comb_State{kind = .Parallel, par_parent = st}
 		wf := vm.fibers[u32(cid)]
+		if !push_fiber_own_scope(vm, wf, sid) {
+			vm_trap_defect(f, .Capacity_Exceeded, "failed to allocate worker scope")
+			return false
+		}
 		_ = fiber_push_frame(vm, wf, Eval_Frame{kind = .Async_Comb, async_st = wst})
 		_ = ready_enqueue(vm, cid)
 	}
@@ -1443,7 +1577,7 @@ step_parallel_worker :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		pst.done_count += 1
 		frame.step = 0
 	}
-	if f.cancelled {
+	if is_fiber_or_scope_cancelled(vm, f) {
 		f.val_len = frame.val_base
 		f.frame_len -= 1
 		f.unwind = Unwind_State{kind = .Cancel}
@@ -1546,7 +1680,7 @@ step_async_all_and_parallel :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Fr
 		complete_scope_frame(vm, f, frame)
 		return
 	}
-	if sc.has_cancelled_child || f.cancelled {
+	if sc.has_cancelled_child || f.cancelled || is_scope_cancelled(vm, st.prev_scope_id) {
 		st.body_unwind = Unwind_State{kind = .Cancel}
 		complete_scope_frame(vm, f, frame)
 		return
@@ -1587,7 +1721,8 @@ step_async_race :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		return
 	}
 	sc := &vm.scopes[st.scope_id]
-	if st.body_unwind.kind != .None || f.cancelled || !sc.has_race_win {
+	if st.body_unwind.kind != .None || f.cancelled ||
+		is_scope_cancelled(vm, st.prev_scope_id) || !sc.has_race_win {
 		if st.body_unwind.kind == .None {
 			st.body_unwind = Unwind_State{kind = .Cancel}
 		}
@@ -1653,7 +1788,7 @@ step_async_timeout :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		complete_scope_frame(vm, f, frame)
 		return
 	}
-	if st.body_unwind.kind != .None || f.cancelled {
+	if st.body_unwind.kind != .None || f.cancelled || is_scope_cancelled(vm, st.prev_scope_id) {
 		if st.body_unwind.kind == .None {
 			st.body_unwind = Unwind_State{kind = .Cancel}
 		}
@@ -1689,6 +1824,16 @@ step_async_race_timeout :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame)
 }
 
 @(private = "file")
+invoke_sem_hold_body :: proc(vm: ^T0_VM, f: ^Fiber_State, st: ^Async_Comb_State) {
+	if st.idx == 1 {
+		arg := [1]Val{st.body_val}
+		_ = vm_invoke_callable(vm, f, st.retry_thunk, arg[:], nil, false)
+	} else {
+		_ = vm_invoke_callable(vm, f, st.retry_thunk, nil, nil, false)
+	}
+}
+
+@(private = "file")
 step_async_retry_sem_hold :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 	st := frame.async_st
 	vb := frame.val_base
@@ -1704,7 +1849,14 @@ step_async_retry_sem_hold :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Fram
 			_ = vm_invoke_callable(vm, f, st.retry_thunk, nil, nil, false)
 			return
 		}
-		finish_eval_node(vm, f, vb, fiber_pop_val(f))
+		rv := fiber_pop_val(f)
+		if is_fiber_or_scope_cancelled(vm, f) {
+			f.val_len = vb
+			f.frame_len -= 1
+			f.unwind = Unwind_State{kind = .Cancel}
+			return
+		}
+		finish_eval_node(vm, f, vb, rv)
 		return
 	}
 	if frame.step == 0 {
@@ -1717,12 +1869,7 @@ step_async_retry_sem_hold :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Fram
 			sm.permits -= 1
 			st.sem_acquired = true
 			frame.step = 1
-			if st.idx == 1 {
-				arg := [1]Val{st.body_val}
-				_ = vm_invoke_callable(vm, f, st.retry_thunk, arg[:], nil, false)
-			} else {
-				_ = vm_invoke_callable(vm, f, st.retry_thunk, nil, nil, false)
-			}
+			invoke_sem_hold_body(vm, f, st)
 			return
 		}
 		f.wait_kind = .Sem_Acquire
@@ -1735,12 +1882,7 @@ step_async_retry_sem_hold :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Fram
 	if frame.step == 3 {
 		st.sem_acquired = true
 		frame.step = 1
-		if st.idx == 1 {
-			arg := [1]Val{st.body_val}
-			_ = vm_invoke_callable(vm, f, st.retry_thunk, arg[:], nil, false)
-		} else {
-			_ = vm_invoke_callable(vm, f, st.retry_thunk, nil, nil, false)
-		}
+		invoke_sem_hold_body(vm, f, st)
 		return
 	}
 	rv := fiber_pop_val(f)
@@ -1748,7 +1890,39 @@ step_async_retry_sem_hold :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Fram
 		st.sem_acquired = false
 		sem_release_one(vm, st.sem_id)
 	}
+	if is_fiber_or_scope_cancelled(vm, f) {
+		f.val_len = vb
+		f.frame_len -= 1
+		f.unwind = Unwind_State{kind = .Cancel}
+		return
+	}
 	finish_eval_node(vm, f, vb, rv)
+}
+
+@(private = "file")
+propagate_fiber_scope_err_to_parent :: proc(vm: ^T0_VM, f: ^Fiber_State, st: ^Async_Comb_State) {
+	if !st.is_fiber_scope || (st.body_unwind.kind != .Fail && st.body_unwind.kind != .Defect) {
+		return
+	}
+	psid := st.prev_scope_id
+	if psid == 0 || psid >= vm.scope_len {
+		return
+	}
+	psc := &vm.scopes[psid]
+	if psc.is_race || psc.has_failure || psc.has_defect {
+		return
+	}
+	if st.body_unwind.kind == .Fail {
+		psc.has_failure = true
+		psc.fail_type = st.body_unwind.err_type
+		psc.fail_tag = st.body_unwind.error_tag
+		psc.fail_val = st.body_unwind.val
+	} else {
+		psc.has_defect = true
+		psc.defect_kind = st.body_unwind.defect_kind
+		psc.defect_msg = st.body_unwind.defect_msg
+	}
+	cancel_scope_children_lifo(vm, psid, f.id)
 }
 
 @(private = "package")
@@ -1781,7 +1955,8 @@ handle_unwind_async_comb :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame
 		f.frame_len -= 1
 		return true
 	}
-	if st.kind == .Retry && frame.step == 1 && f.unwind.kind == .Fail && st.attempts_left > 1 {
+	if st.kind == .Retry && frame.step == 1 && f.unwind.kind == .Fail && st.attempts_left > 1 &&
+		!is_fiber_or_scope_cancelled(vm, f) {
 		st.attempts_left -= 1
 		f.unwind = {}
 		f.val_len = vb
@@ -1806,22 +1981,13 @@ handle_unwind_async_comb :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame
 		if st.kind == .Timeout && sc.timeout_timer < vm.timer_len {
 			vm.timers[sc.timeout_timer].active = false
 		}
-		if f.unwind.kind == .Fail && !sc.has_failure && !sc.has_defect {
-			sc.has_failure = true
-			sc.fail_type = f.unwind.err_type
-			sc.fail_tag = f.unwind.error_tag
-			sc.fail_val = f.unwind.val
-		} else if f.unwind.kind == .Defect && !sc.has_failure && !sc.has_defect {
-			sc.has_defect = true
-			sc.defect_kind = f.unwind.defect_kind
-			sc.defect_msg = f.unwind.defect_msg
-		}
 		if st.body_unwind.kind == .None {
 			st.body_unwind = f.unwind
 		}
 		f.unwind = {}
 		f.val_len = vb
 		cancel_scope_children_lifo(vm, st.scope_id, INVALID_FIBER)
+		propagate_fiber_scope_err_to_parent(vm, f, st)
 		if !all_scope_children_terminal(vm, st.scope_id) {
 			frame.step = 2
 			vm.scopes[st.scope_id].scope_waiter = f.id

@@ -40,6 +40,7 @@ Core_Func :: struct {
 	effect_flags:     Effect_Flags,
 	abi_mode:         Abi_Mode,
 	flags:            Core_Flags,
+	no_uip_ops:       bool,
 }
 
 Core_Global :: struct {

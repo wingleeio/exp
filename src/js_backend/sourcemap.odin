@@ -9,6 +9,7 @@ BASE64_VLQ_CHARS :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456
 
 Source_Map_Writer :: struct {
 	enabled:          bool,
+	is_pure_ascii:    bool,
 	source:           string,
 	source_name:      string,
 	js_file_name:     string,
@@ -33,21 +34,23 @@ Source_Map_Writer :: struct {
 build_source_line_starts :: proc(
 	source: string,
 	scratch: mem.Allocator,
-) -> ([]u32, bool) {
+) -> ([]u32, bool, bool) {
 	raw := transmute([]byte)source
 	line_count: u32 = 1
+	non_ascii: byte = 0
 	for ch in raw {
+		non_ascii |= ch
 		if ch == '\n' {
 			next_count, ok := base.checked_add_u32(line_count, 1)
 			if !ok {
-				return nil, false
+				return nil, false, false
 			}
 			line_count = next_count
 		}
 	}
 	bytes, mul_ok := base.checked_mul_u32(line_count, u32(size_of(u32)))
 	if !mul_ok {
-		return nil, false
+		return nil, false, false
 	}
 	buf, err := scratch.procedure(
 		scratch.data,
@@ -58,7 +61,7 @@ build_source_line_starts :: proc(
 		0,
 	)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	starts := ([^]u32)(raw_data(buf))[:line_count]
 	starts[0] = 0
@@ -70,7 +73,7 @@ build_source_line_starts :: proc(
 		}
 	}
 	assert(idx == line_count)
-	return starts, true
+	return starts, (non_ascii & 0x80) == 0, true
 }
 
 @(private = "package")
@@ -92,11 +95,12 @@ sm_init :: proc(
 	if !enabled {
 		return true
 	}
-	starts, ok := build_source_line_starts(source, scratch)
+	starts, pure_ascii, ok := build_source_line_starts(source, scratch)
 	if !ok {
 		return false
 	}
 	sm.line_starts = starts
+	sm.is_pure_ascii = pure_ascii
 	base.builder_init(&sm.mappings, scratch)
 	pre_bytes := max(u32(256), u32((u64(len(source)) * 2) / 3))
 	if !base.pre_size(&sm.mappings, pre_bytes) {
@@ -244,6 +248,35 @@ sm_advance_string :: proc(sm: ^Source_Map_Writer, text: string) {
 	}
 }
 
+@(private = "file")
+encode_vlq_buf :: proc(buf: []byte, pos: ^u32, value: i64) {
+	vlq: u64
+	if value < 0 {
+		abs_val := u64(-(value + 1)) + 1
+		vlq = (abs_val << 1) | 1
+	} else {
+		vlq = u64(value) << 1
+	}
+	chars := BASE64_VLQ_CHARS
+	if vlq < 32 {
+		buf[pos^] = chars[vlq]
+		pos^ += 1
+		return
+	}
+	for step := u32(0); step < 16; step += 1 {
+		digit := vlq & 0x1f
+		vlq >>= 5
+		if vlq > 0 {
+			digit |= 0x20
+		}
+		buf[pos^] = chars[digit]
+		pos^ += 1
+		if vlq == 0 {
+			return
+		}
+	}
+}
+
 @(private = "package")
 sm_record_span :: proc(sm: ^Source_Map_Writer, span: base.Byte_Span) {
 	if !sm.enabled || sm.failed {
@@ -261,7 +294,9 @@ sm_record_span :: proc(sm: ^Source_Map_Writer, span: base.Byte_Span) {
 		src_col = sm.last_src_col
 	} else {
 		src_line = find_line_for_offset(sm, target)
-		if sm.has_last_src && src_line == sm.last_src_line && target >= sm.last_src_off {
+		if sm.is_pure_ascii {
+			src_col = target - sm.line_starts[src_line]
+		} else if sm.has_last_src && src_line == sm.last_src_line && target >= sm.last_src_off {
 			src_col = sm.last_src_col + compute_utf16_col_on_line(sm.source, sm.last_src_off, target)
 		} else {
 			src_col = compute_utf16_col_on_line(sm.source, sm.line_starts[src_line], target)
@@ -278,17 +313,17 @@ sm_record_span :: proc(sm: ^Source_Map_Writer, span: base.Byte_Span) {
 		src_line_i == sm.prev_src_line && src_col_i == sm.prev_src_col {
 		return
 	}
+	buf: [64]byte
+	pos: u32 = 0
 	if sm.line_has_segment {
-		if !base.push_byte(&sm.mappings, ',') {
-			sm.failed = true
-			return
-		}
+		buf[0] = ','
+		pos = 1
 	}
-	enc_ok := encode_vlq_into(&sm.mappings, gen_col_i - sm.prev_gen_col)
-	enc_ok = enc_ok && encode_vlq_into(&sm.mappings, -sm.prev_src_idx)
-	enc_ok = enc_ok && encode_vlq_into(&sm.mappings, src_line_i - sm.prev_src_line)
-	enc_ok = enc_ok && encode_vlq_into(&sm.mappings, src_col_i - sm.prev_src_col)
-	if !enc_ok {
+	encode_vlq_buf(buf[:], &pos, gen_col_i - sm.prev_gen_col)
+	encode_vlq_buf(buf[:], &pos, -sm.prev_src_idx)
+	encode_vlq_buf(buf[:], &pos, src_line_i - sm.prev_src_line)
+	encode_vlq_buf(buf[:], &pos, src_col_i - sm.prev_src_col)
+	if !base.push_bytes(&sm.mappings, buf[:pos]) {
 		sm.failed = true
 		return
 	}

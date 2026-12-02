@@ -1,0 +1,26 @@
+defaultPort: Int = 8080
+defaultTimeout: Int = 250
+
+export struct Config
+    host: String = "localhost"
+    port: Int = defaultPort
+end
+
+export type Opts = {
+    retries: Int = 2
+    timeoutMs: Int = defaultTimeout
+}
+
+export type Token = distinct String
+
+export struct Counter
+    n: Int
+end
+
+export fn Counter.zero() -> Counter
+    Counter(n: 0)
+end
+
+export fn Counter.inc(self) -> Counter
+    Counter(n: self.n + 1)
+end

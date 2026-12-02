@@ -1,0 +1,10 @@
+-- feature: p1.type.variants_nominal_records
+-- expect-error: E0033
+struct Dup
+    x: Int
+    x: String
+end
+
+export fn main()
+    ()
+end

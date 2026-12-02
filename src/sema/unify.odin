@@ -34,6 +34,7 @@ Occ_Work_Item :: struct {
 
 Unify_Ctx :: struct {
 	tp:            ^Type_Pool,
+	state_alloc:   mem.Allocator,
 	scratch:       mem.Allocator,
 	steps_used:    u32,
 	current_stamp: u32,
@@ -50,9 +51,14 @@ Unify_Ctx :: struct {
 	inst_row_vars: Dyn_Buf(base.Row_Id),
 }
 
-unify_ctx_init :: proc(uc: ^Unify_Ctx, tp: ^Type_Pool, scratch: mem.Allocator) {
-	assert(uc != nil && tp != nil && scratch.procedure != nil)
-	uc^ = Unify_Ctx{tp = tp, scratch = scratch}
+unify_ctx_init :: proc(
+	uc: ^Unify_Ctx,
+	tp: ^Type_Pool,
+	state_alloc: mem.Allocator,
+	scratch: mem.Allocator,
+) {
+	assert(uc != nil && tp != nil && state_alloc.procedure != nil && scratch.procedure != nil)
+	uc^ = Unify_Ctx{tp = tp, state_alloc = state_alloc, scratch = scratch}
 	buf_init(&uc.ty_stamp)
 	buf_init(&uc.row_stamp)
 	buf_init(&uc.occ_stack, MAX_UNIFY_STEPS)
@@ -68,7 +74,7 @@ unify_ctx_init :: proc(uc: ^Unify_Ctx, tp: ^Type_Pool, scratch: mem.Allocator) {
 
 unify_ctx_destroy :: proc(uc: ^Unify_Ctx) {
 	assert(uc != nil)
-	s := uc.scratch
+	s := uc.state_alloc
 	buf_destroy(&uc.ty_stamp, s)
 	buf_destroy(&uc.row_stamp, s)
 	buf_destroy(&uc.occ_stack, s)
@@ -170,7 +176,7 @@ occ_push_type :: proc(uc: ^Unify_Ctx, ty: base.Type_Id) -> bool {
 	if ty == base.INVALID_TYPE {
 		return true
 	}
-	_, ok := buf_push(&uc.occ_stack, uc.scratch, Occ_Work_Item{kind = .Type, id = u32(ty)})
+	_, ok := buf_push(&uc.occ_stack, uc.state_alloc, Occ_Work_Item{kind = .Type, id = u32(ty)})
 	return ok
 }
 
@@ -179,7 +185,7 @@ occ_push_row :: proc(uc: ^Unify_Ctx, row: base.Row_Id) -> bool {
 	if row == base.INVALID_ROW {
 		return true
 	}
-	_, ok := buf_push(&uc.occ_stack, uc.scratch, Occ_Work_Item{kind = .Row, id = u32(row)})
+	_, ok := buf_push(&uc.occ_stack, uc.state_alloc, Occ_Work_Item{kind = .Row, id = u32(row)})
 	return ok
 }
 
@@ -322,8 +328,8 @@ occurs_and_clamp :: proc(
 	max_level: u16,
 ) -> Unify_Error_Kind {
 	tp := uc.tp
-	if !buf_resize_zeroed(&uc.ty_stamp, uc.scratch, tp.kinds.count) ||
-	   !buf_resize_zeroed(&uc.row_stamp, uc.scratch, tp.row_descs.count) {
+	if !buf_resize_zeroed(&uc.ty_stamp, uc.state_alloc, tp.kinds.count) ||
+	   !buf_resize_zeroed(&uc.row_stamp, uc.state_alloc, tp.row_descs.count) {
 		return .Capacity_Exceeded
 	}
 	uc.current_stamp += 1
@@ -409,11 +415,15 @@ bind_type_var :: proc(uc: ^Unify_Ctx, var_ty: base.Type_Id, rhs_ty: base.Type_Id
 			return Unify_Result{err = .Type_Mismatch}
 		}
 	}
-	occ := occurs_and_clamp(
-		uc, var_ty, base.INVALID_ROW, rhs_ty, base.INVALID_ROW, tp.levels.items[v_idx],
-	)
-	if occ != .Ok {
-		return Unify_Result{err = occ}
+	is_prim_leaf := (r_kind >= .Prim_Unit && r_kind <= .Prim_Bytes) ||
+		r_kind == .Range || r_kind == .Semaphore
+	if !is_prim_leaf {
+		occ := occurs_and_clamp(
+			uc, var_ty, base.INVALID_ROW, rhs_ty, base.INVALID_ROW, tp.levels.items[v_idx],
+		)
+		if occ != .Ok {
+			return Unify_Result{err = occ}
+		}
 	}
 	if r_kind == .Var || r_kind == .Int_Lit_Poly {
 		transfer_var_abils(tp, var_ty, rhs_ty)
@@ -1027,14 +1037,22 @@ ctor_set_solve_all :: proc(tp: ^Type_Pool) {
 
 default_int_lit_vars :: proc(uc: ^Unify_Ctx, min_level: u16) {
 	tp := uc.tp
+	w: u32 = 0
 	for lit_ty in buf_slice(&tp.int_lit_vars) {
 		root := resolve_type_root(tp, lit_ty)
 		idx := u32(root)
-		if tp.kinds.items[idx] == .Int_Lit_Poly && tp.levels.items[idx] >= min_level {
+		if tp.kinds.items[idx] != .Int_Lit_Poly {
+			continue
+		}
+		if tp.levels.items[idx] >= min_level {
 			tp.kinds.items[idx] = .Link
 			tp.a.items[idx] = u32(TY_INT)
+			continue
 		}
+		tp.int_lit_vars.items[w] = root
+		w += 1
 	}
+	tp.int_lit_vars.count = w
 }
 
 @(private = "file")
@@ -1169,7 +1187,7 @@ inst_row_rec :: proc(
 	case .Gen:
 		g_idx := rd.entries_start
 		for uc.inst_row_vars.count <= g_idx {
-			_, _ = buf_push(&uc.inst_row_vars, uc.scratch, base.INVALID_ROW)
+			_, _ = buf_push(&uc.inst_row_vars, uc.state_alloc, base.INVALID_ROW)
 		}
 		if uc.inst_row_vars.items[g_idx] == base.INVALID_ROW {
 			v, _ := tp_new_row_var(tp, rd.domain, level, rd.tail_lin)
@@ -1387,7 +1405,7 @@ inst_type_rec :: proc(
 	case .Gen:
 		g_idx := tp.a.items[idx]
 		for uc.inst_ty_vars.count <= g_idx {
-			_, _ = buf_push(&uc.inst_ty_vars, uc.scratch, base.INVALID_TYPE)
+			_, _ = buf_push(&uc.inst_ty_vars, uc.state_alloc, base.INVALID_TYPE)
 		}
 		if uc.inst_ty_vars.items[g_idx] == base.INVALID_TYPE {
 			v, _ := tp_new_var(tp, level)

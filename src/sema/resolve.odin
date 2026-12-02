@@ -321,6 +321,7 @@ import_type_body_from_mod :: proc(
 	for f := u32(0); f < u32(st.fields_len); f += 1 {
 		sf := src.field_defs.items[st.fields_start + f]
 		nf := sf
+		nf.default_node = base.INVALID_NODE
 		nf.type_id = clone_type_from_sema(dst, src, sf.type_id, type_map)
 		_, _ = buf_push(&dst.field_defs, dst.comp_alloc, nf)
 	}
@@ -332,6 +333,7 @@ import_type_body_from_mod :: proc(
 		for f := u32(0); f < u32(sc.fields_len); f += 1 {
 			sf := src.field_defs.items[sc.fields_start + f]
 			nf := sf
+			nf.default_node = base.INVALID_NODE
 			nf.type_id = clone_type_from_sema(dst, src, sf.type_id, type_map)
 			_, _ = buf_push(&dst.field_defs, dst.comp_alloc, nf)
 		}
@@ -414,7 +416,8 @@ import_decls_from_mod :: proc(dst: ^Sema, imp: Imported_Module) {
 		f_idx, fok := buf_push(&dst.fn_defs, dst.comp_alloc, Fn_Def{
 			name = sf.name, recv_type_name = sf.recv_type_name, recv_type_def = r_def,
 			origin_module = imp.module_id, is_imported = true, is_method = sf.is_method,
-			is_static_fn = sf.is_static_fn, fn_type = cloned_ty, params_len = sf.params_len,
+			is_static_fn = sf.is_static_fn, is_synth_default = sf.is_synth_default,
+			fn_type = cloned_ty, params_len = sf.params_len,
 		})
 		if fok {
 			dst.fn_defs.items[f_idx].id = Fn_Def_Id(f_idx)
@@ -724,6 +727,20 @@ populate_record_fields :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, 
 		fnode := base.Node_Id(raw)
 		fd := ast.ast_get_data(s.ast_mod, fnode)
 		fname := map_ast_str(s, base.Str_Id(fd.a))
+		dup := false
+		for fi := start; fi < s.field_defs.count; fi += 1 {
+			if s.field_defs.items[fi].name == fname {
+				emit_sema_error(
+					s, .E0033_Duplicate_Definition, ast.ast_get_span(s.ast_mod, fnode),
+					"duplicate field name in record or struct",
+				)
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
 		pair := ast.ast_get_extra_slice(s.ast_mod, fd.b, fd.b + 2)
 		fty := lower_type_node(s, base.Node_Id(pair[0]), env)
 		def_expr := base.Node_Id(pair[1])
@@ -765,6 +782,20 @@ populate_variant_ctors :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, 
 				has_named = true
 				fd := ast.ast_get_data(s.ast_mod, sub)
 				fname := map_ast_str(s, base.Str_Id(fd.a))
+				dup := false
+				for fi := f_start; fi < s.field_defs.count; fi += 1 {
+					if s.field_defs.items[fi].name == fname {
+						emit_sema_error(
+							s, .E0033_Duplicate_Definition, ast.ast_get_span(s.ast_mod, sub),
+							"duplicate field name in constructor",
+						)
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
 				pair := ast.ast_get_extra_slice(s.ast_mod, fd.b, fd.b + 2)
 				fty := lower_type_node(s, base.Node_Id(pair[0]), env)
 				_, _ = buf_push(&s.field_defs, s.comp_alloc, Field_Def{
@@ -1551,5 +1582,11 @@ resolve_module_decls :: proc(s: ^Sema) {
 	resolve_methods_and_coherence(s)
 	build_post_body_indices(s)
 	propagate_transitive_affine(s)
+	for i := u32(1); i < s.type_defs.count; i += 1 {
+		if s.type_defs.items[i].is_affine {
+			s.has_any_affine_type = true
+			break
+		}
+	}
 	compute_fn_sccs(s)
 }

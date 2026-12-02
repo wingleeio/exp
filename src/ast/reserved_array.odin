@@ -37,10 +37,12 @@ checked_mul_uint :: proc(a: uint, b: uint) -> (uint, bool) {
 
 @(private = "file")
 reserved_assert_invariants :: proc(arr: ^Reserved_Array($T)) {
-	assert(arr != nil)
-	assert(arr.len_count <= arr.committed_count)
-	assert(arr.committed_count <= arr.max_count)
-	assert(arr.committed_bytes <= arr.reserved_bytes)
+	when ODIN_DEBUG || ODIN_TEST {
+		assert(arr != nil)
+		assert(arr.len_count <= arr.committed_count)
+		assert(arr.committed_count <= arr.max_count)
+		assert(arr.committed_bytes <= arr.reserved_bytes)
+	}
 }
 
 @(private = "file")

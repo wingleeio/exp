@@ -1,0 +1,236 @@
+-- feature: p5.backend.differential_parity
+-- check-c-backend: true
+-- expect-stdout: c1:prod:8080:5:250
+-- expect-stdout: c10:1:tok-abc
+-- expect-stdout: c2:7.5
+-- expect-stdout: c3c4:true:true:0:3
+-- expect-stdout: c5:3:2:20:1:None
+-- expect-stdout: c7:d1,d2|m1|o1|e1|s1|o2,l2
+-- expect-stdout: c8:10,99,77|1:99,2,3,4
+-- expect-stdout: c9:42
+-- expect-stdout: h5h8m2m3:42:14:9:10:42:None
+-- expect-stdout: h13:Some(2)|ab|None|Some(42)|None|Some(NaN)|Some(1.5)|1,2,3,NaN|h$&o|h$$o|h$`o|None|None|Some(16)
+import defs = "lib/audit_defs"
+
+enum Expr
+    Lit(Int)
+    Add(Expr, Expr)
+end
+
+enum MyList<a>
+    Nil
+    Cons(a, MyList<a>)
+end
+
+struct Box<a>
+    val: a
+end
+
+fn Box.get(self)
+    self.val
+end
+
+type Wrap<a> = { val: a }
+
+struct Point
+    x: Int
+    y: Int
+end
+
+struct Holder
+    pt: Point
+    cb: (Int) -> Int
+end
+
+struct Tracked
+    tag: String
+    log: Ref<List<String>>
+end
+
+fn Tracked.close(self)
+    cur = self.log.get()
+    self.log.set(cur.push(self.tag))
+end
+
+struct TrackedWrap
+    item: Tracked
+end
+
+struct Bag<a>
+    items: List<a>
+    opt: Option<a>
+end
+
+struct Runner
+    run: ((Int) -> Int) -> Int
+end
+
+enum TrackedBox
+    TB(Tracked)
+end
+
+fn listLen<a>(xs: MyList<a>) -> Int
+    match xs with
+        Nil then 0
+        Cons(_, tail) then 1 + listLen(tail)
+    end
+end
+
+fn withBox<a>(n: Int, f: (Box<Int>) -> a) -> a
+    f(Box(val: n))
+end
+
+fn earlyExit(flag: Bool) -> Int
+    use exit = escape
+    if flag then exit(42) end
+    0
+end
+
+fn runScope(f: () -> Unit)
+    f()
+end
+
+fn testTransitiveDrops() -> String
+    log = Ref.new([])
+    runScope do
+        s = TrackedWrap(item: Tracked(tag: "s1", log: log))
+        _ = s.item.tag
+    end
+    r1 = log.get().join(",")
+    log.set([])
+    runScope do
+        e = TB(Tracked(tag: "e1", log: log))
+        match e with
+            TB(t) then _ = t.tag
+        end
+    end
+    r2 = log.get().join(",")
+    log.set([])
+    runScope do
+        o: Option<Tracked> = Some(Tracked(tag: "o1", log: log))
+        match o with
+            Some(t) then _ = t.tag
+            None then ()
+        end
+    end
+    r3 = log.get().join(",")
+    log.set([])
+    runScope do
+        m: Map<String, Tracked> = ["a": Tracked(tag: "m1", log: log)]
+        _ = m.len()
+    end
+    r4 = log.get().join(",")
+    log.set([])
+    runScope do
+        xs = [Tracked(tag: "d1", log: log), Tracked(tag: "d2", log: log)]
+        _ = xs.len()
+    end
+    r5 = log.get().join(",")
+    log.set([])
+    runScope do
+        b = Bag(items: [Tracked(tag: "l2", log: log)], opt: Some(Tracked(tag: "o2", log: log)))
+        _ = b.items.len()
+    end
+    r6 = log.get().join(",")
+    "{r5}|{r4}|{r3}|{r2}|{r1}|{r6}"
+end
+
+fn nextIdx(c: Ref<Int>) -> Int
+    i = c.get()
+    c.set(i + 1)
+    i
+end
+
+fn formatFloats(xs: List<Float>) -> String
+    parts: List<String> = []
+    for v in xs do
+        parts = parts.push(show(v))
+    end
+    parts.join(",")
+end
+
+export fn main()
+    cfg = defs.Config(host: "prod")
+    opts = defs.Opts(retries: 5)
+    print("c1:{cfg.host}:{cfg.port}:{opts.retries}:{opts.timeoutMs}")
+
+    c = defs.Counter.zero()
+    c1 = defs.Counter.inc(c)
+    tok = defs.Token("tok-abc")
+    print("c10:{c1.n}:{tok.value()}")
+
+    f = (7).toFloat() + 0.5
+    print("c2:{f}")
+
+    e1 = Add(Lit(1), Lit(2))
+    e2 = Add(Lit(1), Lit(2))
+    b1 = Box(val: 10)
+    b2 = Box(val: 10)
+    empty: MyList<Int> = Nil
+    full = Cons(1, Cons(2, Cons(3, Nil)))
+    print("c3c4:{e1 == e2}:{b1 == b2}:{listLen(empty)}:{listLen(full)}")
+
+    xs = [1, 2, 3]
+    c5a = match xs.pop() with
+        Some((xs2, p1)) then "{p1}:{xs2.len()}"
+        None then "none"
+    end
+    v = Vector.new().push(10).push(20)
+    c5b = match v.pop() with
+        Some((v2, p2)) then "{p2}:{v2.len()}"
+        None then "none"
+    end
+    emptyL: List<Int> = []
+    c5c = match emptyL.pop() with
+        Some(_) then "some"
+        None then "None"
+    end
+    print("c5:{c5a}:{c5b}:{c5c}")
+
+    print("c7:{testTransitiveDrops()}")
+
+    h = Holder(pt: Point(x: 1, y: 2), cb: x => x * 2)
+    h.pt.x = 10
+    pts = [Point(x: 1, y: 2), Point(x: 3, y: 4)]
+    pts[1].y = 99
+    b3 = { ...b1, val: 77 }
+    idxCalls = Ref.new(0)
+    pts2 = [Point(x: 1, y: 2), Point(x: 3, y: 4)]
+    pts2[nextIdx(idxCalls)].x = 99
+    print(
+        "c8:{h.pt.x},{pts[1].y},{b3.val}|{idxCalls.get()}:{pts2[0].x},{pts2[0].y},{pts2[1].x},{pts2[1].y}",
+    )
+
+    print("c9:{earlyExit(true)}")
+
+    w = Wrap(val: 42)
+    b9 = Box(val: 9)
+    use Box(v10) = withBox(10)
+    runner = Runner(run: cb => cb(41) + 1)
+    useRes = do
+        use x = runner.run()
+        x
+    end
+    nestedOpt: Option<Option<Int>> = Some(None)
+    unwrappedNested = nestedOpt.unwrap()
+    print("h5h8m2m3:{w.val}:{h.cb(7)}:{b9.get()}:{v10}:{useRes()}:{unwrappedNested}")
+
+    idx = "aé🚀z".indexOf("🚀")
+    rep = "ab".replace("", "X")
+    rep1 = "hello".replace("ell", "$&")
+    rep2 = "hello".replace("ell", "$$")
+    rep3 = "hello".replace("ell", "$`")
+    badInt = " 42 ".toInt()
+    goodInt = "42".toInt()
+    badFloat = " 1.5 ".toFloat()
+    nanFloat = "NaN".toFloat()
+    goodFloat = "1.5".toFloat()
+    fBin = "0b10".toFloat()
+    fOct = "0o10".toFloat()
+    fPlusHex = "+0x10".toFloat()
+    nan = 0.0 / 0.0
+    sorted = [3.0, nan, 1.0, 2.0].sort()
+    print(
+        "h13:{idx}|{rep}|{badInt}|{goodInt}|{badFloat}|{nanFloat}|{goodFloat}|{formatFloats(sorted)}|{rep1}|{rep2}|{rep3}|{fBin}|{fOct}|{fPlusHex}",
+    )
+end

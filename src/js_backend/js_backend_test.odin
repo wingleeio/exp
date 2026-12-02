@@ -599,7 +599,7 @@ test_effects_fail_try_finally_async_cps :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(js, "$err.k = 0; $err.v = undefined;"))
 	testing.expect(t, strings.contains(js, "$fiber.errK = $err.k; $fiber.errV = $err.v;"))
 	testing.expect(t, strings.contains(js, "$makeVClock()"))
-	testing.expect(t, strings.contains(js, "$run=s=>"))
+	testing.expect(t, strings.contains(js, "$run=(g,c=0)=>"))
 	testing.expect(t, strings.contains(js, "$cf = { fn: "))
 	testing.expect(t, strings.contains(js, "return { $ok: false, error:"))
 }
@@ -955,10 +955,9 @@ test_closure_capture_argument_order :: proc(t: ^testing.T) {
 	res := verify_and_emit(t, &env, &mod, "", Emit_Options{}, &bufs)
 	testing.expect(t, res.ok)
 	js := base.get_builder_string(&bufs.js_buf)
-	testing.expect(t, strings.contains(js, "($a0) => $f1_clos_cap($a0, $t"))
-	testing.expect(t, !strings.contains(js, "$f1_clos_cap($t"))
-	testing.expect(t, strings.contains(js, "(...$a) => $f2_clos_par($t"))
-	testing.expect(t, strings.contains(js, ", ...$a)"))
+	testing.expect(t, strings.contains(js, "($a0) => $f1_clos_cap($a0, x)"))
+	testing.expect(t, !strings.contains(js, "$f1_clos_cap(x,"))
+	testing.expect(t, strings.contains(js, "(...$a) => $f2_clos_par(x, ...$a)"))
 }
 
 @(private = "file")

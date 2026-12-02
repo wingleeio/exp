@@ -1,0 +1,168 @@
+-- End-to-end Round 4 Concurrency Audit Conformance Test (C16-C18 composition)
+-- Differential parity across T0, Node, Bun, and tsc --strict.
+effect Step
+    step(x: Int) -> Int
+end
+
+effect Outer
+    ask(x: Int) -> Int
+end
+
+effect Inner
+    id(x: Int) -> Int
+end
+
+enum R4Err
+    ValErr(msg: String)
+    ChildFail(msg: String)
+end
+
+handler AddOne: Step
+    fn step(x) => x
+
+    fn value(v)
+        Async.yield()
+        v + 1
+    end
+end
+
+fn testC16aChannelLoopCtrlBody() -> Int ! {Async}
+    Async.scope do
+        ch = Channel.bounded(1)
+        ch.send(1)
+        ch.close()
+        handle
+            acc = 0
+            for x in ch do
+                acc = acc + Step.step(x)
+            end
+            acc
+        with
+            Step.step(x) with resume => resume(x)
+        end
+    end
+end
+
+fn testC16bCtrlBeforeChannelLoop() -> Int ! {Async}
+    Async.scope do
+        ch = Channel.bounded(1)
+        ch.send(1)
+        ch.close()
+        handle
+            acc = Step.step(0)
+            for x in ch do
+                acc = acc + x
+            end
+            acc
+        with
+            Step.step(x) with resume => resume(x)
+        end
+    end
+end
+
+fn testC16OptionChannelBreak() -> Int ! {Async}
+    Async.scope do
+        ch: Channel<Option<Int>> = Channel.bounded(4)
+        ch.send(None)
+        ch.send(Some(5))
+        ch.send(Some(99))
+        ch.close()
+        handle
+            acc = 0
+            for x in ch do
+                match x with
+                    None then acc = acc + Step.step(10)
+                    Some(v) then
+                        if v > 50 then break end
+                        acc = acc + Step.step(v)
+                end
+            end
+            acc
+        with
+            Step.step(x) with resume => resume(x)
+        end
+    end
+end
+
+fn testC17aServiceAsyncValue() -> Int ! {Async}
+    handle Step.step(1) with
+        Step.step(x) => x
+        value(v) =>
+            Async.yield()
+            v + 1
+    end
+end
+
+fn testC17bControlAsyncValue() -> Int ! {Async}
+    handle Step.step(1) with
+        Step.step(x) with resume => resume(x)
+        value(v) =>
+            Async.yield()
+            v + 1
+    end
+end
+
+fn testC17NestedSvcInCtrl() -> Int ! {Async}
+    handle
+        a = Outer.ask(10)
+        handle Inner.id(a) with
+            Inner.id(x) => x
+            value(v) =>
+                Async.yield()
+                v + 5
+        end
+    with
+        Outer.ask(x) with resume => resume(x + 1)
+    end
+end
+
+fn runCtrlValFail() -> Int ! {Fail<R4Err[ValErr]>}
+    handle Step.step(1) with
+        Step.step(x) with resume => resume(x)
+        value(v) =>
+            fail(ValErr("val-err"))
+            v
+    end
+end
+
+fn testC17ControlFailValue() -> String
+    handle runCtrlValFail() with
+        fail(ValErr(msg)) => msg
+        value(_) => "unexpected"
+    end
+end
+
+fn testC17NamedHandlerAsyncValue() -> Int ! {Async}
+    handle Step.step(41) with AddOne
+end
+
+fn runChildWakesBody() -> Int ! {Async, Fail<R4Err[ChildFail]>}
+    Async.scope do
+        ch: Channel<Int> = Channel.bounded(1)
+        Async.spawn do
+            Async.yield()
+            fail(ChildFail("child-wins"))
+        end
+        _ = ch.receive()
+        1
+    end
+end
+
+fn testC18ChildWakesBlockedBody() -> String ! {Async}
+    handle runChildWakesBody() with
+        fail(ChildFail(msg)) => msg
+        value(_) => "unexpected"
+    end
+end
+
+export fn main()
+    print("c16a={testC16aChannelLoopCtrlBody()}")
+    print("c16b={testC16bCtrlBeforeChannelLoop()}")
+    print("c16opt={testC16OptionChannelBreak()}")
+    print("c17a={testC17aServiceAsyncValue()}")
+    print("c17b={testC17bControlAsyncValue()}")
+    print("c17nested={testC17NestedSvcInCtrl()}")
+    print("c17fail={testC17ControlFailValue()}")
+    print("c17named={testC17NamedHandlerAsyncValue()}")
+    print("c18child={testC18ChildWakesBlockedBody()}")
+end

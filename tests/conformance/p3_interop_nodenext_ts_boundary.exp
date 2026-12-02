@@ -7,12 +7,78 @@
 -- assert-js: monomorphic_fields
 -- assert-js-contains: export
 export type Cents = distinct Int
+export type BasisPoints = distinct Int
+export type TaggedLabel = distinct BaseLabel
+export type BaseLabel = distinct String
 
-export type LineItem = {
-    qty: Int
-    unitPrice: Cents
-    sku: String
-}
+export struct Box<a>
+    val: a
+end
+
+export struct Bag<a>
+    items: List<a>
+    opt: Option<a>
+end
+
+export enum MyList<a>
+    Nil
+    Cons(head: a, tail: MyList<a>)
+end
+
+#extern(js, global: "Math.abs")
+fn jsAbsExtern(x: Float) -> Float
+end
+
+fn applyFloatFn(f: (Float) -> Float, x: Float) -> Float
+    f(x)
+end
+
+export fn applyJsAbs(x: Float) -> Float
+    applyFloatFn(jsAbsExtern, x)
+end
+
+export fn makeTaggedLabel(s: String) -> TaggedLabel
+    TaggedLabel(BaseLabel(s))
+end
+
+export fn makeBagInt() -> Bag<Int>
+    Bag(items: [10, 20], opt: Some(30))
+end
+
+export fn checkBagFirstEq10(b: Bag<Int>) -> Bool
+    match b.items.get(0) with
+        Some(v) then v == 10
+        None then false
+    end
+end
+
+export fn makeListInt() -> MyList<Int>
+    Cons(10, Cons(20, Nil))
+end
+
+export fn callAsyncCb(cb: (Int) -> Int ! {Async}) -> Int ! {Async}
+    cb(41) + 1
+end
+
+fn billingFailCb(x: Int) -> Int ! {Fail<BillingError>}
+    fail(InvalidQty(x))
+    x
+end
+
+fn asyncAddOneCb(x: Int) -> Int ! {Async}
+    Async.yield()
+    x + 1
+end
+
+export fn makeFailFn() -> (Int) -> Int ! {Fail<BillingError>}
+    billingFailCb
+end
+
+export fn makeAsyncFn() -> (Int) -> Int ! {Async}
+    asyncAddOneCb
+end
+
+export type LineItem = { qty: Int, unitPrice: Cents, sku: String }
 
 export struct Invoice
     id: Int
@@ -46,6 +112,30 @@ export defaultTaxBps: Int = 825
 
 export fn makeCents(n: Int) -> Cents
     Cents(n)
+end
+
+export fn makeBps(n: Int) -> BasisPoints
+    BasisPoints(n)
+end
+
+export fn boxInt(n: Int) -> Box<Int>
+    Box(val: n)
+end
+
+export fn unboxInt(b: Box<Int>) -> Int
+    b.val
+end
+
+export fn wrapNestedStrOpt(s: Option<String>) -> Option<Option<String>>
+    Some(s)
+end
+
+export fn unwrapNestedStrOpt(o: Option<Option<String>>) -> String
+    match o with
+        Some(Some(s)) then "some:{s}"
+        Some(None) then "some_none"
+        None then "none"
+    end
 end
 
 export fn buildInvoice(

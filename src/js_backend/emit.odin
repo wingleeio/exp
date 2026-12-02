@@ -110,6 +110,7 @@ Js_Emitter :: struct {
 	fn_direct_ident:       []bool,
 	fn_is_self_tco:        []bool,
 	fn_is_mutual_tco:      []bool,
+	fn_extern_ref:         []bool,
 	global_is_exported:    []bool,
 	global_export_name:    []base.Str_Id,
 	global_needs_wrapper:  []bool,
@@ -156,6 +157,8 @@ Js_Emitter :: struct {
 	fail_err_needs_marshal:   []bool,
 	has_exported_fail_fn:     bool,
 	has_fail_err_marshal:     bool,
+	sync_fail_elided:         bool,
+	sorted_field_indices:     []u32,
 	err:                      Emit_Error_Kind,
 }
 
@@ -405,7 +408,11 @@ js_byte :: proc(em: ^Js_Emitter, ch: byte) -> bool {
 		return false
 	}
 	if em.sm.enabled {
-		sm_advance_byte(&em.sm, ch)
+		if ch != '\n' {
+			em.sm.gen_col += 1
+		} else {
+			sm_advance_byte(&em.sm, ch)
+		}
 	}
 	return true
 }
@@ -417,7 +424,19 @@ js_str :: proc(em: ^Js_Emitter, text: string) -> bool {
 		return false
 	}
 	if em.sm.enabled {
-		sm_advance_string(&em.sm, text)
+		raw := transmute([]byte)text
+		n := len(raw)
+		i := 0
+		for i < n {
+			ch := raw[i]
+			if ch == '\n' || ch >= 0x80 {
+				em.sm.gen_col += u32(i)
+				sm_advance_string(&em.sm, text[i:])
+				return true
+			}
+			i += 1
+		}
+		em.sm.gen_col += u32(n)
 	}
 	return true
 }
@@ -544,7 +563,67 @@ js_ascii_str :: proc(em: ^Js_Emitter, text: string) -> bool {
 }
 
 @(private = "package")
+ARG_IS_NODE :: u32(1) << 31
+
+@(private = "package")
+effective_fn_abi :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> core_ir.Abi_Mode {
+	if fn.abi_mode == .Fail && em.sync_fail_elided {
+		return .Pure
+	}
+	return fn.abi_mode
+}
+
+@(private = "package")
+effective_node_abi :: proc(em: ^Js_Emitter, id: base.Core_Id) -> core_ir.Abi_Mode {
+	abi := em.mod.abi_modes[u32(id)]
+	if abi == .Fail && em.sync_fail_elided {
+		return .Pure
+	}
+	return abi
+}
+
+@(private = "file")
+emit_atomic_leaf :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
+	mod := em.mod
+	idx := u32(id)
+	d := mod.data[idx]
+	switch mod.ops[idx] {
+	case .Local_Get:
+		return js_local_name(em, core_ir.Local_Id(d.a))
+	case .Const_Unit:
+		return js_ascii_str(em, "undefined")
+	case .Const_Bool:
+		return js_ascii_str(em, "true" if d.a != 0 else "false")
+	case .Const_Int:
+		return js_u64(em, u64(mod.int_pool[d.a]))
+	case .Fn_Ref:
+		return js_fn_name(em, base.Func_Id(d.a))
+	case .Closure_New:
+		return js_fn_name(em, base.Func_Id(d.b))
+	case .Invalid, .Const_Float, .Const_String, .Const_Bytes, .Global_Ref, .Local_Set,
+		.Unary_Op, .Binary_Op, .String_Concat, .String_Format, .Show_Value, .Eq_Value,
+		.Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
+		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
+		.Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get,
+		.List_Len, .List_Set, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New,
+		.Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set,
+		.Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str,
+		.Loop_While, .Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop,
+		.Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally,
+		.Drop_Affine, .Defect_Trap, .Call_Direct, .Call_Indirect, .Call_Extern, .Dict_Make,
+		.Dict_Call, .Handler_New, .Handle_Scope, .Perform_Service, .Perform_Fail,
+		.Perform_Control, .Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
+		.Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
+		unreachable()
+	}
+	unreachable()
+}
+
+@(private = "package")
 js_temp_name :: proc(em: ^Js_Emitter, temp_id: u32) -> bool {
+	if temp_id & ARG_IS_NODE != 0 {
+		return emit_atomic_leaf(em, base.Core_Id(temp_id & ~ARG_IS_NODE))
+	}
 	return js_ascii_str(em, "$t") && js_u64(em, u64(temp_id))
 }
 
@@ -985,8 +1064,16 @@ scan_mark_prim_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 		}
 	case .Assert_Cond, .Defect_Trap:
 		em.needs += {.Defect}
+	case .Fn_Ref:
+		if d.a > 0 && int(d.a) < len(mod.funcs) {
+			fn := mod.funcs[d.a]
+			if .Is_Extern in fn.flags {
+				scan_mark_extern_usage(em, u32(fn.extern_idx))
+				em.fn_extern_ref[d.a] = true
+			}
+		}
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
-		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .String_Concat,
+		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .String_Concat,
 		.Record_New, .Record_Get, .Record_Update, .Record_Extend, .Record_Restrict,
 		.Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field, .Option_None,
 		.Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get, .List_Set,
@@ -1016,7 +1103,7 @@ scan_mark_prim_coll_needs :: proc(em: ^Js_Emitter, op: core_ir.Core_Op, d: core_
 	} else if op == .String_Op {
 		kind := core_ir.String_Prim_Kind(d.b)
 		if kind == .Len_Bytes || kind == .Len_Chars || kind == .Index_Of || kind == .Slice ||
-			kind == .To_Int || kind == .To_Float || kind == .From_Bytes {
+			kind == .Replace || kind == .To_Int || kind == .To_Float || kind == .From_Bytes {
 			em.needs += {.Str_Helpers}
 		}
 	} else if op == .Bytes_Op {
@@ -1046,7 +1133,8 @@ scan_mark_coll_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 		nested := td.kind == .Option && option_needs_box(mod, td.elem_type)
 		if nested {
 			em.needs += {.Option_Nested}
-		} else if !(.Is_Elided_Check in mod.flags[idx]) {
+		}
+		if !(.Is_Elided_Check in mod.flags[idx]) {
 			em.needs += {.Option_Unwrap}
 		}
 	case .Record_Extend, .Record_Restrict:
@@ -1136,8 +1224,10 @@ scan_mark_call_direct_needs :: proc(em: ^Js_Emitter, idx: u32, callee_idx: u32) 
 	if .Is_Tail_Call in mod.flags[idx] && em.has_cur_fn {
 		if callee.id == em.cur_fn.id {
 			em.fn_is_self_tco[u32(em.cur_fn.id)] = true
-		} else if (em.cur_fn.abi_mode == .Pure || em.cur_fn.abi_mode == .Fail) &&
-			callee.abi_mode == em.cur_fn.abi_mode && !(.Is_Extern in callee.flags) {
+		} else if (effective_fn_abi(em, em.cur_fn) == .Pure ||
+			effective_fn_abi(em, em.cur_fn) == .Fail) &&
+			effective_fn_abi(em, callee) == effective_fn_abi(em, em.cur_fn) &&
+			!(.Is_Extern in callee.flags) {
 			em.fn_is_mutual_tco[u32(em.cur_fn.id)] = true
 			em.fn_is_mutual_tco[callee_idx] = true
 			em.needs += {.Tco_Mutual}
@@ -1198,11 +1288,34 @@ scan_mark_handle_scope_needs :: proc(em: ^Js_Emitter, idx: u32, d: core_ir.Core_
 		catches_sync_fail := has_fail_bind || (core_ir.Handler_Shape(d.b) == .Service &&
 			body_id != base.INVALID_CORE && int(u32(body_id)) < len(mod.eff_flags) &&
 			(.Fail in mod.eff_flags[u32(body_id)]) && !(.Fail in mod.eff_flags[idx]))
-		if catches_sync_fail && !(.Async in mod.eff_flags[idx]) {
+		if catches_sync_fail && !(.Async in mod.eff_flags[idx]) && !em.sync_fail_elided {
 			em.needs += {.Fail_Sync}
 		}
 	}
 	shape := core_ir.Handler_Shape(d.b)
+	if int(d.a + 2) <= len(mod.extra) {
+		bc := mod.extra[d.a + 1]
+		if int(d.a + 3 + bc * 2) <= len(mod.extra) {
+			ret_fn := base.Func_Id(mod.extra[d.a + 2 + bc * 2])
+			if ret_fn != base.INVALID_FUNC && int(u32(ret_fn)) < len(mod.funcs) {
+				rabi := mod.funcs[u32(ret_fn)].abi_mode
+				if rabi == .Async || rabi == .Async_Fail {
+					em.needs += {.Async_Rt}
+					if shape == .One_Shot_Control || shape == .Multi_Shot_Control {
+						em.needs += {.Async_Cps_Rt}
+					}
+				} else if rabi == .Fail {
+					if !em.sync_fail_elided {
+						em.needs += {.Fail_Sync}
+					}
+				} else if rabi == .Cps {
+					em.needs += {.Cps_Rt}
+				} else if rabi == .Async_Cps {
+					em.needs += {.Cps_Rt, .Async_Cps_Rt}
+				}
+			}
+		}
+	}
 	if shape == .Abortive {
 		em.needs += {.Abort_Sync}
 	} else if shape == .One_Shot_Control || shape == .Multi_Shot_Control {
@@ -1320,7 +1433,7 @@ scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32
 			}
 		}
 	case .Try_Finally:
-		if .May_Touch_Sync_Fail in mod.flags[idx] {
+		if !em.sync_fail_elided && .May_Touch_Sync_Fail in mod.flags[idx] {
 			em.needs += {.Fail_Sync}
 		}
 	case .Call_Direct, .Call_Extern, .Perform_Fail, .Error_Wrap, .Handle_Scope, .Perform_Control,
@@ -1352,6 +1465,44 @@ is_async_extern_idx :: proc(em: ^Js_Emitter, ext_idx: u32) -> bool {
 }
 
 @(private = "file")
+handle_scope_directly_suspends :: proc(em: ^Js_Emitter, idx: u32) -> bool {
+	mod := em.mod
+	d := mod.data[idx]
+	sh := core_ir.Handler_Shape(d.b)
+	if sh == .One_Shot_Control || sh == .Multi_Shot_Control {
+		return true
+	}
+	if int(d.a + 2) > len(mod.extra) {
+		return false
+	}
+	bc := mod.extra[d.a + 1]
+	if int(d.a + 3 + bc * 2) > len(mod.extra) {
+		return false
+	}
+	ret_fn := base.Func_Id(mod.extra[d.a + 2 + bc * 2])
+	if ret_fn == base.INVALID_FUNC || int(u32(ret_fn)) >= len(mod.funcs) {
+		return false
+	}
+	rabi := mod.funcs[u32(ret_fn)].abi_mode
+	return rabi == .Cps || rabi == .Async_Cps ||
+		(em.cur_fn.abi_mode == .Async_Cps && (rabi == .Async || rabi == .Async_Fail))
+}
+
+@(private = "file")
+for_each_directly_suspends :: proc(em: ^Js_Emitter, idx: u32) -> bool {
+	if em.cur_fn.abi_mode != .Async_Cps {
+		return false
+	}
+	mod := em.mod
+	d := mod.data[idx]
+	if int(d.a + 3) > len(mod.extra) {
+		return false
+	}
+	coll := base.Core_Id(mod.extra[d.a + 1])
+	return mod.types_table[u32(unwrap_distinct_type(mod, mod.types[u32(coll)]))].kind == .Channel
+}
+
+@(private = "file")
 node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 	if !em.has_cur_fn || (em.cur_fn.abi_mode != .Cps && em.cur_fn.abi_mode != .Async_Cps) {
 		return false
@@ -1380,7 +1531,8 @@ node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 		return is_async_extern_idx(em, mod.data[idx].b)
 	case .Call_Indirect, .Dict_Call, .Perform_Service:
 		abi := mod.abi_modes[idx]
-		if em.cur_fn.abi_mode == .Async_Cps && (abi == .Async || abi == .Async_Fail) {
+		if em.cur_fn.abi_mode == .Async_Cps &&
+			(abi == .Async || abi == .Async_Fail || abi == .Async_Cps) {
 			return true
 		}
 		return op == .Call_Indirect && (abi == .Cps || abi == .Async_Cps)
@@ -1391,8 +1543,9 @@ node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 		_, is_await, _ := get_async_prim_js_info(core_ir.Async_Prim_Kind(mod.data[idx].b))
 		return is_await
 	case .Handle_Scope:
-		sh := core_ir.Handler_Shape(mod.data[idx].b)
-		return sh == .One_Shot_Control || sh == .Multi_Shot_Control
+		return handle_scope_directly_suspends(em, idx)
+	case .Loop_For_Each:
+		return for_each_directly_suspends(em, idx)
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
 		.Const_Bytes, .Local_Get, .Local_Set, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
 		.String_Concat, .String_Format, .Show_Value, .Eq_Value, .Compare_Value, .Record_New,
@@ -1402,7 +1555,7 @@ node_op_directly_suspends :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 		.List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New, .Map_Get, .Map_Set,
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
 		.Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
-		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Labeled_Block, .Labeled_Break,
+		.Loop_For_Range, .Loop_Infinite, .Labeled_Block, .Labeled_Break,
 		.Drop_Affine, .Defect_Trap, .Closure_New, .Dict_Make,
 		.Handler_New, .Perform_Fail, .Error_Wrap, .Error_Unwrap,
 		.Error_Match_Tag, .Print_Val, .Assert_Cond, .Assert_Eq:
@@ -1416,7 +1569,7 @@ node_op_allows_simple :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 	mod := em.mod
 	idx := u32(id)
 	op := mod.ops[idx]
-	if mod.abi_modes[idx] != .Pure {
+	if effective_node_abi(em, id) != .Pure {
 		return false
 	}
 	switch op {
@@ -1432,7 +1585,7 @@ node_op_allows_simple :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 	case .Show_Value:
 		if fn_id, has_custom := find_custom_show_fn(mod, id); has_custom {
 			callee := mod.funcs[u32(fn_id)]
-			return !(.Is_Extern in callee.flags) && callee.abi_mode == .Pure
+			return !(.Is_Extern in callee.flags) && effective_fn_abi(em, callee) == .Pure
 		}
 		return true
 	case .Closure_New:
@@ -1447,7 +1600,7 @@ node_op_allows_simple :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
 			return false
 		}
 		callee := mod.funcs[fn_idx]
-		return !(.Is_Extern in callee.flags) && callee.abi_mode == .Pure
+		return !(.Is_Extern in callee.flags) && effective_fn_abi(em, callee) == .Pure
 	case .Call_Indirect, .Dict_Call, .Perform_Service:
 		return !(.Is_Tail_Call in mod.flags[idx])
 	case .If_Branch:
@@ -1811,7 +1964,149 @@ func_needs_export_wrapper :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> boo
 }
 
 @(private = "file")
+push_callable_visit :: proc(
+	em: ^Js_Emitter,
+	raw_ty: base.Type_Id,
+	top: ^u32,
+) {
+	if raw_ty == base.INVALID_TYPE {
+		return
+	}
+	ty := unwrap_distinct_type(em.mod, raw_ty)
+	idx := u32(ty)
+	if idx == 0 || int(idx) >= len(em.mod.types_table) {
+		return
+	}
+	word := idx >> 6
+	bit := u64(1) << (idx & 63)
+	if (em.marshal_visit_bits[word] & bit) != 0 {
+		return
+	}
+	em.marshal_visit_bits[word] |= bit
+	if int(top^) < len(em.marshal_work_stack) {
+		em.marshal_work_stack[top^] = ty
+		top^ += 1
+	}
+}
+
+@(private = "file")
+roots_carry_foreign_callable :: proc(em: ^Js_Emitter, top: ^u32) -> bool {
+	mod := em.mod
+	for top^ > 0 {
+		top^ -= 1
+		td := mod.types_table[u32(em.marshal_work_stack[top^])]
+		switch td.kind {
+		case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Semaphore:
+		case .Fn, .Handler, .Poly_Var, .Opaque_Extern:
+			return true
+		case .Option, .List, .Vector, .Ref, .Fiber, .Channel:
+			push_callable_visit(em, td.elem_type, top)
+		case .Map:
+			push_callable_visit(em, td.elem_type, top)
+			push_callable_visit(em, td.value_type, top)
+		case .Record, .Tuple, .Error_Union:
+			for i := u32(0); i < u32(td.fields_len); i += 1 {
+				push_callable_visit(em, mod.fields_table[td.fields_start + i].type_id, top)
+			}
+		case .Variant:
+			for c := u32(0); c < u32(td.ctors_len); c += 1 {
+				ct := mod.ctors_table[td.ctors_start + c]
+				for f := u32(0); f < u32(ct.fields_len); f += 1 {
+					push_callable_visit(em, mod.fields_table[ct.fields_start + f].type_id, top)
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+compute_sync_fail_elided :: proc(em: ^Js_Emitter) -> bool {
+	mod := em.mod
+	for i := 1; i < len(mod.handlers); i += 1 {
+		if is_fail_handler(mod, base.Handler_Id(i)) {
+			return false
+		}
+	}
+	mem.zero_slice(em.marshal_visit_bits)
+	top: u32 = 0
+	for i := 1; i < len(mod.externs); i += 1 {
+		ext := mod.externs[i]
+		if .Fail in ext.effect_flags || .Abortive in ext.effect_flags ||
+			.Async in ext.effect_flags {
+			return false
+		}
+		if meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta);
+			is_js && meta.throws_fail_ty != base.INVALID_TYPE {
+			return false
+		}
+		push_callable_visit(em, ext.ret_type, &top)
+	}
+	for i := 1; i < len(mod.funcs); i += 1 {
+		fn := mod.funcs[i]
+		if fn.abi_mode == .Async || fn.abi_mode == .Async_Fail || fn.abi_mode == .Async_Cps {
+			return false
+		}
+		if .Is_Extern in fn.flags {
+			if .Fail in fn.effect_flags || .Abortive in fn.effect_flags {
+				return false
+			}
+			push_callable_visit(em, fn.ret_type, &top)
+			continue
+		}
+		if fn.body == base.INVALID_CORE && (.Fail in fn.effect_flags || fn.abi_mode == .Fail) {
+			return false
+		}
+		if em.fn_is_exported[i] {
+			for p := u32(0); p < u32(fn.params_len); p += 1 {
+				push_callable_visit(em, mod.locals[fn.params_start + p].type_id, &top)
+			}
+			for c := u32(0); c < u32(fn.cap_params_len); c += 1 {
+				push_callable_visit(em, mod.locals[fn.cap_params_start + c].type_id, &top)
+			}
+		}
+	}
+	if roots_carry_foreign_callable(em, &top) {
+		return false
+	}
+	for i := 1; i < len(mod.ops); i += 1 {
+		op := mod.ops[i]
+		if op == .Perform_Fail || op == .Async_Prim {
+			return false
+		}
+		m := mod.abi_modes[i]
+		if m == .Async || m == .Async_Fail || m == .Async_Cps {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+mark_rebound_locals_mutated :: proc(em: ^Js_Emitter) {
+	seen, ok := alloc_scratch_slice(em.scratch, bool, u32(len(em.mod.locals)))
+	if !ok {
+		return
+	}
+	defer free_scratch_slice(em.scratch, seen)
+	for op, i in em.mod.ops {
+		if op != .Let_Bind {
+			continue
+		}
+		loc := em.mod.data[i].a
+		if int(loc) < len(seen) {
+			if seen[loc] {
+				em.local_mutated[loc] = true
+			} else {
+				seen[loc] = true
+			}
+		}
+	}
+}
+
+@(private = "file")
 scan_exports_and_abi :: proc(em: ^Js_Emitter) {
+	mark_rebound_locals_mutated(em)
 	mod := em.mod
 	for ex in mod.exports {
 		switch ex.kind {
@@ -1828,7 +2123,8 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 					em.fn_direct_ident[idx] = is_valid_js_ident(exp_name) &&
 						!is_js_reserved_word(exp_name)
 				} else {
-					if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail {
+					if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail ||
+						.Fail in fn.effect_flags {
 						em.has_exported_fail_fn = true
 					}
 					seed_marshal_type(em, fn.ret_type, MARSHAL_OUT)
@@ -1851,6 +2147,13 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 		case .Type:
 		}
 	}
+	em.sync_fail_elided = compute_sync_fail_elided(em)
+	scan_func_abi_needs(em)
+}
+
+@(private = "file")
+scan_func_abi_needs :: proc(em: ^Js_Emitter) {
+	mod := em.mod
 	for i := 1; i < len(mod.funcs); i += 1 {
 		fn := mod.funcs[i]
 		if .Is_Extern in fn.flags {
@@ -1859,7 +2162,9 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 		switch fn.abi_mode {
 		case .Pure:
 		case .Fail:
-			em.needs += {.Fail_Sync}
+			if !em.sync_fail_elided || em.fn_is_exported[i] {
+				em.needs += {.Fail_Sync}
+			}
 		case .Async, .Async_Fail:
 			em.needs += {.Async_Rt}
 			if em.opts.virtual_clock {
@@ -1867,12 +2172,18 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 			}
 		case .Cps:
 			em.needs += {.Cps_Rt}
+			if !em.sync_fail_elided || (em.fn_is_exported[i] && .Fail in fn.effect_flags) {
+				em.needs += {.Fail_Sync}
+			}
 		case .Async_Cps:
 			em.needs += {.Async_Rt, .Async_Cps_Rt}
 			if em.opts.virtual_clock {
 				em.needs += {.Vclock_Rt}
 			}
 		}
+	}
+	if .Async_Rt in em.needs && .Cps_Rt in em.needs {
+		em.needs += {.Async_Cps_Rt}
 	}
 }
 
@@ -1954,8 +2265,54 @@ init_emitter :: proc(
 	if r_ok {
 		em.ranges = ranges
 	}
-	return alloc_marshal_tables(em, ty_n) &&
+	return init_type_caches(em, ty_n) &&
+		alloc_marshal_tables(em, ty_n) &&
 		alloc_emitter_tables(em, node_n, fn_n, glb_n, loc_n, ext_n)
+}
+
+@(private = "file")
+init_type_caches :: proc(em: ^Js_Emitter, ty_n: u32) -> bool {
+	mod := em.mod
+	fld_n, ok_f := base.int_to_u32(len(mod.fields_table))
+	if !ok_f {
+		return false
+	}
+	ok := true
+	em.sorted_field_indices, ok = alloc_scratch_slice(em.scratch, u32, max(u32(1), fld_n))
+	if !ok {
+		return false
+	}
+	for i := u32(1); i < ty_n; i += 1 {
+		td := mod.types_table[i]
+		cnt := u32(td.fields_len)
+		if cnt > 0 && td.fields_start + cnt <= fld_n {
+			dst := em.sorted_field_indices[td.fields_start : td.fields_start + cnt]
+			for k := u32(0); k < cnt; k += 1 {
+				dst[k] = k
+			}
+			for k := u32(1); k < cnt; k += 1 {
+				key := dst[k]
+				kf := mod.fields_table[td.fields_start + key]
+				j := k
+				for j > 0 && compare_type_fields(
+					mod, mod.fields_table[td.fields_start + dst[j - 1]], kf,
+				) > 0 {
+					dst[j] = dst[j - 1]
+					j -= 1
+				}
+				dst[j] = key
+			}
+		}
+	}
+	return true
+}
+
+@(private = "package")
+em_sorted_field_idx :: proc(em: ^Js_Emitter, start: u32, count: u32, rank: u32) -> u32 {
+	if int(start + rank) < len(em.sorted_field_indices) {
+		return em.sorted_field_indices[start + rank]
+	}
+	return get_nth_sorted_field_idx(em.mod, start, count, rank)
 }
 
 @(private = "file")
@@ -1994,6 +2351,10 @@ alloc_emitter_tables :: proc(
 		return false
 	}
 	em.fn_is_mutual_tco, ok = alloc_scratch_slice(s, bool, fn_n)
+	if !ok {
+		return false
+	}
+	em.fn_extern_ref, ok = alloc_scratch_slice(s, bool, fn_n)
 	if !ok {
 		return false
 	}
@@ -2108,6 +2469,7 @@ destroy_emitter :: proc(em: ^Js_Emitter) {
 	free_scratch_slice(s, em.fn_direct_ident)
 	free_scratch_slice(s, em.fn_is_self_tco)
 	free_scratch_slice(s, em.fn_is_mutual_tco)
+	free_scratch_slice(s, em.fn_extern_ref)
 	free_scratch_slice(s, em.global_is_exported)
 	free_scratch_slice(s, em.global_export_name)
 	free_scratch_slice(s, em.global_needs_wrapper)
@@ -2130,6 +2492,7 @@ destroy_emitter :: proc(em: ^Js_Emitter) {
 	free_scratch_slice(s, em.fail_stack)
 	free_scratch_slice(s, em.temp_pool)
 	free_scratch_slice(s, em.sort_buf)
+	free_scratch_slice(s, em.sorted_field_indices)
 	destroy_marshal_tables(em)
 }
 
@@ -2232,7 +2595,7 @@ emit_js_module_ex :: proc(
 	}
 	if opts.emit_dts && dts_out != nil {
 		_ = base.pre_size(dts_out, max(u32(256), u32(len(mod.exports)) * 128))
-		if !emit_dts_module(mod, dts_out, scratch_alloc) {
+		if !emit_dts_module(mod, dts_out, scratch_alloc, em.sorted_field_indices) {
 			return Emit_Result{ok = false, error = .Output_Capacity_Exceeded}
 		}
 	}

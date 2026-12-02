@@ -117,8 +117,17 @@ find_active_dict_local :: proc(
 }
 
 @(private = "file")
-find_call_dict_site :: proc(s: ^Sema, call_node: base.Node_Id) -> (Call_Dict_Site, bool) {
-	for site in buf_slice(&s.call_dict_sites) {
+find_call_dict_site :: proc(lc: ^Lower_Ctx, call_node: base.Node_Id) -> (Call_Dict_Site, bool) {
+	if lc.s.call_dict_sites.count == 0 {
+		return {}, false
+	}
+	if len(lc.call_dict_site_idx.entries) > 0 {
+		if val, ok := sym_index_find(&lc.call_dict_site_idx, base.Str_Id(call_node)); ok && val > 0 {
+			return lc.s.call_dict_sites.items[val - 1], true
+		}
+		return {}, false
+	}
+	for site in buf_slice(&lc.s.call_dict_sites) {
 		if site.call_node == call_node {
 			return site, true
 		}
@@ -183,7 +192,7 @@ build_call_dict_caps :: proc(
 	if fd.abil_params_len == 0 {
 		return
 	}
-	site, found := find_call_dict_site(s, call_node)
+	site, found := find_call_dict_site(lc, call_node)
 	for i := u32(0); i < u32(fd.abil_params_len); i += 1 {
 		req := s.fn_abil_reqs.items[fd.abil_params_start + i]
 		dict_c := base.INVALID_CORE
@@ -309,10 +318,28 @@ lower_direct_fn_call :: proc(
 	)
 }
 
-@(private = "file")
-emit_field_default_val :: proc(lc: ^Lower_Ctx, cf: Field_Def, sp: base.Byte_Span) -> base.Core_Id {
+emit_field_default_val :: proc(
+	lc: ^Lower_Ctx,
+	td: Type_Def,
+	cf: Field_Def,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
 	if cf.default_node != base.INVALID_NODE {
 		return lower_expr(lc, cf.default_node)
+	}
+	if cf.has_default {
+		s := lc.s
+		sym := make_synth_default_sym(s, td.name, cf.name)
+		for i := u32(1); i < s.fn_defs.count; i += 1 {
+			fd := s.fn_defs.items[i]
+			if fd.name == sym && fd.origin_module == td.origin_module {
+				ft := lower_type(lc, cf.type_id)
+				cid, _ := core_ir.emit_call_direct(
+					lc.b, lc.fn_def_to_core[i], nil, nil, ft, {}, {}, .Pure, sp,
+				)
+				return cid
+			}
+		}
 	}
 	if cf.is_opt_auto {
 		ft := lower_type(lc, cf.type_id)
@@ -333,6 +360,7 @@ lower_ctor_call :: proc(
 ) -> base.Core_Id {
 	s := lc.s
 	cd := s.ctor_defs.items[u32(ctor_id)]
+	owner_td := s.type_defs.items[u32(cd.owner_type)]
 	cargs: Dyn_Buf(base.Core_Id)
 	buf_init(&cargs, u32(cd.fields_len))
 	defer buf_destroy(&cargs, lc.scratch)
@@ -353,7 +381,7 @@ lower_ctor_call :: proc(
 				}
 			}
 			if v == base.INVALID_CORE {
-				v = emit_field_default_val(lc, cf, sp)
+				v = emit_field_default_val(lc, owner_td, cf, sp)
 			}
 			_, _ = buf_push(&cargs, lc.scratch, v)
 		}
@@ -385,7 +413,7 @@ lower_ctor_call :: proc(
 			}
 		}
 		if v == base.INVALID_CORE {
-			v = emit_field_default_val(lc, cf, sp)
+			v = emit_field_default_val(lc, owner_td, cf, sp)
 		}
 		_, _ = buf_push(&cargs, lc.scratch, v)
 	}
@@ -887,8 +915,11 @@ lower_prelude_method_dispatch :: proc(
 ) -> base.Core_Id {
 	recv := as[0]
 	switch kind {
-	case .Distinct_Value, .Int_To_Float, .Int_Ms:
+	case .Distinct_Value, .Int_Ms:
 		return recv
+	case .Int_To_Float:
+		id, _ := core_ir.emit_unary(lc.b, .Int_To_Float, recv, lc.cty_float, sp)
+		return id
 	case .Int_Abs:
 		return lower_num_abs(lc, recv, false, sp)
 	case .Float_Abs:
@@ -1672,6 +1703,13 @@ lower_use_stmt_rest :: proc(
 	if k == .Use_Handle {
 		return lower_handle_plan(
 			lc, s.node_res[u32(use_node)].id, base.INVALID_NODE, rest_start, rest_end, true, sp,
+		)
+	}
+	ures := s.node_res[u32(use_node)]
+	if ures.kind == .Prelude_Fn && Prelude_Fn_Kind(ures.id) == .Escape {
+		return lower_escape_body_core(
+			lc, ures.aux, base.INVALID_NODE, rest_start, rest_end, true,
+			lower_type(lc, s.node_types[u32(use_node)]), sp,
 		)
 	}
 	rhs_node := base.Node_Id(d.a)

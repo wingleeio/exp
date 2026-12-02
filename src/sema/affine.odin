@@ -181,6 +181,10 @@ scan_param_sinks_compound :: proc(
 				v := base.Node_Id(ast.ast_get_data(s.ast_mod, it).b)
 				mark_local_param_sink(s, v, changed)
 				scan_param_sinks_walk(s, v, false, changed, depth + 1)
+			} else if ast.ast_get_kind(s.ast_mod, it) == .Record_Spread {
+				v := base.Node_Id(ast.ast_get_data(s.ast_mod, it).a)
+				mark_local_param_sink(s, v, changed)
+				scan_param_sinks_walk(s, v, false, changed, depth + 1)
 			}
 		}
 		return
@@ -693,13 +697,44 @@ affine_walk_match :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, d
 }
 
 @(private = "file")
-affine_walk_block :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, depth: u32) {
+affine_walk_use_rest :: proc(
+	ctx: ^Affine_Ctx,
+	st: base.Node_Id,
+	k: ast.Ast_Kind,
+	rest: []u32,
+	is_move: bool,
+	depth: u32,
+) {
 	s := ctx.s
-	d := ast.ast_get_data(s.ast_mod, node)
-	stmts := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
-	saved_def := ctx.defer_depth
-	ctx.block_depth += 1
-	my_blk := ctx.block_depth
+	sd := ast.ast_get_data(s.ast_mod, st)
+	if k == .Use_Bind {
+		items := ast.ast_get_extra_slice(s.ast_mod, sd.a, sd.b)
+		if len(items) > 0 {
+			affine_walk_expr(ctx, base.Node_Id(items[0]), false, depth + 1)
+		}
+		is_esc := s.node_res[u32(st)].kind == .Prelude_Fn &&
+			Prelude_Fn_Kind(s.node_res[u32(st)].id) == .Escape
+		if !is_esc {
+			ctx.clos_depth += 1
+		}
+		for raw_p in items[1:] {
+			affine_activate_pat(ctx, base.Node_Id(raw_p))
+		}
+		affine_walk_stmts(ctx, rest, is_move, depth + 1)
+		if !is_esc {
+			ctx.clos_depth -= 1
+		}
+		return
+	}
+	affine_walk_expr(ctx, base.Node_Id(sd.a), false, depth + 1)
+	ctx.clos_depth += 1
+	affine_walk_stmts(ctx, rest, is_move, depth + 1)
+	ctx.clos_depth -= 1
+}
+
+@(private = "file")
+affine_walk_stmts :: proc(ctx: ^Affine_Ctx, stmts: []u32, is_move: bool, depth: u32) {
+	s := ctx.s
 	for raw, idx in stmts {
 		st := base.Node_Id(raw)
 		k := ast.ast_get_kind(s.ast_mod, st)
@@ -716,9 +751,7 @@ affine_walk_block :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, d
 				ctx.active_handles_len += 1
 				pushed = true
 			}
-			for r2, i2 in stmts[idx + 1:] {
-				affine_walk_expr(ctx, base.Node_Id(r2), is_move && i2 == len(stmts[idx + 1:]) - 1, depth + 1)
-			}
+			affine_walk_stmts(ctx, stmts[idx + 1:], is_move, depth + 1)
 			if pushed {
 				ctx.active_handles_len -= 1
 			}
@@ -726,8 +759,23 @@ affine_walk_block :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, d
 			affine_walk_handle_items(ctx, ast.ast_get_extra_slice(s.ast_mod, uhd.a, uhd.b), depth + 1)
 			break
 		}
+		if k == .Use_Bind || k == .Use_Expr {
+			affine_walk_use_rest(ctx, st, k, stmts[idx + 1:], is_move, depth)
+			break
+		}
 		affine_walk_expr(ctx, st, is_move && idx == len(stmts) - 1, depth + 1)
 	}
+}
+
+@(private = "file")
+affine_walk_block :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, depth: u32) {
+	s := ctx.s
+	d := ast.ast_get_data(s.ast_mod, node)
+	stmts := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+	saved_def := ctx.defer_depth
+	ctx.block_depth += 1
+	my_blk := ctx.block_depth
+	affine_walk_stmts(ctx, stmts, is_move, depth)
 	for i := 0; i < len(ctx.states); i += 1 {
 		if ctx.def_block[i] == my_blk {
 			ctx.states[i] = .Inactive
@@ -744,6 +792,7 @@ affine_walk_assign :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, depth: u32) {
 	affine_walk_expr(ctx, base.Node_Id(d.b), true, depth + 1)
 	res := s.node_res[u32(node)]
 	if res.kind != .Local {
+		affine_walk_expr(ctx, base.Node_Id(d.a), false, depth + 1)
 		return
 	}
 	lsym := Local_Sym(res.id)
@@ -854,7 +903,7 @@ affine_walk_loop_or_lit :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, k: ast.Ast
 		if ast.ast_get_kind(s.ast_mod, it) == .Record_Field {
 			affine_walk_expr(ctx, base.Node_Id(ast.ast_get_data(s.ast_mod, it).b), true, depth + 1)
 		} else if ast.ast_get_kind(s.ast_mod, it) == .Record_Spread {
-			affine_walk_expr(ctx, base.Node_Id(ast.ast_get_data(s.ast_mod, it).a), false, depth + 1)
+			affine_walk_expr(ctx, base.Node_Id(ast.ast_get_data(s.ast_mod, it).a), true, depth + 1)
 		}
 	}
 }
@@ -932,18 +981,7 @@ check_affine_closure_captures :: proc(s: ^Sema) {
 
 @(private = "file")
 module_needs_affine_pass :: proc(s: ^Sema) -> bool {
-	for i := u32(1); i < s.locals.count; i += 1 {
-		if type_is_affine(s, s.locals.items[i].type_id) {
-			return true
-		}
-	}
-	nc := ast.ast_node_count(s.ast_mod)
-	for i := u32(1); i < nc; i += 1 {
-		if ast.ast_get_kind(s.ast_mod, base.Node_Id(i)) == .Defer_Stmt {
-			return true
-		}
-	}
-	return false
+	return s.has_any_affine_type || s.has_any_defer
 }
 
 check_affine_and_defer :: proc(s: ^Sema) {

@@ -1,0 +1,7 @@
+-- feature: p1.type.records_row_poly
+-- expect-error: E0038
+export fn main()
+    n = 42
+    _ = { ...n, x: 1 }
+    ()
+end

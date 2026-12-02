@@ -30,13 +30,33 @@ Memory_Stats :: struct {
 }
 
 Virtual_Arena :: struct {
-	base_ptr:         [^]byte,
-	reserved_bytes:   uint,
-	committed_bytes:  uint,
-	used_bytes:       uint,
-	high_water_bytes: uint,
-	page_size_bytes:  uint,
-	poison_uninit:    bool,
+	base_ptr:             [^]byte,
+	reserved_bytes:       uint,
+	committed_bytes:      uint,
+	used_bytes:           uint,
+	high_water_bytes:     uint,
+	page_size_bytes:      uint,
+	commit_quantum_bytes: uint,
+	poison_uninit:        bool,
+}
+
+Scratch_Mark :: struct {
+	arena:      ^Virtual_Arena,
+	used_bytes: uint,
+}
+
+scratch_mark_save :: proc(alloc: mem.Allocator) -> Scratch_Mark {
+	if alloc.procedure == virtual_arena_allocator_proc && alloc.data != nil {
+		arena := (^Virtual_Arena)(alloc.data)
+		return Scratch_Mark{arena = arena, used_bytes = arena.used_bytes}
+	}
+	return {}
+}
+
+scratch_mark_restore :: proc(mark: Scratch_Mark) {
+	if mark.arena != nil && mark.used_bytes <= mark.arena.used_bytes {
+		mark.arena.used_bytes = mark.used_bytes
+	}
 }
 
 Lifetime_Allocators :: struct {
@@ -393,10 +413,14 @@ virtual_arena_commit_to :: proc(
 	if target_end_bytes <= arena.committed_bytes {
 		return nil
 	}
-	new_committed_bytes, align_ok := checked_align_up_uint(
-		target_end_bytes,
-		arena.page_size_bytes,
-	)
+	gran := arena.commit_quantum_bytes if arena.commit_quantum_bytes > arena.page_size_bytes else
+		arena.page_size_bytes
+	new_committed_bytes, align_ok := checked_align_up_uint(target_end_bytes, gran)
+	if !align_ok || new_committed_bytes > arena.reserved_bytes {
+		new_committed_bytes, align_ok = checked_align_up_uint(
+			target_end_bytes, arena.page_size_bytes,
+		)
+	}
 	if !align_ok || new_committed_bytes > arena.reserved_bytes {
 		return .Out_Of_Memory
 	}
@@ -448,13 +472,17 @@ virtual_arena_alloc :: proc(
 	if err := virtual_arena_commit_to(arena, end_offset_bytes); err != nil {
 		return nil, err
 	}
+	prev_high := arena.high_water_bytes
 	arena.used_bytes = end_offset_bytes
 	if arena.used_bytes > arena.high_water_bytes {
 		arena.high_water_bytes = arena.used_bytes
 	}
 	result := arena.base_ptr[start_offset_bytes:end_offset_bytes]
 	if zeroed {
-		mem.zero_slice(result)
+		if start_offset_bytes < prev_high {
+			dirty_end := min(end_offset_bytes, prev_high) - start_offset_bytes
+			mem.zero_slice(result[:dirty_end])
+		}
 	} else if arena.poison_uninit {
 		mem.set(raw_data(result), POISON_UNINIT_BYTE, len(result))
 	}
@@ -483,6 +511,7 @@ virtual_arena_resize_in_place :: proc(
 	if err := virtual_arena_commit_to(arena, end_offset_bytes); err != nil {
 		return nil, err, true
 	}
+	prev_high := arena.high_water_bytes
 	arena.used_bytes = end_offset_bytes
 	if arena.used_bytes > arena.high_water_bytes {
 		arena.high_water_bytes = arena.used_bytes
@@ -490,7 +519,11 @@ virtual_arena_resize_in_place :: proc(
 	result := arena.base_ptr[start_offset_bytes:end_offset_bytes]
 	if size > old_size {
 		if zeroed {
-			mem.zero_slice(result[old_size:size])
+			tail_start := start_offset_bytes + uint(old_size)
+			if tail_start < prev_high {
+				dirty_end := min(end_offset_bytes, prev_high) - start_offset_bytes
+				mem.zero_slice(result[old_size:dirty_end])
+			}
 		} else if arena.poison_uninit {
 			mem.set(rawptr(&result[old_size]), POISON_UNINIT_BYTE, size - old_size)
 		}
@@ -535,6 +568,7 @@ virtual_arena_resize :: proc(
 			return (([^]byte)(old_memory))[:size], nil
 		}
 	}
+	prev_high := arena.high_water_bytes
 	fresh, err := virtual_arena_alloc(arena, size, alignment, false)
 	if err != nil {
 		return nil, err
@@ -545,7 +579,14 @@ virtual_arena_resize :: proc(
 	}
 	if size > copy_bytes {
 		if zeroed {
-			mem.zero_slice(fresh[copy_bytes:size])
+			fresh_off := uint(uintptr(raw_data(fresh)) - uintptr(arena.base_ptr))
+			tail_off := fresh_off + uint(copy_bytes)
+			if arena.poison_uninit {
+				mem.zero_slice(fresh[copy_bytes:size])
+			} else if tail_off < prev_high {
+				dirty_end := min(fresh_off + uint(size), prev_high) - fresh_off
+				mem.zero_slice(fresh[copy_bytes:dirty_end])
+			}
 		} else if arena.poison_uninit {
 			mem.set(rawptr(&fresh[copy_bytes]), POISON_UNINIT_BYTE, size - copy_bytes)
 		}
@@ -627,6 +668,18 @@ lifetimes_init :: proc(
 		virtual_arena_destroy(&lifetimes.workspace_arena)
 		virtual_arena_destroy(&lifetimes.persistent_arena)
 		return err
+	}
+	if persistent_reserve_bytes >= 1024 * 1024 {
+		lifetimes.persistent_arena.commit_quantum_bytes = 256 * 1024
+	}
+	if workspace_reserve_bytes >= 1024 * 1024 {
+		lifetimes.workspace_arena.commit_quantum_bytes = 256 * 1024
+	}
+	if compilation_reserve_bytes >= 1024 * 1024 {
+		lifetimes.compilation_arena.commit_quantum_bytes = 256 * 1024
+	}
+	if scratch_reserve_bytes >= 1024 * 1024 {
+		lifetimes.pass_scratch_arena.commit_quantum_bytes = 256 * 1024
 	}
 	lifetimes.persistent = virtual_arena_allocator(&lifetimes.persistent_arena)
 	lifetimes.workspace = virtual_arena_allocator(&lifetimes.workspace_arena)

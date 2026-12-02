@@ -62,13 +62,27 @@ async function runChannelExhaustivePermutations(rt) {
           scenarios += 1;
           const ch = cap === undefined ? $cNw() : $cNw(cap);
           const sender = $rootFiber(null);
+          const senders = [$rootFiber(null), $rootFiber(null), $rootFiber(null)];
           const recs = [$rootFiber(null), $rootFiber(null), $rootFiber(null)];
-          const promises = recs.map((r) => $cRv(r, ch));
+          const commitOrder = [];
+          const promises = recs.map((r) =>
+            $cRv(r, ch).then((res) => {
+              if (res !== FAIL && res !== undefined) commitOrder.push($val(res));
+              return res;
+            })
+          );
 
-          // Hand off 10, 20, 30 in exact send order
-          assert.equal($cSd(sender, ch, 10), undefined);
-          assert.equal($cSd(sender, ch, 20), undefined);
-          assert.equal($cSd(sender, ch, 30), undefined);
+          // Send 10, 20, 30 in exact send order; enforce single in-flight and capacity bound
+          const maxOcc = cap === undefined ? Infinity : Math.max(1, cap);
+          const sendPs = [10, 20, 30].map((v, i) => {
+            const p = Promise.resolve($cSd(senders[i], ch, v));
+            assert.ok(ch.p.size <= 1, `cap=${cap}: multiple in-flight deliveries (${ch.p.size})`);
+            assert.ok(
+              ch.b.length + ch.p.size <= maxOcc,
+              `cap=${cap}: occupancy ${ch.b.length + ch.p.size} exceeded bound ${maxOcc}`
+            );
+            return p;
+          });
 
           if (closeBeforeCancel) {
             $cCl(ch);
@@ -84,51 +98,59 @@ async function runChannelExhaustivePermutations(rt) {
           }
 
           const results = await Promise.all(promises);
-          const committedByOriginal = [];
-          const expectedRolledBack = [];
           for (let i = 0; i < 3; i += 1) {
-            const val = (i + 1) * 10;
             if (mask & (1 << i)) {
               assert.equal(results[i], FAIL, `cap=${cap} mask=${mask} order=${order}: expected FAIL`);
               assert.equal(recs[i].errK, CANCEL);
-              expectedRolledBack.push(val);
-            } else {
-              assert.equal($val(results[i]), val);
-              committedByOriginal.push(val);
             }
           }
 
-          if (!closeBeforeCancel) {
-            $cCl(ch);
-          }
-
-          // Drain all remaining messages and assert EXACT FIFO order + TERMINAL EOF!
+          // Drain all remaining messages and assert EXACT GLOBAL FIFO order + TERMINAL EOF!
           const drained = [];
           let sawEof = false;
-          if (obsPromise) {
-            const first = await obsPromise;
-            if (first === undefined) sawEof = true;
-            else drained.push($val(first));
-          }
-          for (let guard = 0; guard < 6; guard += 1) {
-            const next = await $cRv(sender, ch);
-            if (next === undefined) {
-              sawEof = true;
-            } else {
-              assert.equal(
-                sawEof,
-                false,
-                `cap=${cap} mask=${mask} order=${order}: message ${$val(next)} resurrected after EOF!`
-              );
+          if (!closeBeforeCancel) {
+            while (commitOrder.length + drained.length < 3) {
+              const next = await $cRv(sender, ch);
+              assert.notEqual(next, undefined, `cap=${cap} mask=${mask} order=${order}: premature EOF`);
               drained.push($val(next));
+            }
+            await Promise.all(sendPs);
+            $cCl(ch);
+            for (let guard = 0; guard < 3; guard += 1) {
+              const next = await $cRv(sender, ch);
+              assert.equal(next, undefined, `cap=${cap} mask=${mask} order=${order}: post-EOF item`);
+              sawEof = true;
+            }
+          } else {
+            await Promise.all(sendPs);
+            if (obsPromise) {
+              const first = await obsPromise;
+              if (first === undefined) sawEof = true;
+              else drained.push($val(first));
+            }
+            for (let guard = 0; guard < 6; guard += 1) {
+              const next = await $cRv(sender, ch);
+              if (next === undefined) {
+                sawEof = true;
+              } else {
+                assert.equal(
+                  sawEof,
+                  false,
+                  `cap=${cap} mask=${mask} order=${order}: message ${$val(next)} resurrected after EOF!`
+                );
+                drained.push($val(next));
+              }
             }
           }
 
+          const expected = closeBeforeCancel && cap !== undefined
+            ? [10, 20, 30].slice(0, Math.max(1, cap))
+            : [10, 20, 30];
           assert.equal(sawEof, true);
           assert.deepEqual(
-            drained,
-            expectedRolledBack,
-            `cap=${cap} mask=${mask} order=${order}: FIFO mismatch (got ${drained}, want ${expectedRolledBack})`
+            commitOrder.concat(drained),
+            expected,
+            `cap=${cap} close=${closeBeforeCancel} mask=${mask} order=${order}: global FIFO mismatch`
           );
           assert.equal(ch.p.size, 0, "pending delivery token leaked");
           assert.equal(ch.r.size, 0, "receiver waiter leaked");

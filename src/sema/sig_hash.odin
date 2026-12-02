@@ -159,6 +159,65 @@ fmt_record_type :: proc(f: ^Sig_Fmt, ty: base.Type_Id, depth: u32) -> bool {
 }
 
 @(private = "file")
+sig_fail_set_mask :: proc(s: ^Sema, cs_id: Ctor_Set_Id) -> u64 {
+	root := resolve_ctor_set_root(&s.tp, cs_id)
+	if root == INVALID_CTOR_SET || u32(root) >= s.tp.ctor_sets.count {
+		return 0
+	}
+	cs := s.tp.ctor_sets.items[u32(root)]
+	if cs.kind == .Gen || cs.kind == .Rigid {
+		return cs.lower if cs.lower != 0 else cs.upper
+	}
+	return cs.lower
+}
+
+@(private = "file")
+sig_active_err_ty :: proc(s: ^Sema, payload: base.Type_Id) -> (base.Type_Id, bool) {
+	pt := resolve_type_root(&s.tp, payload)
+	if pt == base.INVALID_TYPE {
+		return base.INVALID_TYPE, false
+	}
+	if s.tp.kinds.items[u32(pt)] == .Fail_Set &&
+		sig_fail_set_mask(s, Ctor_Set_Id(s.tp.b.items[u32(pt)])) == 0 {
+		return base.INVALID_TYPE, false
+	}
+	return pt, true
+}
+
+@(private = "file")
+fmt_fail_set :: proc(f: ^Sig_Fmt, ty: base.Type_Id, depth: u32) -> bool {
+	s := f.s
+	idx := u32(ty)
+	err_ty := resolve_type_root(&s.tp, base.Type_Id(s.tp.a.items[idx]))
+	mask := sig_fail_set_mask(s, Ctor_Set_Id(s.tp.b.items[idx]))
+	if err_ty == base.INVALID_TYPE {
+		return base.push_string(f.out, "Unit")
+	}
+	e_idx := u32(err_ty)
+	if s.tp.kinds.items[e_idx] != .Variant {
+		return fmt_type(f, err_ty, depth + 1)
+	}
+	td := s.type_defs.items[s.tp.a.items[e_idx]]
+	ok := base.push_string(f.out, get_sym_text(s, td.name))
+	if mask == 0 || td.ctors_len == 0 {
+		return ok
+	}
+	ok = ok && base.push_byte(f.out, '[')
+	printed: u32 = 0
+	for c := u32(0); c < u32(td.ctors_len); c += 1 {
+		cd := s.ctor_defs.items[td.ctors_start + c]
+		if cd.tag < 64 && (mask & (u64(1) << u64(cd.tag))) != 0 {
+			if printed > 0 {
+				ok = ok && base.push_string(f.out, " | ")
+			}
+			ok = ok && base.push_string(f.out, get_sym_text(s, cd.name))
+			printed += 1
+		}
+	}
+	return ok && base.push_byte(f.out, ']')
+}
+
+@(private = "file")
 fmt_eff_and_err_rows :: proc(
 	f: ^Sig_Fmt,
 	eff_row: base.Row_Id,
@@ -183,6 +242,17 @@ fmt_eff_and_err_rows :: proc(
 	if err_row != base.INVALID_ROW {
 		_, _, _ = flatten_row(&s.uc, err_row, &err_es)
 	}
+	active_errs: u32 = 0
+	for e in buf_slice(&err_es) {
+		if _, active := sig_active_err_ty(s, e.payload); active {
+			active_errs += 1
+		}
+	}
+	tail_rd := s.tp.row_descs.items[u32(eff_tail)]
+	has_tail := tail_rd.kind == .Var || tail_rd.kind == .Gen || tail_rd.kind == .Rigid
+	if eff_es.count == 0 && active_errs == 0 && !has_tail {
+		return true
+	}
 	ok := base.push_string(f.out, " ! {")
 	printed: u32 = 0
 	for e in buf_slice(&eff_es) {
@@ -190,27 +260,29 @@ fmt_eff_and_err_rows :: proc(
 			ok = ok && base.push_string(f.out, ", ")
 		}
 		ok = ok && base.push_string(f.out, get_sym_text(s, e.label_sym))
-		lin := resolve_lin_root(&s.tp, e.lin)
-		if lin == LIN_ONE {
+		if resolve_lin_root(&s.tp, e.lin) == LIN_ONE {
 			ok = ok && base.push_string(f.out, "\xc2\xb9")
 		}
 		printed += 1
 	}
 	for e in buf_slice(&err_es) {
+		pt, active := sig_active_err_ty(s, e.payload)
+		if !active {
+			continue
+		}
 		if printed > 0 {
 			ok = ok && base.push_string(f.out, ", ")
 		}
-		ok = ok && base.push_string(f.out, "Fail<")
-		ok = ok && fmt_type(f, e.payload, depth + 1)
-		ok = ok && base.push_byte(f.out, '>')
+		ok = ok && base.push_string(f.out, "Fail<") && fmt_type(f, pt, depth + 1) &&
+			base.push_byte(f.out, '>')
 		printed += 1
 	}
-	tail_rd := s.tp.row_descs.items[u32(eff_tail)]
-	if tail_rd.kind == .Var || tail_rd.kind == .Gen || tail_rd.kind == .Rigid {
+	if has_tail {
 		t_id := tail_rd.entries_start if tail_rd.kind == .Gen else u32(eff_tail)
-		key := (u64(tail_rd.kind) << 32) | u64(t_id)
-		eidx := intern_sig_var(f, &f.eff_rows, key)
-		ok = ok && base.push_string(f.out, " | ")
+		eidx := intern_sig_var(f, &f.eff_rows, (u64(tail_rd.kind) << 32) | u64(t_id))
+		if printed > 0 {
+			ok = ok && base.push_string(f.out, " | ")
+		}
 		ok = ok && push_row_var_name(f.out, 'e', eidx)
 	}
 	return ok && base.push_byte(f.out, '}')
@@ -295,7 +367,11 @@ fmt_compound_type :: proc(f: ^Sig_Fmt, ty: base.Type_Id, k: Type_Kind, depth: u3
 		ok := base.push_string(f.out, "Handler<") && base.push_string(f.out, get_sym_text(s, ed.name))
 		ok = ok && fmt_type_args(f, get_handler_args(&s.tp, ty), depth + 1)
 		return ok && base.push_byte(f.out, '>')
-	case .App, .Error_Union, .Fail_Set:
+	case .Fail_Set:
+		return fmt_fail_set(f, ty, depth)
+	case .Error_Union:
+		return base.push_string(f.out, "Error")
+	case .App:
 		return base.push_string(f.out, "Unit")
 	case .Invalid, .Prim_Unit, .Prim_Never, .Prim_Bool, .Prim_Int, .Prim_Float, .Prim_String,
 		.Prim_Bytes, .Int_Lit_Poly, .Var, .Link, .Gen, .Rigid, .Range, .Semaphore:
@@ -388,6 +464,9 @@ format_fn_signature :: proc(s: ^Sema, fn_id: Fn_Def_Id, out: ^base.Byte_Builder)
 
 @(private = "file")
 hash_bytes_128 :: proc(data: []u8) -> [16]u8 {
+	if len(data) == 0 {
+		return {}
+	}
 	h := xxhash.XXH3_128(data)
 	be := u128be(h)
 	return transmute([16]u8)be

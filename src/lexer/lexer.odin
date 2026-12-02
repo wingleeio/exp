@@ -315,8 +315,13 @@ scan_ident_token :: proc(lx: ^Lexer, flags: Token_Flags, is_upper: bool) -> Stre
 		if kw_kind, kw_id, is_kw := lookup_keyword(text); is_kw {
 			return make_stream_token(lx, kw_kind, flags, start, pos, u64(kw_id))
 		}
+		if ctx_id, is_ctx := lookup_contextual_ident(text); is_ctx {
+			return make_stream_token(lx, .Ident_Lower, flags, start, pos, u64(ctx_id))
+		}
+	} else if len(text) == 4 && text == "Fail" {
+		return make_stream_token(lx, .Ident_Upper, flags, start, pos, u64(SYM_FAIL_EFF))
 	}
-	id, ok := intern_slice_hashed(lx.interner, src, start, pos - start, fold_hash_u32(hash))
+	id, ok := intern_slice_local_only(lx.interner, src, start, pos - start, fold_hash_u32(hash))
 	if !ok {
 		lexer_emit_error(
 			lx,
@@ -327,6 +332,34 @@ scan_ident_token :: proc(lx: ^Lexer, flags: Token_Flags, is_upper: bool) -> Stre
 	}
 	kind := Token_Kind.Ident_Upper if is_upper else Token_Kind.Ident_Lower
 	return make_stream_token(lx, kind, flags, start, pos, u64(id))
+}
+
+@(private = "file")
+lookup_contextual_ident :: proc(text: string) -> (base.Str_Id, bool) {
+	switch len(text) {
+	case 4:
+		if text == "self" {
+			return SYM_SELF, true
+		}
+		if text == "fail" {
+			return SYM_FAIL, true
+		}
+	case 5:
+		if text == "value" {
+			return SYM_VALUE, true
+		}
+		if text == "where" {
+			return SYM_WHERE, true
+		}
+		if text == "raise" {
+			return SYM_RAISE, true
+		}
+	case 8:
+		if text == "distinct" {
+			return SYM_DISTINCT, true
+		}
+	}
+	return base.INVALID_STR, false
 }
 
 @(private = "file")

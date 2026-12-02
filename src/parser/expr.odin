@@ -14,75 +14,43 @@ Infix_Info :: struct {
 	valid:        bool,
 }
 
+@(private = "file", rodata)
+INFIX_TABLE := #partial [lexer.Token_Kind]Infix_Info{
+	.Kw_Or         = {op = .Or, l_bp = 4, r_bp = 5, continues_nl = true, valid = true},
+	.Kw_And        = {op = .And, l_bp = 6, r_bp = 7, continues_nl = true, valid = true},
+	.Eq_Eq         = {op = .Eq, l_bp = 10, r_bp = 11, continues_nl = true, valid = true},
+	.Bang_Eq       = {op = .Neq, l_bp = 10, r_bp = 11, continues_nl = true, valid = true},
+	.Lt            = {op = .Lt, l_bp = 10, r_bp = 11, continues_nl = true, valid = true},
+	.Lt_Eq         = {op = .Lte, l_bp = 10, r_bp = 11, continues_nl = true, valid = true},
+	.Gt            = {op = .Gt, l_bp = 10, r_bp = 11, continues_nl = true, valid = true},
+	.Gt_Eq         = {op = .Gte, l_bp = 10, r_bp = 11, continues_nl = true, valid = true},
+	.Plus_Plus     = {op = .Concat, l_bp = 12, r_bp = 13, continues_nl = true, valid = true},
+	.Dot_Dot       = {
+		op = .Range_Half, l_bp = 14, r_bp = 15, is_range = true, continues_nl = true, valid = true,
+	},
+	.Dot_Dot_Eq    = {
+		op = .Range_Closed, l_bp = 14, r_bp = 15, is_range = true, is_inclusive = true,
+		continues_nl = true, valid = true,
+	},
+	.Pipe          = {op = .Bit_Or, l_bp = 16, r_bp = 17, continues_nl = true, valid = true},
+	.Caret         = {op = .Bit_Xor, l_bp = 18, r_bp = 19, continues_nl = true, valid = true},
+	.Amp           = {op = .Bit_And, l_bp = 20, r_bp = 21, continues_nl = true, valid = true},
+	.Shl           = {op = .Shl, l_bp = 22, r_bp = 23, continues_nl = true, valid = true},
+	.Shr           = {op = .Shr, l_bp = 22, r_bp = 23, continues_nl = true, valid = true},
+	.Ushr          = {op = .Ushr, l_bp = 22, r_bp = 23, continues_nl = true, valid = true},
+	.Plus          = {op = .Add, l_bp = 24, r_bp = 25, continues_nl = true, valid = true},
+	.Minus         = {op = .Sub, l_bp = 24, r_bp = 25, continues_nl = false, valid = true},
+	.Plus_Percent  = {op = .Add_Wrap, l_bp = 24, r_bp = 25, continues_nl = true, valid = true},
+	.Minus_Percent = {op = .Sub_Wrap, l_bp = 24, r_bp = 25, continues_nl = true, valid = true},
+	.Star          = {op = .Mul, l_bp = 26, r_bp = 27, continues_nl = true, valid = true},
+	.Slash         = {op = .Div, l_bp = 26, r_bp = 27, continues_nl = true, valid = true},
+	.Percent       = {op = .Mod, l_bp = 26, r_bp = 27, continues_nl = true, valid = true},
+	.Star_Percent  = {op = .Mul_Wrap, l_bp = 26, r_bp = 27, continues_nl = true, valid = true},
+}
+
 @(private = "file")
 get_infix_info :: proc(kind: lexer.Token_Kind) -> Infix_Info {
-	switch kind {
-	case .Kw_Or:
-		return Infix_Info{op = .Or, l_bp = 4, r_bp = 5, continues_nl = true, valid = true}
-	case .Kw_And:
-		return Infix_Info{op = .And, l_bp = 6, r_bp = 7, continues_nl = true, valid = true}
-	case .Eq_Eq:
-		return Infix_Info{op = .Eq, l_bp = 10, r_bp = 11, continues_nl = true, valid = true}
-	case .Bang_Eq:
-		return Infix_Info{op = .Neq, l_bp = 10, r_bp = 11, continues_nl = true, valid = true}
-	case .Lt:
-		return Infix_Info{op = .Lt, l_bp = 10, r_bp = 11, continues_nl = true, valid = true}
-	case .Lt_Eq:
-		return Infix_Info{op = .Lte, l_bp = 10, r_bp = 11, continues_nl = true, valid = true}
-	case .Gt:
-		return Infix_Info{op = .Gt, l_bp = 10, r_bp = 11, continues_nl = true, valid = true}
-	case .Gt_Eq:
-		return Infix_Info{op = .Gte, l_bp = 10, r_bp = 11, continues_nl = true, valid = true}
-	case .Plus_Plus:
-		return Infix_Info{op = .Concat, l_bp = 12, r_bp = 13, continues_nl = true, valid = true}
-	case .Dot_Dot:
-		return Infix_Info{
-			op = .Range_Half, l_bp = 14, r_bp = 15, is_range = true, continues_nl = true,
-			valid = true,
-		}
-	case .Dot_Dot_Eq:
-		return Infix_Info{
-			op = .Range_Closed, l_bp = 14, r_bp = 15, is_range = true, is_inclusive = true,
-			continues_nl = true, valid = true,
-		}
-	case .Pipe:
-		return Infix_Info{op = .Bit_Or, l_bp = 16, r_bp = 17, continues_nl = true, valid = true}
-	case .Caret:
-		return Infix_Info{op = .Bit_Xor, l_bp = 18, r_bp = 19, continues_nl = true, valid = true}
-	case .Amp:
-		return Infix_Info{op = .Bit_And, l_bp = 20, r_bp = 21, continues_nl = true, valid = true}
-	case .Shl:
-		return Infix_Info{op = .Shl, l_bp = 22, r_bp = 23, continues_nl = true, valid = true}
-	case .Shr:
-		return Infix_Info{op = .Shr, l_bp = 22, r_bp = 23, continues_nl = true, valid = true}
-	case .Ushr:
-		return Infix_Info{op = .Ushr, l_bp = 22, r_bp = 23, continues_nl = true, valid = true}
-	case .Plus:
-		return Infix_Info{op = .Add, l_bp = 24, r_bp = 25, continues_nl = true, valid = true}
-	case .Minus:
-		return Infix_Info{op = .Sub, l_bp = 24, r_bp = 25, continues_nl = false, valid = true}
-	case .Plus_Percent:
-		return Infix_Info{op = .Add_Wrap, l_bp = 24, r_bp = 25, continues_nl = true, valid = true}
-	case .Minus_Percent:
-		return Infix_Info{op = .Sub_Wrap, l_bp = 24, r_bp = 25, continues_nl = true, valid = true}
-	case .Star:
-		return Infix_Info{op = .Mul, l_bp = 26, r_bp = 27, continues_nl = true, valid = true}
-	case .Slash:
-		return Infix_Info{op = .Div, l_bp = 26, r_bp = 27, continues_nl = true, valid = true}
-	case .Percent:
-		return Infix_Info{op = .Mod, l_bp = 26, r_bp = 27, continues_nl = true, valid = true}
-	case .Star_Percent:
-		return Infix_Info{op = .Mul_Wrap, l_bp = 26, r_bp = 27, continues_nl = true, valid = true}
-	case .Eof, .Invalid, .Kw_Fn, .Kw_Do, .Kw_End, .Kw_If, .Kw_Then, .Kw_Else, .Kw_Match, .Kw_With,
-		.Kw_Type, .Kw_Struct, .Kw_Enum, .Kw_Trait, .Kw_Effect, .Kw_Handler, .Kw_Handle, .Kw_Use,
-		.Kw_For, .Kw_In, .Kw_While, .Kw_Loop, .Kw_Break, .Kw_Continue, .Kw_Return, .Kw_Defer,
-		.Kw_Import, .Kw_Export, .Kw_True, .Kw_False, .Kw_Not, .Ident_Lower, .Ident_Upper,
-		.Wildcard, .Int_Lit, .Float_Lit, .String_Lit, .Raw_String_Lit, .String_Start, .String_Mid,
-		.String_End, .Fmt_Spec, .LParen, .RParen, .LBracket, .RBracket, .LBrace, .RBrace, .Comma,
-		.Colon, .Dot, .Dot_Dot_Dot, .Arrow, .Fat_Arrow, .Eq, .Bang, .Hash, .Tilde, .Sup_One:
-		return Infix_Info{}
-	}
-	unreachable()
+	return INFIX_TABLE[kind]
 }
 
 @(private = "file")

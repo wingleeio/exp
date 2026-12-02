@@ -488,23 +488,36 @@ load_module_graph :: proc(
 	counters: ^base.Work_Counters,
 ) -> ([]Loaded_Module, []u32, bool) {
 	comp := sess.lifetimes.compilation
+	first_mod, fm_ok := alloc_zero_slice(comp, Loaded_Module, 1)
+	first_topo, ft_ok := alloc_zero_slice(comp, u32, 1)
+	if !fm_ok || !ft_ok {
+		return nil, nil, false
+	}
+	abs_entry, _ := resolve_abs_path(entry_path, comp)
+	disp_entry, _ := clone_str_in(comp, entry_path)
+	if !load_and_parse_module(
+		sess, &first_mod[0], abs_entry, disp_entry, base.Module_Id(1), counters,
+	) {
+		_ = base.push_diag(&first_mod[0].diags, base.Diagnostic{
+			code     = .E0020_Invalid_Import_Declaration,
+			severity = .Error,
+			message  = fmt_concat2(comp, "cannot read source file: ", entry_path),
+		})
+		first_topo[0] = 0
+		return first_mod[:1], first_topo[:1], false
+	}
+	if len(first_mod[0].imports) == 0 {
+		first_mod[0].visit_state = 2
+		first_topo[0] = 0
+		return first_mod[:1], first_topo[:1], true
+	}
 	mods, m_ok := alloc_zero_slice(comp, Loaded_Module, MAX_IMPORT_MODULES)
 	topo, t_ok := alloc_zero_slice(comp, u32, MAX_IMPORT_MODULES)
 	stack, s_ok := alloc_zero_slice(comp, Load_Frame, MAX_IMPORT_DEPTH)
 	if !m_ok || !t_ok || !s_ok {
 		return nil, nil, false
 	}
-	abs_entry, _ := resolve_abs_path(entry_path, comp)
-	disp_entry, _ := clone_str_in(comp, entry_path)
-	if !load_and_parse_module(sess, &mods[0], abs_entry, disp_entry, base.Module_Id(1), counters) {
-		_ = base.push_diag(&mods[0].diags, base.Diagnostic{
-			code     = .E0020_Invalid_Import_Declaration,
-			severity = .Error,
-			message  = fmt_concat2(comp, "cannot read source file: ", entry_path),
-		})
-		topo[0] = 0
-		return mods[:1], topo[:1], false
-	}
+	mods[0] = first_mod[0]
 	mod_count: u32 = 1
 	topo_count: u32 = 0
 	mods[0].visit_state = 1
@@ -627,7 +640,7 @@ check_all_modules :: proc(
 			return false
 		}
 		m.has_sema = true
-		_ = sema.check_module(&m.sema_ctx)
+		_ = sema.check_module(&m.sema_ctx, false)
 		base.lifetimes_reset_scratch(&sess.lifetimes, false)
 		if base.has_errors(&m.diags) {
 			return false
@@ -645,7 +658,7 @@ collect_root_signatures :: proc(
 	base.builder_init(&bb, comp_alloc)
 	for i := u32(1); i < root_sema.fn_defs.count; i += 1 {
 		fd := root_sema.fn_defs.items[i]
-		if fd.is_imported {
+		if fd.is_imported || fd.is_synth_default {
 			continue
 		}
 		if sema.format_fn_signature(root_sema, fd.id, &bb) {
@@ -671,7 +684,7 @@ lower_all_modules :: proc(
 			return false
 		}
 		cmod, vres, ok := sema.lower_to_core_ir(
-			&m.sema_ctx, &m.core_builder, sess.lifetimes.pass_scratch,
+			&m.sema_ctx, &m.core_builder, sess.lifetimes.pass_scratch, len(topo) == 1,
 		)
 		base.lifetimes_reset_scratch(&sess.lifetimes, false)
 		if !ok || !vres.ok {
@@ -1262,6 +1275,7 @@ link_reserve_funcs_and_externs :: proc(
 		if !r_ok {
 			return false
 		}
+		dst.funcs.items[u32(nfn)].no_uip_ops = fn.no_uip_ops
 		m.func_map[i] = nfn
 		if !link_copy_fn_locals(dst, src, fn, nfn, m) {
 			return false
@@ -2307,15 +2321,19 @@ verify_and_finish_builder :: proc(
 	b.counters = saved_cnt
 	_ = core_ir.compute_may_touch_sync_fail(&mod, sess.lifetimes.pass_scratch)
 	_ = core_ir.compute_uniqueness_flags(&mod, sess.lifetimes.pass_scratch)
-	vres := core_ir.verify_module(&mod, sess.lifetimes.pass_scratch)
-	base.lifetimes_reset_scratch(&sess.lifetimes, false)
-	if !vres.ok {
-		_ = base.push_diag(&root.diags, base.Diagnostic{
-			code     = .E0028_Max_Capacity_Exceeded,
-			severity = .Error,
-			message  = "linked Core IR verification failed",
-		})
-		return {}, false
+	when ODIN_DEBUG || ODIN_TEST {
+		vres := core_ir.verify_module(&mod, sess.lifetimes.pass_scratch)
+		base.lifetimes_reset_scratch(&sess.lifetimes, false)
+		if !vres.ok {
+			_ = base.push_diag(&root.diags, base.Diagnostic{
+				code     = .E0028_Max_Capacity_Exceeded,
+				severity = .Error,
+				message  = "linked Core IR verification failed",
+			})
+			return {}, false
+		}
+	} else {
+		base.lifetimes_reset_scratch(&sess.lifetimes, false)
 	}
 	return mod, true
 }
@@ -2388,7 +2406,7 @@ collect_build_inputs :: proc(
 		m := &mods[idx]
 		out[i] = Build_Input_Hash{
 			abs_path     = m.abs_path,
-			content_hash = xxhash.XXH3_64(transmute([]u8)m.source),
+			content_hash = xxhash.XXH3_64(transmute([]u8)m.source) if len(m.source) > 0 else 0,
 		}
 	}
 	return out
@@ -2405,6 +2423,7 @@ finalize_core_and_js :: proc(
 	if !lower_all_modules(sess, mods, topo, &res.counters) {
 		return false
 	}
+	destroy_all_asts(mods)
 	root := &mods[topo[len(topo) - 1]]
 	merged_builder: core_ir.Core_Builder
 	active_builder := &root.core_builder

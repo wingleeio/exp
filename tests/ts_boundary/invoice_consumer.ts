@@ -1,18 +1,37 @@
 import {
   applyFee,
+  applyJsAbs,
+  boxInt,
   buildInvoice,
+  callAsyncCb,
+  checkBagFirstEq10,
   computeInvoiceAsync,
   defaultTaxBps,
+  makeAsyncFn,
+  makeBagInt,
+  makeBps,
   makeCents,
+  makeFailFn,
+  makeListInt,
+  makeTaggedLabel,
   sumTree,
+  unboxInt,
   unwrapNestedOpt,
+  unwrapNestedStrOpt,
   wrapNestedOpt,
+  wrapNestedStrOpt,
+  type Bag,
+  type BaseLabel,
+  type BasisPoints,
   type BillingError,
+  type Box,
   type Cents,
   type Invoice,
   type LineItem,
+  type MyList,
   type NestedOpt,
   type PricingPlan,
+  type TaggedLabel,
   type Tree,
 } from "./p3_interop_nodenext_ts_boundary.mjs";
 
@@ -240,6 +259,81 @@ async function runBoundaryChecks(): Promise<void> {
       new Map<string, unknown>([["k", 5]]) as unknown as ReadonlyMap<string, bigint>,
     );
   });
+
+  // 10. Distinct nominal branding (C12), concrete generic struct marshaling (C13), Option<Option<String>> (C14)
+  const bps: BasisPoints = makeBps(100n);
+  assert(typeof bps === "bigint" && bps === 100n, "makeBps must return bigint");
+  const plainInt: bigint = defaultTaxBps;
+  assert(plainInt === 825n, "plain Int must remain bigint");
+  // @ts-expect-error distinct Cents must not accept raw bigint
+  const _badCentsRaw: Cents = 1500n;
+  // @ts-expect-error distinct Cents must not accept distinct BasisPoints
+  const _badCentsCross: Cents = bps;
+  void _badCentsRaw;
+  void _badCentsCross;
+
+  const boxed: Box<bigint> = boxInt(21n);
+  assert(typeof boxed.val === "bigint" && boxed.val === 21n, "boxInt(21n).val must be bigint 21n");
+  const unboxed = unboxInt({ $tag: 0, val: 42n });
+  assert(typeof unboxed === "bigint" && unboxed === 42n, "unboxInt({ $tag: 0, val: 42n }) === 42n");
+  expectExternContract("unboxInt(number)", () => {
+    unboxInt({ $tag: 0, val: 42 as unknown as bigint });
+  });
+
+  const strOptSomeNone = wrapNestedStrOpt(undefined);
+  assert(
+    typeof strOptSomeNone === "object" &&
+      strOptSomeNone !== null &&
+      "d" in strOptSomeNone &&
+      strOptSomeNone.d === 0,
+    "wrapNestedStrOpt(undefined) must return boxed { d: 0 }",
+  );
+  assert(unwrapNestedStrOpt(strOptSomeNone) === "some_none", "unwrapNestedStrOpt({ d: 0 })");
+  assert(unwrapNestedStrOpt(wrapNestedStrOpt("hi")) === "some:hi", "unwrapNestedStrOpt('hi')");
+  assert(unwrapNestedStrOpt(undefined) === "none", "unwrapNestedStrOpt(undefined)");
+
+  // 11. Round-2 regressions: chained/reverse distinct non-never, Bag<Int>/MyList<Int>, Async/Fail callbacks, extern Fn_Ref
+  type IsNever<T> = [T] extends [never] ? true : false;
+  const _baseNotNever: IsNever<BaseLabel> = false;
+  const _taggedNotNever: IsNever<TaggedLabel> = false;
+  const lbl: TaggedLabel = makeTaggedLabel("gold");
+  assert(typeof lbl === "string" && lbl === "gold", "makeTaggedLabel must return string 'gold'");
+  // @ts-expect-error BaseLabel is not assignable to TaggedLabel
+  const _badChain1: TaggedLabel = "raw" as unknown as BaseLabel;
+  // @ts-expect-error raw string is not assignable to TaggedLabel
+  const _badChain2: TaggedLabel = "raw";
+  void _baseNotNever;
+  void _taggedNotNever;
+  void _badChain1;
+  void _badChain2;
+
+  const bag: Bag<bigint> = makeBagInt();
+  assert(typeof bag.items[0] === "bigint" && bag.items[0] === 10n, "bag.items[0] must be 10n");
+  assert(typeof bag.opt === "bigint" && bag.opt === 30n, "bag.opt must be 30n");
+  assert(
+    checkBagFirstEq10({ $tag: 0, items: [10n, 20n], opt: 30n }) === true,
+    "checkBagFirstEq10 with bigints must return true",
+  );
+  const myList: MyList<bigint> = makeListInt();
+  assert(myList.$tag === 1 && typeof myList.head === "bigint" && myList.head === 10n, "myList.head");
+  assert(
+    myList.tail.$tag === 1 && typeof myList.tail.head === "bigint" && myList.tail.head === 20n,
+    "myList.tail.head",
+  );
+
+  const cbAsyncOut = await callAsyncCb(async (x: bigint) => x + 10n);
+  assert(typeof cbAsyncOut === "bigint" && cbAsyncOut === 52n, "callAsyncCb must return 52n");
+  const failFnOut = makeFailFn()(5n);
+  assert(failFnOut.$ok === false && isBillingError(failFnOut.error), "makeFailFn()(5n) must fail");
+  assert(
+    failFnOut.error.$tag === 0 && typeof failFnOut.error._0 === "bigint" && failFnOut.error._0 === 5n,
+    "makeFailFn error._0 must be 5n",
+  );
+  const asyncFnOut = await makeAsyncFn()(5n);
+  assert(typeof asyncFnOut === "bigint" && asyncFnOut === 6n, "makeAsyncFn()(5n) must return 6n");
+
+  const absVal = applyJsAbs(-3.5);
+  assert(absVal === 3.5, `applyJsAbs(-3.5) expected 3.5, got ${absVal}`);
 
   console.log("ts_nodenext_boundary:ok");
 }

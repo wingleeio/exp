@@ -328,7 +328,7 @@ subst_gen_args :: proc(s: ^Sema, ty: base.Type_Id, args: []base.Type_Id) -> base
 	buf_clear(&s.uc.inst_ty_vars)
 	buf_clear(&s.uc.inst_row_vars)
 	for a in args {
-		_, _ = buf_push(&s.uc.inst_ty_vars, s.scratch_alloc, a)
+		_, _ = buf_push(&s.uc.inst_ty_vars, s.uc.state_alloc, a)
 	}
 	return inst_type_rec(&s.uc, ty, s.current_level, 0)
 }

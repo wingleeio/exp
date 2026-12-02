@@ -832,7 +832,8 @@ hash_ast_subtree_u64 :: proc(s: ^sema.Sema, root: base.Node_Id, scratch: mem.All
 		_ = base.push_byte(&bb, ';')
 		sema.push_ast_children_for_scan(s.ast_mod, cur, stack, &sp)
 	}
-	return xxhash.XXH3_64(base.get_bytes(&bb))
+	b := base.get_bytes(&bb)
+	return xxhash.XXH3_64(b) if len(b) > 0 else 0
 }
 
 @(private = "file")
@@ -859,7 +860,8 @@ compute_fn_sig_hash :: proc(
 		_ = base.push_u64(&bb, u64(esc))
 		_ = base.push_byte(&bb, 's' if loc.is_affine_sink else 'l')
 	}
-	return xxhash.XXH3_64(base.get_bytes(&bb))
+	b := base.get_bytes(&bb)
+	return xxhash.XXH3_64(b) if len(b) > 0 else 0
 }
 
 @(private = "file")
@@ -880,7 +882,7 @@ extract_exported_fn_snaps :: proc(
 	}
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || !fd.is_exported {
+		if fd.is_imported || !fd.is_exported || fd.is_synth_default {
 			continue
 		}
 		base.reset(&name_bb)
@@ -985,7 +987,12 @@ format_type_def_canon :: proc(
 					if fi > 0 {
 						_ = base.push_string(out, ", ")
 					}
-					_ = canon_fmt_type(&f, s.field_defs.items[cd.fields_start + fi].type_id, 0)
+					fld := s.field_defs.items[cd.fields_start + fi]
+					if fld.name != base.INVALID_STR {
+						_ = base.push_string(out, sema.get_sym_text(s, fld.name))
+						_ = base.push_string(out, ": ")
+					}
+					_ = canon_fmt_type(&f, fld.type_id, 0)
 				}
 				_ = base.push_byte(out, ')')
 			}
@@ -1235,6 +1242,66 @@ sort_export_snaps :: proc(items: []Export_Snap) {
 	}
 }
 
+@(private = "file")
+extract_exported_abil_snaps :: proc(
+	s: ^sema.Sema,
+	snaps: ^sema.Dyn_Buf(Export_Snap),
+	out_alloc: mem.Allocator,
+	scratch: mem.Allocator,
+) -> bool {
+	bb: base.Byte_Builder
+	base.builder_init(&bb, scratch)
+	defer base.builder_destroy(&bb)
+	for i := u32(1); i < s.abil_defs.count; i += 1 {
+		ad := s.abil_defs.items[i]
+		if ad.is_imported || ad.is_builtin || !ad.is_exported {
+			continue
+		}
+		base.reset(&bb)
+		f: Canon_Fmt
+		canon_fmt_init(&f, s, &bb, scratch)
+		_ = base.push_string(&bb, "trait ")
+		_ = base.push_string(&bb, sema.get_sym_text(s, ad.name))
+		_ = base.push_string(&bb, " { ")
+		for mi := u32(0); mi < u32(ad.methods_len); mi += 1 {
+			if mi > 0 {
+				_ = base.push_string(&bb, "; ")
+			}
+			md := s.abil_methods.items[ad.methods_start + mi]
+			_ = base.push_string(&bb, sema.get_sym_text(s, md.name))
+			_ = base.push_byte(&bb, '(')
+			for pi := u32(0); pi < u32(md.params_len); pi += 1 {
+				if pi > 0 {
+					_ = base.push_string(&bb, ", ")
+				}
+				_ = canon_fmt_type(&f, s.abil_method_ps.items[md.params_start + pi], 0)
+			}
+			_ = base.push_string(&bb, ") -> ")
+			_ = canon_fmt_type(&f, md.ret_type, 0)
+		}
+		_ = base.push_string(&bb, " }")
+		canon_fmt_destroy(&f)
+		nm, ok0 := inc_clone_str(out_alloc, sema.get_sym_text(s, ad.name))
+		st, ok1 := inc_clone_str(out_alloc, base.get_builder_string(&bb))
+		if !(ok0 && ok1) {
+			return false
+		}
+		_, ok_p := sema.buf_push(snaps, out_alloc, Export_Snap{
+			entry = Decl_Sig_Entry{
+				name        = nm,
+				sig_text    = st,
+				sig_hash    = xxhash.XXH3_64(transmute([]u8)st) if len(st) > 0 else 0,
+				is_exported = true,
+			},
+			base_sig_text = st,
+		})
+		if !ok_p {
+			return false
+		}
+	}
+	return true
+}
+
 @(private = "package")
 extract_sema_export_snaps :: proc(
 	s: ^sema.Sema,
@@ -1244,6 +1311,7 @@ extract_sema_export_snaps :: proc(
 	snaps: sema.Dyn_Buf(Export_Snap)
 	sema.buf_init(&snaps, 4096)
 	ok := extract_exported_type_and_bind_snaps(s, &snaps, out_alloc, scratch)
+	ok = ok && extract_exported_abil_snaps(s, &snaps, out_alloc, scratch)
 	ok = ok && extract_exported_eff_and_hdl_snaps(s, &snaps, out_alloc, scratch)
 	ok = ok && extract_exported_fn_snaps(s, &snaps, out_alloc, scratch)
 	if !ok {

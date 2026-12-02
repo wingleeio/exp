@@ -65,30 +65,41 @@ merge_sort_vals_structural :: proc(
 }
 
 @(private = "file")
-eval_list_pop_result :: proc(
+eval_seq_pop_pair :: proc(
 	vm: ^T0_VM,
 	f: ^Fiber_State,
-	node_id: base.Core_Id,
 	elems: []Val,
+	is_vec: bool,
+	wrap_opt: bool,
 ) -> (Val, bool) {
-	node_ty := vm.mod.types[u32(node_id)]
-	kind := vm.mod.types_table[u32(node_ty)].kind
-	if kind == .Tuple {
-		new_len := u32(len(elems) - 1) if len(elems) > 0 else u32(0)
-		rest, ok1 := t0_alloc_slice(vm.eval_alloc, Val, new_len)
-		if !ok1 {
-			vm_fail_oom(f)
-			return val_unit(), false
-		}
-		if new_len > 0 {
-			copy(rest, elems[:new_len])
-		}
-		lst_v, ok2 := val_make_list(vm.eval_alloc, rest)
-		if !ok2 {
-			vm_fail_oom(f)
-			return val_unit(), false
-		}
-		popped := val_option_none()
+	if wrap_opt && len(elems) == 0 {
+		return val_option_none(), true
+	}
+	new_len := u32(len(elems) - 1) if len(elems) > 0 else u32(0)
+	rest, ok1 := t0_alloc_slice(vm.eval_alloc, Val, new_len)
+	if !ok1 {
+		vm_fail_oom(f)
+		return val_unit(), false
+	}
+	if new_len > 0 {
+		copy(rest, elems[:new_len])
+	}
+	seq_v: Val
+	ok2: bool
+	if is_vec {
+		seq_v, ok2 = val_make_vector(vm.eval_alloc, rest)
+	} else {
+		seq_v, ok2 = val_make_list(vm.eval_alloc, rest)
+	}
+	if !ok2 {
+		vm_fail_oom(f)
+		return val_unit(), false
+	}
+	popped: Val
+	if wrap_opt {
+		popped = elems[len(elems) - 1]
+	} else {
+		popped = val_option_none()
 		if len(elems) > 0 {
 			ov, ok3 := val_option_some(vm.eval_alloc, elems[len(elems) - 1])
 			if !ok3 {
@@ -97,19 +108,46 @@ eval_list_pop_result :: proc(
 			}
 			popped = ov
 		}
-		pair, ok4 := t0_alloc_slice(vm.eval_alloc, Val, 2)
-		if !ok4 {
-			vm_fail_oom(f)
-			return val_unit(), false
-		}
-		pair[0] = lst_v
-		pair[1] = popped
-		tv, ok5 := val_make_tuple(vm.eval_alloc, pair)
-		if !ok5 {
-			vm_fail_oom(f)
-			return val_unit(), false
-		}
+	}
+	pair, ok4 := t0_alloc_slice(vm.eval_alloc, Val, 2)
+	if !ok4 {
+		vm_fail_oom(f)
+		return val_unit(), false
+	}
+	pair[0] = seq_v
+	pair[1] = popped
+	tv, ok5 := val_make_tuple(vm.eval_alloc, pair)
+	if !ok5 {
+		vm_fail_oom(f)
+		return val_unit(), false
+	}
+	if !wrap_opt {
 		return tv, true
+	}
+	ov, ok6 := val_option_some(vm.eval_alloc, tv)
+	if !ok6 {
+		vm_fail_oom(f)
+		return val_unit(), false
+	}
+	return ov, true
+}
+
+@(private = "file")
+eval_list_pop_result :: proc(
+	vm: ^T0_VM,
+	f: ^Fiber_State,
+	node_id: base.Core_Id,
+	elems: []Val,
+	is_vec: bool = false,
+) -> (Val, bool) {
+	node_ty := vm.mod.types[u32(node_id)]
+	td := vm.mod.types_table[u32(node_ty)]
+	if td.kind == .Tuple {
+		return eval_seq_pop_pair(vm, f, elems, is_vec, false)
+	}
+	if td.kind == .Option && u32(td.elem_type) < u32(len(vm.mod.types_table)) &&
+		vm.mod.types_table[u32(td.elem_type)].kind == .Tuple {
+		return eval_seq_pop_pair(vm, f, elems, is_vec, true)
 	}
 	if len(elems) == 0 {
 		return val_option_none(), true
@@ -610,7 +648,7 @@ eval_vector_get_or_pop :: proc(
 		return val_unit(), false
 	}
 	if is_pop {
-		return eval_list_pop_result(vm, f, node_id, elems)
+		return eval_list_pop_result(vm, f, node_id, elems, true)
 	}
 	if args[1].kind != .Int {
 		vm_trap_defect(f, .Unreachable, "expected int vector index")

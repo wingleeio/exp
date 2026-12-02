@@ -385,7 +385,17 @@ step_handle_scope_normal :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame
 				}
 			}
 		} else if len(hs.installed) > 0 {
-			owner = hs.installed[0]
+			for i := len(hs.installed); i > 0; i -= 1 {
+				h := hs.installed[i - 1]
+				if h != nil && u32(h.handler_id) > 0 && int(h.handler_id) < len(vm.mod.handlers) &&
+					vm.mod.handlers[u32(h.handler_id)].return_fn == ret_fn {
+					owner = h
+					break
+				}
+			}
+			if owner == nil {
+				owner = hs.installed[0]
+			}
 		}
 		if ret_fn != base.INVALID_FUNC {
 			f.val_len = vb
@@ -496,6 +506,14 @@ step_perform_control :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		vm_trap_defect(f, .Unreachable, "missing control handler clause")
 		return
 	}
+	hdesc := mod.handlers[u32(hdl.handler_id)]
+	if hdesc.shape == .Service || (hdesc.shape != .Abortive && cl.is_tail_resumptive) {
+		args := f.vals[vb : vb + arg_cnt]
+		f.val_len = vb
+		f.frame_len -= 1
+		_ = invoke_handler_fn(vm, f, cl.clause_fn, hdl, args, INVALID_CONT)
+		return
+	}
 	hs_idx, found_hs := find_matching_handle_frame(f, hdl.scope_id)
 	if !found_hs {
 		vm_trap_defect(f, .Unreachable, "unhandled control effect")
@@ -507,7 +525,6 @@ step_perform_control :: proc(vm: ^T0_VM, f: ^Fiber_State, frame: ^Eval_Frame) {
 		return
 	}
 	copy(args_copy, f.vals[vb : vb + arg_cnt])
-	hdesc := mod.handlers[u32(hdl.handler_id)]
 	if hdesc.shape == .Abortive || !cl.uses_resume {
 		f.val_len = vb
 		f.frame_len -= 1

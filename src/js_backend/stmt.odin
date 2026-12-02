@@ -116,8 +116,8 @@ emit_dest_undef :: proc(em: ^Js_Emitter, dest: Emit_Dest) -> bool {
 @(private = "file")
 emit_fail_propagate :: proc(em: ^Js_Emitter, from_sync_to_async: bool) -> bool {
 	if from_sync_to_async {
-		if !js_str(em, "$fiber.errK = $err.k; $fiber.errV = $err.v; ") ||
-			!js_str(em, "$err.k = 0; $err.v = undefined; ") {
+		if !js_str(em, "if (!$fiber.errK && $err.k) { $fiber.errK = $err.k; ") ||
+			!js_str(em, "$fiber.errV = $err.v; $err.k = 0; $err.v = undefined; } ") {
 			return false
 		}
 	}
@@ -129,7 +129,7 @@ emit_fail_propagate :: proc(em: ^Js_Emitter, from_sync_to_async: bool) -> bool {
 		}
 	}
 	if em.has_cur_fn && (em.cur_fn.abi_mode == .Cps || em.cur_fn.abi_mode == .Async_Cps) {
-		return js_str(em, "$unwind($cf, null); return $FAIL;")
+		return js_str(em, "return $failCps($cf);")
 	}
 	return js_str(em, "return $FAIL;")
 }
@@ -174,11 +174,59 @@ emit_simple_into_dest :: proc(em: ^Js_Emitter, id: base.Core_Id, dest: Emit_Dest
 }
 
 @(private = "file")
+is_inlineable_atomic_leaf :: proc(em: ^Js_Emitter, id: base.Core_Id) -> bool {
+	if id == base.INVALID_CORE || u32(id) >= ARG_IS_NODE {
+		return false
+	}
+	mod := em.mod
+	idx := u32(id)
+	switch mod.ops[idx] {
+	case .Local_Get:
+		if em.cur_fn_self_tco || em.cur_fn_in_tco_step {
+			return false
+		}
+		loc := mod.data[idx].a
+		if int(loc) >= len(mod.locals) {
+			return false
+		}
+		return !mod.locals[loc].is_mutated && !em.local_mutated[loc] &&
+			!em.local_hoisted[loc] && em.local_inline_rhs[loc] == base.INVALID_CORE
+	case .Const_Unit, .Const_Bool, .Fn_Ref:
+		return true
+	case .Const_Int:
+		v := mod.int_pool[mod.data[idx].a]
+		return v >= 0 && v <= core_ir.SAFE_INT53_MAX
+	case .Closure_New:
+		d := mod.data[idx]
+		return int(d.a + 2) <= len(mod.extra) && mod.extra[d.a + 1] == 0
+	case .Invalid, .Const_Float, .Const_String, .Const_Bytes, .Global_Ref, .Local_Set,
+		.Unary_Op, .Binary_Op, .String_Concat, .String_Format, .Show_Value, .Eq_Value,
+		.Compare_Value, .Record_New, .Record_Get, .Record_Update, .Record_Extend,
+		.Record_Restrict, .Tuple_New, .Tuple_Get, .Variant_New, .Variant_Tag, .Variant_Field,
+		.Option_None, .Option_Some, .Option_Is_Some, .Option_Unwrap, .List_New, .List_Get,
+		.List_Len, .List_Set, .List_Concat, .List_Slice, .List_Op, .Vector_Op, .Map_New,
+		.Map_Get, .Map_Set, .Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set,
+		.Range_New, .Seq, .Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str,
+		.Loop_While, .Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop,
+		.Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally,
+		.Drop_Affine, .Defect_Trap, .Call_Direct, .Call_Indirect, .Call_Extern, .Dict_Make,
+		.Dict_Call, .Handler_New, .Handle_Scope, .Perform_Service, .Perform_Fail,
+		.Perform_Control, .Resume_Cont, .Error_Wrap, .Error_Unwrap, .Error_Match_Tag,
+		.Async_Prim, .Print_Val, .Assert_Cond, .Assert_Eq:
+		return false
+	}
+	unreachable()
+}
+
+@(private = "file")
 hoist_child_or_temp :: proc(
 	em: ^Js_Emitter,
 	top: ^u32,
 	child: base.Core_Id,
 ) -> (u32, bool, bool) {
+	if is_inlineable_atomic_leaf(em, child) {
+		return u32(child) | ARG_IS_NODE, false, true
+	}
 	t := next_temp(em)
 	if em.node_simple[u32(child)] {
 		ok := js_indent(em) && js_str(em, "const ") && js_temp_name(em, t) &&
@@ -226,6 +274,11 @@ emit_unary_from_temp :: proc(em: ^Js_Emitter, d: core_ir.Core_Node_Data, tid: u3
 			return js_str(em, "(~") && js_temp_name(em, tid) && js_byte(em, ')')
 		}
 		return js_str(em, "$bnot64(") && js_temp_name(em, tid) && js_byte(em, ')')
+	case .Int_To_Float:
+		if core_ir.is_range_safe_int53(r) {
+			return js_temp_name(em, tid)
+		}
+		return js_str(em, "Number(") && js_temp_name(em, tid) && js_byte(em, ')')
 	}
 	unreachable()
 }
@@ -349,7 +402,7 @@ emit_rec_new_from_temps :: proc(em: ^Js_Emitter, id: base.Core_Id, ts: []u32) ->
 		if rank > 0 && !js_str(em, ", ") {
 			return false
 		}
-		f_idx := get_nth_sorted_field_idx(mod, td.fields_start, d.b, rank)
+		f_idx := em_sorted_field_idx(em, td.fields_start, d.b, rank)
 		if !js_field_key(em, mod.fields_table[td.fields_start + f_idx]) ||
 			!js_str(em, ": ") || !js_temp_name(em, ts[f_idx]) {
 			return false
@@ -628,9 +681,9 @@ emit_prim_op_from_temps :: proc(em: ^Js_Emitter, id: base.Core_Id, ts: []u32) ->
 				js_temp_name(em, ts[1]) && js_byte(em, ']')
 		case .Pop:
 			return js_byte(em, '(') && js_temp_name(em, ts[0]) &&
-				js_str(em, ".length === 0 ? undefined : ") &&
-				js_temp_name(em, ts[0]) && js_byte(em, '[') && js_temp_name(em, ts[0]) &&
-				js_str(em, ".length - 1])")
+				js_str(em, ".length === 0 ? undefined : { _0: ") && js_temp_name(em, ts[0]) &&
+				js_str(em, ".slice(0, -1), _1: ") && js_temp_name(em, ts[0]) && js_byte(em, '[') &&
+				js_temp_name(em, ts[0]) && js_str(em, ".length - 1] })")
 		case .Append:
 			return js_temp_name(em, ts[0]) && js_str(em, ".concat(") && js_temp_name(em, ts[1]) &&
 				js_byte(em, ')')
@@ -762,8 +815,7 @@ emit_str_prim_from_temps :: proc(
 		return js_temp_name(em, ts[0]) && js_str(em, ".join(") && emit_temp_list_args(em, ts[1:]) &&
 			js_byte(em, ')')
 	case .Replace:
-		return js_temp_name(em, ts[0]) && js_str(em, ".replaceAll(") && emit_temp_list_args(em, ts[1:]) &&
-			js_byte(em, ')')
+		return js_str(em, "$strRep(") && emit_temp_list_args(em, ts) && js_byte(em, ')')
 	case .To_Int:
 		return js_str(em, "$strToInt(") && emit_temp_list_args(em, ts) && js_byte(em, ')')
 	case .To_Float:
@@ -1620,7 +1672,7 @@ stmt_step_try_finally :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) ->
 	mod := em.mod
 	id := frame.node_id
 	d := mod.data[u32(id)]
-	save_fail := .May_Touch_Sync_Fail in mod.flags[u32(id)]
+	save_fail := !em.sync_fail_elided && (.May_Touch_Sync_Fail in mod.flags[u32(id)])
 	async_mode := is_cur_fn_async(em)
 	if frame.step == 0 {
 		frame.step = 1
@@ -1999,7 +2051,7 @@ emit_record_copy_literal :: proc(
 			if rank > 0 && !js_str(em, ", ") {
 				return false
 			}
-			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, fcnt, rank)
+			f_idx := em_sorted_field_idx(em, td.fields_start, fcnt, rank)
 			fld := mod.fields_table[td.fields_start + f_idx]
 			if !js_field_key(em, fld) || !js_str(em, ": ") {
 				return false
@@ -2291,6 +2343,76 @@ stmt_step_closure_and_handler :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: 
 }
 
 @(private = "package")
+is_mixed_ctrl_service_hdl :: proc(
+	mod: ^core_ir.Core_Module,
+	hdl: core_ir.Core_Handler_Desc,
+) -> bool {
+	eid := u32(hdl.effect_id)
+	if hdl.shape != .Service || eid == 0 || int(eid) >= len(mod.effects) {
+		return false
+	}
+	sh := mod.effects[eid].default_shape
+	return sh == .One_Shot_Control || sh == .Multi_Shot_Control
+}
+
+@(private = "file")
+emit_cps_service_call_tail :: proc(em: ^Js_Emitter, cls_fn: core_ir.Core_Func) -> bool {
+	cls_abi := effective_fn_abi(em, cls_fn)
+	is_as := cls_abi == .Async || cls_abi == .Async_Fail
+	op_arity := u32(cls_fn.params_len)
+	if is_as {
+		if is_cur_fn_async(em) {
+			return js_str(em, "const $p = $a.length === ") && js_u64(em, u64(op_arity)) &&
+				js_str(em, " ? $f($fiber, ...$a) : $f(...$a); return { $t: 2, cf: $cf, p: $p, k: $k };")
+		}
+		return js_str(em, "return { $t: 2, cf: $cf, p: $f(...$a), k: $k };")
+	}
+	if cls_abi == .Fail {
+		return js_str(em, "const $r = $f(...$a); if ($r === $FAIL) return $failCps($cf); ") &&
+			js_str(em, "return $d < 64 ? $k($r, $cf, $d + 1) : ") &&
+			js_str(em, "{ $t: 1, cf: $cf, fn: () => $k($r, $cf, 0) };")
+	}
+	return js_str(em, "const $r = $f(...$a); return $d < 64 ? $k($r, $cf, $d + 1) : ") &&
+		js_str(em, "{ $t: 1, cf: $cf, fn: () => $k($r, $cf, 0) };")
+}
+
+@(private = "package")
+emit_dual_service_cps_clause :: proc(
+	em: ^Js_Emitter,
+	fn_id: base.Func_Id,
+	state_ts: []u32,
+	in_cap: bool,
+) -> bool {
+	cls_fn := em.mod.funcs[u32(fn_id)]
+	arity := u32(cls_fn.params_len)
+	if cls_fn.abi_mode == .Async || cls_fn.abi_mode == .Async_Fail {
+		arity += 1
+	}
+	return js_str(em, "(...$a) => { const $f = ") &&
+		emit_bound_fn_arrow(em, fn_id, state_ts, in_cap) &&
+		js_str(em, "; if ($a.length > ") && js_u64(em, u64(arity)) &&
+		js_str(em, ") { const $d = $a.pop(), $cf = $a.pop(), $k = $a.pop(); ") &&
+		emit_cps_service_call_tail(em, cls_fn) && js_str(em, " } return $f(...$a); }")
+}
+
+@(private = "file")
+emit_ctrl_clause_fn :: proc(
+	em: ^Js_Emitter,
+	cls_fn: core_ir.Core_Func,
+	state_ts: []u32,
+	in_cap: bool,
+) -> bool {
+	if cls_fn.abi_mode == .Async_Cps && is_cur_fn_async(em) {
+		no_fib := u32(cls_fn.params_len) + 3
+		return js_str(em, "((...$b) => ($b.length === ") && js_u64(em, u64(no_fib)) &&
+			js_str(em, " ? (") && emit_bound_fn_arrow(em, cls_fn.id, state_ts, in_cap) &&
+			js_str(em, ")($fiber, ...$b) : (") && emit_bound_fn_arrow(em, cls_fn.id, state_ts, in_cap) &&
+			js_str(em, ")(...$b)))")
+	}
+	return emit_bound_fn_arrow(em, cls_fn.id, state_ts, in_cap)
+}
+
+@(private = "package")
 emit_handler_object :: proc(
 	em: ^Js_Emitter,
 	hid: base.Handler_Id,
@@ -2302,6 +2424,7 @@ emit_handler_object :: proc(
 	is_fail := is_fail_handler(mod, hid)
 	is_ctrl_wrap := em.active_ctrl_prompt_t > 0 &&
 		(hdl.shape == .One_Shot_Control || hdl.shape == .Multi_Shot_Control)
+	is_mixed_svc := !is_fail && is_mixed_ctrl_service_hdl(mod, hdl)
 	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, res_t) || !js_str(em, " = { ") {
 		return false
 	}
@@ -2322,18 +2445,29 @@ emit_handler_object :: proc(
 		in_cap := len(state_ts) > 0 && u32(len(state_ts)) <= u32(cls_fn.cap_params_len)
 		if is_ctrl_wrap && cls.uses_resume {
 			if !js_str(em, "$cH(") || !js_temp_name(em, em.active_ctrl_prompt_t - 1) ||
-				!js_str(em, ", ") || !emit_bound_fn_arrow(em, cls.clause_fn, state_ts, in_cap) ||
+				!js_str(em, ", ") || !emit_ctrl_clause_fn(em, cls_fn, state_ts, in_cap) ||
 				!js_byte(em, ')') {
 				return false
 			}
 		} else if is_ctrl_wrap {
-			if !js_str(em, "(...$a) => { const $d = $a.pop(), $cf = $a.pop(), $k = $a.pop(); ") ||
-				!js_str(em, "return $k((") ||
-				!emit_bound_fn_arrow(em, cls.clause_fn, state_ts, in_cap) ||
-				!js_str(em, ")(...$a), $cf, $d + 1); }") {
+			if !js_str(em, "(...$a) => { const $d = $a.pop(), $cf = $a.pop(), $k = $a.pop(), $f = ") ||
+				!emit_bound_fn_arrow(em, cls.clause_fn, state_ts, in_cap) || !js_str(em, "; ") ||
+				!emit_cps_service_call_tail(em, cls_fn) || !js_str(em, " }") {
+				return false
+			}
+		} else if is_mixed_svc {
+			if !emit_dual_service_cps_clause(em, cls.clause_fn, state_ts, in_cap) {
 				return false
 			}
 		} else if !emit_bound_fn_arrow(em, cls.clause_fn, state_ts, in_cap) {
+			return false
+		}
+	}
+	if hdl.return_fn != base.INVALID_FUNC && len(state_ts) > 0 {
+		rfn := mod.funcs[u32(hdl.return_fn)]
+		val_in_cap := u32(len(state_ts)) <= u32(rfn.cap_params_len)
+		if (hdl.clauses_len > 0 && !js_str(em, ", ")) || !js_str(em, "$val: ") ||
+			!emit_bound_fn_arrow(em, hdl.return_fn, state_ts, val_in_cap) {
 			return false
 		}
 	}
@@ -2415,7 +2549,7 @@ stmt_step_call_direct :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) ->
 			return ok
 		}
 	}
-	ok := emit_call_with_abi(em, callee.id, false, 0, 0, callee.abi_mode, ts, dest)
+	ok := emit_call_with_abi(em, callee.id, false, 0, 0, effective_fn_abi(em, callee), ts, dest)
 	em.temp_pool_len = frame.temp_base
 	top^ -= 1
 	return ok
@@ -2494,17 +2628,19 @@ emit_call_with_abi :: proc(
 	caller_cps := is_cur_fn_cps(em)
 	callee_async := callee_abi == .Async || callee_abi == .Async_Fail || callee_abi == .Async_Cps
 	callee_cps := callee_abi == .Cps || callee_abi == .Async_Cps
+	cps_as_async := callee_abi == .Cps && !caller_cps && caller_async
 	res_t := next_temp(em)
 	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, res_t) || !js_str(em, " = ") {
 		return false
 	}
-	if callee_async && !caller_cps && !js_str(em, "await ") {
+	if (callee_async || cps_as_async) && !caller_cps && !js_str(em, "await ") {
 		return false
 	}
-	if callee_abi == .Cps && !caller_cps && !js_str(em, "$run(") {
+	if callee_abi == .Cps && !caller_cps && !cps_as_async && !js_str(em, "$run(() => ") {
 		return false
 	}
-	if callee_abi == .Async_Cps && !caller_cps && !js_str(em, "$runAsync($fiber, ") {
+	if (callee_abi == .Async_Cps || cps_as_async) && !caller_cps &&
+		!js_str(em, "$runAsync($fiber, () => ") {
 		return false
 	}
 	if !emit_call_target_and_args(em, fn_id, is_indirect, callee_t, method_idx, callee_abi, ts) {
@@ -2516,9 +2652,11 @@ emit_call_with_abi :: proc(
 	if !js_str(em, ";\n") {
 		return false
 	}
-	if callee_abi == .Fail || callee_async {
-		bridge := caller_async && callee_abi == .Fail
-		check_cancel := callee_async && !caller_cps && caller_async
+	callee_cps_fail := !em.sync_fail_elided && callee_abi == .Cps &&
+		(is_indirect || fn_id == base.INVALID_FUNC || .Fail in em.mod.funcs[u32(fn_id)].effect_flags)
+	if callee_abi == .Fail || callee_async || cps_as_async || callee_cps_fail {
+		bridge := caller_async && (callee_abi == .Fail || (!em.sync_fail_elided && callee_abi == .Cps))
+		check_cancel := (callee_async || cps_as_async) && !caller_cps && caller_async
 		if !emit_await_check(em, res_t, check_cancel, bridge) {
 			return false
 		}
@@ -2557,7 +2695,7 @@ stmt_step_call_indirect_dict :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^
 	ts := em.temp_pool[frame.temp_base + 1 : frame.temp_base + 1 + cnt]
 	m_idx := max(u32) if op == .Call_Indirect else d.b
 	ok := emit_call_with_abi(
-		em, base.INVALID_FUNC, true, callee_t, m_idx, mod.abi_modes[u32(id)], ts, frame.dest,
+		em, base.INVALID_FUNC, true, callee_t, m_idx, effective_node_abi(em, id), ts, frame.dest,
 	)
 	em.temp_pool_len = frame.temp_base
 	top^ -= 1
@@ -2608,7 +2746,7 @@ emit_extern_validate_record :: proc(
 		if rank > 0 && !js_str(em, ", ") {
 			return false
 		}
-		f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, rank)
+		f_idx := em_sorted_field_idx(em, td.fields_start, cnt, rank)
 		fld := mod.fields_table[td.fields_start + f_idx]
 		fvr := Ext_Val_Ref{temp_id = obj_t, is_field = true, fld = fld}
 		if !js_field_key(em, fld) || !js_str(em, ": ") ||
@@ -2975,7 +3113,7 @@ emit_extern_throws_value :: proc(em: ^Js_Emitter, meta: core_ir.Js_Extern_Meta) 
 			if rank > 0 && !js_str(em, ", ") {
 				return false
 			}
-			f_idx := get_nth_sorted_field_idx(mod, td.fields_start, cnt, rank)
+			f_idx := em_sorted_field_idx(em, td.fields_start, cnt, rank)
 			fld := mod.fields_table[td.fields_start + f_idx]
 			if !js_field_key(em, fld) || !js_str(em, ": ") || !emit_extern_ex_field_val(em, fld) {
 				return false
@@ -3278,7 +3416,8 @@ stmt_step_handle_scope :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -
 			kbt := next_temp(em)
 			frame.aux_c = em.active_ctrl_body_k_t
 			em.active_ctrl_body_k_t = kbt + 1
-			if !emit_ctrl_body_k(em, kbt, frame.aux_a, ret_fn) {
+			ret_cap, has_ret_cap := find_ret_fn_cap_loc(mod, d, bc, ret_fn)
+			if !emit_ctrl_body_k(em, kbt, frame.aux_a, ret_fn, has_ret_cap, ret_cap) {
 				return false
 			}
 			return stmt_push(em, top, body_id, frame.dest)
@@ -3297,9 +3436,59 @@ stmt_step_handle_scope :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) -
 		}
 		return stmt_push(em, top, body_id, body_dest)
 	}
+	ret_cap, has_ret_cap := find_ret_fn_cap_loc(mod, d, bc, ret_fn)
 	return stmt_finish_handle_scope(
 		em, frame, top, shape, catches_fail, fail_cap, fail_hid, has_fail_bind, ret_fn,
+		has_ret_cap, ret_cap,
 	)
+}
+
+@(private = "package")
+find_ret_fn_cap_loc :: proc(
+	mod: ^core_ir.Core_Module,
+	d: core_ir.Core_Node_Data,
+	bc: u32,
+	ret_fn: base.Func_Id,
+) -> (core_ir.Local_Id, bool) {
+	if ret_fn == base.INVALID_FUNC || int(u32(ret_fn)) >= len(mod.funcs) {
+		return core_ir.INVALID_LOCAL, false
+	}
+	rf := mod.funcs[u32(ret_fn)]
+	if rf.params_len <= 1 && rf.cap_params_len == 0 {
+		return core_ir.INVALID_LOCAL, false
+	}
+	for i := u32(0); i < bc; i += 1 {
+		cap_loc := core_ir.Local_Id(mod.extra[d.a + 2 + i * 2])
+		expr := base.Core_Id(mod.extra[d.a + 2 + i * 2 + 1])
+		for expr != base.INVALID_CORE && mod.ops[u32(expr)] == .Seq {
+			ed := mod.data[u32(expr)]
+			cnt := mod.extra[ed.a]
+			if cnt == 0 {
+				break
+			}
+			expr = base.Core_Id(mod.extra[ed.a + cnt])
+		}
+		if expr != base.INVALID_CORE && mod.ops[u32(expr)] == .Handler_New {
+			hid := mod.data[u32(expr)].b
+			if hid > 0 && int(hid) < len(mod.handlers) && mod.handlers[hid].return_fn == ret_fn {
+				return cap_loc, true
+			}
+		}
+	}
+	for i := u32(0); i < bc; i += 1 {
+		cap_loc := core_ir.Local_Id(mod.extra[d.a + 2 + i * 2])
+		if cap_loc != core_ir.INVALID_LOCAL && int(u32(cap_loc)) < len(mod.locals) {
+			td := mod.types_table[u32(mod.locals[u32(cap_loc)].type_id)]
+			if td.kind == .Handler {
+				for h in mod.handlers {
+					if h.effect_id == td.handler_effect_id && h.return_fn == ret_fn {
+						return cap_loc, true
+					}
+				}
+			}
+		}
+	}
+	return core_ir.INVALID_LOCAL, false
 }
 
 @(private = "package")
@@ -3308,19 +3497,10 @@ emit_ctrl_body_k :: proc(
 	kbt: u32,
 	pt: u32,
 	ret_fn: base.Func_Id,
+	has_ret_cap: bool,
+	ret_cap: core_ir.Local_Id,
 ) -> bool {
-	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, kbt) ||
-		!js_str(em, " = ($v, $cf0, $d0) => ") || !js_temp_name(em, pt) || !js_str(em, ".k(") {
-		return false
-	}
-	if ret_fn != base.INVALID_FUNC {
-		if !js_fn_name(em, ret_fn) || !js_str(em, "($v)") {
-			return false
-		}
-	} else if !js_str(em, "$v") {
-		return false
-	}
-	return js_str(em, ", $cf0, $d0);\n")
+	return emit_cps_ret_fn_k(em, true, i32(kbt), true, pt, 0, ret_fn, has_ret_cap, ret_cap)
 }
 
 @(private = "file")
@@ -3585,7 +3765,7 @@ emit_fail_clause_call :: proc(
 	return js_str(em, "); }\n")
 }
 
-@(private = "file")
+@(private = "package")
 emit_fail_clause_cond :: proc(
 	em: ^Js_Emitter,
 	cls: core_ir.Core_Handler_Clause,
@@ -3808,6 +3988,46 @@ emit_handle_fail_dispatch_body :: proc(
 }
 
 @(private = "file")
+emit_ret_fn_call_with_abi :: proc(
+	em: ^Js_Emitter,
+	ret_fn: base.Func_Id,
+	has_ret_cap: bool,
+	ret_cap: core_ir.Local_Id,
+	rt: u32,
+	dest: Emit_Dest,
+) -> bool {
+	rf := em.mod.funcs[u32(ret_fn)]
+	rabi := effective_fn_abi(em, rf)
+	arg := [1]u32{rt}
+	if !has_ret_cap {
+		return emit_call_with_abi(em, ret_fn, false, 0, 0, rabi, arg[:], dest)
+	}
+	caller_async := is_cur_fn_async(em)
+	callee_async := rabi == .Async || rabi == .Async_Fail || rabi == .Async_Cps
+	callee_cps := rabi == .Cps || rabi == .Async_Cps
+	cps_as_async := rabi == .Cps && caller_async
+	res_t := next_temp(em)
+	if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, res_t) || !js_str(em, " = ") ||
+		((callee_async || cps_as_async) && !js_str(em, "await ")) ||
+		(rabi == .Cps && !cps_as_async && !js_str(em, "$run(() => ")) ||
+		((rabi == .Async_Cps || cps_as_async) && !js_str(em, "$runAsync($fiber, () => ")) ||
+		!js_local_name(em, ret_cap) || !js_str(em, ".$val(") ||
+		(callee_async && !js_str(em, "$fiber, ")) || !js_temp_name(em, rt) ||
+		(callee_cps && !js_str(em, ", ($v) => $v, null, 0")) || !js_byte(em, ')') ||
+		(callee_cps && !js_byte(em, ')')) || !js_str(em, ";\n") {
+		return false
+	}
+	if rabi == .Fail || callee_async || cps_as_async ||
+		(!em.sync_fail_elided && rabi == .Cps && .Fail in rf.effect_flags) {
+		bridge := caller_async && (rabi == .Fail || (!em.sync_fail_elided && rabi == .Cps))
+		if !emit_await_check(em, res_t, (callee_async || cps_as_async) && caller_async, bridge) {
+			return false
+		}
+	}
+	return emit_dest_value_temp(em, dest, res_t)
+}
+
+@(private = "file")
 emit_handle_fail_catch :: proc(
 	em: ^Js_Emitter,
 	fail_t: u32,
@@ -3816,6 +4036,8 @@ emit_handle_fail_catch :: proc(
 	has_fail_bind: bool,
 	dest: Emit_Dest,
 	ret_fn: base.Func_Id,
+	has_ret_cap: bool,
+	ret_cap: core_ir.Local_Id,
 	rt: u32,
 ) -> bool {
 	em.fail_len -= 1
@@ -3845,24 +4067,11 @@ emit_handle_fail_catch :: proc(
 	}
 	em.indent -= 1
 	if ret_fn != base.INVALID_FUNC {
-		rf := em.mod.funcs[u32(ret_fn)]
-		r_as := rf.abi_mode == .Async || rf.abi_mode == .Async_Fail
-		out_t := next_temp(em)
 		if !js_indent(em) || !js_str(em, "} else {\n") {
 			return false
 		}
 		em.indent += 1
-		if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, out_t) ||
-			!js_str(em, " = ") || (r_as && !js_str(em, "await ")) || !js_fn_name(em, ret_fn) ||
-			!js_byte(em, '(') || (r_as && !js_str(em, "$fiber, ")) ||
-			!js_temp_name(em, rt) || !js_str(em, ");\n") {
-			return false
-		}
-		if (rf.abi_mode == .Fail || r_as) &&
-			!emit_await_check(em, out_t, r_as && is_cur_fn_async(em), is_cur_fn_async(em) && !r_as) {
-			return false
-		}
-		if !emit_dest_value_temp(em, dest, out_t) {
+		if !emit_ret_fn_call_with_abi(em, ret_fn, has_ret_cap, ret_cap, rt, dest) {
 			return false
 		}
 		em.indent -= 1
@@ -3881,6 +4090,8 @@ stmt_finish_handle_scope :: proc(
 	fail_hid: base.Handler_Id,
 	has_fail_bind: bool,
 	ret_fn: base.Func_Id,
+	has_ret_cap: bool,
+	ret_cap: core_ir.Local_Id,
 ) -> bool {
 	if shape == .One_Shot_Control || shape == .Multi_Shot_Control {
 		em.active_ctrl_body_k_t = frame.aux_c
@@ -3893,7 +4104,8 @@ stmt_finish_handle_scope :: proc(
 		}
 	} else if catches_fail {
 		if !emit_handle_fail_catch(
-			em, frame.aux_b, fail_cap, fail_hid, has_fail_bind, frame.dest, ret_fn, frame.aux_c,
+			em, frame.aux_b, fail_cap, fail_hid, has_fail_bind, frame.dest,
+			ret_fn, has_ret_cap, ret_cap, frame.aux_c,
 		) {
 			return false
 		}
@@ -3902,10 +4114,7 @@ stmt_finish_handle_scope :: proc(
 	rt := frame.aux_c
 	top^ -= 1
 	if !catches_fail && ret_fn != base.INVALID_FUNC {
-		out_t := next_temp(em)
-		return js_indent(em) && js_str(em, "const ") && js_temp_name(em, out_t) &&
-			js_str(em, " = ") && js_fn_name(em, ret_fn) && js_byte(em, '(') &&
-			js_temp_name(em, rt) && js_str(em, ");\n") && emit_dest_value_temp(em, dest, out_t)
+		return emit_ret_fn_call_with_abi(em, ret_fn, has_ret_cap, ret_cap, rt, dest)
 	}
 	return true
 }
@@ -4009,7 +4218,7 @@ stmt_step_perform_and_resume :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^
 	return ok
 }
 
-@(private = "file")
+@(private = "package")
 emit_devirt_service_args :: proc(
 	em: ^Js_Emitter,
 	ts: []u32,
@@ -4071,7 +4280,7 @@ emit_perform_service_body :: proc(
 		if em.counters != nil {
 			em.counters.unspecialized_handler_calls += 1
 		}
-		abi := em.mod.abi_modes[u32(id)]
+		abi := effective_node_abi(em, id)
 		is_as := abi == .Async || abi == .Async_Fail
 		if !js_indent(em) || !js_str(em, "const ") || !js_temp_name(em, res_t) ||
 			!js_str(em, " = ") || (is_as && !js_str(em, "await ")) ||
@@ -4108,8 +4317,9 @@ emit_perform_service_body :: proc(
 	if !emit_devirt_service_args(em, ts, extra_off, in_cap, cls_as) || !js_str(em, ");\n") {
 		return false
 	}
-	if cls_fn.abi_mode == .Fail || cls_fn.abi_mode == .Async || cls_fn.abi_mode == .Async_Fail {
-		bridge := is_cur_fn_async(em) && cls_fn.abi_mode == .Fail
+	cls_abi := effective_fn_abi(em, cls_fn)
+	if cls_abi == .Fail || cls_abi == .Async || cls_abi == .Async_Fail {
+		bridge := is_cur_fn_async(em) && cls_abi == .Fail
 		if !emit_await_check(em, res_t, cls_as && is_cur_fn_async(em), bridge) {
 			return false
 		}
@@ -4663,10 +4873,10 @@ emit_func_export_wrapper :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool
 	if !js_str(em, "  const $r = ") || (is_as && !js_str(em, "await ")) {
 		return false
 	}
-	if fn.abi_mode == .Cps && !js_str(em, "$run(") {
+	if fn.abi_mode == .Cps && !js_str(em, "$run(() => ") {
 		return false
 	}
-	if fn.abi_mode == .Async_Cps && !js_str(em, "$runAsync($fiber, ") {
+	if fn.abi_mode == .Async_Cps && !js_str(em, "$runAsync($fiber, () => ") {
 		return false
 	}
 	if !js_fn_name(em, fn.id) || !js_byte(em, '(') || !emit_wrapper_call_args(em, fn, is_as) ||
@@ -4679,7 +4889,7 @@ emit_func_export_wrapper :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool
 @(private = "file")
 emit_wrapper_return :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool {
 	rbv := Bound_Val{kind = .Var_Name, var_name = "$r"}
-	if fn.abi_mode == .Fail {
+	if fn.abi_mode == .Fail || (fn.abi_mode == .Cps && .Fail in fn.effect_flags) {
 		if em.has_fail_err_marshal {
 			return js_str(em, "  if ($r === $FAIL) { const $k = $err.k, $e = $err.v; ") &&
 				js_str(em, "$err.k = 0; $err.v = undefined; ") &&
@@ -4692,7 +4902,7 @@ emit_wrapper_return :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool {
 			js_str(em, "  return { $ok: true, value: ") &&
 			emit_marshal_call_expr(em, fn.ret_type, false, rbv) && js_str(em, " };\n}\n")
 	}
-	if fn.abi_mode == .Async_Fail {
+	if fn.abi_mode == .Async_Fail || (fn.abi_mode == .Async_Cps && .Fail in fn.effect_flags) {
 		err_expr := "$mErr($fiber.errK, $fiber.errV)" if em.has_fail_err_marshal else "$fiber.errV"
 		return js_str(em, "  if ($r === $FAIL) { if ($fiber.errK === $CANCEL) ") &&
 			js_str(em, "$defect(\"Panic\", \"cancelled\"); ") &&
@@ -4713,12 +4923,63 @@ emit_wrapper_return :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool {
 		emit_marshal_call_expr(em, fn.ret_type, false, rbv) && js_str(em, ";\n}\n")
 }
 
+@(private = "file")
+emit_extern_fn_ref_wrapper :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) -> bool {
+	em.cur_fn = fn
+	em.has_cur_fn = true
+	em.temp_seq = u32(fn.params_len)
+	em.indent = 0
+	is_as := fn.abi_mode == .Async || fn.abi_mode == .Async_Fail
+	if (is_as && !js_str(em, "async ")) || !js_str(em, "function ") ||
+		!js_fn_name(em, fn.id) || !js_byte(em, '(') {
+		return false
+	}
+	has_arg := false
+	if is_as {
+		if !js_str(em, "$fiber") {
+			return false
+		}
+		has_arg = true
+	}
+	tb, ok := alloc_temp_slots(em, u32(fn.params_len))
+	if !ok {
+		return false
+	}
+	defer em.temp_pool_len = tb
+	for p := u32(0); p < u32(fn.params_len); p += 1 {
+		if has_arg && !js_str(em, ", ") {
+			return false
+		}
+		em.temp_pool[tb + p] = p
+		if !js_temp_name(em, p) {
+			return false
+		}
+		has_arg = true
+	}
+	if !js_str(em, ") {\n") {
+		return false
+	}
+	em.indent = 1
+	ts := em.temp_pool[tb : tb + u32(fn.params_len)]
+	if !emit_extern_call_body(
+		em, core_ir.Extern_Id(fn.extern_idx), ts, Emit_Dest{kind = .Return},
+	) {
+		return false
+	}
+	em.indent = 0
+	em.has_cur_fn = false
+	return js_str(em, "}\n")
+}
+
 @(private = "package")
 emit_all_funcs :: proc(em: ^Js_Emitter) -> bool {
 	mod := em.mod
 	for i := 1; i < len(mod.funcs); i += 1 {
 		fn := mod.funcs[i]
 		if .Is_Extern in fn.flags {
+			if em.fn_extern_ref[i] && !emit_extern_fn_ref_wrapper(em, fn) {
+				return false
+			}
 			continue
 		}
 		if em.fn_is_mutual_tco[i] {

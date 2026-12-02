@@ -84,14 +84,13 @@ get_interned_string :: proc(interner: ^String_Interner, id: Str_Id) -> string {
 	return string(interner.bytes[entry.offset_bytes:end_bytes])
 }
 
-find_string :: proc(interner: ^String_Interner, text: string) -> (Str_Id, bool) {
-	assert(interner != nil)
+@(private = "file")
+find_string_hashed :: proc(interner: ^String_Interner, text: string, hash: u64) -> (Str_Id, bool) {
 	if interner.entry_count == 0 || len(interner.slots) == 0 {
 		return INVALID_STR, false
 	}
 	slot_count := u32(len(interner.slots))
 	assert(slot_count > 0 && (slot_count & (slot_count - 1)) == 0)
-	hash := hash_fnv1a_64(text)
 	mask := slot_count - 1
 	slot_index := u32(hash & u64(mask))
 	for step := u32(0); step < slot_count; step += 1 {
@@ -110,6 +109,14 @@ find_string :: proc(interner: ^String_Interner, text: string) -> (Str_Id, bool) 
 		slot_index = (slot_index + 1) & mask
 	}
 	return INVALID_STR, false
+}
+
+find_string :: proc(interner: ^String_Interner, text: string) -> (Str_Id, bool) {
+	assert(interner != nil)
+	if interner.entry_count == 0 || len(interner.slots) == 0 {
+		return INVALID_STR, false
+	}
+	return find_string_hashed(interner, text, hash_fnv1a_64(text))
 }
 
 @(private = "file")
@@ -284,7 +291,8 @@ interner_grow_slots :: proc(interner: ^String_Interner, needed_entry_count: u32)
 
 intern_string :: proc(interner: ^String_Interner, text: string) -> (Str_Id, bool) {
 	assert(interner != nil)
-	if existing, found := find_string(interner, text); found {
+	hash := hash_fnv1a_64(text)
+	if existing, found := find_string_hashed(interner, text, hash); found {
 		return existing, true
 	}
 	text_len_bytes, len_ok := int_to_u32(len(text))
@@ -312,7 +320,6 @@ intern_string :: proc(interner: ^String_Interner, text: string) -> (Str_Id, bool
 	if text_len_bytes > 0 {
 		copy(interner.bytes[offset_bytes:new_bytes_used], transmute([]byte)text)
 	}
-	hash := hash_fnv1a_64(text)
 	interner.entries[new_entry_count] = Intern_Entry{
 		offset_bytes = offset_bytes,
 		len_bytes    = text_len_bytes,

@@ -219,7 +219,9 @@ find_enclosing_callee_res :: proc(q: ^Lsp_Query_Ctx, nid: base.Node_Id) -> sema.
 		if ast.ast_get_kind(&q.ast_mod, cid) != .Call {
 			continue
 		}
-		if base.Node_Id(ast.ast_get_data(&q.ast_mod, cid).a) == nid {
+		cd := ast.ast_get_data(&q.ast_mod, cid)
+		citems := ast.ast_get_extra_slice(&q.ast_mod, cd.a, cd.b)
+		if len(citems) > 0 && base.Node_Id(citems[0]) == nid {
 			if int(i) < len(q.s.node_res) && q.s.node_res[i].kind != .None {
 				return q.s.node_res[i]
 			}
@@ -245,6 +247,17 @@ format_type_def_summary :: proc(
 		prefix = "enum "
 	}
 	ok := base.push_string(out, prefix) && base.push_string(out, sema.get_sym_text(s, td.name))
+	if td.tparams_len > 0 {
+		ok = ok && base.push_byte(out, '<')
+		for pi := u32(0); pi < u32(td.tparams_len); pi += 1 {
+			if pi > 0 {
+				ok = ok && base.push_string(out, ", ")
+			}
+			tp_sym := s.tparam_syms.items[td.tparams_start + pi]
+			ok = ok && base.push_string(out, sema.get_sym_text(s, tp_sym))
+		}
+		ok = ok && base.push_byte(out, '>')
+	}
 	switch td.kind {
 	case .Alias:
 		ok = ok && base.push_string(out, " = ") &&
@@ -596,8 +609,14 @@ resolve_node_res_def :: proc(s: ^sema.Sema, res: sema.Node_Res) -> Lsp_Def_Targe
 			return {}
 		}
 		return Lsp_Def_Target{true, s.imports.items[res.id].module_id, {}, ""}
+	case .Nominal_Field:
+		if res.id == 0 || res.id >= s.type_defs.count {
+			return {}
+		}
+		td := s.type_defs.items[res.id]
+		return Lsp_Def_Target{true, td.origin_module, td.span, sema.get_sym_text(s, td.name)}
 	case .None, .Option_Some, .Option_None, .Prelude_Fn, .Prelude_Static, .Prelude_Method,
-		.Record_Field, .Tuple_Field, .Nominal_Field:
+		.Record_Field, .Tuple_Field:
 		return {}
 	}
 	unreachable()
@@ -618,6 +637,12 @@ resolve_word_def :: proc(s: ^sema.Sema, word: string) -> Lsp_Def_Target {
 		td := s.type_defs.items[i]
 		if !td.is_builtin && sema.get_sym_text(s, td.name) == word {
 			return Lsp_Def_Target{true, td.origin_module, td.span, word}
+		}
+	}
+	for i := u32(1); i < s.abil_defs.count; i += 1 {
+		ad := s.abil_defs.items[i]
+		if !ad.is_builtin && sema.get_sym_text(s, ad.name) == word {
+			return Lsp_Def_Target{true, ad.origin_module, ad.span, word}
 		}
 	}
 	for i := u32(1); i < s.eff_defs.count; i += 1 {
@@ -712,7 +737,7 @@ collect_sema_completions :: proc(
 	base.builder_init(&bb, comp)
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || fd.is_method {
+		if fd.is_imported || fd.is_method || fd.is_synth_default {
 			continue
 		}
 		base.reset(&bb)

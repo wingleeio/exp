@@ -317,7 +317,7 @@ annotate_sema_fn_decls :: proc(tc: ^Token_Ctx) {
 	s := tc.s
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || fd.ast_node == base.INVALID_NODE {
+		if fd.is_imported || fd.is_synth_default || fd.ast_node == base.INVALID_NODE {
 			continue
 		}
 		fn_idx, ok := find_kind_in_span(tc.raw_toks, fd.span, .Kw_Fn)

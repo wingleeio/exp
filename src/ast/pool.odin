@@ -69,14 +69,16 @@ ast_get_extra_slice :: proc {
 
 @(private = "file")
 ast_assert_parallel_invariants :: proc(mod: ^Ast_Module) {
-	assert(mod != nil)
-	node_count := mod.kinds.len_count
-	assert(node_count >= 1)
-	assert(mod.flags.len_count == node_count)
-	assert(mod.data.len_count == node_count)
-	assert(mod.spans.len_count == node_count)
-	assert(mod.kinds.data != nil)
-	assert(mod.kinds.data[0] == .Invalid)
+	when ODIN_DEBUG || ODIN_TEST {
+		assert(mod != nil)
+		node_count := mod.kinds.len_count
+		assert(node_count >= 1)
+		assert(mod.flags.len_count == node_count)
+		assert(mod.data.len_count == node_count)
+		assert(mod.spans.len_count == node_count)
+		assert(mod.kinds.data != nil)
+		assert(mod.kinds.data[0] == .Invalid)
+	}
 }
 
 @(private = "file")

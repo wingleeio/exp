@@ -178,7 +178,8 @@ build_cache_is_hit :: proc(
 		if f_err != nil {
 			return false
 		}
-		if xxhash.XXH3_64(fdata) != want_hash {
+		fh := xxhash.XXH3_64(fdata) if len(fdata) > 0 else 0
+		if fh != want_hash {
 			return false
 		}
 		checked += 1
