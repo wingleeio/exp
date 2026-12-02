@@ -564,7 +564,7 @@ export type CompressionStream
 export type CountQueuingStrategy
 #extern(js, type: "DecompressionStream", extends: collections.JsObject)
 export type DecompressionStream
-#extern(js, type: "Exception", extends: collections.JsObject)
+#extern(js, type: "WebAssembly.Exception", extends: collections.JsObject)
 export type Exception
 #extern(js, type: "File", extends: Blob)
 export type File
@@ -594,13 +594,13 @@ export type FileSystemSyncAccessHandle
 export type WritableStream
 #extern(js, type: "FileSystemWritableFileStream", extends: WritableStream)
 export type FileSystemWritableFileStream
-#extern(js, type: "Global", extends: collections.JsObject)
+#extern(js, type: "WebAssembly.Global", extends: collections.JsObject)
 export type Global
-#extern(js, type: "Instance", extends: collections.JsObject)
+#extern(js, type: "WebAssembly.Instance", extends: collections.JsObject)
 export type Instance
-#extern(js, type: "Memory", extends: collections.JsObject)
+#extern(js, type: "WebAssembly.Memory", extends: collections.JsObject)
 export type Memory
-#extern(js, type: "Module", extends: collections.JsObject)
+#extern(js, type: "WebAssembly.Module", extends: collections.JsObject)
 export type Module
 #extern(js, type: "ReadableByteStreamController", extends: collections.JsObject)
 export type ReadableByteStreamController
@@ -614,9 +614,9 @@ export type ReadableStreamBYOBRequest
 export type ReadableStreamDefaultController
 #extern(js, type: "ReadableStreamDefaultReader", extends: collections.JsObject)
 export type ReadableStreamDefaultReader
-#extern(js, type: "Table", extends: collections.JsObject)
+#extern(js, type: "WebAssembly.Table", extends: collections.JsObject)
 export type Table
-#extern(js, type: "Tag", extends: collections.JsObject)
+#extern(js, type: "WebAssembly.Tag", extends: collections.JsObject)
 export type Tag
 #extern(js, type: "TextDecoder", extends: collections.JsObject)
 export type TextDecoder
@@ -715,10 +715,10 @@ export fn DecompressionStream.writable(self) -> WritableStream
 end
 
 -- Exception
-#extern(js, new: "Exception", raw: true)
+#extern(js, new: "WebAssembly.Exception", raw: true)
 export fn newException(exceptionTag: Tag, payload: collections.MutArray<collections.JsAny>) -> Exception
 end
-#extern(js, new: "Exception", raw: true, omit_undefined: true)
+#extern(js, new: "WebAssembly.Exception", raw: true, omit_undefined: true)
 export fn newExceptionOpt(exceptionTag: Tag, payload: collections.MutArray<collections.JsAny>, options: Option<collections.JsObject>) -> Exception
 end
 #extern(js, get: "stack", raw: true)
@@ -961,10 +961,10 @@ export fn FileSystemWritableFileStream.truncate(self, size: Int) -> Unit ! {Asyn
 end
 
 -- Global
-#extern(js, new: "Global", raw: true)
+#extern(js, new: "WebAssembly.Global", raw: true)
 export fn newGlobal(descriptor: collections.JsObject) -> Global
 end
-#extern(js, new: "Global", raw: true, omit_undefined: true)
+#extern(js, new: "WebAssembly.Global", raw: true, omit_undefined: true)
 export fn newGlobalOpt(descriptor: collections.JsObject, v: Option<collections.JsAny>) -> Global
 end
 #extern(js, get: "value", raw: true)
@@ -978,10 +978,10 @@ export fn Global.valueOf(self) -> collections.JsAny
 end
 
 -- Instance
-#extern(js, new: "Instance", raw: true)
+#extern(js, new: "WebAssembly.Instance", raw: true)
 export fn newInstance(module: Module) -> Instance
 end
-#extern(js, new: "Instance", raw: true, omit_undefined: true)
+#extern(js, new: "WebAssembly.Instance", raw: true, omit_undefined: true)
 export fn newInstanceOpt(module: Module, importObject: Option<collections.JsObject>) -> Instance
 end
 #extern(js, get: "exports", raw: true)
@@ -989,7 +989,7 @@ export fn Instance.exports(self) -> collections.JsObject
 end
 
 -- Memory
-#extern(js, new: "Memory", raw: true)
+#extern(js, new: "WebAssembly.Memory", raw: true)
 export fn newMemory(descriptor: collections.JsObject) -> Memory
 end
 #extern(js, get: "buffer", raw: true)
@@ -1006,19 +1006,19 @@ export fn Memory.toResizableBuffer(self) -> ArrayBuffer
 end
 
 -- Module
-#extern(js, new: "Module", raw: true)
+#extern(js, new: "WebAssembly.Module", raw: true)
 export fn newModule(bytes: collections.JsAny) -> Module
 end
-#extern(js, new: "Module", raw: true, omit_undefined: true)
+#extern(js, new: "WebAssembly.Module", raw: true, omit_undefined: true)
 export fn newModuleOpt(bytes: collections.JsAny, options: Option<collections.JsObject>) -> Module
 end
-#extern(js, global: "Module.exports", raw: true)
+#extern(js, global: "WebAssembly.Module.exports", raw: true)
 export fn Module.exports(moduleObject: Module) -> collections.MutArray<collections.JsObject>
 end
-#extern(js, global: "Module.imports", raw: true)
+#extern(js, global: "WebAssembly.Module.imports", raw: true)
 export fn Module.imports(moduleObject: Module) -> collections.MutArray<collections.JsObject>
 end
-#extern(js, global: "Module.customSections", raw: true)
+#extern(js, global: "WebAssembly.Module.customSections", raw: true)
 export fn Module.customSections(moduleObject: Module, sectionName: String) -> collections.MutArray<ArrayBuffer>
 end
 
@@ -1152,10 +1152,10 @@ export fn ReadableStreamDefaultReader.cancelOpt(self, reason: Option<collections
 end
 
 -- Table
-#extern(js, new: "Table", raw: true)
+#extern(js, new: "WebAssembly.Table", raw: true)
 export fn newTable(descriptor: collections.JsObject) -> Table
 end
-#extern(js, new: "Table", raw: true, omit_undefined: true)
+#extern(js, new: "WebAssembly.Table", raw: true, omit_undefined: true)
 export fn newTableOpt(descriptor: collections.JsObject, value: Option<collections.JsAny>) -> Table
 end
 #extern(js, get: "length", raw: true)
@@ -1178,7 +1178,7 @@ export fn Table.setOpt(self, index: collections.JsAny, value: Option<collections
 end
 
 -- Tag
-#extern(js, new: "Tag", raw: true)
+#extern(js, new: "WebAssembly.Tag", raw: true)
 export fn newTag(type_: collections.JsObject) -> Tag
 end
 
@@ -1330,16 +1330,57 @@ end
 export fn WritableStreamDefaultWriter.writeOpt(self, chunk: Option<collections.JsAny>) -> Unit ! {Async}
 end
 
--- WebAssembly namespace helpers
+-- WebAssembly typed descriptors, instantiated source, and namespace helpers
+export type MemoryDescriptor = {
+    initial: Int
+    maximum: Option<Int>
+    shared: Option<Bool>
+}
+
+#extern(js, new: "WebAssembly.Memory", raw: true)
+export fn newMemoryWith(descriptor: MemoryDescriptor) -> Memory
+end
+
+#extern(js, type: "WebAssembly.WebAssemblyInstantiatedSource", extends: collections.JsObject)
+export type WebAssemblyInstantiatedSource
+
+#extern(js, get: "module", raw: true)
+export fn WebAssemblyInstantiatedSource.module(self) -> Module
+end
+
+#extern(js, get: "instance", raw: true)
+export fn WebAssemblyInstantiatedSource.instance(self) -> Instance
+end
+
+#extern(js, get: "exports", raw: true)
+export fn Instance.exportsAs<t>(self) -> t
+end
+
 #extern(js, global: "WebAssembly.validate", raw: true)
-export fn wasmValidate(bytes: ArrayBufferView) -> Bool
+export fn wasmValidate(bytes: Union2<ArrayBuffer, ArrayBufferView>) -> Bool
 end
 
 #extern(js, global: "WebAssembly.compile", raw: true, async: true)
-export fn wasmCompile(bytes: ArrayBufferView) -> collections.JsObject ! {Async}
+export fn wasmCompile(bytes: Union2<ArrayBuffer, ArrayBufferView>) -> Module ! {Async}
 end
 
 #extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
-export fn wasmInstantiate(bytes: ArrayBufferView, imports: collections.JsObject) -> collections.JsObject ! {Async}
+export fn wasmInstantiate(bytes: Union2<ArrayBuffer, ArrayBufferView>) -> WebAssemblyInstantiatedSource ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
+export fn wasmInstantiateWith(bytes: Union2<ArrayBuffer, ArrayBufferView>, imports: collections.JsObject) -> WebAssemblyInstantiatedSource ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
+export fn wasmInstantiateModule(moduleObject: Module) -> Instance ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
+export fn wasmInstantiateModuleWith(moduleObject: Module, imports: collections.JsObject) -> Instance ! {Async}
+end
+
+#extern(js, val: "WebAssembly.JSTag", raw: true)
+export fn wasmJSTag() -> Tag
 end
 

@@ -68,25 +68,25 @@
     "B5": {
       "id": "B5",
       "category": "effect_ts_parity",
-      "metric": "Effect-TS parity workloads vs idiomatic Effect-TS",
+      "metric": "Effect v4 parity workloads vs idiomatic effect@4.2.0 (subpath imports)",
       "unit": "x",
       "direction": "lower_is_better",
       "floor": 0.05,
       "budget": 0.25,
       "secondary_budgets": {
         "heap_allocations_ratio": {
-          "floor": 0.05,
-          "budget": 0.25,
+          "floor": 0.1,
+          "budget": 0.35,
           "unit": "x"
         },
         "gzipped_bundle_ratio": {
-          "floor": 0.03,
-          "budget": 0.15,
+          "floor": 0.1,
+          "budget": 0.25,
           "unit": "x"
         }
       },
       "engines": ["node", "bun"],
-      "rationale": "Compile-time DI wiring, static handler specialization, and native try/finally eliminate fiber/Layer/Effect runtime machinery."
+      "rationale": "Compile-time DI wiring, static handler specialization, and native try/finally beat idiomatic subpath-imported Effect v4 (effect@4.2.0, ~20 KB gz vs Effect v3 ~61 KB gz) by >= 4x wall time, ~3x fewer heap allocations, and >= 4x smaller gzipped bundle."
     },
     "B6": {
       "id": "B6",

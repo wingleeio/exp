@@ -364,11 +364,17 @@ for (const [specName, ast] of Object.entries(parsedSpecs)) {
     if (def.type === "interface") {
       const expIfaceName = renameIface(def.name);
       if (!isValidTypeName(expIfaceName)) continue;
+      const legacyNsAttr = (def.extAttrs || []).find((ea) => ea.name === "LegacyNamespace");
+      const legacyNs =
+        legacyNsAttr && legacyNsAttr.rhs && typeof legacyNsAttr.rhs.value === "string"
+          ? legacyNsAttr.rhs.value
+          : null;
+      const qualifiedJsName = legacyNs ? `${legacyNs}.${def.name}` : def.name;
       let entry = interfaces.get(expIfaceName);
       if (!entry) {
         entry = {
           name: expIfaceName,
-          jsName: def.name,
+          jsName: qualifiedJsName,
           inheritance: def.inheritance ? renameIface(def.inheritance) : null,
           members: [],
           specs: new Set(),
@@ -377,6 +383,9 @@ for (const [specName, ast] of Object.entries(parsedSpecs)) {
         interfaces.set(expIfaceName, entry);
       }
       entry.specs.add(specName);
+      if (legacyNs) {
+        entry.jsName = qualifiedJsName;
+      }
       if (!def.partial) {
         if (!entry.primarySpec) entry.primarySpec = specName;
         if (def.inheritance) entry.inheritance = renameIface(def.inheritance);
@@ -1583,6 +1592,19 @@ end
 #extern(js, global: "fetch", raw: true, async: true, throws: collections.DOMExceptionErr)
 export fn fetchChecked(url: String, init: collections.JsObject) -> Response ! {Async, Fail<collections.DOMExceptionErr>}
 end
+
+-- WebAssembly Web API streaming helpers (compileStreaming / instantiateStreaming)
+#extern(js, global: "WebAssembly.compileStreaming", raw: true, async: true)
+export fn wasmCompileStreaming(source: Response) -> binary.Module ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiateStreaming", raw: true, async: true)
+export fn wasmInstantiateStreaming(source: Response) -> binary.WebAssemblyInstantiatedSource ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiateStreaming", raw: true, async: true)
+export fn wasmInstantiateStreamingWith(source: Response, imports: collections.JsObject) -> binary.WebAssemblyInstantiatedSource ! {Async}
+end
 `;
     case "storage":
       return `
@@ -1628,17 +1650,58 @@ end
 `;
     case "binary":
       return `
--- WebAssembly namespace helpers
+-- WebAssembly typed descriptors, instantiated source, and namespace helpers
+export type MemoryDescriptor = {
+    initial: Int
+    maximum: Option<Int>
+    shared: Option<Bool>
+}
+
+#extern(js, new: "WebAssembly.Memory", raw: true)
+export fn newMemoryWith(descriptor: MemoryDescriptor) -> Memory
+end
+
+#extern(js, type: "WebAssembly.WebAssemblyInstantiatedSource", extends: collections.JsObject)
+export type WebAssemblyInstantiatedSource
+
+#extern(js, get: "module", raw: true)
+export fn WebAssemblyInstantiatedSource.module(self) -> Module
+end
+
+#extern(js, get: "instance", raw: true)
+export fn WebAssemblyInstantiatedSource.instance(self) -> Instance
+end
+
+#extern(js, get: "exports", raw: true)
+export fn Instance.exportsAs<t>(self) -> t
+end
+
 #extern(js, global: "WebAssembly.validate", raw: true)
-export fn wasmValidate(bytes: ArrayBufferView) -> Bool
+export fn wasmValidate(bytes: Union2<ArrayBuffer, ArrayBufferView>) -> Bool
 end
 
 #extern(js, global: "WebAssembly.compile", raw: true, async: true)
-export fn wasmCompile(bytes: ArrayBufferView) -> collections.JsObject ! {Async}
+export fn wasmCompile(bytes: Union2<ArrayBuffer, ArrayBufferView>) -> Module ! {Async}
 end
 
 #extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
-export fn wasmInstantiate(bytes: ArrayBufferView, imports: collections.JsObject) -> collections.JsObject ! {Async}
+export fn wasmInstantiate(bytes: Union2<ArrayBuffer, ArrayBufferView>) -> WebAssemblyInstantiatedSource ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
+export fn wasmInstantiateWith(bytes: Union2<ArrayBuffer, ArrayBufferView>, imports: collections.JsObject) -> WebAssemblyInstantiatedSource ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
+export fn wasmInstantiateModule(moduleObject: Module) -> Instance ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiate", raw: true, async: true)
+export fn wasmInstantiateModuleWith(moduleObject: Module, imports: collections.JsObject) -> Instance ! {Async}
+end
+
+#extern(js, val: "WebAssembly.JSTag", raw: true)
+export fn wasmJSTag() -> Tag
 end
 `;
     case "platform":

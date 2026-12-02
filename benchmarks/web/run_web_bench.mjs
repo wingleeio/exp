@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Head-to-Head Web Framework Benchmarks:
-//   Exp (100% Exp) vs Optimized Vanilla JS vs SolidJS (babel-preset-solid) vs Svelte 5 (svelte/compiler runes)
+//   Exp (100% Exp) vs Optimized Vanilla JS vs SolidJS (babel-preset-solid) vs Svelte 5 (svelte/compiler runes) vs Effect UI (effect@4.x effect/ui/html)
 // Real browser execution in Chromium via Playwright:
 //   - COOP/COEP cross-origin isolation (5us high-resolution performance.now())
 //   - CDP HeapProfiler.collectGarbage before every measured operation
 //   - Full JS + microtask + Blink style/layout/paint measurement (rAF -> MessageChannel)
-//   - Interleaved rotated multi-round execution across all 4 frameworks
+//   - Interleaved rotated multi-round execution across all 5 frameworks
 //   - Strict DOM identity & state correctness oracles on every operation
 
 import assert from "node:assert/strict";
@@ -36,31 +36,33 @@ function readVersion(pkg) {
   return JSON.parse(fs.readFileSync(path.join(TOOLCHAIN, ...pkg.split("/"), "package.json"), "utf8")).version;
 }
 
-const FRAMEWORKS = ["vanilla", "exp", "solid", "svelte"];
-// Perfectly balanced 8-round Latin square (forward + reverse):
-// every framework appears exactly twice in each slot (0..3) and in both relative orders.
+const FRAMEWORKS = ["vanilla", "exp", "solid", "svelte", "effect_ui"];
+// Perfectly balanced 10-round Latin square (forward + reverse):
+// every framework appears exactly twice in each slot (0..4) and in both relative orders.
 const ROUND_ORDERS = [
-  ["vanilla", "exp", "solid", "svelte"],
-  ["exp", "solid", "svelte", "vanilla"],
-  ["solid", "svelte", "vanilla", "exp"],
-  ["svelte", "vanilla", "exp", "solid"],
-  ["svelte", "solid", "exp", "vanilla"],
-  ["solid", "exp", "vanilla", "svelte"],
-  ["exp", "vanilla", "svelte", "solid"],
-  ["vanilla", "svelte", "solid", "exp"],
+  ["vanilla", "exp", "solid", "svelte", "effect_ui"],
+  ["exp", "solid", "svelte", "effect_ui", "vanilla"],
+  ["solid", "svelte", "effect_ui", "vanilla", "exp"],
+  ["svelte", "effect_ui", "vanilla", "exp", "solid"],
+  ["effect_ui", "vanilla", "exp", "solid", "svelte"],
+  ["effect_ui", "svelte", "solid", "exp", "vanilla"],
+  ["svelte", "solid", "exp", "vanilla", "effect_ui"],
+  ["solid", "exp", "vanilla", "effect_ui", "svelte"],
+  ["exp", "vanilla", "effect_ui", "svelte", "solid"],
+  ["vanilla", "effect_ui", "svelte", "solid", "exp"],
 ];
 const ROUNDS = ROUND_ORDERS.length;
 const WARMUPS_PER_ROUND = 1;
-const SAMPLES_PER_ROUND = 1; // 8 interleaved samples total per fast DOM op
+const SAMPLES_PER_ROUND = 1; // 10 interleaved samples total per fast DOM op
 const CREATE10K_WARMUPS_PER_ROUND = 1;
-const CREATE10K_SAMPLES_PER_ROUND = 1; // 8 interleaved samples total for create10k (>= 5)
+const CREATE10K_SAMPLES_PER_ROUND = 1; // 10 interleaved samples total for create10k (>= 5)
 const DIAMOND_WARMUPS_PER_ROUND = 2;
-const DIAMOND_SAMPLES_PER_ROUND = 2; // 16 interleaved samples total for diamond10k
+const DIAMOND_SAMPLES_PER_ROUND = 2; // 20 interleaved samples total for diamond10k
 
 const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "exp-web-bench-"));
 const nodePaths = [TOOLCHAIN];
 
-// 1. Build all 4 bundles with production minification & real framework compilers
+// 1. Build all 5 bundles with production minification & real framework compilers
 async function buildBundles() {
   const bundles = {};
 
@@ -149,6 +151,18 @@ async function buildBundles() {
     write: false,
   });
   bundles.svelte = svelteRes.outputFiles[0].contents;
+
+  // E. Effect UI (effect/ui + effect/ui/html + effect/reactivity, production conditions + esbuild)
+  const effectUiRes = await esbuild.build({
+    entryPoints: [path.join(APPS_DIR, "effect_ui_bench.mjs")],
+    bundle: true,
+    format: "esm",
+    minify: true,
+    nodePaths,
+    conditions: ["browser", "production", "import"],
+    write: false,
+  });
+  bundles.effect_ui = effectUiRes.outputFiles[0].contents;
 
   const sizes = {};
   for (const [name, buf] of Object.entries(bundles)) {
@@ -584,7 +598,7 @@ try {
   console.log("Warming up Chromium...");
   await runFrameworkRound(browser, "vanilla");
 
-  // Run interleaved rotated rounds across all 4 frameworks
+  // Run interleaved rotated rounds across all 5 frameworks
   for (let roundIdx = 0; roundIdx < ROUNDS; roundIdx++) {
     const order = ROUND_ORDERS[roundIdx];
     console.log(`Round ${roundIdx + 1}/${ROUNDS} order: [${order.join(", ")}]`);
@@ -652,6 +666,7 @@ const report = {
     solidJs: readVersion("solid-js"),
     babelPresetSolid: readVersion("babel-preset-solid"),
     svelte: readVersion("svelte"),
+    effectUi: readVersion("effect"),
     esbuild: readVersion("esbuild"),
     crossOriginIsolated: true,
     timerResolution: "5us (COOP same-origin + COEP require-corp)",
@@ -694,9 +709,10 @@ console.log(
     "Vanilla JS".padStart(12) +
     "Exp".padStart(12) +
     "SolidJS".padStart(12) +
-    "Svelte 5".padStart(12),
+    "Svelte 5".padStart(12) +
+    "Effect UI".padStart(12),
 );
-console.log("-".repeat(76));
+console.log("-".repeat(88));
 for (const [label, key, fmt] of rows) {
   const cell = (v) =>
     fmt === "diamond" ? v.toFixed(3) : fmt === "mb" ? v.toFixed(2) : formatMsDisplay(v);
@@ -705,29 +721,33 @@ for (const [label, key, fmt] of rows) {
       cell(results.vanilla.metrics[key]).padStart(12) +
       cell(results.exp.metrics[key]).padStart(12) +
       cell(results.solid.metrics[key]).padStart(12) +
-      cell(results.svelte.metrics[key]).padStart(12),
+      cell(results.svelte.metrics[key]).padStart(12) +
+      cell(results.effect_ui.metrics[key]).padStart(12),
   );
 }
-console.log("-".repeat(76));
+console.log("-".repeat(88));
 console.log(
   "Bundle min (bytes)".padEnd(28) +
     String(results.vanilla.bundle.minifiedBytes).padStart(12) +
     String(results.exp.bundle.minifiedBytes).padStart(12) +
     String(results.solid.bundle.minifiedBytes).padStart(12) +
-    String(results.svelte.bundle.minifiedBytes).padStart(12),
+    String(results.svelte.bundle.minifiedBytes).padStart(12) +
+    String(results.effect_ui.bundle.minifiedBytes).padStart(12),
 );
 console.log(
   "Bundle gzip (bytes)".padEnd(28) +
     String(results.vanilla.bundle.gzipBytes).padStart(12) +
     String(results.exp.bundle.gzipBytes).padStart(12) +
     String(results.solid.bundle.gzipBytes).padStart(12) +
-    String(results.svelte.bundle.gzipBytes).padStart(12),
+    String(results.svelte.bundle.gzipBytes).padStart(12) +
+    String(results.effect_ui.bundle.gzipBytes).padStart(12),
 );
 console.log(
   "DOM GeoMean vs Vanilla".padEnd(28) +
     `${results.vanilla.geoMeanVsVanilla}x`.padStart(12) +
     `${results.exp.geoMeanVsVanilla}x`.padStart(12) +
     `${results.solid.geoMeanVsVanilla}x`.padStart(12) +
-    `${results.svelte.geoMeanVsVanilla}x`.padStart(12),
+    `${results.svelte.geoMeanVsVanilla}x`.padStart(12) +
+    `${results.effect_ui.geoMeanVsVanilla}x`.padStart(12),
 );
 console.log(`\nSaved detailed results to ${RESULTS_PATH}`);

@@ -1,11 +1,15 @@
-// B5 Baseline: Real Idiomatic Effect-TS Application (effect@3.x)
-// Exercises all core Effect-TS parity workloads from SCOPE.md & EXAMPLES.md §§2–5:
-//   1. Dependency injection layers (Context.GenericTag + Layer.sync/Layer.effect)
+// B5 Baseline: Real Idiomatic Effect v4 Application (effect@4.2.0)
+// Exercises all core Effect parity workloads from SCOPE.md & EXAMPLES.md §§2–5:
+//   1. Dependency injection layers (Context.Service + Layer.sync/Layer.effect)
 //   2. Typed error handling + narrowing (Data.TaggedError + Effect.fail + Effect.catchTags)
 //   3. Scoped resource acquisition & deterministic LIFO cleanup (Effect.acquireRelease + Effect.scoped)
 //   4. Structured concurrency (Effect.all record shape with concurrency + Effect.retry + Effect.timeoutOption)
 
-import { Context, Data, Effect, Layer, Option, Schedule } from "effect";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 // ---------------------------------------------------------------------------
 // Typed domain errors (matching EXAMPLES.md §2 & §5)
@@ -19,15 +23,15 @@ class Disconnected extends Data.TaggedError("Disconnected") {}
 class PostTransient extends Data.TaggedError("PostTransient") {}
 
 // ---------------------------------------------------------------------------
-// Services (Context.GenericTag — matching EXAMPLES.md §3 & §5)
+// Services (Context.Service — Effect v4 canonical service tags)
 // ---------------------------------------------------------------------------
 
-const Cache = Context.GenericTag("Cache");
-const Database = Context.GenericTag("Database");
-const Logger = Context.GenericTag("Logger");
-const Users = Context.GenericTag("Users");
-const Posts = Context.GenericTag("Posts");
-const Alerts = Context.GenericTag("Alerts");
+const Cache = Context.Service("Cache");
+const Database = Context.Service("Database");
+const Logger = Context.Service("Logger");
+const Users = Context.Service("Users");
+const Posts = Context.Service("Posts");
+const Alerts = Context.Service("Alerts");
 
 // ---------------------------------------------------------------------------
 // Layers (Dependency-wired DI graph)
@@ -36,7 +40,7 @@ const Alerts = Context.GenericTag("Alerts");
 const MemoryCacheLive = Layer.sync(Cache, () => {
   const store = new Map();
   return {
-    get: (key) => Effect.sync(() => Option.fromNullable(store.get(key))),
+    get: (key) => Effect.sync(() => Option.fromUndefinedOr(store.get(key))),
     set: (key, user) =>
       Effect.sync(() => {
         store.set(key, user);
@@ -91,7 +95,7 @@ const CachedUsersLive = Layer.effect(
 const FlakyPostsLive = Layer.succeed(Posts, {
   byUser: (_id, attempt) =>
     Effect.gen(function* () {
-      yield* Effect.yieldNow();
+      yield* Effect.yieldNow;
       attempt.count += 1;
       if (attempt.count < 2) {
         return yield* Effect.fail(new PostTransient({}));
@@ -106,7 +110,7 @@ const FlakyPostsLive = Layer.succeed(Posts, {
 const LiveAlertsLive = Layer.succeed(Alerts, {
   unread: (_id) =>
     Effect.gen(function* () {
-      yield* Effect.yieldNow();
+      yield* Effect.yieldNow;
       return [{ text: "welcome" }];
     }),
 });
@@ -252,8 +256,8 @@ function fetchDashboard(userId) {
     const postAttempt = { count: 0 };
     return yield* Effect.all(
       {
-        user: Effect.yieldNow().pipe(Effect.andThen(() => users.find(userId))),
-        posts: posts.byUser(userId, postAttempt).pipe(Effect.retry(Schedule.recurs(2))),
+        user: Effect.andThen(Effect.yieldNow, () => users.find(userId)),
+        posts: posts.byUser(userId, postAttempt).pipe(Effect.retry({ times: 2 })),
         notifications: alerts.unread(userId).pipe(Effect.timeoutOption("500 millis")),
       },
       { concurrency: "unbounded" }

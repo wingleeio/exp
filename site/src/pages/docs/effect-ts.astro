@@ -9,7 +9,7 @@ import { EFFECT_TS_B5 } from "../../data/benchmarks";
 const headings = [
   { id: "capability-matrix", text: "Feature-by-feature parity matrix", depth: 2 as const },
   { id: "side-by-side", text: "Side-by-side: DI, typed errors & scopes", depth: 2 as const },
-  { id: "why-faster", text: "Why Exp is 30x faster & 20x smaller", depth: 2 as const },
+  { id: "why-faster", text: `Why Exp is ${EFFECT_TS_B5.v8Speedup} faster & ${EFFECT_TS_B5.bundleReduction} smaller`, depth: 2 as const },
   { id: "b5-breakdown", text: "Verified B5 benchmark breakdown", depth: 2 as const },
 ];
 
@@ -67,7 +67,10 @@ export fn main()
     print("{u1.name}, {u2.name}")
 end`;
 
-const effectTsSide = `import { Context, Data, Effect, Layer } from "effect";
+const effectTsSide = `import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
 class InvalidId extends Data.TaggedError("InvalidId")<{ id: number }> {}
 class NotFound extends Data.TaggedError("NotFound")<{ id: number }> {}
@@ -78,13 +81,13 @@ interface User {
   readonly name: string;
 }
 
-class Database extends Context.Tag("Database")<Database, {
+class Database extends Context.Service<Database, {
   readonly queryUser: (id: number) => Effect.Effect<User, NotFound | Banned>;
-}>() {}
+}>()("Database") {}
 
-class Logger extends Context.Tag("Logger")<Logger, {
+class Logger extends Context.Service<Logger, {
   readonly info: (msg: string) => Effect.Effect<void>;
-}>() {}
+}>()("Logger") {}
 
 const loadUser = (id: number) =>
   Effect.gen(function* () {
@@ -117,13 +120,13 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
 ---
 
 <DocsLayout
-  title="Exp vs Effect-TS"
-  description="Exact typed errors, compile-time DI wiring, scoped resource cleanup, structured concurrency, and virtual clocks compiled ahead of time at 30x to 32x faster wall time and 0.049x gzipped bundle size."
+  title="Exp vs Effect v4"
+  description="Exact typed errors, compile-time DI wiring, scoped resource cleanup, structured concurrency, and reactive browser DOM compiled ahead of time at 8.5x faster V8 wall time and 4.7x smaller bundles than effect@4.2.0."
   section="Guide"
   headings={headings}
   wide={true}
 >
-  <Callout tone="pure" title={`Verified B5 Benchmark Result (vs ${EFFECT_TS_B5.baselineVersion})`}>
+  <Callout tone="pure" title={`Verified B5 Benchmark Result (vs ${EFFECT_TS_B5.baselineVersion} subpath imports)`}>
     <p>
       On the identical end-to-end parity workload (DI layers, typed errors with narrowing, scoped
       resource acquisition, and structured concurrency with retry and timeout), Exp runs in{" "}
@@ -131,7 +134,12 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
       and <strong>{EFFECT_TS_B5.jscRatio.toFixed(3)}x Bun JSC wall time ({EFFECT_TS_B5.jscSpeedup} faster)</strong>,
       allocates <strong>{EFFECT_TS_B5.heapRatio.toFixed(3)}x JS heap</strong> ({EFFECT_TS_B5.heapReduction}{" "}
       fewer allocations), and ships <strong>{EFFECT_TS_B5.bundleRatio.toFixed(3)}x the gzipped bundle size</strong>{" "}
-      ({EFFECT_TS_B5.bundleReduction} smaller) compared to <code>{EFFECT_TS_B5.baselineVersion}</code>.
+      ({EFFECT_TS_B5.expGzipBytes.toLocaleString("en-US")} B vs {EFFECT_TS_B5.effectGzipBytes.toLocaleString("en-US")} B
+      subpath-imported, {EFFECT_TS_B5.bundleReduction} smaller; 8.9x smaller than barrel{" "}
+      <code>from "effect"</code> at {EFFECT_TS_B5.effectBarrelGzipBytes.toLocaleString("en-US")} B)
+      compared to <code>{EFFECT_TS_B5.baselineVersion}</code>. For browser DOM comparison against{" "}
+      <strong>Effect UI 4.2.0</strong> (<code>effect/ui/html</code>), see{" "}
+      <a href="/docs/web-platform#chromium-benchmarks">Chromium head-to-head benchmarks</a>.
     </p>
   </Callout>
 
@@ -141,7 +149,7 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
       <thead>
         <tr>
           <th>Feature</th>
-          <th>Effect-TS (Runtime Monad)</th>
+          <th>Effect v4 (Runtime Monad)</th>
           <th>Exp (Compile-Time Effects)</th>
         </tr>
       </thead>
@@ -158,7 +166,7 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
         </tr>
         <tr>
           <td><strong>Dependency injection</strong></td>
-          <td><code>Context.Tag</code> + <code>Layer.effect</code> + <code>Layer.provide</code> (runtime Map)</td>
+          <td><code>Context.Service</code> + <code>Layer.effect</code> + <code>Layer.provide</code> (runtime Map)</td>
           <td><code>effect</code> + <code>handler</code> + <code>use handle H1, H2</code> (compile-time Kahn topological sort)</td>
         </tr>
         <tr>
@@ -182,8 +190,13 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
           <td>Built-in virtual clock in <code>exp test</code> advancing instantaneously to timer deadlines</td>
         </tr>
         <tr>
+          <td><strong>Browser UI framework</strong></td>
+          <td><code>effect/ui/html</code> + <code>effect/reactivity</code> (86.5 KB gz, 1.043x DOM GeoMean)</td>
+          <td>100%-Exp signals + LIS DOM reconciler (6.3 KB gz, 0.973x DOM GeoMean, 13.8x smaller)</td>
+        </tr>
+        <tr>
           <td><strong>Pure code runtime cost</strong></td>
-          <td>Effect runtime and fiber interpreter (~79 KB gz)</td>
+          <td>Effect v4 runtime and fiber interpreter (~20 KB gz subpath, ~38 KB gz barrel)</td>
           <td><strong>0 B</strong> runtime for pure modules; 2,948 B gz ceiling when every feature is used</td>
         </tr>
       </tbody>
@@ -194,8 +207,8 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
   <p>
     Compare <strong>Exp</strong> (no generators, no <code>yield*</code>, no manual{" "}
     <code>Layer.mergeAll</code>, and constructor-level inference) alongside equivalent{" "}
-    <strong>Effect-TS 3.x</strong>. Press <strong>Run</strong> on the Exp card to execute the
-    compiled ES2022+ output in a Web Worker.
+    <strong>Effect v4</strong> (<code>{EFFECT_TS_B5.baselineVersion}</code>). Press <strong>Run</strong>{" "}
+    on the Exp card to execute the compiled ES2022+ output in a Web Worker.
   </p>
 
   <div class="grid grid-cols-1 gap-4 xl:grid-cols-2 items-start my-5">
@@ -203,16 +216,16 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
       <CodeShowcase code={expSide} title="Exp (static DI, 0 Context map)" />
     </div>
     <div class="min-w-0 [&>.my-5]:my-0">
-      <CodeBlock lang="ts" title="Effect-TS 3.x (Tag, Layer, generator VM)" code={effectTsSide} />
+      <CodeBlock lang="ts" title="Effect v4 (Context.Service, Layer, generator VM)" code={effectTsSide} />
     </div>
   </div>
 
   <h2 id="why-faster">Why Exp is {EFFECT_TS_B5.v8Speedup} faster &amp; {EFFECT_TS_B5.bundleReduction} smaller</h2>
   <p>
-    Effect-TS cannot change TypeScript's compiler, so it encodes effects, errors, and dependency
-    graphs as runtime values interpreted by a fiber VM over generators, <code>Context</code> service
-    maps, and <code>Exit</code>/<code>Cause</code> wrappers. Exp moves those passes into the
-    compiler:
+    Effect v4 significantly reduced overhead compared to Effect v3, but it still cannot change
+    TypeScript's compiler: it encodes effects, errors, and dependency graphs as runtime values
+    interpreted by a fiber VM over generators, <code>Context</code> service maps, and{" "}
+    <code>Exit</code>/<code>Cause</code> wrappers. Exp moves those passes into the compiler:
   </p>
   <ol>
     <li>
@@ -245,7 +258,7 @@ const program = Effect.all([loadOrGuest(1), loadOrGuest(99)]).pipe(
           <th>Metric (B5 Parity Suite)</th>
           <th>{EFFECT_TS_B5.baselineVersion}</th>
           <th>Exp</th>
-          <th>Ratio (Exp / Effect-TS)</th>
+          <th>Ratio (Exp / Effect v4)</th>
           <th>Budget</th>
         </tr>
       </thead>

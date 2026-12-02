@@ -161,8 +161,8 @@
       "deps": [
         "collections"
       ],
-      "bytes": 48440,
-      "lines": 1346,
+      "bytes": 50086,
+      "lines": 1387,
       "interfaces": 56,
       "attributes": 51,
       "setters": 1,
@@ -434,8 +434,8 @@
         "events",
         "html"
       ],
-      "bytes": 98552,
-      "lines": 2358,
+      "bytes": 99203,
+      "lines": 2371,
       "interfaces": 72,
       "attributes": 308,
       "setters": 95,

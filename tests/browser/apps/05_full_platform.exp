@@ -41,14 +41,6 @@ end
 fn attachShadowOpen(el: dom.Element, init: col.JsObject) -> dom.ShadowRoot
 end
 
-#extern(js, get: "instance", raw: true)
-fn wasmInstance(res: col.JsObject) -> col.JsObject
-end
-
-#extern(js, get: "exports", raw: true)
-fn wasmExports(inst: col.JsObject) -> col.JsObject
-end
-
 #extern(js, method: "add", raw: true, range: "i32")
 fn wasmCallAdd(exports: col.JsObject, a: Int, b: Int) -> Int
 end
@@ -122,6 +114,11 @@ fn runCancelFetchTest() -> CancelTestResult ! {Async}
 end
 
 fn runWasmTest() -> Int ! {Async}
+    -- Verify WebAssembly.Memory constructor emits new WebAssembly.Memory(...)
+    mem = bin.newMemoryWith({ initial: 1 })
+    if mem.buffer.byteLength != 65536 then
+        return -2
+    end
     -- Minimal valid WebAssembly binary: (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
     raw: col.MutArray<Int> = col.newMutArray()
     vals = [
@@ -138,8 +135,8 @@ fn runWasmTest() -> Int ! {Async}
     if not bin.wasmValidate(bytes) then
         return -1
     end
-    instObj = bin.wasmInstantiate(bytes, col.newJsObject())
-    exports = wasmExports(wasmInstance(instObj))
+    instObj = bin.wasmInstantiateWith(bytes, col.newJsObject())
+    exports = instObj.instance.exports
     wasmCallAdd(exports, 19, 23)
 end
 

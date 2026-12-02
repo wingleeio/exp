@@ -33,9 +33,9 @@ const CONCEPT_ENTRIES: SearchEntry[] = [
     id: "concept-reactive-dom",
     group: "Language Concepts",
     title: "Fine-Grained Reactive Signals & LIS Reconciler",
-    subtitle: "1.021x Chromium DOM GeoMean, 3.12 ms reactive diamond, 6.3 KB gz bundle",
+    subtitle: "0.973x Chromium DOM GeoMean, 2.80 ms reactive diamond, 6.3 KB gz bundle vs SolidJS, Svelte 5, and Effect UI",
     href: "/docs/web-platform#reactive-framework",
-    keywords: ["reactive", "signal", "memo", "dom", "solid", "svelte", "lis", "template", "mut"],
+    keywords: ["reactive", "signal", "memo", "dom", "solid", "svelte", "effect ui", "effect-ui", "lis", "template", "mut"],
   },
   {
     id: "concept-abort-signal",

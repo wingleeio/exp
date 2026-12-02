@@ -39,9 +39,9 @@ fn main()
     print(u.name)
 end`;
 
-const effectTsCompareSnippet = `class Database extends Context.Tag("Database")<Database, {
+const effectTsCompareSnippet = `class Database extends Context.Service<Database, {
   readonly queryUser: (id: number) => Effect.Effect<User, NotFound | Banned>;
-}>() {}
+}>()("Database") {}
 
 const loadOrGuest = (id: number) =>
   loadUser(id).pipe(
@@ -205,18 +205,20 @@ const loadOrGuest = (id: number) =>
             Chromium Head-to-Head Benchmarks
           </div>
           <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
-            Measured against Vanilla JS, SolidJS 1.9, and Svelte 5.
+            Measured against Vanilla JS, SolidJS 1.9, Svelte 5, and Effect UI 4.2.
           </h2>
           <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
-            All four apps run identical strict DOM correctness oracles in Chromium 159 across an
-            8-round balanced Latin square with COOP/COEP 5 us timing and CDP HeapProfiler GC before
-            every op. Exp scores a <strong class="text-[var(--ink-primary)]">1.021x</strong>{" "}
-            DOM geometric mean against pre-adopted Vanilla JS (ahead of Svelte 5 at 1.179x),{" "}
-            <strong class="text-[var(--ink-primary)]">3.12 ms</strong> on 10,000 glitch-free
-            reactive diamond updates (2.6x faster than SolidJS, 13.5x faster than Svelte 5),{" "}
+            All five apps run identical strict DOM correctness oracles in Chromium 159 across a
+            10-round balanced Latin square with COOP/COEP 5 us timing and CDP HeapProfiler GC before
+            every op. Exp scores a <strong class="text-[var(--ink-primary)]">0.973x</strong>{" "}
+            DOM geometric mean against optimized Vanilla JS (ahead of Svelte 5 at 0.993x, SolidJS
+            at 1.013x, and Effect UI at 1.043x),{" "}
+            <strong class="text-[var(--ink-primary)]">2.80 ms</strong> on 10,000 glitch-free
+            reactive diamond updates (2.6x faster than SolidJS, 3.2x faster than Effect UI, 12.9x
+            faster than Svelte 5),{" "}
             <strong class="text-[var(--ink-primary)]">+0.82 MB</strong> heap delta at 1k rows,
             and a <strong class="text-[var(--ink-primary)]">6.3 KB</strong> gzipped production
-            bundle.
+            bundle (13.8x smaller than Effect UI, 4.2x smaller than Svelte 5).
           </p>
         </div>
         <a
@@ -263,19 +265,20 @@ const loadOrGuest = (id: number) =>
             Compile-Time Effects vs Runtime Monads
           </div>
           <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
-            Effect-TS guarantees at {EFFECT_TS_B5.v8Speedup} the speed and {EFFECT_TS_B5.bundleReduction} smaller bundles.
+            Effect v4 guarantees at {EFFECT_TS_B5.v8Speedup} the speed and {EFFECT_TS_B5.bundleReduction} smaller bundles.
           </h2>
           <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
-            Effect-TS encodes effects, errors, and service graphs as runtime objects interpreted by
-            a fiber VM because it cannot modify TypeScript's compiler. Exp resolves handlers, error
-            subtraction, and lexical cleanup ahead of time.
+            Effect v4 (<code>{EFFECT_TS_B5.baselineVersion}</code>) encodes effects, errors, and
+            service graphs as runtime objects interpreted by a fiber VM because it cannot modify
+            TypeScript's compiler. Exp resolves handlers, error subtraction, and lexical cleanup
+            ahead of time.
           </p>
         </div>
         <a
           href="/docs/effect-ts"
           class="font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline shrink-0"
         >
-          Read full Effect-TS comparison -&gt;
+          Read full Effect v4 comparison -&gt;
         </a>
       </div>
 
@@ -287,7 +290,7 @@ const loadOrGuest = (id: number) =>
         />
         <CodeBlock
           lang="ts"
-          title="Effect-TS 3.x: runtime Tag, Layer, and pipe wrappers"
+          title="Effect v4 (effect@4.2.0): runtime Service, Layer, and pipe wrappers"
           code={effectTsCompareSnippet}
         />
       </div>

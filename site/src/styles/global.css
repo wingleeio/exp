@@ -70,6 +70,7 @@
   --chart-vanilla: #94a3b8;
   --chart-solid: #38bdf8;
   --chart-svelte: #fb923c;
+  --chart-effect-ui: #a78bfa;
   --chart-effectts: #64748b;
   --chart-grid: rgba(255, 255, 255, 0.07);
   --chart-track: rgba(255, 255, 255, 0.05);
@@ -140,6 +141,7 @@
   --chart-vanilla: #64748b;
   --chart-solid: #0369a1;
   --chart-svelte: #c2410c;
+  --chart-effect-ui: #6d28d9;
   --chart-effectts: #64748b;
   --chart-grid: rgba(17, 17, 15, 0.08);
   --chart-track: rgba(17, 17, 15, 0.055);

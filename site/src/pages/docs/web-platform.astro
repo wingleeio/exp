@@ -47,7 +47,10 @@ const dtsGenSnippet = `# Regenerate all 16 stdlib/web/*.exp modules from @webref
 node tools/gen_web_bindings.mjs
 
 # Generate zero-overhead Exp bindings from any npm package's .d.ts file
-node tools/dts_to_exp.mjs node_modules/pkg/index.d.ts --module "pkg" --out pkg.exp`;
+node tools/dts_to_exp.mjs node_modules/pkg/index.d.ts --module "pkg" --out pkg.exp
+
+# Generate strongly-typed Exp bindings from any compiled Rust/C/C++/Zig .wasm binary
+node tools/wasm_to_exp.mjs target/module.wasm --name MyModule --out my_module_wasm.exp`;
 
 const domMountSnippet = `import dom = "web/dom"
 import html = "web/html"
@@ -69,13 +72,15 @@ end`;
 >
   <Callout tone="pure" title="Verified Chromium & Cross-Browser Results">
     <p>
-      In Chromium {WEB_BENCH_ENV.chromium} (8-round balanced Latin square, COOP/COEP 5 us clock,
+      In Chromium {WEB_BENCH_ENV.chromium} (10-round balanced Latin square, COOP/COEP 5 us clock,
       CDP HeapProfiler GC before every op, full Blink layout + paint), Exp's 100%-Exp reactive DOM
-      framework scores a <strong>1.021x DOM geometric mean</strong> against optimized Vanilla JS
-      (1.000x), SolidJS {WEB_BENCH_ENV.solidJs} (0.979x), and Svelte {WEB_BENCH_ENV.svelte} runes
-      (1.179x), completes <strong>10,000 glitch-free reactive diamond updates in 3.12 ms</strong>
-      (2.6x faster than SolidJS, 13.5x faster than Svelte 5), adds <strong>+0.82 MB</strong> heap
-      at 1,000 rows, ships in <strong>6.3 KB gzipped</strong>, and passes{" "}
+      framework scores a <strong>0.973x DOM geometric mean</strong> against optimized Vanilla JS
+      (1.000x), Svelte {WEB_BENCH_ENV.svelte} runes (0.993x), SolidJS {WEB_BENCH_ENV.solidJs}{" "}
+      (1.013x), and Effect UI {WEB_BENCH_ENV.effectUi} (1.043x), completes{" "}
+      <strong>10,000 glitch-free reactive diamond updates in 2.80 ms</strong> (2.6x faster than
+      SolidJS, 3.2x faster than Effect UI, 12.9x faster than Svelte 5), adds{" "}
+      <strong>+0.82 MB</strong> heap at 1,000 rows, ships in <strong>6.3 KB gzipped</strong> (13.8x
+      smaller than Effect UI, 4.2x smaller than Svelte 5), and passes{" "}
       <strong>15/15 cross-browser Playwright tests</strong> across Chromium, Firefox, and WebKit.
     </p>
   </Callout>
@@ -184,10 +189,13 @@ end`;
   <h2 id="chromium-benchmarks">Chromium head-to-head benchmarks</h2>
   <p>
     Measured in Chromium {WEB_BENCH_ENV.chromium} on Node {WEB_BENCH_ENV.node} ({WEB_BENCH_ENV.warmups}{" "}
-    warmups, {WEB_BENCH_ENV.runs} runs, median reported). SolidJS {WEB_BENCH_ENV.solidJs} is
-    compiled with <code>babel-preset-solid {WEB_BENCH_ENV.babelPresetSolid}</code>; Svelte{" "}
-    {WEB_BENCH_ENV.svelte} is compiled with <code>svelte/compiler</code> runes mode; all four
-    bundles are minified with <code>esbuild {WEB_BENCH_ENV.esbuild}</code>.
+    warmup, {WEB_BENCH_ENV.runs} balanced Latin-square rounds, median reported). SolidJS{" "}
+    {WEB_BENCH_ENV.solidJs} is compiled with <code>babel-preset-solid {WEB_BENCH_ENV.babelPresetSolid}</code>;
+    Svelte {WEB_BENCH_ENV.svelte} is compiled with <code>svelte/compiler</code> runes mode; Effect UI{" "}
+    {WEB_BENCH_ENV.effectUi} uses <code>effect/ui/html</code> with <code>h.lazy</code> memoization,
+    keyed reconciliation, production <code>devOff</code>/<code>hotOff</code> conditions, and{" "}
+    <code>effect/reactivity</code> <code>Atom</code>/<code>AtomRegistry</code>; all five bundles
+    are minified with <code>esbuild {WEB_BENCH_ENV.esbuild}</code>.
   </p>
 
   <div class="my-6 space-y-5">
@@ -205,6 +213,7 @@ end`;
           <th>Vanilla JS</th>
           <th>SolidJS {WEB_BENCH_ENV.solidJs}</th>
           <th>Svelte {WEB_BENCH_ENV.svelte}</th>
+          <th>Effect UI {WEB_BENCH_ENV.effectUi}</th>
         </tr>
       </thead>
       <tbody>
@@ -412,12 +421,15 @@ end`;
     </table>
   </div>
 
-  <h2 id="ecosystem">Vite plugin &amp; <code>.d.ts</code> binding generator</h2>
+  <h2 id="ecosystem">Vite plugin, <code>.d.ts</code> &amp; <code>.wasm</code> binding generators</h2>
   <p>
     Exp ships a first-party Vite plugin (<code>web/vite-plugin-exp</code>) for direct{" "}
-    <code>.exp</code> module imports with HMR and Source Map v3 support, plus a TypeScript{" "}
+    <code>.exp</code> module imports with HMR and Source Map v3 support, a TypeScript{" "}
     <code>.d.ts</code> to <code>.exp</code> generator backed by TypeScript 5.9.3 for wrapping any
-    third-party npm library with zero runtime wrappers.
+    third-party npm library with zero runtime wrappers, and a zero-dependency{" "}
+    <code>tools/wasm_to_exp.mjs</code> generator that inspects compiled <code>.wasm</code> binaries
+    (Rust, C, C++, Zig) and emits strongly-typed export bindings alongside{" "}
+    <code>WebAssembly.instantiateStreaming</code> and <code>WebAssembly.Memory</code> helpers.
   </p>
 
   <CodeBlock lang="ts" title="vite.config.ts" code={viteConfigSnippet} />

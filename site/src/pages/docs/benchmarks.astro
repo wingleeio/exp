@@ -21,7 +21,7 @@ import {
 const headings = [
   { id: "summary", text: "Verification & measurement discipline", depth: 2 as const },
   { id: "web-benchmarks", text: "Chromium head-to-head web benchmarks", depth: 2 as const },
-  { id: "compiler-charts", text: "Effect-TS & JS overhead visualizations", depth: 2 as const },
+  { id: "compiler-charts", text: "Effect v4 & JS overhead visualizations", depth: 2 as const },
   { id: "tiers", text: "Stratified lowering tiers (Tiers 0 to 5)", depth: 2 as const },
   { id: "budgets", text: "Full B1 to B14 compiler & runtime budgets", depth: 2 as const },
   { id: "conformance", text: "Conformance & 3-browser verification", depth: 2 as const },
@@ -48,14 +48,16 @@ const headings = [
 
   <Callout
     tone="pure"
-    title={`${VERIFIED_COUNTS.compilerBenchmarksPassing}/${VERIFIED_COUNTS.compilerBenchmarksTotal} Compiler Budgets · ${VERIFIED_COUNTS.browserTestsPassing}/${VERIFIED_COUNTS.browserTestsTotal} Browser Tests · 1.021x Chromium DOM`}
+    title={`${VERIFIED_COUNTS.compilerBenchmarksPassing}/${VERIFIED_COUNTS.compilerBenchmarksTotal} Compiler Budgets · ${VERIFIED_COUNTS.browserTestsPassing}/${VERIFIED_COUNTS.browserTestsTotal} Browser Tests · 0.973x Chromium DOM`}
   >
     <p>
       Pure modules emit <strong>0 B</strong> of JS runtime (<code>B2</code>) and run at{" "}
       <strong>0.992x V8 / 1.006x JSC</strong> of hand-written JS (<code>B1</code>). Full{" "}
       <code>{EFFECT_TS_B5.baselineVersion}</code> parity workloads run in{" "}
       <strong>{EFFECT_TS_B5.v8Ratio.toFixed(3)}x Node / {EFFECT_TS_B5.jscRatio.toFixed(3)}x Bun wall time</strong>{" "}
-      at <strong>4.9% of the gzipped bundle size</strong>. The full JS runtime weighs{" "}
+      ({EFFECT_TS_B5.v8Speedup} faster on V8) at{" "}
+      <strong>{(EFFECT_TS_B5.bundleRatio * 100).toFixed(1)}% of the subpath-imported gzipped bundle size</strong>{" "}
+      ({EFFECT_TS_B5.bundleReduction} smaller). The full JS runtime weighs{" "}
       <strong>6,401 B min / 2,948 B gz</strong> (under the 3 KB gz ceiling), and the Odin compiler
       sustains <strong>&gt; 800,000 LOC/s</strong> on a single core.
     </p>
@@ -63,10 +65,11 @@ const headings = [
 
   <h2 id="web-benchmarks">Chromium head-to-head web benchmarks</h2>
   <p>
-    Measured in Chromium {WEB_BENCH_ENV.chromium} ({WEB_BENCH_ENV.warmups} warmups,{" "}
-    {WEB_BENCH_ENV.runs} runs, median reported) comparing a 100%-Exp app compiled by{" "}
-    <code>exp build</code> against optimized Vanilla JS, SolidJS {WEB_BENCH_ENV.solidJs}, and
-    Svelte {WEB_BENCH_ENV.svelte} (runes mode).
+    Measured in Chromium {WEB_BENCH_ENV.chromium} ({WEB_BENCH_ENV.warmups} warmup,{" "}
+    {WEB_BENCH_ENV.runs} balanced Latin-square rounds, median reported) comparing a 100%-Exp app
+    compiled by <code>exp build</code> against optimized Vanilla JS, SolidJS {WEB_BENCH_ENV.solidJs},
+    Svelte {WEB_BENCH_ENV.svelte} (runes mode), and Effect UI {WEB_BENCH_ENV.effectUi}{" "}
+    (<code>effect/ui/html</code> + <code>h.lazy</code> + <code>effect/reactivity</code>).
   </p>
 
   <div class="my-6 space-y-5">
@@ -84,6 +87,7 @@ const headings = [
           <th>Vanilla JS</th>
           <th>SolidJS {WEB_BENCH_ENV.solidJs}</th>
           <th>Svelte {WEB_BENCH_ENV.svelte}</th>
+          <th>Effect UI {WEB_BENCH_ENV.effectUi}</th>
         </tr>
       </thead>
       <tbody>
@@ -139,7 +143,7 @@ const headings = [
     </table>
   </div>
 
-  <h2 id="compiler-charts">Effect-TS &amp; JS overhead visualizations</h2>
+  <h2 id="compiler-charts">Effect v4 &amp; JS overhead visualizations</h2>
   <div class="my-6 space-y-5">
     <EffectTsComparisonChart client:visible />
     <CompilerOverheadChart client:visible />

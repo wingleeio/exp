@@ -1,62 +1,85 @@
 {
-  "generatedAt": "2026-12-02T21:02:30.009Z",
+  "generatedAt": "2026-12-02T21:33:08.938Z",
   "environment": {
     "node": "v24.22.1",
     "chromium": "159.0.8154.6",
     "solidJs": "1.9.20",
     "babelPresetSolid": "1.9.19",
     "svelte": "5.60.0",
+    "effectUi": "4.2.0",
     "esbuild": "0.25.12",
     "crossOriginIsolated": true,
     "timerResolution": "5us (COOP same-origin + COEP require-corp)",
     "gcBeforeEachOp": "CDP HeapProfiler.collectGarbage",
     "measurementBoundary": "Action dispatched inside requestAnimationFrame(); end timestamp captured in MessageChannel macrotask after Blink microtask drain, UpdateLayoutTree, Layout, PrePaint, and Paint commit (zero VSync idle wait).",
-    "interleavedRounds": 8,
+    "interleavedRounds": 10,
     "roundOrders": [
       [
         "vanilla",
         "exp",
         "solid",
-        "svelte"
+        "svelte",
+        "effect_ui"
       ],
       [
         "exp",
         "solid",
         "svelte",
+        "effect_ui",
         "vanilla"
       ],
       [
         "solid",
         "svelte",
+        "effect_ui",
         "vanilla",
         "exp"
       ],
       [
         "svelte",
+        "effect_ui",
         "vanilla",
         "exp",
         "solid"
       ],
       [
+        "effect_ui",
+        "vanilla",
+        "exp",
+        "solid",
+        "svelte"
+      ],
+      [
+        "effect_ui",
         "svelte",
         "solid",
         "exp",
         "vanilla"
       ],
       [
+        "svelte",
         "solid",
         "exp",
         "vanilla",
+        "effect_ui"
+      ],
+      [
+        "solid",
+        "exp",
+        "vanilla",
+        "effect_ui",
         "svelte"
       ],
       [
         "exp",
         "vanilla",
+        "effect_ui",
         "svelte",
         "solid"
       ],
       [
         "vanilla",
+        "effect_ui",
         "svelte",
         "solid",
         "exp"
@@ -64,9 +87,9 @@
     ],
     "warmupsPerRound": 1,
     "samplesPerRound": 1,
-    "fastOpSamplesTotal": 8,
-    "create10kSamplesTotal": 8,
-    "diamondSamplesTotal": 16
+    "fastOpSamplesTotal": 10,
+    "create10kSamplesTotal": 10,
+    "diamondSamplesTotal": 20
   },
   "frameworks": {
     "vanilla": {
@@ -75,19 +98,19 @@
         "gzipBytes": 1327
       },
       "metrics": {
-        "create1k_ms": 35.84,
-        "replace1k_ms": 34.83,
-        "partialUpdate_ms": 17.21,
-        "selectRow_ms": 1.1,
-        "swapRows_ms": 5.24,
-        "removeRow_ms": 7.26,
-        "append1k_ms": 41.19,
-        "clear1k_ms": 3.48,
-        "create10k_ms": 403.94,
+        "create1k_ms": 30.4,
+        "replace1k_ms": 31.33,
+        "partialUpdate_ms": 13.45,
+        "selectRow_ms": 0.862,
+        "swapRows_ms": 2.6,
+        "removeRow_ms": 7.21,
+        "append1k_ms": 32.42,
+        "clear1k_ms": 2.6,
+        "create10k_ms": 314.94,
         "heap_1k_mb": 2.16,
         "heap_delta_1k_mb": 0.18,
         "heap_after_clear_mb": 1.98,
-        "diamond10k_ms": 0.203
+        "diamond10k_ms": 0.155
       },
       "geoMeanVsVanilla": 1
     },
@@ -97,21 +120,21 @@
         "gzipBytes": 6288
       },
       "metrics": {
-        "create1k_ms": 38.55,
-        "replace1k_ms": 40,
-        "partialUpdate_ms": 13.45,
-        "selectRow_ms": 1.62,
-        "swapRows_ms": 3.56,
-        "removeRow_ms": 7.93,
-        "append1k_ms": 43.98,
-        "clear1k_ms": 3.59,
-        "create10k_ms": 420.62,
-        "heap_1k_mb": 3,
+        "create1k_ms": 33.06,
+        "replace1k_ms": 28.91,
+        "partialUpdate_ms": 11.62,
+        "selectRow_ms": 0.823,
+        "swapRows_ms": 3.01,
+        "removeRow_ms": 5.23,
+        "append1k_ms": 28.75,
+        "clear1k_ms": 2.86,
+        "create10k_ms": 361.55,
+        "heap_1k_mb": 3.01,
         "heap_delta_1k_mb": 0.82,
         "heap_after_clear_mb": 2.18,
-        "diamond10k_ms": 3.12
+        "diamond10k_ms": 2.8
       },
-      "geoMeanVsVanilla": 1.021
+      "geoMeanVsVanilla": 0.973
     },
     "solid": {
       "bundle": {
@@ -119,21 +142,21 @@
         "gzipBytes": 7076
       },
       "metrics": {
-        "create1k_ms": 40.46,
-        "replace1k_ms": 42.44,
-        "partialUpdate_ms": 11.71,
-        "selectRow_ms": 1.11,
-        "swapRows_ms": 6.12,
-        "removeRow_ms": 5.8,
-        "append1k_ms": 36.24,
-        "clear1k_ms": 4.01,
-        "create10k_ms": 372.89,
+        "create1k_ms": 34.76,
+        "replace1k_ms": 32.78,
+        "partialUpdate_ms": 8.77,
+        "selectRow_ms": 0.987,
+        "swapRows_ms": 3.54,
+        "removeRow_ms": 4.78,
+        "append1k_ms": 31.13,
+        "clear1k_ms": 3.62,
+        "create10k_ms": 329.42,
         "heap_1k_mb": 3.44,
         "heap_delta_1k_mb": 1.24,
         "heap_after_clear_mb": 2.21,
-        "diamond10k_ms": 8.097
+        "diamond10k_ms": 7.203
       },
-      "geoMeanVsVanilla": 0.979
+      "geoMeanVsVanilla": 1.013
     },
     "svelte": {
       "bundle": {
@@ -141,21 +164,43 @@
         "gzipBytes": 26486
       },
       "metrics": {
-        "create1k_ms": 45.36,
-        "replace1k_ms": 41.39,
-        "partialUpdate_ms": 19.24,
-        "selectRow_ms": 1.87,
-        "swapRows_ms": 3.67,
-        "removeRow_ms": 8.54,
-        "append1k_ms": 40.92,
-        "clear1k_ms": 6.21,
-        "create10k_ms": 426.06,
+        "create1k_ms": 35.27,
+        "replace1k_ms": 35.47,
+        "partialUpdate_ms": 10.15,
+        "selectRow_ms": 1.08,
+        "swapRows_ms": 2.73,
+        "removeRow_ms": 3.71,
+        "append1k_ms": 34.81,
+        "clear1k_ms": 3.2,
+        "create10k_ms": 334.73,
         "heap_1k_mb": 3.87,
         "heap_delta_1k_mb": 1.26,
         "heap_after_clear_mb": 2.6,
-        "diamond10k_ms": 41.993
+        "diamond10k_ms": 36.048
       },
-      "geoMeanVsVanilla": 1.179
+      "geoMeanVsVanilla": 0.993
+    },
+    "effect_ui": {
+      "bundle": {
+        "minifiedBytes": 247015,
+        "gzipBytes": 86543
+      },
+      "metrics": {
+        "create1k_ms": 36.33,
+        "replace1k_ms": 36.08,
+        "partialUpdate_ms": 10.07,
+        "selectRow_ms": 0.87,
+        "swapRows_ms": 3.36,
+        "removeRow_ms": 5.5,
+        "append1k_ms": 38.24,
+        "clear1k_ms": 2.72,
+        "create10k_ms": 362.89,
+        "heap_1k_mb": 4.84,
+        "heap_delta_1k_mb": 1.56,
+        "heap_after_clear_mb": 3.28,
+        "diamond10k_ms": 9.047
+      },
+      "geoMeanVsVanilla": 1.043
     }
   }
 }

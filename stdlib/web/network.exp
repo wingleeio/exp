@@ -2355,3 +2355,16 @@ end
 export fn fetchChecked(url: String, init: collections.JsObject) -> Response ! {Async, Fail<collections.DOMExceptionErr>}
 end
 
+-- WebAssembly Web API streaming helpers (compileStreaming / instantiateStreaming)
+#extern(js, global: "WebAssembly.compileStreaming", raw: true, async: true)
+export fn wasmCompileStreaming(source: Response) -> binary.Module ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiateStreaming", raw: true, async: true)
+export fn wasmInstantiateStreaming(source: Response) -> binary.WebAssemblyInstantiatedSource ! {Async}
+end
+
+#extern(js, global: "WebAssembly.instantiateStreaming", raw: true, async: true)
+export fn wasmInstantiateStreamingWith(source: Response, imports: collections.JsObject) -> binary.WebAssemblyInstantiatedSource ! {Async}
+end
+
