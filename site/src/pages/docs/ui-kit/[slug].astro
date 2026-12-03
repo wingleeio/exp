@@ -1,0 +1,303 @@
+---
+import DocsLayout from "../../../layouts/DocsLayout.astro";
+import CodeBlock from "../../../components/CodeBlock.astro";
+import Callout from "../../../components/Callout.astro";
+import { UiKitExampleStage } from "../../../components/UiKitExampleStage";
+import { UI_KIT_PRIMITIVES, type UiKitPrimitive } from "../../../data/ui-kit";
+import { analyzeExpFallback, renderExpCodeHtml } from "../../../lib/highlight-targets";
+
+export function getStaticPaths() {
+  return UI_KIT_PRIMITIVES.map((prim) => ({
+    params: { slug: prim.slug },
+    props: { prim },
+  }));
+}
+
+interface Props {
+  prim: UiKitPrimitive;
+}
+
+const { prim } = Astro.props;
+
+const basicTrimmed = prim.basicCode.replace(/\r\n/g, "\n").trim();
+const analyzedBasic = analyzeExpFallback(basicTrimmed);
+const basicHtml = renderExpCodeHtml(basicTrimmed, analyzedBasic.tokens, [], false);
+
+const importLine = `import ${prim.id} = "${prim.importPath}"`;
+
+const headings = [
+  { id: "composition", text: "Composition", depth: 2 as const },
+  { id: "usage", text: "Usage & patterns", depth: 2 as const },
+  { id: "reference", text: "Reference", depth: 2 as const },
+  { id: "parts-scope", text: "Parts & lexical scope", depth: 3 as const },
+  { id: "data-attributes", text: "Data attributes & CSS variables", depth: 3 as const },
+  { id: "keyboard", text: "Keyboard & accessibility", depth: 3 as const },
+  { id: "agent-actions", text: "Semantic agent actions", depth: 3 as const },
+];
+
+function buildAgentSnippet(p: UiKitPrimitive): string {
+  if (p.agentActions.length === 0) {
+    return `import ag = "exp/ui/agent"
+
+-- ${p.name} is a passive/read-only primitive reflected directly in bridge.snapshotJson()
+bridge = ag.defaultAgentBridge()
+snap = bridge.snapshotJson()`;
+  }
+  const firstRaw = p.agentActions[0];
+  const fnName = firstRaw.split("(")[0].trim();
+  const hasParams = firstRaw.includes("(");
+  const argsSnippet = hasParams ? `, args: ["..."]` : "";
+  const privacyLine = p.sensitive
+    ? `\n-- Strict privacy: sensitive state is ALWAYS masked as "[REDACTED]" in snapshots & traces!\nassert(bridge.snapshotJson().contains("[REDACTED]"))`
+    : "";
+  return `import ag = "exp/ui/agent"
+
+-- Authorized semantic dispatch honoring AgentPolicy, disabled guards, and details.cancel()
+res = bridge.act([
+    { ref: "${p.slug}-ref", action: "${fnName}"${argsSnippet} },
+])
+assert(res.ok)${privacyLine}`;
+}
+
+const agentSnippet = buildAgentSnippet(prim);
+---
+
+<DocsLayout
+  title={prim.name}
+  description={prim.tagline}
+  section={`UI Kit / ${prim.category}`}
+  headings={headings}
+  wide={true}
+>
+  {/* Compact Vercel-style metadata strip */}
+  <div class="not-prose my-5 flex flex-wrap items-center justify-between gap-2 border-y border-[var(--border-hairline)] py-2.5">
+    <div class="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        data-copy-import={importLine}
+        title="Copy Exp import statement"
+        class="group inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-primary)] transition-colors hover:border-[var(--border-strong)] cursor-pointer"
+      >
+        <code>{importLine}</code>
+        <span class="text-[10.5px] text-[var(--ink-muted)] group-hover:text-[var(--accent-pure)] transition-colors" data-copy-label>
+          copy
+        </span>
+      </button>
+
+      {prim.scope ? (
+        <span class="inline-flex items-center rounded-lg border border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] px-2 py-1 font-mono text-[11px] font-medium text-[var(--accent-effect)]">
+          effect {prim.scope}
+        </span>
+      ) : (
+        <span class="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 font-mono text-[11px] text-[var(--ink-muted)]">
+          Stateless
+        </span>
+      )}
+
+      {prim.sensitive && (
+        <span class="inline-flex items-center rounded-lg border border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] px-2 py-1 font-mono text-[10.5px] font-semibold text-[var(--accent-error)]">
+          [REDACTED]
+        </span>
+      )}
+    </div>
+
+    <div class="flex items-center gap-2.5">
+      <span
+        title="Targets: Web DOM, Streaming SSR, Headless, Aether C99"
+        class="inline-flex items-center rounded-lg border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-1 font-mono text-[10.5px] text-[var(--accent-pure)]"
+      >
+        Web · SSR · Headless · Aether
+      </span>
+
+      <a
+        href="/llms-ui-kit.txt"
+        class="font-mono text-[11px] text-[var(--ink-muted)] underline decoration-dotted underline-offset-4 transition-colors hover:text-[var(--ink-primary)]"
+      >
+        llms.txt
+      </a>
+    </div>
+  </div>
+
+  {/* Above-the-fold Interactive Live Preview Stage */}
+  <UiKitExampleStage
+    client:load
+    slug={prim.slug}
+    name={prim.name}
+    caption={prim.caption}
+    sensitive={prim.sensitive}
+    codeHtml={basicHtml}
+    codeHovers={analyzedBasic.hovers}
+    rawCode={basicTrimmed}
+  />
+
+  <p>{prim.summary}</p>
+
+  {/* Composition & Compile-Time Lexical Scope */}
+  <h2 id="composition">Composition</h2>
+  <p>
+    {prim.scope ? (
+      <>
+        <code>{prim.name}</code> coordinates its sub-parts through the lexical algebraic effect{" "}
+        <code>{prim.scope}</code> bound with <code>use handle</code> inside <code>Root</code>.
+        Rendering a sub-part outside its enclosing root is caught at compile time as an unhandled
+        effect error (<code>E0046</code>) rather than failing at runtime.
+      </>
+    ) : (
+      <>
+        <code>{prim.name}</code> is a direct, self-contained primitive that composes cleanly inside
+        ordinary EXP functions, <code>for</code> loops, and enclosing <code>FieldScope</code> /{" "}
+        <code>FormScope</code> handlers with zero wrapper components.
+      </>
+    )}
+  </p>
+
+  <div class="not-prose my-4 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-code)]">
+    <div class="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-1.5 font-mono text-[11px] text-[var(--ink-muted)]">
+      <span>Part hierarchy</span>
+      <span>{prim.parts.length} {prim.parts.length === 1 ? "part" : "parts"}</span>
+    </div>
+    <pre class="m-0 overflow-x-auto p-4 font-mono text-[12.5px] leading-[1.6] text-[var(--ink-primary)]"><code>{prim.composition}</code></pre>
+  </div>
+
+  {prim.sensitive && (
+    <Callout tone="warning" title="Strict Privacy by Default ([REDACTED])">
+      <p>
+        <code>{prim.importPath}</code> marks its state as <code>sensitive: true</code>. Plaintext
+        values are strictly masked as <code>"[REDACTED]"</code> across{" "}
+        <code>AgentBridge.snapshot()</code>, <code>snapshotJson()</code>, <code>traceJson()</code>,
+        event streams, and enclosing <code>FormController</code> snapshots.
+      </p>
+    </Callout>
+  )}
+
+  {/* Usage & Patterns */}
+  <h2 id="usage">Usage &amp; patterns</h2>
+  <p>
+    Import <code>{prim.importPath}</code> and compose parts with ordinary EXP record calls and{" "}
+    <code>do ... end</code> blocks. Hover any keyword, effect, or function below to inspect its
+    type signature.
+  </p>
+
+  <CodeBlock code={prim.basicCode} lang="exp" title={`${prim.slug}_basic.exp`} />
+
+  <h3>{prim.advancedTitle}</h3>
+  <CodeBlock code={prim.advancedCode} lang="exp" title={`${prim.slug}_pattern.exp`} />
+
+  {/* Reference Tables */}
+  <h2 id="reference">Reference</h2>
+
+  <h3 id="parts-scope">Parts &amp; lexical scope</h3>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Part</th>
+          <th>Import Call</th>
+          <th>Required Scope</th>
+        </tr>
+      </thead>
+      <tbody>
+        {prim.parts.map((part, idx) => (
+          <tr>
+            <td><code>{part}</code></td>
+            <td><code>{prim.id}.{part} &#123; ... &#125;</code></td>
+            <td class="font-mono text-[12px]">
+              {prim.scope ? (
+                idx === 0 ? (
+                  <span class="text-[var(--accent-pure)]">Provides {prim.scope}</span>
+                ) : (
+                  <span class="text-[var(--accent-effect)]">Requires {prim.scope}</span>
+                )
+              ) : (
+                <span class="text-[var(--ink-muted)]">None</span>
+              )}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="data-attributes">Data attributes &amp; CSS variables</h3>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Attribute / Token</th>
+          <th>Behavior &amp; Styling Hook</th>
+        </tr>
+      </thead>
+      <tbody>
+        {prim.dataAttrs.map((item) => (
+          <tr>
+            <td class="whitespace-nowrap"><code>{item.attr}</code></td>
+            <td>{item.description}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="keyboard">Keyboard &amp; accessibility</h3>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Key / Interaction</th>
+          <th>Behavior</th>
+        </tr>
+      </thead>
+      <tbody>
+        {prim.keyboard.map((kb) => (
+          <tr>
+            <td class="whitespace-nowrap"><code>{kb.key}</code></td>
+            <td>{kb.description}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="agent-actions">Semantic agent actions</h3>
+  <p>
+    When <code>exp/ui/agent</code> is imported, <code>{prim.name}</code> registers deterministic
+    semantic state and authorized actions on <code>AgentBridge</code> (compiles to{" "}
+    <strong>0 bytes</strong> when unimported):
+  </p>
+
+  <div class="not-prose my-3 flex flex-wrap items-center gap-1.5">
+    {prim.agentActions.length > 0 ? (
+      prim.agentActions.map((act) => (
+        <span class="rounded-md border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-0.5 font-mono text-[12px] font-medium text-[var(--accent-pure)]">
+          {act}
+        </span>
+      ))
+    ) : (
+      <span class="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[12px] text-[var(--ink-muted)]">
+        Read-only / Passive snapshot node
+      </span>
+    )}
+  </div>
+
+  <CodeBlock code={agentSnippet} lang="exp" title={`${prim.slug}_agent.exp`} />
+
+  <script>
+    document.querySelectorAll<HTMLButtonElement>("[data-copy-import]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const text = btn.dataset.copyImport || "";
+        const label = btn.querySelector("[data-copy-label]");
+        try {
+          await navigator.clipboard.writeText(text);
+          if (label) {
+            label.textContent = "copied";
+            window.setTimeout(() => {
+              label.textContent = "copy";
+            }, 1400);
+          }
+        } catch {
+          // ignore clipboard denial
+        }
+      });
+    });
+  </script>
+</DocsLayout>

@@ -1,0 +1,290 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+
+const headings = [
+  { id: "api-group", text: "Declarative #api.group & OpenAPI 3.1", depth: 2 as const },
+  { id: "auth-guard", text: "Trusted server-side AuthGuard", depth: 2 as const },
+  { id: "transport-vs-domain", text: "TransportError vs domain Fail<E>", depth: 2 as const },
+  { id: "streaming-rpc", text: "Unary & Channel-streamed RPC", depth: 2 as const },
+  { id: "retry-discipline", text: "Explicit IdempotencyKey retry discipline", depth: 2 as const },
+];
+
+const apiGroupSnippet = String.raw`import http = "exp/http"
+import api = "exp/http/api"
+import shared = "./shared"
+
+-- Compile-time checked route templates, path params, error variants & statuses
+#api.group(prefix: "/projects")
+export effect ProjectsApi
+    #api.get("/", status: 200)
+    list() -> shared.ProjectList
+
+    #api.get("/\{id\}", status: 200)
+    #api.error_status(variant: "NotFound", status: 404)
+    getById(id: String) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+
+    #api.post("/", status: 201)
+    #api.non_idempotent()
+    #api.auth("projects:write")
+    #api.error_status(variant: "SlugTaken", status: 409)
+    #api.error_status(variant: "QuotaExceeded", status: 429)
+    create(body: shared.ProjectCreate) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+
+    #api.patch("/\{id\}", status: 200)
+    #api.non_idempotent()
+    #api.auth("projects:write")
+    #api.error_status(variant: "NotFound", status: 404)
+    #api.error_status(variant: "SlugTaken", status: 409)
+    patch(id: String, body: shared.ProjectPatch) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+end
+
+-- Generate a complete OpenAPI 3.1.0 document directly from ProjectsApi_spec()
+export fn projectsOpenApi() -> String
+    api.generateOpenApi(
+        api.ApiSpec {
+            title: "EXP Full-Stack Projects API",
+            version: "1.0.0",
+            description: "End-to-end typed project management API",
+            groups: [ProjectsApi_spec()],
+        },
+    )
+end`;
+
+const authGuardSnippet = String.raw`-- Enforced on the server independently of client types or TypedEndpoint signatures
+export fn projectsAuthGuard() -> http.AuthGuard
+    http.AuthGuard {
+        verifier: http.bearerVerifier(do |tok|
+            if tok == "tok-projects-writer" then
+                http.Principal {
+                    subject: "user-ada",
+                    roles: ["admin"],
+                    scopes: ["projects:read", "projects:write"],
+                }
+            else if tok == "tok-projects-reader" then
+                http.Principal {
+                    subject: "user-bob",
+                    roles: ["viewer"],
+                    scopes: ["projects:read"],
+                }
+            else
+                fail(http.AuthError.InvalidToken("unknown or revoked bearer token"))
+            end
+        end),
+        realm: "projects",
+    }
+end
+
+-- Registering an authenticated route injects the verified Principal lexically
+server = api.ApiServer.new()
+    .withPrefix("/projects")
+    .withAuth(projectsAuthGuard())
+    .registerAuthed(createProjectEndpoint(), do |body, _params, idemKey, principal|
+        use handle http.withPrincipal(principal)
+        -- CurrentUser.subject() is available only inside verified handlers!
+        createProjectForCaller(CurrentUser.subject(), body, idemKey)
+    end)`;
+
+const rpcStreamSnippet = String.raw`import rpc = "exp/rpc"
+import http = "exp/http"
+
+-- 1. Declare unary & server-streaming descriptors with explicit idempotency
+createSpec = rpc.unaryCall(
+    "projects.create",
+    rpc.RpcIdempotency.NonIdempotent,
+    projectCreateWireCodec(),
+    projectPublicCodec(),
+    projectErrorCodec(),
+)
+
+eventsSpec = rpc.streamCall(
+    "projects.watchLogs",
+    http.stringJsonCodec(),
+    http.stringJsonCodec(),
+    projectErrorCodec(),
+)
+
+-- 2. Stream into a bounded Channel bound to Async.signal() & Async.onCancel()
+export fn watchDeployLogs(client: rpc.RpcClient, projectId: String) -> Unit ! {Async}
+    outCh: Channel<rpc.StreamChunk<String, shared.ProjectError>> = Channel.bounded(16)
+    Async.scope do
+        _stream = Async.spawn do
+            -- Cancelling the enclosing Async.scope emits WireFrame.Cancel(callId)
+            -- and closes outCh deterministically via defer!
+            client.runStream(eventsSpec, projectId, outCh)
+        end
+
+        for chunk in outCh do
+            match chunk with
+                rpc.StreamChunk.Item(line) then print(line)
+                rpc.StreamChunk.DomainErr(err) then fail(err)
+                rpc.StreamChunk.TransportErr(terr) then handleTransport(terr)
+                rpc.StreamChunk.Done then break
+            end
+        end
+    end
+end`;
+
+const retrySnippet = String.raw`import rpc = "exp/rpc"
+import http = "exp/http"
+
+policy = http.RetryPolicy { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500 }
+
+-- 1. callWithRetry REFUSES to auto-retry NonIdempotent RPCs without an IdempotencyKey!
+--    Raises Fail<rpc.RpcRetryError.NonIdempotentWithoutKey(...)> before touching the wire.
+_ = rpc.callWithRetry(client, createSpec, createBody, None, policy)
+
+-- 2. callKeyedWithRetry statically requires an explicit http.IdempotencyKey so the
+--    server's IdempotencyStore can safely replay committed results after UnknownOutcome.
+idemKey = http.IdempotencyKey("create-edge-billing-001")
+outcome = rpc.callKeyedWithRetry(client, createSpec, createBody, idemKey, policy)`;
+---
+
+<DocsLayout
+  title="HTTP APIs, Auth & RPC"
+  description="Declarative #api.group contracts, OpenAPI 3.1.0 emission, server-side AuthGuard, explicit TransportError separation, Channel-streamed RPC, and idempotency-guarded retries."
+  domain="fullstack"
+  headings={headings}
+  wide={true}
+>
+  <p>
+    <code>exp/http</code>, <code>exp/http/api</code>, and <code>exp/rpc</code> treat network
+    boundaries as explicit algebraic effect boundaries rather than pretending remote procedures are
+    local function calls. Route contracts, authentication scopes, wire codecs, and retry safety are
+    declared once and enforced by the compiler and server runtime.
+  </p>
+
+  <h2 id="api-group">Declarative <code>#api.group</code> &amp; OpenAPI 3.1.0</h2>
+  <p>
+    Annotating an <code>effect</code> with <code>#api.group(prefix: "...")</code> validates path
+    templates against parameter names, verifies every <code>#api.error_status</code> variant exists
+    on the declared <code>Fail&lt;E&gt;</code> enum, and generates <code>ProjectsApi_spec()</code>{" "}
+    at compile time. Passing that spec to <code>api.generateOpenApi(...)</code> emits a complete
+    OpenAPI 3.1.0 specification including bearer scopes, <code>x-idempotent</code> metadata, and
+    error status codes.
+  </p>
+
+  <CodeBlock code={apiGroupSnippet} lang="exp" title="examples/fullstack_slice/api.exp" />
+
+  <p>
+    Both <code>ApiServer</code> and typed clients (<code>TestApiClient</code> or live{" "}
+    <code>HttpClient</code> transports) share the exact same <code>TypedEndpoint&lt;Req, Res, Err&gt;</code>{" "}
+    descriptors &mdash; guaranteeing that request codecs (Policy 5: Wire), response codecs (Policy 2:
+    Public), and error status mappings never drift out of sync.
+  </p>
+
+  <h2 id="auth-guard">Trusted server-side <code>AuthGuard</code></h2>
+  <p>
+    Client-side types are never a security boundary. Even if a caller holds a valid{" "}
+    <code>TypedEndpoint&lt;ProjectCreate, ProjectPublic, ProjectError&gt;</code>, every route marked{" "}
+    <code>requiresAuth: true</code> is verified by the server's <code>http.AuthGuard</code> before
+    the handler or Durable Object is ever invoked:
+  </p>
+
+  <ul>
+    <li>
+      Missing or stripped credentials (such as <code>HttpFault.StripAuth</code>) return{" "}
+      <strong>401 Unauthorized</strong> with a <code>WWW-Authenticate</code> realm challenge.
+    </li>
+    <li>
+      Authenticated principals lacking a required role or scope (e.g. a reader token without{" "}
+      <code>"projects:write"</code>) return <strong>403 Forbidden</strong> &mdash; with zero
+      Durable Object turns executed.
+    </li>
+    <li>
+      Verified handlers install <code>use handle http.withPrincipal(principal)</code> to expose{" "}
+      <code>CurrentUser</code> lexically to downstream business logic and trace spans.
+    </li>
+  </ul>
+
+  <CodeBlock code={authGuardSnippet} lang="exp" title="Server-side AuthGuard & lexical CurrentUser" />
+
+  <h2 id="transport-vs-domain">Explicit <code>TransportError</code> vs domain <code>Fail&lt;E&gt;</code></h2>
+  <p>
+    A classic RPC failure mode is collapsing network drops, timeouts, and domain rejections into one
+    catch-all exception. In <code>exp/http</code>, <code>exp/rpc</code>, and <code>exp/durable</code>,
+    typed domain outcomes (<code>Fail&lt;ProjectError&gt;</code> / <code>RpcOutcome.DomainErr</code>)
+    are strictly orthogonal to <code>Fail&lt;http.TransportError&gt;</code>:
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th><code>TransportError</code> Variant</th>
+          <th>Meaning on the Wire</th>
+          <th>Safe to Retry Blindly?</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>Unreachable(msg)</code></td>
+          <td>Connection refused or DNS failure before the server received the request.</td>
+          <td>Safe for idempotent calls; safe with key for mutations.</td>
+        </tr>
+        <tr>
+          <td><code>Overloaded(retryAfterMs)</code></td>
+          <td>Explicit backpressure (HTTP 429 / 503 with retry hint) before execution.</td>
+          <td>Safe after backoff delay.</td>
+        </tr>
+        <tr>
+          <td><code>Evicted(msg)</code></td>
+          <td>Remote Durable Object evicted before committing the turn.</td>
+          <td>Safe for idempotent calls or keyed mutations.</td>
+        </tr>
+        <tr>
+          <td><code>Timeout(ms)</code> / <code>Reset(msg)</code></td>
+          <td>Connection timed out or reset mid-flight; server execution state is uncertain.</td>
+          <td><strong>Only</strong> if idempotent or carrying an <code>IdempotencyKey</code>.</td>
+        </tr>
+        <tr>
+          <td><code>UnknownOutcome(msg)</code></td>
+          <td>Reply dropped <strong>after</strong> the request left the client (e.g. <code>DropReplyAfterCommit</code>).</td>
+          <td><strong>Never</strong> without a durable <code>IdempotencyKey</code>.</td>
+        </tr>
+        <tr>
+          <td><code>DecodeError(msg)</code></td>
+          <td>Corrupt JSON/NDJSON wire frame or incompatible protocol envelope.</td>
+          <td>No &mdash; indicates framing or version mismatch.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="streaming-rpc">Unary &amp; <code>Channel</code>-streamed RPC (<code>exp/rpc</code>)</h2>
+  <p>
+    <code>exp/rpc</code> frames both unary calls and server-streaming procedures over explicit
+    JSON-RPC / NDJSON <code>WireFrame</code> messages. Calling <code>client.runStream(...)</code>{" "}
+    pipes typed <code>StreamChunk&lt;Item, Err&gt;</code> values into a bounded <code>Channel</code>{" "}
+    wired directly to <code>Async.signal()</code> and <code>Async.onCancel</code>: cancelling the
+    enclosing <code>Async.scope</code> immediately transmits <code>WireFrame.Cancel(callId)</code>{" "}
+    to the producer and closes the channel deterministically.
+  </p>
+
+  <CodeBlock code={rpcStreamSnippet} lang="exp" title="Unary descriptors & cancellable Channel streaming" />
+
+  <p>
+    In tests, <code>rpc.InProcessRpcTransport.new(server)</code> executes the exact same NDJSON
+    frame encoder/decoder in memory with programmable fault injection (<code>injectFault</code>,{" "}
+    <code>recordedFrames()</code>, and <code>cancelledCallIds()</code>) inside <code>exp test</code>.
+  </p>
+
+  <h2 id="retry-discipline">Explicit <code>IdempotencyKey</code> retry discipline</h2>
+  <p>
+    Every <code>RpcCall</code> and <code>TypedEndpoint</code> declares{" "}
+    <code>Idempotent</code> or <code>NonIdempotent</code>. Retrying a mutating endpoint after{" "}
+    <code>UnknownOutcome</code> without an idempotency key causes duplicate charges and duplicate
+    rows &mdash; so <code>exp/rpc</code> refuses to do it silently:
+  </p>
+
+  <CodeBlock code={retrySnippet} lang="exp" title="Idempotency-enforced retries in exp/rpc" />
+
+  <Callout tone="effect" title="Next: Persist Idempotency Keys & State in Durable Objects">
+    <p>
+      Read <a href="/docs/durable-objects">Durable Objects &amp; Consistency</a> to see how{" "}
+      <code>IdempotencyStore</code>, <code>Versioned&lt;T&gt;</code> CAS, and{" "}
+      <code>TransactionalOutbox</code> handle replays, evictions, and alarms atomically.
+    </p>
+  </Callout>
+</DocsLayout>

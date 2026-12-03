@@ -1,54 +1,171 @@
 ---
 import DocsLayout from "../../layouts/DocsLayout.astro";
-import { DOCS_SIDEBAR } from "../../data/navigation";
+import {
+  FULLSTACK_SIDEBAR,
+  LANGUAGE_SIDEBAR,
+  UI_KIT_SIDEBAR,
+  formatUiKitTitle,
+  uiKitSlug,
+} from "../../data/navigation";
+import { UI_KIT_PRIMITIVES } from "../../data/ui-kit";
+
+const headings = [
+  { id: "core-language", text: "Core Language", depth: 2 as const },
+  { id: "fullstack-ecosystem", text: "Full-Stack Ecosystem", depth: 2 as const },
+  { id: "portable-ui-kit", text: "Portable UI Kit", depth: 2 as const },
+];
+
+const languageItems = LANGUAGE_SIDEBAR.flatMap((g) => g.items).filter(
+  (item) => item.href !== "/docs"
+);
+
+const fullstackItems = FULLSTACK_SIDEBAR.flatMap((g) => g.items).filter(
+  (item) => item.href !== "/docs/effect-ts" && item.href !== "/docs/benchmarks"
+);
+
+const uiOverviewItems = UI_KIT_SIDEBAR[0].items.filter((item) => !item.href.includes("#"));
+
+const flagshipIds = [
+  "dialog",
+  "select",
+  "combobox",
+  "command",
+  "form",
+  "password_input",
+  "date_picker",
+  "waterfall",
+];
+
+const flagshipPrimitives = flagshipIds
+  .map((id) => UI_KIT_PRIMITIVES.find((p) => p.id === id))
+  .filter((p): p is NonNullable<typeof p> => p !== undefined);
 ---
 
 <DocsLayout
-  title="Exp Documentation"
-  description="Language specification, Web Platform integration guide, Effect v4 comparison, toolchain reference, and verified benchmark results."
-  section="Overview"
+  title="Documentation Hub"
+  description="Explore Exp across three focused domains: the effect-inferred core language, modular full-stack runtime libraries, and the 58-primitive portable UI Kit."
+  domain="language"
+  headings={headings}
+  wide={true}
 >
   <p>
-    Exp is a statically typed, effect-inferred language using <code>.exp</code> source files. Its
-    Odin compiler infers exact Hindley-Milner types, scoped-label record and effect rows,
-    restrictable typed error sets, affine resource ownership, and escape modes. Every frontend pass
-    lowers into one verified Core IR that targets ES2022+ JavaScript, strict TypeScript{" "}
-    <code>.d.mts</code> declarations, and standalone C99.
+    Exp is a statically typed, effect-inferred language compiled by Odin into ES2022+ JavaScript,
+    strict TypeScript <code>.d.mts</code> declarations, and standalone C99. Use the sidebar domain
+    switcher &mdash; or jump directly below &mdash; to explore the language, full-stack ecosystem,
+    or portable UI Kit.
   </p>
 
-  <div class="mt-8 space-y-8 not-prose">
+  <h2 id="core-language">Core Language</h2>
+  <p>
+    Syntax, Hindley-Milner type inference, lexical algebraic effects, restrictable typed errors,
+    affine resources, colorless structured concurrency, Odin Wasm32 macros, and the CLI/LSP/MCP
+    toolchain.
+  </p>
+
+  <div class="not-prose mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
     {
-      DOCS_SIDEBAR.map((group) => (
-        <section>
-          <h2 class="!mt-0 !border-0 !pt-0 mb-3 font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-muted)]">
-            {group.label}
-          </h2>
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {group.items.map((item) => (
-              <a
-                href={item.href}
-                class="group flex flex-col justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 no-underline shadow-[var(--shadow-card)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-              >
-                <div>
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-[14.5px] font-semibold text-[var(--ink-primary)] group-hover:text-[var(--accent-effect)] transition-colors">
-                      {item.title}
-                    </span>
-                    {item.badge && (
-                      <span class="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-[var(--accent-pure)]">
-                        {item.badge}
-                      </span>
-                    )}
-                  </div>
-                  <p class="mt-1.5 mb-0 text-[13px] leading-[1.55] text-[var(--ink-secondary)]">
-                    {item.description}
-                  </p>
-                </div>
-              </a>
-            ))}
+      languageItems.map((item) => (
+        <a
+          href={item.href}
+          class="group flex flex-col justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 no-underline shadow-[var(--shadow-card)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+        >
+          <div>
+            <div class="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)] transition-colors group-hover:text-[var(--accent-effect)]">
+              {item.title}
+            </div>
+            <p class="mt-1.5 mb-0 text-[12.75px] leading-[1.55] text-[var(--ink-secondary)]">
+              {item.description}
+            </p>
           </div>
-        </section>
+        </a>
       ))
     }
+  </div>
+
+  <h2 id="fullstack-ecosystem">Full-Stack Ecosystem</h2>
+  <p>
+    Independently installable <code>exp/*</code> libraries for AOT schemas with 5 secret policies,
+    declarative HTTP/RPC contracts, Cloudflare Durable Objects, and full native Workers, Bun, and
+    Node.js runtimes.
+  </p>
+
+  <div class="not-prose mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+    {
+      fullstackItems.map((item) => (
+        <a
+          href={item.href}
+          class="group flex flex-col justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 no-underline shadow-[var(--shadow-card)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+        >
+          <div>
+            <div class="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)] transition-colors group-hover:text-[var(--accent-effect)]">
+              {item.title}
+            </div>
+            <p class="mt-1.5 mb-0 text-[12.75px] leading-[1.55] text-[var(--ink-secondary)]">
+              {item.description}
+            </p>
+          </div>
+        </a>
+      ))
+    }
+  </div>
+
+  <h2 id="portable-ui-kit">Portable UI Kit</h2>
+  <p>
+    58 zero-<code>web_dom</code> accessible primitives with lexical scope effects, multi-target
+    Web/SSR/Headless/C99 Aether hosts, privacy-enforcing Agent Bridge snapshots, and sub-ms
+    headless keyboard testing.
+  </p>
+
+  <div class="not-prose mt-4 space-y-4">
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      {
+        uiOverviewItems.map((item) => (
+          <a
+            href={item.href}
+            class="group flex flex-col justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 no-underline shadow-[var(--shadow-card)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+          >
+            <div>
+              <div class="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)] transition-colors group-hover:text-[var(--accent-pure)]">
+                {item.title}
+              </div>
+              <p class="mt-1.5 mb-0 text-[12.75px] leading-[1.55] text-[var(--ink-secondary)]">
+                {item.description}
+              </p>
+            </div>
+          </a>
+        ))
+      }
+    </div>
+
+    <div class="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+      <div class="mb-3 flex items-center justify-between gap-2">
+        <span class="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-muted)]">
+          Flagship UI Primitives
+        </span>
+        <a
+          href="/docs/ui-kit"
+          class="font-mono text-[11.5px] font-medium text-[var(--accent-pure)] no-underline hover:underline"
+        >
+          Browse all 58 primitives -&gt;
+        </a>
+      </div>
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {
+          flagshipPrimitives.map((prim) => (
+            <a
+              href={`/docs/ui-kit/${uiKitSlug(prim.id)}`}
+              class="group rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5 no-underline transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+            >
+              <div class="text-[13.5px] font-medium text-[var(--ink-primary)] transition-colors group-hover:text-[var(--accent-pure)]">
+                {formatUiKitTitle(prim)}
+              </div>
+              <div class="mt-0.5 font-mono text-[10.5px] text-[var(--ink-muted)] truncate">
+                {prim.category}
+              </div>
+            </a>
+          ))
+        }
+      </div>
+    </div>
   </div>
 </DocsLayout>

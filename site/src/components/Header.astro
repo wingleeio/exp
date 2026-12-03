@@ -3,7 +3,7 @@ import ExpLogo from "./ui/ExpLogo.astro";
 import { CommandPalette } from "./CommandPalette";
 import { ThemeToggle } from "./ThemeToggle";
 import { MobileNav } from "./MobileNav";
-import { TOP_NAV } from "../data/navigation";
+import { TOP_NAV, inferDocsDomain } from "../data/navigation";
 
 interface Props {
   currentPath: string;
@@ -11,6 +11,31 @@ interface Props {
 
 const { currentPath } = Astro.props;
 const normalized = currentPath.replace(/\/$/, "") || "/";
+const isDocsRoute = normalized === "/docs" || normalized.startsWith("/docs/");
+const activeDocsDomain = isDocsRoute ? inferDocsDomain(normalized) : null;
+
+function isTopNavActive(href: string): boolean {
+  if (href === "/docs/benchmarks") {
+    return normalized === "/docs/benchmarks";
+  }
+  if (href === "/playground") {
+    return normalized === "/playground" || normalized.startsWith("/playground/");
+  }
+  if (href === "/docs/ui-kit") {
+    return activeDocsDomain === "ui-kit";
+  }
+  if (href === "/docs/fullstack") {
+    return activeDocsDomain === "fullstack";
+  }
+  if (href === "/docs/getting-started") {
+    return (
+      isDocsRoute &&
+      normalized !== "/docs/benchmarks" &&
+      activeDocsDomain === "language"
+    );
+  }
+  return normalized === href;
+}
 ---
 
 <header
@@ -28,23 +53,12 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
       <nav aria-label="Primary" class="hidden lg:flex items-center gap-0.5 xl:gap-1">
         {
           TOP_NAV.map((item) => {
-            const active =
-              item.href === "/docs/getting-started"
-                ? normalized.startsWith("/docs") &&
-                  normalized !== "/docs/benchmarks" &&
-                  normalized !== "/docs/web-platform" &&
-                  normalized !== "/docs/exp-ui" &&
-                  normalized !== "/docs/ui-kit" &&
-                  normalized !== "/docs/fullstack" &&
-                  normalized !== "/docs/macros"
-                : item.href === "/docs/exp-ui"
-                  ? normalized === "/docs/exp-ui" || normalized === "/docs/ui-kit"
-                  : normalized === item.href;
+            const active = isTopNavActive(item.href);
             return (
               <a
                 href={item.href}
                 aria-current={active ? "page" : undefined}
-                class={`whitespace-nowrap rounded-md px-2 xl:px-2.5 py-1.5 text-[13px] xl:text-[13.5px] font-medium transition-colors ${
+                class={`whitespace-nowrap rounded-md px-2.5 py-1.5 text-[13.5px] font-medium transition-colors ${
                   active
                     ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
                     : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
@@ -59,7 +73,7 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
           href="https://github.com/wingleeio/exp"
           target="_blank"
           rel="noreferrer"
-          class="whitespace-nowrap inline-flex items-center gap-1 rounded-md px-2 xl:px-2.5 py-1.5 text-[13px] xl:text-[13.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          class="whitespace-nowrap inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-[13.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
         >
           <span>GitHub</span>
           <svg

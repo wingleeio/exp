@@ -87,18 +87,28 @@ const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
     </p>
   </Callout>
 
-  <Callout tone="effect" title="New: 58-Primitive Portable EXP UI Kit & Agent Bridge">
+  <Callout tone="effect" title="New: 58-Primitive Portable EXP UI Kit & Interactive Docs">
     <p>
-      Explore all <strong>58 portable primitives</strong> in{" "}
+      Explore all <strong>58 portable primitives</strong> with live interactive previews and
+      real-time <code>AgentBridge</code> snapshots in{" "}
       <a
         href="/docs/ui-kit"
         class="font-semibold text-[var(--accent-effect)] underline underline-offset-2"
       >EXP UI Kit (/docs/ui-kit)</a>{" "}
-      &mdash; built with zero <code>web_dom</code> imports in <code>behaviors/</code> and{" "}
+      &mdash; jump straight into{" "}
+      <a
+        href="/docs/ui-kit/dialog"
+        class="font-mono font-semibold text-[var(--accent-effect)] underline underline-offset-2"
+      >Dialog</a>{" "}
+      or{" "}
+      <a
+        href="/docs/ui-kit/select"
+        class="font-mono font-semibold text-[var(--accent-effect)] underline underline-offset-2"
+      >Select</a>,
+      built with zero <code>web_dom</code> imports in <code>behaviors/</code> and{" "}
       <code>kit/</code>, separate native host handlers in{" "}
-      <code>targets/&#123;web,headless,ssr,aether&#125;</code>, a privacy-enforcing{" "}
-      <code>exp/ui/agent</code> + WebMCP bridge, sub-ms <code>exp/ui/testing</code>, and an
-      LLM-ready index at{" "}
+      <code>targets/&#123;web,headless,ssr,aether&#125;</code>, sub-ms{" "}
+      <code>exp/ui/testing</code>, and an LLM-ready index at{" "}
       <a
         href="/llms-ui-kit.txt"
         class="font-mono font-semibold text-[var(--accent-effect)] underline underline-offset-2"

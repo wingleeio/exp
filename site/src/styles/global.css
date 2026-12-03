@@ -93,6 +93,11 @@
   --tok-ident: #e2e8f0;
   --tok-hover-bg: rgba(56, 189, 248, 0.16);
   --tok-hover-underline: rgba(56, 189, 248, 0.55);
+
+  /* Component Preview Stage (dark radial dot canvas) */
+  --stage-bg: #0c0e13;
+  --stage-dot: rgba(255, 255, 255, 0.085);
+  --stage-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
 [data-theme="light"] {
@@ -165,6 +170,11 @@
   --tok-ident: #1c1c1a;
   --tok-hover-bg: rgba(3, 105, 161, 0.11);
   --tok-hover-underline: rgba(3, 105, 161, 0.45);
+
+  /* Component Preview Stage (light radial dot canvas) */
+  --stage-bg: #f6f5f1;
+  --stage-dot: rgba(17, 17, 15, 0.11);
+  --stage-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 2px rgba(17, 17, 15, 0.045);
 }
 
 html {
@@ -803,8 +813,9 @@ summary:focus-visible,
 .docs-prose .lead {
   color: var(--ink-secondary);
   font-size: 16.5px;
-  line-height: 1.62;
-  margin: 0 0 2rem;
+  line-height: 1.64;
+  margin: 0 0 2.1rem;
+  max-width: 66ch;
 }
 
 .docs-prose h2 {
@@ -813,24 +824,24 @@ summary:focus-visible,
   font-weight: 600;
   letter-spacing: -0.025em;
   line-height: 1.3;
-  margin: 2.75rem 0 0.85rem;
-  padding-top: 1.5rem;
+  margin: 2.9rem 0 0.9rem;
+  padding-top: 1.6rem;
   border-top: 1px solid var(--border-hairline);
   scroll-margin-top: 84px;
   max-width: 100%;
 }
 
 .docs-prose h2:first-of-type {
-  margin-top: 1.75rem;
+  margin-top: 1.9rem;
 }
 
 .docs-prose h3 {
   color: var(--ink-primary);
-  font-size: 1.05rem;
+  font-size: 1.04rem;
   font-weight: 600;
   letter-spacing: -0.018em;
   line-height: 1.4;
-  margin: 1.85rem 0 0.65rem;
+  margin: 2rem 0 0.65rem;
   scroll-margin-top: 84px;
 }
 
@@ -927,20 +938,25 @@ summary:focus-visible,
   text-align: left;
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.045em;
   text-transform: uppercase;
   color: var(--ink-muted);
   background: var(--bg-subtle);
-  padding: 10px 14px;
+  padding: 10.5px 15px;
   border-bottom: 1px solid var(--border-hairline);
   white-space: nowrap;
 }
 
 .docs-prose td {
-  padding: 9.5px 14px;
+  padding: 10.5px 15px;
   border-bottom: 1px solid var(--border-hairline);
   color: var(--ink-secondary);
   vertical-align: top;
+  line-height: 1.55;
+}
+
+.docs-prose tbody tr {
+  transition: background-color 110ms ease;
 }
 
 .docs-prose tbody tr:last-child td {
@@ -949,6 +965,27 @@ summary:focus-visible,
 
 .docs-prose tbody tr:hover {
   background: var(--bg-subtle);
+}
+
+/* =========================================================================
+   Museum-Grade Interactive Component Preview Stage (.ui-preview-stage)
+   ========================================================================= */
+
+.ui-preview-stage {
+  position: relative;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--stage-bg);
+  background-image: radial-gradient(circle, var(--stage-dot) 1px, transparent 1px);
+  background-size: 18px 18px;
+  background-position: -1px -1px;
+  box-shadow: var(--stage-shadow);
+  overflow: hidden;
+  transition: border-color 150ms ease;
+}
+
+.ui-preview-stage:hover {
+  border-color: var(--border-strong);
 }
 
 /* =========================================================================

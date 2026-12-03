@@ -1,0 +1,282 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+import { FullStackFloorChart } from "../../components/BenchmarkCharts";
+import { FULLSTACK_BENCH_ENV, FULLSTACK_BENCH_WORKLOADS } from "../../data/benchmarks";
+
+const headings = [
+  { id: "two-layer-design", text: "Why EXP refuses lowest-common-denominator wrappers", depth: 2 as const },
+  { id: "platform-and-test-runtime", text: "exp/platform & deterministic TestRuntime", depth: 2 as const },
+  { id: "workerd", text: "Cloudflare Workers (exp/runtime/workerd)", depth: 2 as const },
+  { id: "bun", text: "Bun (exp/runtime/bun)", depth: 2 as const },
+  { id: "node", text: "Node.js (exp/runtime/node)", depth: 2 as const },
+  { id: "benchmarks", text: "Measured full-stack floor benchmarks", depth: 2 as const },
+];
+
+const platformTestSnippet = String.raw`import platform = "exp/platform"
+
+-- Business logic depends ONLY on portable algebraic effects (0 host runtime imports)
+export fn issueSessionToken(userId: String) -> String ! {Clock, Random, Logger, Tracer}
+    platform.withSpan("auth.issue_token", [("user", userId)]) do
+        issuedAt = Clock.nowMs()
+        tokenId = Random.uuidV4()
+        platform.logInfo("issued session", [("token", tokenId), ("ts", show(issuedAt))])
+        tokenId
+    end
+end
+
+-- Runs identically in T0, JS, and C99 via deterministic TestRuntime!
+test("deterministic clock, seeded PRNG, logs & balanced spans") do
+    env = platform.newTestEnvAt(1_700_000_000_000, 2026)
+    use handle
+        platform.testClock(env)
+        platform.testRandom(env)
+        platform.testLogger(env)
+        platform.testTracer(env)
+    end
+    tok = issueSessionToken("user-ada")
+    assert(tok.len() == 36)
+    assert(env.hasLog(platform.LogLevel.Info, "issued session"))
+    assert(env.allSpansEnded())
+end`;
+
+const workerdSnippet = String.raw`import cf = "exp/runtime/workerd"
+import durable = "exp/durable"
+import projectDo = "./project_do"
+
+-- Phase 2 macro validates every field & binding type directly against wrangler.jsonc!
+-- Typoing 'cache' as 'cach' raises error[workerd/unknown-binding] + quick-fix in exp lsp.
+#cf.env(wrangler: "wrangler.jsonc")
+export struct Env
+    db: cf.D1
+    cache: cf.KV
+    projects: cf.DO
+    appEnv: String
+end
+
+fn handleFetch(req: cf.CfRequest, env: Env, _ctx: cf.ExecutionContext) -> cf.CfResponse ! {Async}
+    rt = cf.workerdRuntime()
+    use handle rt.clock, rt.random, rt.logger
+    dispatchFetch(req, env)
+end
+
+-- Emits standard ES2022 exports expected by workerd:
+--   export class ProjectStoreDO extends DurableObject { ... }
+--   export default { fetch: handleFetch }
+#durable.export_class(name: "ProjectStoreDO")
+export fn projectStoreDoClass()
+    projectDo.projectStoreDoClass()
+end
+
+#extern(js, export_default: true)
+export workerApp = cf.worker { fetch: handleFetch }`;
+
+const wranglerDiagSnippet = String.raw`error[workerd/unknown-binding]: field 'cach: cf.KV' is not declared in 'wrangler.jsonc'
+  (available bindings: db, cache, projects, appEnv); did you mean 'cache'?
+  --> examples/fullstack_slice/worker.exp:9:5
+   |
+ 9 |     cach: cf.KV
+   |     ^^^^^^^^^^^
+   = quick-fix (CodeAction / exp fix): replace 'cach' with 'cache'`;
+
+const bunSnippet = String.raw`import bun = "exp/runtime/bun"
+import net = "web/network"
+
+export fn startBunEdge() -> Unit ! {Async}
+    -- Affine bun:sqlite handle: deterministic LIFO cleanup via defer
+    db = bun.openSqlite("projects.sqlite")
+    defer do db.close() end
+    db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT)")
+
+    -- Native Argon2id password hashing + Bun.s3 object storage
+    digest = bun.hashPasswordArgon2("s3cr3t-pass", 65536, 2)
+    _ = bun.defaultS3().write("audit/boot.txt", digest)
+
+    -- Zero-overhead Bun.serve HTTP + WebSocket server
+    server = bun.serveSync(8787, do |req: net.Request|
+        net.Response.json({ ok: true, url: req.url() })
+    end)
+    defer do server.stop() end
+end`;
+
+const nodeSnippet = String.raw`import node = "exp/runtime/node"
+
+export fn startNodeService() -> Unit ! {Async, Fail<node.FsError>}
+    rt = node.nodeRuntime()
+    use handle rt.clock, rt.random, rt.logger
+
+    -- Native node:fs/promises with typed FsError & affine FileHandle
+    cfg = node.readTextFile("config/service.json")
+
+    -- Native node:sqlite DatabaseSync (affine resource)
+    db = node.openSqlite(":memory:")
+    defer do db.close() end
+    db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+
+    -- Native node:http server with typed IncomingMessage / ServerResponse
+    srv = node.createServer(do |_req, res|
+        res.setHeader("content-type", "application/json")
+        res.endWithText(cfg)
+    end)
+    defer do srv.close() end
+    srv.listenHost(3000, "127.0.0.1")
+end`;
+---
+
+<DocsLayout
+  title="Runtimes: Workers, Bun & Node"
+  description="Portable exp/platform effects with deterministic TestRuntime alongside full zero-overhead native bindings for Cloudflare Workers, Bun, and Node.js, plus measured full-stack floor benchmarks."
+  domain="fullstack"
+  headings={headings}
+  wide={true}
+>
+  <h2 id="two-layer-design">Why EXP refuses lowest-common-denominator wrappers</h2>
+  <p>
+    Universal runtime wrappers inevitably sacrifice the best features of every host: they hide
+    Cloudflare's <code>wrangler.jsonc</code> bindings and Hibernatable WebSockets, obscure{" "}
+    <code>bun:sqlite</code> and <code>Bun.s3</code>, and wrap <code>node:http</code> in extra
+    allocation layers. EXP splits runtime integration cleanly into two layers:
+  </p>
+
+  <ul>
+    <li>
+      <strong>Layer 1 &mdash; Portable Core (<code>exp/platform</code>):</strong> Six universal
+      algebraic effects (<code>Clock</code>, <code>Random</code>, <code>Logger</code>,{" "}
+      <code>Tracer</code>, <code>Crypto</code>, <code>HttpClient</code>) that domain logic can use
+      anywhere &mdash; including pure deterministic <code>TestRuntime</code> tests.
+    </li>
+    <li>
+      <strong>Layer 2 &mdash; Full Native Host Runtimes (<code>exp/runtime/*</code>):</strong>{" "}
+      Separate, independently installable packages for <code>workerd</code>, <code>bun</code>, and{" "}
+      <code>node</code> exposing the full native API via zero-overhead <code>#extern</code>{" "}
+      bindings and affine <code>.close(self)</code> resource handles.
+    </li>
+  </ul>
+
+  <h2 id="platform-and-test-runtime"><code>exp/platform</code> &amp; deterministic <code>TestRuntime</code></h2>
+  <p>
+    Write service logic against <code>Clock</code>, <code>Random</code>, <code>Logger</code>,{" "}
+    <code>Tracer</code>, <code>Crypto</code>, and <code>HttpClient</code>. At runtime you install{" "}
+    <code>cf.workerdRuntime()</code>, <code>bun.bunRuntime()</code>, or{" "}
+    <code>node.nodeRuntime()</code>; in tests you install <code>platform.TestEnv</code> with a
+    virtual clock, seeded PRNG, log assertions, balanced span verification, and mock HTTP fault
+    injection.
+  </p>
+
+  <CodeBlock code={platformTestSnippet} lang="exp" title="Portable service logic & TestRuntime" />
+
+  <h2 id="workerd">Cloudflare Workers (<code>exp/runtime/workerd</code>)</h2>
+  <p>
+    <code>exp/runtime/workerd</code> provides full zero-overhead bindings for <code>cf.KV</code>,{" "}
+    <code>cf.R2</code>, <code>cf.D1</code>, <code>cf.Queue&lt;T&gt;</code>, <code>cf.DO</code>,{" "}
+    <code>CfCache</code>, <code>Hyperdrive</code>, <code>RateLimiter</code>, <code>Ai</code>,{" "}
+    <code>AnalyticsEngine</code>, and <code>cf.worker</code>. Annotating your <code>Env</code>{" "}
+    struct with <code>#cf.env(wrangler: "wrangler.jsonc")</code> runs a Phase 2 macro that checks
+    every binding name and type against your actual Wrangler config inside <code>exp check</code>{" "}
+    and <code>exp lsp</code>:
+  </p>
+
+  <CodeBlock code={workerdSnippet} lang="exp" title="examples/fullstack_slice/worker.exp" />
+
+  <CodeBlock code={wranglerDiagSnippet} lang="bash" title="Compile-time wrangler.jsonc validation & quick-fix" />
+
+  <h2 id="bun">Bun (<code>exp/runtime/bun</code>)</h2>
+  <p>
+    <code>exp/runtime/bun</code> exposes native <code>Bun.serve</code> (including pub/sub
+    WebSockets), affine <code>bun:sqlite</code> (<code>SqliteDb</code>), native Argon2id/Bcrypt
+    password hashing (<code>Bun.password</code>), <code>Bun.s3</code>, subprocess spawning, and
+    fast hashes. Resources implementing <code>.close(self)</code> obey EXP's affine linearity rules
+    and deterministic LIFO <code>defer</code> cleanup:
+  </p>
+
+  <CodeBlock code={bunSnippet} lang="exp" title="Native Bun.serve, bun:sqlite, Argon2id & Bun.s3" />
+
+  <h2 id="node">Node.js (<code>exp/runtime/node</code>)</h2>
+  <p>
+    <code>exp/runtime/node</code> binds directly to built-in <code>node:</code> modules with zero
+    adapter shims: typed <code>node:http</code> servers, <code>node:fs/promises</code> with affine{" "}
+    <code>FileHandle</code> and typed <code>Fail&lt;node.FsError&gt;</code>, <code>node:net</code>{" "}
+    TCP sockets, and affine <code>node:sqlite</code> <code>DatabaseSync</code>:
+  </p>
+
+  <CodeBlock code={nodeSnippet} lang="exp" title="Native node:http, node:fs/promises & node:sqlite" />
+
+  <h2 id="benchmarks">Measured full-stack floor benchmarks</h2>
+  <p>
+    Every full-stack subsystem is benchmarked directly against optimized hand-written ES2022 JS
+    floors in <code>benchmarks/fullstack/run_bench.mjs</code> ({FULLSTACK_BENCH_ENV.runtime},{" "}
+    {FULLSTACK_BENCH_ENV.platform}, {FULLSTACK_BENCH_ENV.warmups} warmup +{" "}
+    {FULLSTACK_BENCH_ENV.rounds} forced-GC rounds, exact checksum parity verified).
+  </p>
+
+  <div class="my-6">
+    <FullStackFloorChart client:visible />
+  </div>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Workload</th>
+          <th>EXP ops/s</th>
+          <th>EXP median</th>
+          <th>JS Floor</th>
+          <th>Ratio</th>
+          <th>V8 Heap / op</th>
+          <th>Bundle (gz)</th>
+          <th>Cold Compile</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          FULLSTACK_BENCH_WORKLOADS.map((w) => (
+            <tr>
+              <td>
+                <div class="font-medium text-[var(--ink-primary)]">{w.shortLabel}</div>
+                <div class="font-mono text-[11px] text-[var(--ink-muted)]">{w.packageName}</div>
+              </td>
+              <td class="font-mono text-[12.5px] font-semibold tabular-nums text-[var(--accent-pure)] whitespace-nowrap">
+                {w.exp.opsPerSec.toLocaleString("en-US")}
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.exp.medianNsPerOp.toFixed(1)} ns
+              </td>
+              <td class="font-mono text-[12px] tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
+                {w.jsBaseline.medianNsPerOp.toFixed(1)} ns
+              </td>
+              <td class="font-mono text-[12px] font-semibold tabular-nums whitespace-nowrap">
+                {w.ratioVsJsFloor.toFixed(2)}x
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.exp.heapBytesPerOp.toFixed(1)} B
+                <span class="text-[var(--ink-muted)]"> (JS: {w.jsBaseline.heapBytesPerOp.toFixed(1)} B)</span>
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {(w.exp.gzBytes / 1000).toFixed(1)} KB
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.compileMs.toFixed(1)} ms
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <Callout tone="note" title="Transparent Floor Analysis (benchmarks/fullstack/RESULTS.md)">
+    <p>
+      <code>exp/http</code> routing + <code>AuthGuard</code> runs at{" "}
+      <strong>1.13M ops/s (1.98x</strong> of hand-written JS, <strong>13.8x lower</strong> V8
+      heap delta/op) in a <strong>4.4 KB</strong> gzipped bundle with a{" "}
+      <strong>7.1 ms</strong> cold compile. <code>exp/durable</code> RPC envelope +{" "}
+      <code>IdempotencyStore</code> hits <strong>378k ops/s (2.88x</strong> floor,{" "}
+      <strong>2.4x lower</strong> heap/op). <code>exp/schema</code> executes a 100% portable
+      pure-EXP RFC-8259 parser &amp; regex engine (identical across T0, JS, and C99) at{" "}
+      <strong>106k ops/s</strong> with <strong>35% lower</strong> V8 heap/op than the JS baseline,
+      and full 6-step <code>exp/ui/kit</code> Dialog + Select cycles execute in{" "}
+      <strong>1.23 &micro;s/op (816k ops/s)</strong>.
+    </p>
+  </Callout>
+</DocsLayout>

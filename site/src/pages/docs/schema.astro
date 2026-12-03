@@ -1,0 +1,362 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+
+const headings = [
+  { id: "models-and-codecs", text: "AOT codecs & #schema.model", depth: 2 as const },
+  { id: "refinements-and-brands", text: "Refinements & branded distinct IDs", depth: 2 as const },
+  { id: "secret-policies", text: "5 orthogonal Secret<T> policies", depth: 2 as const },
+  { id: "evolution-and-json-schema", text: "Schema evolution & JSON Schema", depth: 2 as const },
+  { id: "lsp-validation", text: "Live LSP literal checks & quick-fixes", depth: 2 as const },
+];
+
+const sharedModelSnippet = String.raw`import schema = "exp/schema"
+
+#derive(schema.Codec)
+#schema.uuidV4
+export type ProjectId = distinct String
+
+#derive(schema.Codec)
+#schema.pattern("^[a-z0-9-]{3,40}$")
+export type ProjectSlug = distinct String
+
+#schema.version(1)
+#schema.model(variants: [
+    "select", "insert", "public", "json", "create", "patch", "private", "database", "wire"
+])
+export struct Project
+    #schema.generated(uuidV4: true)
+    id: ProjectId
+
+    #schema.minLen(1)
+    #schema.maxLen(40)
+    #schema.alias("project_name")
+    name: String
+
+    slug: ProjectSlug
+    region: String = "iad"
+    autoDeploy: Bool = true
+
+    #schema.secret
+    #schema.minLen(8)
+    webhookSecret: schema.Secret<String>
+
+    #schema.generated(now: true)
+    createdAt: String
+end
+
+#derive(schema.Codec)
+export enum ProjectError
+    #schema.httpStatus(404)
+    NotFound(id: String)
+    #schema.httpStatus(409)
+    SlugTaken(slug: String)
+    #schema.httpStatus(429)
+    QuotaExceeded(limit: Int)
+end`;
+
+const formValidationSnippet = String.raw`-- Shared validation runs identically in browser forms and server HTTP handlers
+export fn validateProjectCreateJson(rawJson: String) -> Map<String, String>
+    match schema.tryDecode(=> ProjectCreate.decodeJson(rawJson)) with
+        schema.DecodeStep.OkVal(_) then [:]
+        schema.DecodeStep.ErrVal(err) then err.fieldErrors()
+    end
+end`;
+
+const secretPoliciesSnippet = String.raw`proj = shared.Project {
+    id: shared.ProjectId("550e8400-e29b-41d4-a716-446655440000"),
+    name: "Core Edge",
+    slug: shared.ProjectSlug("core-edge"),
+    region: "iad",
+    autoDeploy: true,
+    webhookSecret: schema.Secret.wrap("whsec_live_999"),
+    createdAt: "2026-12-03T00:00:00Z",
+}
+
+-- 1. Show / Log: ALWAYS "[REDACTED]"
+assert(show(proj).contains("[REDACTED]"))
+assert(not show(proj).contains("whsec_live_999"))
+
+-- 2. Public / Json: statically omits #schema.secret fields from ProjectPublic
+assert(not proj.toPublic().encodeJson().contains("webhookSecret"))
+
+-- 3. Private: carries secret across trusted internal service boundaries
+assert(proj.toPrivate().encodeJson().contains("whsec_live_999"))
+
+-- 4. Database: persists intact or encrypts via exposeForDbWith(encrypt)
+assert(proj.encodeDbJson().contains("whsec_live_999"))
+cipher = proj.webhookSecret.exposeForDbWith(encryptAesGcm)
+
+-- 5. Wire: explicit HTTPS / RPC wire codec (e.g. ProjectCreate -> DO)
+assert(proj.toWire().encodeJson().contains("whsec_live_999"))`;
+
+const evolutionSnippet = String.raw`-- Legacy wire key "project_name" decodes cleanly into ProjectCreate.name via #schema.alias
+assertEq(shared.Project.schemaVersion(), 1)
+
+rawLegacy = "\{\"project_name\":\"Legacy Name\",\"slug\":\"legacy-app\",\"webhookSecret\":\"whsec_12345678\"\}"
+decoded = ProjectCreate.decodeJson(rawLegacy)
+assertEq(decoded.name, "Legacy Name")
+
+-- Configurable UnknownFieldPolicy: Strip (default) | Reject | Preserve
+strictOpts = schema.DecodeOptions {
+    unknownFields: schema.UnknownFieldPolicy.Reject,
+    coerceStrings: false,
+}
+strictVal = ProjectCreate.decodeJsonWith(rawLegacy, strictOpts)
+
+-- Recursive cycle-safe JSON Schema emission (tracks visited types via jsonSchemaWith)
+docSchema: String = ProjectPublic.jsonSchema()`;
+
+const lspBeforeSnippet = String.raw`-- Phase 2 validation macro runs inside exp lsp and exp check:
+badCreate = ProjectCreate {
+    -- 61 chars > #schema.maxLen(40) -> error[schema/max-len] + quick-fix
+    name: "This project display name is way longer than forty characters",
+    -- fails #schema.pattern("^[a-z0-9-]{3,40}$") -> error[schema/pattern]
+    slug: ProjectSlug("INVALID_SLUG!"),
+    webhookSecret: schema.Secret.wrap("whsec_live_1234"),
+}
+
+#derive(schema.Codec)
+struct RateLimit
+    #schema.min(1)
+    #schema.max(1000)
+    perSecond: Int
+end
+
+-- 0 < #schema.min(1) -> error[schema/min] + quick-fix clamps literal to 1
+badLimit = RateLimit { perSecond: 0 }`;
+
+const lspDiagSnippet = String.raw`error[schema/max-len]: ProjectCreate.name length 61 exceeds #schema.maxLen(40)
+  --> app.exp:3:11
+   |
+ 3 |     name: "This project display name is way longer than forty characters",
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = quick-fix (CodeAction / exp fix): replace with "This project display name is way longer "
+
+error[schema/pattern]: ProjectSlug does not match #schema.pattern("^[a-z0-9-]{3,40}$")
+  --> app.exp:5:23
+   |
+ 5 |     slug: ProjectSlug("INVALID_SLUG!"),
+   |                       ^^^^^^^^^^^^^^^
+
+error[schema/min]: RateLimit.perSecond value 0 is less than #schema.min(1)
+  --> app.exp:17:35
+   |
+17 | badLimit = RateLimit { perSecond: 0 }
+   |                                   ^
+   = quick-fix (CodeAction / exp fix): replace with 1`;
+---
+
+<DocsLayout
+  title="Schema, Models & LSP"
+  description="Ahead-of-time codecs, multi-variant domain models, branded distinct IDs, 5 explicit Secret<T> serialization policies, schema evolution, and live LSP literal diagnostics."
+  domain="fullstack"
+  headings={headings}
+  wide={true}
+>
+  <p>
+    <code>exp/schema</code> compiles data definitions into specialized encoders, RFC-8259 decoders,
+    typed variant structs, and JSON Schema emitters ahead of time via Odin Wasm32 macros. Because
+    the parser and regex engine are 100% portable pure EXP, the same schema behaves identically
+    across browser forms, Cloudflare Workers, Bun, Node.js, and C99.
+  </p>
+
+  <h2 id="models-and-codecs">AOT codecs &amp; <code>#schema.model</code></h2>
+  <p>
+    Annotate ordinary structs, enums, and distinct types with <code>#derive(schema.Codec)</code> to
+    generate zero-reflection JSON codecs and <code>jsonSchema()</code>. For domain entities that
+    need distinct shapes across public APIs, mutations, and storage, <code>#schema.model</code>{" "}
+    synthesizes typed projections directly from one source struct:
+  </p>
+
+  <ul>
+    <li>
+      <strong><code>public</code> / <code>json</code></strong> &mdash; omits{" "}
+      <code>#schema.secret</code> fields so credentials cannot leak into external API payloads.
+    </li>
+    <li>
+      <strong><code>create</code> / <code>insert</code></strong> &mdash; omits{" "}
+      <code>#schema.generated(...)</code> server-assigned fields like UUIDs and timestamps while
+      honoring default values.
+    </li>
+    <li>
+      <strong><code>patch</code></strong> &mdash; wraps mutable fields in <code>Option&lt;T&gt;</code>{" "}
+      for partial updates while preserving all field constraints.
+    </li>
+    <li>
+      <strong><code>private</code> / <code>database</code> / <code>wire</code></strong> &mdash;
+      explicitly carry secret fields across internal, persistence, and wire boundaries.
+    </li>
+  </ul>
+
+  <CodeBlock code={sharedModelSnippet} lang="exp" title="examples/fullstack_slice/shared.exp" />
+
+  <p>
+    Error enums annotated with <code>#schema.httpStatus(...)</code> emit{" "}
+    <code>err.httpStatus()</code> alongside their wire codec, and <code>SchemaError.fieldErrors()</code>{" "}
+    maps every field-level failure directly onto UI form inputs:
+  </p>
+
+  <CodeBlock code={formValidationSnippet} lang="exp" title="Shared client + server validation" />
+
+  <h2 id="refinements-and-brands">Refinements &amp; branded <code>distinct</code> IDs</h2>
+  <p>
+    Combining <code>distinct</code> nominal types with schema refinement attributes eliminates
+    argument-swapping bugs (such as passing a <code>ProjectSlug</code> where a{" "}
+    <code>ProjectId</code> is expected) without allocating wrapper objects at runtime.
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Attribute</th>
+          <th>Applies To</th>
+          <th>Compile-Time &amp; Runtime Effect</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>#schema.uuidV4</code></td>
+          <td><code>String</code> / <code>distinct String</code></td>
+          <td>Validates RFC 4122 UUID v4 format at decode time and on literals (<code>schema/uuid-v4</code>).</td>
+        </tr>
+        <tr>
+          <td><code>#schema.pattern("...")</code></td>
+          <td><code>String</code> / <code>distinct String</code></td>
+          <td>Compiles and checks regex syntax at macro time; enforces match at decode &amp; literal check (<code>schema/pattern</code>).</td>
+        </tr>
+        <tr>
+          <td><code>#schema.minLen(n)</code> / <code>#schema.maxLen(n)</code></td>
+          <td><code>String</code></td>
+          <td>Checks UTF-8 rune length bounds; emits in-place truncation quick-fix on over-long literals (<code>schema/max-len</code>).</td>
+        </tr>
+        <tr>
+          <td><code>#schema.nonEmpty</code> / <code>#schema.email</code></td>
+          <td><code>String</code></td>
+          <td>Rejects blank strings or malformed addresses at decode time and inline in <code>exp lsp</code>.</td>
+        </tr>
+        <tr>
+          <td><code>#schema.min(n)</code> / <code>#schema.max(n)</code></td>
+          <td><code>Int</code> / <code>Float</code></td>
+          <td>Enforces inclusive numeric range; emits clamping quick-fix on out-of-range literals (<code>schema/min</code>, <code>schema/max</code>).</td>
+        </tr>
+        <tr>
+          <td><code>#schema.generated(...)</code></td>
+          <td>Entity fields</td>
+          <td>Marks server-generated fields (e.g. <code>uuidV4: true</code>, <code>now: true</code>) excluded from <code>Create</code> variants.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="secret-policies">5 explicit orthogonal policies for <code>Secret&lt;T&gt;</code></h2>
+  <p>
+    A single global <code>toJSON</code> redaction hook is a trap: redacting everywhere silently
+    writes <code>"[REDACTED]"</code> into your database or breaks outbound signed webhooks, while
+    exposing everywhere leaks credentials into logs and HTTP responses. <code>exp/schema</code>{" "}
+    forces every boundary to choose one of five explicit policies:
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Boundary</th>
+          <th>API / Codec Method</th>
+          <th>Guarantee for <code>Secret&lt;T&gt;</code></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">1</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Show / Log</td>
+          <td><code>show(x)</code>, <code>Secret.show()</code>, <code>Secret.formatForLog()</code></td>
+          <td><strong>Always</strong> emits <code>"[REDACTED]"</code>. Structured logs, traces, and error formatters never print plaintext secrets.</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">2</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Public</td>
+          <td><code>toPublic()</code>, <code>encodePublicJson()</code></td>
+          <td>Statically omits <code>#schema.secret</code> fields from the public struct projection (compile error <code>schema/secret-in-public</code> if exposed accidentally).</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">3</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Private</td>
+          <td><code>toPrivate()</code>, <code>encodePrivateJson()</code>, <code>Secret.exposePrivate()</code></td>
+          <td>Transports secret fields across trusted internal service-to-service boundaries inside your private network.</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">4</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Database</td>
+          <td><code>toDatabase()</code>, <code>encodeDbJson()</code>, <code>exposeForDb()</code>, <code>exposeForDbWith(encrypt)</code></td>
+          <td>Persists intact or passes through an explicit encryption hook &mdash; never silently corrupts storage with <code>"[REDACTED]"</code>.</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">5</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Wire</td>
+          <td><code>toWire()</code>, <code>encodeWireJson()</code>, <code>Secret.exposeForWire()</code></td>
+          <td>Serializes credentials explicitly across HTTPS / RPC wire boundaries such as <code>ProjectCreate</code> and <code>DoCreateCmd</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <CodeBlock code={secretPoliciesSnippet} lang="exp" title="Verifying all 5 Secret<T> boundaries" />
+
+  <h2 id="evolution-and-json-schema">Schema evolution &amp; recursive JSON Schema</h2>
+  <p>
+    Long-lived APIs and Durable Object records evolve across deployments. <code>exp/schema</code>{" "}
+    treats compatibility as first-class metadata rather than ad-hoc decoding glue:
+  </p>
+
+  <ul>
+    <li>
+      <strong><code>#schema.version(n)</code></strong> generates <code>T.schemaVersion()</code> so
+      persisted payloads and migrations track exact schema revisions.
+    </li>
+    <li>
+      <strong><code>#schema.alias("legacy_name")</code></strong> accepts older wire keys during
+      decode while always emitting the canonical field name on encode, enabling zero-downtime
+      renames.
+    </li>
+    <li>
+      <strong><code>UnknownFieldPolicy</code></strong> lets each boundary select{" "}
+      <code>Strip</code> (default), <code>Reject</code> (strict external inputs), or{" "}
+      <code>Preserve</code> (forward-compatible passthrough).
+    </li>
+    <li>
+      <strong>Recursive JSON Schema</strong> via <code>T.jsonSchema()</code> delegates to cycle-safe{" "}
+      <code>T.jsonSchemaWith(seen)</code> so self-referential trees and nested models emit valid
+      JSON Schema without infinite recursion.
+    </li>
+  </ul>
+
+  <CodeBlock code={evolutionSnippet} lang="exp" title="Evolution, UnknownFieldPolicy & JSON Schema" />
+
+  <h2 id="lsp-validation">Live LSP literal validation &amp; quick-fixes</h2>
+  <p>
+    <code>exp/schema</code> registers a Phase 2 semantic validation macro that runs directly inside{" "}
+    <code>exp check</code> and <code>exp lsp</code>. Whenever a struct literal or distinct-type
+    constructor violates a static refinement (<code>schema/max-len</code>,{" "}
+    <code>schema/min-len</code>, <code>schema/pattern</code>, <code>schema/min</code>,{" "}
+    <code>schema/max</code>, <code>schema/email</code>, <code>schema/uuid-v4</code>), the error
+    appears inline as you type &mdash; with machine-applicable CodeActions for length truncation and
+    numeric clamping via your editor or <code>exp fix --write</code>.
+  </p>
+
+  <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+    <CodeBlock code={lspBeforeSnippet} lang="exp" title="Before: invalid literals in source" />
+    <CodeBlock code={lspDiagSnippet} lang="bash" title="exp lsp / exp check diagnostics & fixes" />
+  </div>
+
+  <Callout tone="effect" title="Next: Wire Your Schemas Into Typed HTTP & RPC">
+    <p>
+      See <a href="/docs/http-and-rpc">HTTP APIs, Auth &amp; RPC</a> to expose{" "}
+      <code>ProjectCreate</code>, <code>ProjectPublic</code>, and <code>ProjectError</code> through
+      compile-time checked <code>#api.group</code> contracts, OpenAPI 3.1.0, and streaming RPC.
+    </p>
+  </Callout>
+</DocsLayout>

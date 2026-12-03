@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Search, X } from "lucide-react";
+import { ArrowUpRight, Search, ShieldCheck, X } from "lucide-react";
 import {
   UI_KIT_CATEGORIES,
   UI_KIT_PRIMITIVES,
@@ -40,10 +40,13 @@ export function UiKitExplorer() {
       if (category !== "All" && p.category !== category) return false;
       if (!q) return true;
       return (
+        p.name.toLowerCase().includes(q) ||
         p.id.toLowerCase().includes(q) ||
+        p.slug.toLowerCase().includes(q) ||
         p.importPath.toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
         (p.scope?.toLowerCase().includes(q) ?? false) ||
+        p.tagline.toLowerCase().includes(q) ||
         p.summary.toLowerCase().includes(q) ||
         p.parts.some((part) => part.toLowerCase().includes(q)) ||
         p.agentActions.some((act) => act.toLowerCase().includes(q)) ||
@@ -57,7 +60,7 @@ export function UiKitExplorer() {
   return (
     <div
       data-testid="ui-kit-explorer"
-      className="my-6 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+      className="not-prose my-6 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
     >
       {/* Search + Count Header */}
       <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 sm:px-5">
@@ -72,7 +75,7 @@ export function UiKitExplorer() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               aria-label="Filter 58 EXP UI Kit primitives"
-              placeholder="Search primitives, scopes (DialogScope), parts, or agent actions..."
+              placeholder="Search primitives (Dialog, Waterfall, DialogScope, openAsync, [REDACTED])..."
               className="h-9 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-9 pr-8 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] transition-colors focus:border-[var(--border-strong)] focus:outline-none"
             />
             {query.length > 0 && (
@@ -92,9 +95,7 @@ export function UiKitExplorer() {
             className="shrink-0 font-mono text-[11.5px] tabular-nums text-[var(--ink-muted)]"
           >
             Showing{" "}
-            <strong className="font-semibold text-[var(--ink-primary)]">
-              {filtered.length}
-            </strong>{" "}
+            <strong className="font-semibold text-[var(--ink-primary)]">{filtered.length}</strong>{" "}
             of {UI_KIT_PRIMITIVES.length} primitives
           </div>
         </div>
@@ -157,92 +158,71 @@ export function UiKitExplorer() {
         ) : (
           <div
             data-testid="ui-kit-grid"
-            className="grid grid-cols-1 gap-3 md:grid-cols-2"
+            className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
           >
             {filtered.map((p) => (
-              <div
+              <a
                 key={p.id}
                 id={`kit-${p.id}`}
+                href={`/docs/ui-kit/${p.slug}`}
                 data-testid={`kit-card-${p.id}`}
-                className="flex min-w-0 flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 transition-colors hover:border-[var(--border-strong)]"
+                className="group flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4 no-underline transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
               >
                 <div className="space-y-1.5 min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <code className="truncate rounded bg-[var(--bg-code)] px-1.5 py-0.5 font-mono text-[12px] font-semibold text-[var(--ink-primary)] border border-[var(--border-hairline)]">
-                      {p.importPath}
-                    </code>
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      {p.badge && (
-                        <span
-                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${badgeToneClass(
-                            p.badge.tone
-                          )}`}
-                        >
-                          {p.badge.label}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)] group-hover:text-[var(--accent-effect)] transition-colors">
+                          {p.name}
                         </span>
-                      )}
-                      <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-muted)]">
-                        {p.category}
-                      </span>
+                        {p.badge && (
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold leading-none ${badgeToneClass(
+                              p.badge.tone
+                            )}`}
+                          >
+                            {p.badge.label}
+                          </span>
+                        )}
+                      </div>
+                      <code className="mt-0.5 block truncate font-mono text-[11px] text-[var(--ink-muted)]">
+                        {p.importPath}
+                      </code>
                     </div>
+                    <ArrowUpRight className="h-4 w-4 shrink-0 text-[var(--ink-faint)] transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--ink-primary)]" />
                   </div>
 
-                  <p className="m-0 text-[12.5px] leading-[1.52] text-[var(--ink-secondary)]">
-                    {p.summary}
+                  <p className="m-0 text-[12.5px] leading-[1.5] text-[var(--ink-secondary)] line-clamp-2">
+                    {p.tagline}
                   </p>
                 </div>
 
-                <div className="space-y-1.5 border-t border-[var(--border-hairline)] pt-2.5 font-mono text-[11px]">
-                  <div className="flex items-baseline gap-2 min-w-0">
-                    <span className="w-11 shrink-0 text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">
-                      Scope
+                <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--border-hairline)] pt-2.5 font-mono text-[10.5px]">
+                  {p.scope ? (
+                    <span className="truncate font-medium text-[var(--accent-effect)]">
+                      {p.scope}
                     </span>
-                    {p.scope ? (
-                      <span className="truncate font-medium text-[var(--accent-effect)]">
-                        {p.scope}
+                  ) : (
+                    <span className="text-[var(--ink-muted)]">Direct</span>
+                  )}
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {p.sensitive && (
+                      <span className="inline-flex items-center gap-0.5 text-[var(--accent-error)]">
+                        <ShieldCheck className="h-3 w-3" />
                       </span>
-                    ) : (
-                      <span className="text-[var(--ink-faint)]">Direct / No scope</span>
                     )}
-                  </div>
-
-                  <div className="flex items-start gap-2 min-w-0">
-                    <span className="w-11 shrink-0 pt-0.5 text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">
-                      Parts
+                    <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
+                      {p.parts.length} {p.parts.length === 1 ? "part" : "parts"}
                     </span>
-                    <div className="flex flex-wrap gap-1 min-w-0">
-                      {p.parts.map((part) => (
-                        <span
-                          key={part}
-                          className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] leading-none text-[var(--ink-primary)]"
-                        >
-                          {part}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex items-start gap-2 min-w-0">
-                    <span className="w-11 shrink-0 pt-0.5 text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">
-                      Agent
-                    </span>
-                    {p.agentActions.length > 0 ? (
-                      <div className="flex flex-wrap gap-1 min-w-0">
-                        {p.agentActions.map((act) => (
-                          <span
-                            key={act}
-                            className="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 text-[10.5px] leading-none text-[var(--accent-pure)]"
-                          >
-                            {act}
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="text-[var(--ink-faint)]">Read-only / Passive</span>
+                    {p.agentActions.length > 0 && (
+                      <span className="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 text-[10px] text-[var(--accent-pure)]">
+                        {p.agentActions.length} act
+                      </span>
                     )}
                   </div>
                 </div>
-              </div>
+              </a>
             ))}
           </div>
         )}
