@@ -297,8 +297,13 @@ parse_record_lit :: proc(p: ^Parser) -> base.Node_Id {
 	lbrace := next_tok(p)
 	start := lbrace.start_bytes
 	allow_lhs := p.in_lhs_cover
+	saved_do := p.allow_trailing_do
+	p.allow_trailing_do = true
 	p.in_delim_depth += 1
-	defer p.in_delim_depth -= 1
+	defer {
+		p.in_delim_depth -= 1
+		p.allow_trailing_do = saved_do
+	}
 	mark := scratch_list_mark(&p.scratch)
 	for !at(p, .RBrace) && !at(p, .Eof) && !p.depth_exceeded {
 		item, ok := parse_record_item(p, allow_lhs)
@@ -477,7 +482,7 @@ parse_prefix_minus :: proc(p: ^Parser) -> base.Node_Id {
 	if p0.kind == .Int_Lit && (.Max_I64_Plus_One in p0.flags) {
 		p1 := peek_tok(p, 1)
 		has_postfix := p1.kind == .Dot ||
-			(!tok_has_newline(p1) && (p1.kind == .LParen || p1.kind == .LBracket))
+			(!tok_has_newline(p1) && (p1.kind == .LParen || p1.kind == .LBracket || p1.kind == .LBrace))
 		if !has_postfix {
 			_ = next_tok(p)
 			sp := make_span(minus.start_bytes, p.last_end_bytes)
@@ -642,6 +647,9 @@ parse_prefix :: proc(p: ^Parser) -> base.Node_Id {
 	if tok.kind == .Dot {
 		return parse_prefix_dot(p)
 	}
+	if tok.kind == .Hash {
+		return parse_macro_invoke_expr(p)
+	}
 	if tok.kind == .Fat_Arrow {
 		_ = next_tok(p)
 		body := parse_lambda_body(p)
@@ -784,16 +792,42 @@ parse_postfix_call :: proc(p: ^Parser, callee: base.Node_Id) -> base.Node_Id {
 }
 
 @(private = "file")
+parse_postfix_record_call :: proc(p: ^Parser, callee: base.Node_Id) -> base.Node_Id {
+	start := node_span(p, callee).start_bytes
+	saved_lhs := p.in_lhs_cover
+	p.in_lhs_cover = saved_lhs && is_ctor_callee_node(p, callee)
+	rec := parse_record_lit(p)
+	p.in_lhs_cover = saved_lhs
+	arr := [2]u32{u32(callee), u32(rec)}
+	rng, ok := emit_extra_slice(p, arr[:])
+	if !ok {
+		return base.INVALID_NODE
+	}
+	sp := make_span(start, p.last_end_bytes)
+	return emit_node(
+		p, .Call, {ast.CALL_FLAG_RECORD_CALL}, ast.Ast_Data{a = rng.start, b = rng.end}, sp,
+	)
+}
+
+@(private = "file")
 parse_postfix_loop :: proc(p: ^Parser, lhs_in: base.Node_Id) -> base.Node_Id {
 	lhs := lhs_in
+	last_was_record_call := false
 	for !p.depth_exceeded {
 		tok := peek_tok(p, 0)
 		if tok.kind == .Dot {
 			lhs = parse_postfix_dot(p, lhs)
+			last_was_record_call = false
 			continue
 		}
 		if tok.kind == .LParen && !tok_has_newline(tok) {
 			lhs = parse_postfix_call(p, lhs)
+			last_was_record_call = false
+			continue
+		}
+		if tok.kind == .LBrace && !tok_has_newline(tok) {
+			lhs = parse_postfix_record_call(p, lhs)
+			last_was_record_call = true
 			continue
 		}
 		if tok.kind == .LBracket && !tok_has_newline(tok) {
@@ -806,9 +840,19 @@ parse_postfix_loop :: proc(p: ^Parser, lhs_in: base.Node_Id) -> base.Node_Id {
 			lhs = emit_node(
 				p, .Index_Access, {}, ast.Ast_Data{a = u32(lhs), b = u32(idx_expr)}, sp,
 			)
+			last_was_record_call = false
 			continue
 		}
 		if tok.kind == .Kw_Do && p.allow_trailing_do && !tok_has_newline(tok) {
+			if last_was_record_call {
+				emit_error(
+					p,
+					.E0011_Unexpected_Token,
+					tok_span(p, tok),
+					"trailing 'do' cannot follow record call; pass a 'do ... end' field inside '{ ... }'",
+				)
+				break
+			}
 			db := parse_do_block(p)
 			arr := [2]u32{u32(lhs), u32(db)}
 			rng, ok := emit_extra_slice(p, arr[:])
@@ -817,6 +861,7 @@ parse_postfix_loop :: proc(p: ^Parser, lhs_in: base.Node_Id) -> base.Node_Id {
 			}
 			sp := make_span(node_span(p, lhs).start_bytes, p.last_end_bytes)
 			lhs = emit_node(p, .Call, {.Is_Trailing_Do}, ast.Ast_Data{a = rng.start, b = rng.end}, sp)
+			last_was_record_call = false
 			continue
 		}
 		break

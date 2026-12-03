@@ -254,8 +254,8 @@ scan_param_sinks_walk :: proc(
 		scan_param_sinks_call(s, node, changed, depth)
 	case .Tuple_Lit, .List_Lit, .Record_Lit, .If_Expr, .Match_Expr:
 		scan_param_sinks_compound(s, node, k, in_tail, changed, depth)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -283,7 +283,7 @@ infer_affine_param_modes :: proc(s: ^Sema) {
 	any_affine_param := false
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || .Extern in fd.attrs {
+		if fd.is_imported || .Extern in fd.attrs || .Macro in fd.attrs {
 			continue
 		}
 		for pi := u32(0); pi < u32(fd.params_len); pi += 1 {
@@ -306,7 +306,8 @@ infer_affine_param_modes :: proc(s: ^Sema) {
 		changed := false
 		for i := u32(1); i < s.fn_defs.count; i += 1 {
 			fd := s.fn_defs.items[i]
-			if fd.is_imported || .Extern in fd.attrs || fd.ast_node == base.INVALID_NODE {
+			if fd.is_imported || .Extern in fd.attrs || .Macro in fd.attrs ||
+				fd.ast_node == base.INVALID_NODE {
 				continue
 			}
 			if is_close_fn_def(s, fd.id) {
@@ -960,8 +961,8 @@ affine_walk_expr :: proc(ctx: ^Affine_Ctx, node: base.Node_Id, is_move: bool, de
 		affine_walk_handle(ctx, node, is_move, depth)
 	case .For_Expr, .While_Expr, .Loop_Expr, .Lambda, .Do_Block, .Tuple_Lit, .List_Lit, .Record_Lit:
 		affine_walk_loop_or_lit(ctx, node, k, depth)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Upper,
@@ -1053,7 +1054,8 @@ check_affine_and_defer :: proc(s: ^Sema) {
 	}
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || .Extern in fd.attrs || fd.ast_node == base.INVALID_NODE {
+		if fd.is_imported || .Extern in fd.attrs || .Macro in fd.attrs ||
+			fd.ast_node == base.INVALID_NODE {
 			continue
 		}
 		affine_restore_touched(&ctx, 0, nil)

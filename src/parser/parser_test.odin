@@ -845,3 +845,131 @@ test_malformed_recovery_and_failure_injection :: proc(t: ^testing.T) {
 		testing.expect_value(t, counting.live_bytes, u64(0))
 	}
 }
+
+@(test)
+test_macro_surface_syntax_and_zero_cold_overhead :: proc(t: ^testing.T) {
+	src := `import ui = "exp/ui"
+import json = "exp/json"
+import proto = "exp/proto"
+import sql = "exp/sql"
+
+#proto.include!("schema/user.proto")
+
+#derive(json.Encode(renameAll: "camelCase"), json.Decode)
+export struct User
+    id: Int
+    #json.rename("display_name")
+    displayName: String
+    #json.skip
+    secret: String = ""
+end
+
+export enum Event
+    #json.tag("created")
+    Created(id: Int)
+    Deleted
+end
+
+export effect CartStore
+    #ui.reactive
+    items() -> List<Int>
+    clear() -> Unit
+end
+
+#ui.component(tag: "x-counter", shadow: true)
+export fn Counter() -> Int
+    a = #sql.query!("SELECT 1", 42)
+    b = #ui.view!(gap: 8) do
+        a
+    end
+    b
+end
+`
+	h: Test_Parse_Harness
+	err := parse_harness_init(&h, u32(len(src)), false)
+	testing.expect_value(t, err, mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+	testing.expect_value(t, len(ast.ast_get_member_attrs(&h.ast_mod)), 4)
+
+	plain := "export fn add(a: Int, b: Int) -> Int\n    a + b\nend\n"
+	h2: Test_Parse_Harness
+	testing.expect_value(t, parse_harness_init(&h2, u32(len(plain)), false), mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h2)
+	ok2 := parse_module(
+		plain, &h2.ast_mod, &h2.interner, &h2.str_buf, &h2.diags, &h2.counters,
+		h2.explicit_alloc, false,
+	)
+	testing.expect(t, ok2)
+	testing.expect_value(t, h2.ast_mod.member_attrs.max_count, u32(0))
+	testing.expect_value(t, h2.ast_mod.node_provenance.max_count, u32(0))
+	testing.expect_value(t, h2.ast_mod.syntax_ctxs.max_count, u32(0))
+}
+
+@(test)
+test_parse_record_calls_standalone_do_and_struct_patterns :: proc(t: ^testing.T) {
+	src := `
+struct Point
+    x: Int
+    y: Int
+end
+
+fn demo()
+    p = Point { x: 1, y: 2 }
+    Point { x, y } = p
+    a = Button {
+        label: "Save",
+        disabled: false,
+        onClick: do
+            save()
+            notify("ok")
+        end,
+        onChange: do |v|
+            validate(v)
+            set(v)
+        end,
+        children: => "Go",
+    }
+    b = ui.spinner {}
+    c = db.transaction {
+        timeout: 5,
+        body: do |tx|
+            tx.exec("ok")
+        end,
+    }
+    d = make_box { v: 10 }.get()
+    match p with
+        Point { x: 0, y: yy } then yy
+        Point { x: xx, y: _ } then xx
+    end
+    for item in query { limit: 10 } do
+        use_item(item)
+    end
+    if check { strict: true } then 1 else 2 end
+    foo
+    { a: 1 }
+end
+`
+	h: Test_Parse_Harness
+	testing.expect_value(t, parse_harness_init(&h, u32(len(src)), false), mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+
+	bad := "fn f()\n    Button { label: \"x\" } do\n        1\n    end\nend\n"
+	h2: Test_Parse_Harness
+	testing.expect_value(t, parse_harness_init(&h2, u32(len(bad)), false), mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h2)
+	ok2 := parse_module(
+		bad, &h2.ast_mod, &h2.interner, &h2.str_buf, &h2.diags, &h2.counters,
+		h2.explicit_alloc, false,
+	)
+	testing.expect(t, !ok2)
+}

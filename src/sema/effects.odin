@@ -342,6 +342,7 @@ infer_effect_op_call :: proc(
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, pt)
 		emit_unify_diag(s, unify_types(&s.uc, aty, pt), ast.ast_get_span(s.ast_mod, an))
+		mark_esc_first_class(s, s.node_esc[u32(an)])
 	}
 	ret_ty := subst_gen_args(s, op.ret_type, ta_sl) if len(ta_sl) > 0 else op.ret_type
 	if expected != base.INVALID_TYPE {
@@ -385,6 +386,7 @@ infer_handler_method_call :: proc(
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, pt)
 		emit_unify_diag(s, unify_types(&s.uc, aty, pt), ast.ast_get_span(s.ast_mod, an))
+		mark_esc_first_class(s, s.node_esc[u32(an)])
 	}
 	ret_ty := subst_gen_args(s, op.ret_type, ta_sl) if len(ta_sl) > 0 else op.ret_type
 	if expected != base.INVALID_TYPE {

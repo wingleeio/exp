@@ -1,0 +1,91 @@
+-- Differential conformance test (T0, JS, C99):
+-- External EXP UI #ui.store macro, Signals in Services, pure-EXP glitch-free diamond,
+-- and headless AI TestHost + UiInspector + composable Locator API.
+
+import ui = "exp/ui"
+import dbg = "exp/ui/debug"
+
+struct CartItem
+    sku: String
+    price: Int
+end
+
+#ui.store
+struct CartStore
+    items: List<CartItem> = []
+end
+
+fn cartSum() -> Int ! {CartStore}
+    acc = 0
+    for it in CartStore.items().get() do
+        acc = acc + it.price
+    end
+    acc
+end
+
+fn runStoreCheck() -> Int
+    use handle LiveCartStore([CartItem { sku: "a", price: 100 }])
+    s0 = cartSum()
+    CartStore.updateItems(xs => xs.push(CartItem { sku: "b", price: 250 }))
+    s1 = cartSum()
+    s0 + s1
+end
+
+fn runStaticStoreCheck() -> Int
+    use handle StaticCartStore([CartItem { sku: "x", price: 400 }])
+    CartStore.setItems([])
+    cartSum()
+end
+
+fn runDiamondCheck() -> Int
+    runs = Ref.new(0)
+    last = Ref.new(0)
+    ui.createRoot(do |disp: () -> Unit|
+        src = ui.signal(1)
+        left = ui.computed(do src.get() * 2 + 1 end)
+        right = ui.computed(do src.get() * 3 + 2 end)
+        joined = ui.computed(do left.get() + right.get() end)
+        _ = ui.createEffect(do
+            runs.set(runs.get() + 1)
+            last.set(joined.get())
+        end)
+        for i in 2..=20 do
+            src.set(i)
+        end
+        disp()
+    end)
+    assertEq(runs.get(), 20)
+    last.get()
+end
+
+fn runAiDebugHostCheck()
+    clicks = Ref.new(0)
+    host = dbg.mountHeadless(do
+        root = dbg.allocNodeIn(0, "div", "App/div#0", "app.exp:1:1", "", "root", "", "flex", "", "", "")
+        lbl = dbg.allocNodeIn(root, "text", "App/div#0/text#1", "app.exp:2:5", "", "lbl", "", "", "", "", "Count: 0")
+        btn = dbg.allocNodeIn(root, "button", "App/div#0/button#2", "app.exp:3:5", "", "inc", "", "btn", "", "", "Inc")
+        dbg.setNodeClick(btn, do
+            clicks.set(clicks.get() + 1)
+            dbg.setNodeText(lbl, "Count: {clicks.get()}")
+        end)
+    end)
+    assertEq(host.byRole("button").count(), 1)
+    assert(host.byTestId("inc").inside(host.byTestId("root")).exists())
+    assert(host.byRole("button").and(host.byText("Inc")).exists())
+    assert(not host.byRole("button").not(host.byText("Inc")).exists())
+    beforeSeq = host.log().len()
+    assert(host.click(host.byTestId("inc")))
+    assertEq(host.byTestId("lbl").text(), "Count: 1")
+    delta = host.since(beforeSeq)
+    assert(delta.len() >= 2)
+    assert(host.tree().contains("button[role=button][testId=inc]"))
+    assert(host.snapshotJson().contains("\"Count: 1\""))
+end
+
+fn main()
+    assertEq(runStoreCheck(), 450)
+    assertEq(runStaticStoreCheck(), 400)
+    assertEq(runDiamondCheck(), 103)
+    runAiDebugHostCheck()
+    print("ok")
+end

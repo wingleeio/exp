@@ -111,8 +111,8 @@ compute_expr_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_K
 	case .Format_Part, .String_Interp, .Call, .Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit,
 		.Lambda, .Path_Expr:
 		return compute_compound_expr_width(f, id, kind)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Assign, .Bind_Pattern,
 		.Block, .If_Expr, .Match_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr,
@@ -253,6 +253,9 @@ compute_call_width :: proc(f: ^Formatter, id: base.Node_Id, items: []u32) -> u32
 	}
 	flags := ast.ast_get_flags(f.ast_mod, id)
 	w := get_flat_width(f, base.Node_Id(items[0]))
+	if ast.CALL_FLAG_RECORD_CALL in flags && len(items) == 2 {
+		return add_width(w, add_width(1, get_flat_width(f, base.Node_Id(items[1]))))
+	}
 	if .Is_Trailing_Do in flags && len(items) >= 2 {
 		paren_args := items[1 : len(items) - 1]
 		do_node := base.Node_Id(items[len(items) - 1])
@@ -478,11 +481,13 @@ format_expr :: proc(f: ^Formatter, id: base.Node_Id) {
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Lambda, .Typed_Expr,
 		.Paren_Expr:
 		format_expr_compound(f, id, kind)
+	case .Macro_Invoke:
+		format_macro_invoke(f, id)
 	case .If_Expr, .Match_Expr, .For_Expr, .While_Expr, .Loop_Expr, .Break_Stmt, .Continue_Stmt,
 		.Return_Stmt, .Do_Block, .Handle_Expr:
 		format_stmt(f, id)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Format_Part, .Assign,
 		.Bind_Pattern, .Block, .Match_Arm, .Defer_Stmt, .Use_Bind, .Use_Expr, .Use_Handle,
@@ -765,6 +770,11 @@ format_delim_items_multiline :: proc(
 @(private = "file")
 format_call_tail :: proc(f: ^Formatter, id: base.Node_Id, items: []u32) {
 	flags := ast.ast_get_flags(f.ast_mod, id)
+	if ast.CALL_FLAG_RECORD_CALL in flags && len(items) == 2 {
+		emit_byte(f, ' ')
+		format_expr(f, base.Node_Id(items[1]))
+		return
+	}
 	if .Is_Trailing_Do in flags && len(items) >= 2 {
 		paren_args := items[1 : len(items) - 1]
 		do_node := base.Node_Id(items[len(items) - 1])

@@ -8,6 +8,7 @@ import "exp:core_ir"
 import exp_fmt "exp:fmt"
 import "exp:incremental"
 import "exp:inspect"
+import "exp:macro_host"
 import "exp:server"
 import "exp:t0"
 
@@ -26,9 +27,13 @@ Cli_Command :: enum u8 {
 	Fix,
 	Diff,
 	Inspect,
+	Expand,
+	Macro_Build,
 	Lsp,
 	Mcp,
 }
+
+MAX_CLI_CFGS :: 32
 
 Cli_Args :: struct {
 	cmd:            Cli_Command,
@@ -38,6 +43,8 @@ Cli_Args :: struct {
 	out_dir:        string,
 	entry_name:     string,
 	explain_target: string,
+	cfg_entries:    [MAX_CLI_CFGS]macro_host.Config_KV,
+	cfg_count:      int,
 	json_output:    bool,
 	virtual_clock:  bool,
 	run_t0:         bool,
@@ -48,6 +55,7 @@ Cli_Args :: struct {
 	write_in_place: bool,
 	no_cache:       bool,
 	incremental:    bool,
+	safe_mode:      bool,
 	parse_error:    string,
 }
 
@@ -92,6 +100,12 @@ parse_subcommand :: proc(cmd_str: string) -> Cli_Command {
 	if cmd_str == "inspect" {
 		return .Inspect
 	}
+	if cmd_str == "expand" {
+		return .Expand
+	}
+	if cmd_str == "macro" {
+		return .Macro_Build
+	}
 	if cmd_str == "lsp" {
 		return .Lsp
 	}
@@ -99,6 +113,25 @@ parse_subcommand :: proc(cmd_str: string) -> Cli_Command {
 		return .Mcp
 	}
 	return .None
+}
+
+@(private = "file")
+parse_cfg_flag :: proc(out: ^Cli_Args, raw: string) -> bool {
+	eq := strings.index_byte(raw, '=')
+	if eq <= 0 {
+		out.parse_error = "invalid --cfg value (expected key=value)"
+		return false
+	}
+	if out.cfg_count >= MAX_CLI_CFGS {
+		out.parse_error = "too many --cfg flags"
+		return false
+	}
+	out.cfg_entries[out.cfg_count] = macro_host.Config_KV{
+		key = raw[:eq],
+		val = raw[eq + 1:],
+	}
+	out.cfg_count += 1
+	return true
 }
 
 @(private = "file")
@@ -132,16 +165,35 @@ parse_value_flag :: proc(out: ^Cli_Args, rest: []string, idx: ^int) -> (handled:
 		out.out_dir = rest[idx^]
 		return true, true
 	}
-	if out.cmd == .Build && strings.has_prefix(arg, "--target=") {
+	if (out.cmd == .Build || out.cmd == .Expand) && strings.has_prefix(arg, "--target=") {
 		return true, parse_target_value(out, arg[len("--target="):])
 	}
-	if out.cmd == .Build && arg == "--target" {
+	if (out.cmd == .Build || out.cmd == .Expand) && arg == "--target" {
 		if idx^ + 1 >= len(rest) {
 			out.parse_error = "missing argument for --target"
 			return true, false
 		}
 		idx^ += 1
 		return true, parse_target_value(out, rest[idx^])
+	}
+	if strings.has_prefix(arg, "--cfg=") {
+		return true, parse_cfg_flag(out, arg[len("--cfg="):])
+	}
+	if arg == "--cfg" {
+		if idx^ + 1 >= len(rest) {
+			out.parse_error = "missing argument for --cfg"
+			return true, false
+		}
+		idx^ += 1
+		return true, parse_cfg_flag(out, rest[idx^])
+	}
+	if out.cmd == .Macro_Build && strings.has_prefix(arg, "--out=") {
+		out.out_dir = arg[len("--out="):]
+		return true, true
+	}
+	if out.cmd == .Macro_Build && strings.has_prefix(arg, "--module=") {
+		out.entry_name = arg[len("--module="):]
+		return true, true
 	}
 	if out.cmd == .Eval && strings.has_prefix(arg, "--entry=") {
 		out.entry_name = arg[len("--entry="):]
@@ -207,6 +259,14 @@ parse_cmd_flag :: proc(out: ^Cli_Args, rest: []string, idx: ^int) -> bool {
 	}
 	if arg == "--write" && (out.cmd == .Fmt || out.cmd == .Fix) {
 		out.write_in_place = true
+		return true
+	}
+	if arg == "--update-lock" && out.cmd == .Macro_Build {
+		out.write_in_place = true
+		return true
+	}
+	if arg == "--safe" {
+		out.safe_mode = true
 		return true
 	}
 	out.parse_error = "unknown flag"
@@ -286,6 +346,12 @@ parse_cli_args :: proc(args: []string) -> Cli_Args {
 		return out
 	}
 	rest := args[2:]
+	if cmd == .Macro_Build {
+		if len(rest) == 0 || rest[0] != "build" {
+			return Cli_Args{cmd = .None, parse_error = "usage: exp macro build <dir>"}
+		}
+		rest = rest[1:]
+	}
 	for i := 0; i < len(rest); i += 1 {
 		arg := rest[i]
 		if len(arg) > 0 && arg[0] == '-' {
@@ -302,7 +368,7 @@ parse_cli_args :: proc(args: []string) -> Cli_Args {
 	return out
 }
 
-@(private = "file")
+@(private = "package")
 write_all_stdout :: proc(data: []u8) {
 	if len(data) > 0 {
 		_, _ = os.write(os.stdout, data)
@@ -322,21 +388,23 @@ write_help_text :: proc() {
 		os.stdout,
 		"Usage: exp <command> [options] [args]\n\n" +
 		"Commands:\n" +
-		"  check [--json] <file>                           Typecheck and report diagnostics\n" +
-		"  build <file> [--target=js|c] [--out-dir <dir>] [--virtual-clock] [--stats]\n" +
-		"        [--no-cache]                              Compile to JS or C99 (.c)\n" +
-		"  eval <file> [--entry <name>]                    Evaluate via T0 Core IR oracle\n" +
+		"  check [--json] [--cfg k=v] [--safe] <file>      Typecheck and report diagnostics\n" +
+		"  build <file> [--target=js|c] [--out-dir <dir>] [--cfg k=v] [--safe]\n" +
+		"        [--virtual-clock] [--stats] [--no-cache]  Compile to JS or C99 (.c)\n" +
+		"  eval <file> [--entry <name>] [--cfg k=v]        Evaluate via T0 Core IR oracle\n" +
+		"  expand <file> [--target=js|c] [--cfg k=v]       Print macro-expanded EXP source\n" +
+		"  macro build <dir> [--out=f.wasm] [--write]      Compile Odin macro package to .wasm\n" +
 		"  sig <file>                                      Print top-level function signatures\n" +
-		"  diff [--json] <old.exp> <new.exp>               Diff exported signatures & effects\n" +
+		"  diff [--json] <old> <new>                       Diff signatures, effects, or macro locks\n" +
 		"  fmt [--check | --write] <file>                  Format source canonically\n" +
-		"  fix [--check | --write] <file>                  Apply safe fixes and format\n" +
+		"  fix [--check | --write] <file>                  Apply safe & macro fixes and format\n" +
 		"  test <file>                                     Run test(...) blocks via T0\n" +
 		"  explain <code_or_file>                          Explain diagnostic code(s)\n" +
 		"  stats [--incremental] [--out-dir <dir>] <file>  Print JSON work & memory counters\n" +
 		"  inspect [--run-t0] [--virtual-clock] [--no-c] [--core-ir] <file>\n" +
 		"                                                  Print JSON tokens, hovers & outputs\n" +
-		"  lsp                                             Run Language Server over stdio\n" +
-		"  mcp                                             Run MCP tool server over stdio\n" +
+		"  lsp [--safe]                                    Run Language Server over stdio\n" +
+		"  mcp [--safe]                                    Run MCP tool server over stdio\n" +
 		"  --version | --help                              Show version or help\n",
 	)
 }
@@ -429,7 +497,7 @@ format_diags_human :: proc(diags: []Module_Diag, out: ^base.Byte_Builder) -> boo
 	return ok
 }
 
-@(private = "file")
+@(private = "package")
 print_human_diags_stderr :: proc(diags: []Module_Diag, scratch: mem.Allocator) {
 	if len(diags) == 0 {
 		return
@@ -485,6 +553,18 @@ push_counters_json :: proc(bb: ^base.Byte_Builder, c: base.Work_Counters) -> boo
 	ok = ok && base.push_u64(bb, c.specialized_handler_calls)
 	ok = ok && base.push_string(bb, ",\"unspecialized_handler_calls\":")
 	ok = ok && base.push_u64(bb, c.unspecialized_handler_calls)
+	ok = ok && base.push_string(bb, ",\"macro_invocations\":")
+	ok = ok && base.push_u64(bb, c.macro_invocations)
+	ok = ok && base.push_string(bb, ",\"macro_cache_hits\":")
+	ok = ok && base.push_u64(bb, c.macro_cache_hits)
+	ok = ok && base.push_string(bb, ",\"macro_rechecks\":")
+	ok = ok && base.push_u64(bb, c.macro_rechecks)
+	ok = ok && base.push_string(bb, ",\"macro_wasm_fuel_used\":")
+	ok = ok && base.push_u64(bb, c.macro_wasm_fuel_used)
+	ok = ok && base.push_string(bb, ",\"macro_ast_nodes_emitted\":")
+	ok = ok && base.push_u64(bb, c.macro_ast_nodes_emitted)
+	ok = ok && base.push_string(bb, ",\"macro_wasm_bytes_loaded\":")
+	ok = ok && base.push_u64(bb, c.macro_wasm_bytes_loaded)
 	return ok && base.push_byte(bb, '}')
 }
 
@@ -533,7 +613,13 @@ write_build_artifact :: proc(dir: string, name: string, data: []u8, alloc: mem.A
 
 @(private = "file")
 cmd_check :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
-	res := compile_file(sess, parsed.file_path, Compile_Options{collect_edits = true})
+	p := parsed
+	opts := Compile_Options{
+		collect_edits = true,
+		cfg_entries   = p.cfg_entries[:p.cfg_count],
+		safe_mode     = p.safe_mode,
+	}
+	res := compile_file(sess, p.file_path, opts)
 	if parsed.json_output {
 		bb: base.Byte_Builder
 		base.builder_init(&bb, sess.lifetimes.pass_scratch)
@@ -562,24 +648,41 @@ resolve_build_out_dir_and_stem :: proc(parsed: Cli_Args) -> (out_dir: string, st
 }
 
 @(private = "file")
+compute_cli_cfg_hash :: proc(p: ^Cli_Args) -> u64 {
+	h := u64(14695981039346656037)
+	if p.safe_mode {
+		h = macro_host.fnv64_str(h, "safe=1;")
+	}
+	for kv in p.cfg_entries[:p.cfg_count] {
+		h = macro_host.fnv64_str(h, kv.key)
+		h = macro_host.fnv64_str(h, "=")
+		h = macro_host.fnv64_str(h, kv.val)
+		h = macro_host.fnv64_str(h, ";")
+	}
+	return h
+}
+
+@(private = "file")
 build_js_target :: proc(
 	sess: ^Compile_Session,
 	parsed: Cli_Args,
 	out_dir: string,
 	stem: string,
 ) -> (res: Compile_Result, cache_hit: bool, exit_code: int) {
+	p := parsed
+	cfg_h := compute_cli_cfg_hash(&p)
 	comp := sess.lifetimes.compilation
 	js_name := fmt_concat2(comp, stem, ".mjs")
 	map_name := fmt_concat2(comp, stem, ".mjs.map")
 	dts_name := fmt_concat2(comp, stem, ".d.ts")
 	dmts_name := fmt_concat2(comp, stem, ".d.mts")
-	if !parsed.no_cache && build_cache_is_hit(
+	if !p.no_cache && build_cache_is_hit(
 		sess, out_dir, stem, js_name, map_name, dts_name, dmts_name,
-		parsed.file_path, parsed.virtual_clock,
+		p.file_path, p.virtual_clock, cfg_h,
 	) {
 		hit_res := Compile_Result{
 			ok        = true,
-			root_path = parsed.file_path,
+			root_path = p.file_path,
 			mem_stats = snapshot_mem_stats(sess),
 		}
 		return hit_res, true, 0
@@ -590,10 +693,12 @@ build_js_target :: proc(
 		emit_source_map = true,
 		emit_dts        = true,
 		need_core_ir    = true,
-		virtual_clock   = parsed.virtual_clock,
+		virtual_clock   = p.virtual_clock,
+		cfg_entries     = p.cfg_entries[:p.cfg_count],
+		safe_mode       = p.safe_mode,
 		js_file_name    = js_name,
 	}
-	res = compile_file(sess, parsed.file_path, opts)
+	res = compile_file(sess, p.file_path, opts)
 	if !res.ok {
 		return res, false, 1
 	}
@@ -611,10 +716,10 @@ build_js_target :: proc(
 		_, _ = os.write_string(os.stderr, "error: failed to write build output file\n")
 		return res, false, 1
 	}
-	if !parsed.no_cache {
+	if !p.no_cache {
 		base.lifetimes_reset_scratch(&sess.lifetimes, false)
 		_ = build_cache_write(
-			out_dir, stem, parsed.file_path, parsed.virtual_clock, res.inputs, scratch,
+			out_dir, stem, p.file_path, p.virtual_clock, res.inputs, scratch, cfg_h,
 		)
 	}
 	return res, false, 0
@@ -629,10 +734,13 @@ build_c_target :: proc(
 ) -> (res: Compile_Result, cache_hit: bool, exit_code: int) {
 	comp := sess.lifetimes.compilation
 	c_name := fmt_concat2(comp, stem, ".c")
+	p := parsed
 	opts := Compile_Options{
 		target       = .C,
 		emit_c       = true,
 		need_core_ir = true,
+		cfg_entries  = p.cfg_entries[:p.cfg_count],
+		safe_mode    = p.safe_mode,
 		c_file_name  = c_name,
 	}
 	res = compile_file(sess, parsed.file_path, opts)
@@ -740,7 +848,13 @@ resolve_eval_entry :: proc(res: ^Compile_Result, requested: string) -> (base.Fun
 
 @(private = "file")
 cmd_eval :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
-	res := compile_file(sess, parsed.file_path, Compile_Options{need_core_ir = true})
+	p := parsed
+	opts := Compile_Options{
+		need_core_ir = true,
+		cfg_entries  = p.cfg_entries[:p.cfg_count],
+		safe_mode    = p.safe_mode,
+	}
+	res := compile_file(sess, p.file_path, opts)
 	if !res.ok {
 		print_human_diags_stderr(res.diags, sess.lifetimes.pass_scratch)
 		return 1
@@ -829,16 +943,71 @@ cmd_fmt :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 }
 
 @(private = "file")
+apply_macro_diag_edits :: proc(
+	sess: ^Compile_Session,
+	parsed: ^Cli_Args,
+	src: string,
+	alloc: mem.Allocator,
+) -> string {
+	opts := Compile_Options{
+		collect_edits = true,
+		cfg_entries   = parsed.cfg_entries[:parsed.cfg_count],
+		safe_mode     = parsed.safe_mode,
+	}
+	res := compile_file(sess, parsed.file_path, opts)
+	edits := make([dynamic]base.Text_Edit, alloc)
+	for md in res.diags {
+		if md.diag.code != .E0078_Macro_Diagnostic && md.diag.code != .W0011_Macro_Warning {
+			continue
+		}
+		for ed in md.diag.edits {
+			if int(ed.span.end_bytes) <= len(src) && ed.span.start_bytes <= ed.span.end_bytes {
+				append(&edits, ed)
+			}
+		}
+	}
+	if len(edits) == 0 {
+		return src
+	}
+	for i := 1; i < len(edits); i += 1 {
+		cur := edits[i]
+		j := i - 1
+		for j >= 0 && edits[j].span.start_bytes > cur.span.start_bytes {
+			edits[j + 1] = edits[j]
+			j -= 1
+		}
+		edits[j + 1] = cur
+	}
+	sb: base.Byte_Builder
+	base.builder_init(&sb, alloc)
+	cursor: u32 = 0
+	for ed in edits {
+		if ed.span.start_bytes < cursor {
+			continue
+		}
+		_ = base.push_string(&sb, src[cursor:ed.span.start_bytes])
+		_ = base.push_string(&sb, ed.replacement)
+		cursor = ed.span.end_bytes
+	}
+	if int(cursor) < len(src) {
+		_ = base.push_string(&sb, src[cursor:])
+	}
+	return base.get_builder_string(&sb)
+}
+
+@(private = "package")
 cmd_fix :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
+	p := parsed
 	comp := sess.lifetimes.compilation
 	scratch := sess.lifetimes.pass_scratch
-	raw, r_err := os.read_entire_file(parsed.file_path, comp)
+	raw, r_err := os.read_entire_file(p.file_path, comp)
 	if r_err != nil {
 		_, _ = os.write_string(os.stderr, "error: cannot read source file\n")
 		return 1
 	}
 	src := string(raw)
-	fixed, _, ok_f := server.fix_source_with_sema(src, comp, comp, scratch)
+	pre_fixed := apply_macro_diag_edits(sess, &p, src, comp)
+	fixed, _, ok_f := server.fix_source_with_sema(pre_fixed, comp, comp, scratch)
 	if !ok_f {
 		_, _ = os.write_string(os.stderr, "error: cannot fix file with syntax errors\n")
 		return 1
@@ -865,6 +1034,65 @@ cmd_fix :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 }
 
 @(private = "file")
+diff_macro_lock_files :: proc(
+	old_text: string,
+	new_text: string,
+	json_out: bool,
+	alloc: mem.Allocator,
+) -> int {
+	old_pol := macro_host.default_project_policy("")
+	new_pol := macro_host.default_project_policy("")
+	macro_host.parse_macro_lock(&old_pol, old_text, alloc)
+	macro_host.parse_macro_lock(&new_pol, new_text, alloc)
+	bb: base.Byte_Builder
+	base.builder_init(&bb, alloc)
+	if json_out {
+		_ = base.push_byte(&bb, '[')
+	}
+	first := true
+	for ne in new_pol.lock_entries {
+		found := false
+		for oe in old_pol.lock_entries {
+			if oe.module_name == ne.module_name {
+				found = true
+				if oe.sha256_hex != ne.sha256_hex {
+					if json_out {
+						if !first { _ = base.push_byte(&bb, ',') }
+						first = false
+						_ = base.push_string(&bb, "{\"module\":")
+						_ = base.push_json_string(&bb, ne.module_name)
+						_ = base.push_string(&bb, ",\"kind\":\"macro_hash_changed\"}")
+					} else {
+						_ = base.push_string(&bb, "~ macro ")
+						_ = base.push_string(&bb, ne.module_name)
+						_ = base.push_string(&bb, ": sha256 changed\n")
+					}
+				}
+				break
+			}
+		}
+		if !found {
+			if json_out {
+				if !first { _ = base.push_byte(&bb, ',') }
+				first = false
+				_ = base.push_string(&bb, "{\"module\":")
+				_ = base.push_json_string(&bb, ne.module_name)
+				_ = base.push_string(&bb, ",\"kind\":\"macro_added\"}")
+			} else {
+				_ = base.push_string(&bb, "+ macro ")
+				_ = base.push_string(&bb, ne.module_name)
+				_ = base.push_byte(&bb, '\n')
+			}
+		}
+	}
+	if json_out {
+		_ = base.push_string(&bb, "]\n")
+	}
+	write_all_stdout(base.get_bytes(&bb))
+	return 0
+}
+
+@(private = "file")
 cmd_diff :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 	comp := sess.lifetimes.compilation
 	scratch := sess.lifetimes.pass_scratch
@@ -877,6 +1105,10 @@ cmd_diff :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 	if err2 != nil {
 		_, _ = os.write_string(os.stderr, "error: cannot read new file\n")
 		return 1
+	}
+	if strings.has_suffix(parsed.file_path, ".lock") ||
+		strings.has_suffix(parsed.file_path_2, ".lock") {
+		return diff_macro_lock_files(string(old_raw), string(new_raw), parsed.json_output, comp)
 	}
 	diffs, ok_d := incremental.diff_sources(string(old_raw), string(new_raw), comp, scratch)
 	if !ok_d {
@@ -980,19 +1212,21 @@ cmd_explain :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 
 @(private = "file")
 cmd_stats :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
-	out_dir, stem := resolve_build_out_dir_and_stem(parsed)
+	p := parsed
+	cfg_h := compute_cli_cfg_hash(&p)
+	out_dir, stem := resolve_build_out_dir_and_stem(p)
 	comp := sess.lifetimes.compilation
 	js_name := fmt_concat2(comp, stem, ".mjs")
 	map_name := fmt_concat2(comp, stem, ".mjs.map")
 	dts_name := fmt_concat2(comp, stem, ".d.ts")
 	dmts_name := fmt_concat2(comp, stem, ".d.mts")
 	res: Compile_Result
-	if parsed.incremental && build_cache_is_hit(
-		sess, out_dir, stem, js_name, map_name, dts_name, dmts_name, parsed.file_path, false,
+	if p.incremental && build_cache_is_hit(
+		sess, out_dir, stem, js_name, map_name, dts_name, dmts_name, p.file_path, false, cfg_h,
 	) {
 		res = Compile_Result{
 			ok        = true,
-			root_path = parsed.file_path,
+			root_path = p.file_path,
 			mem_stats = snapshot_mem_stats(sess),
 		}
 	} else {
@@ -1001,9 +1235,11 @@ cmd_stats :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 			emit_source_map = true,
 			emit_dts        = true,
 			need_core_ir    = true,
+			cfg_entries     = p.cfg_entries[:p.cfg_count],
+			safe_mode       = p.safe_mode,
 			js_file_name    = js_name,
 		}
-		res = compile_file(sess, parsed.file_path, opts)
+		res = compile_file(sess, p.file_path, opts)
 	}
 	sb: base.Byte_Builder
 	base.builder_init(&sb, sess.lifetimes.pass_scratch)
@@ -1092,6 +1328,10 @@ run_cli :: proc(args: []string) -> int {
 		rc = cmd_diff(&sess, parsed)
 	case .Inspect:
 		rc = cmd_inspect(&sess, parsed)
+	case .Expand:
+		rc = cmd_expand(&sess, parsed)
+	case .Macro_Build:
+		rc = cmd_macro_build(&sess, parsed)
 	case .None, .Help, .Version, .Lsp, .Mcp:
 		rc = 1
 	}

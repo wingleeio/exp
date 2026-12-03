@@ -7,7 +7,7 @@ import "core:strings"
 import "exp:base"
 
 BUILD_CACHE_FILE_NAME :: ".exp-build-cache"
-BUILD_CACHE_MAGIC     :: "exp-cache-v1"
+BUILD_CACHE_MAGIC     :: "exp-cache-v2"
 
 @(private = "file")
 push_u64_hex16 :: proc(bb: ^base.Byte_Builder, val: u64) -> bool {
@@ -95,13 +95,15 @@ verify_cache_header :: proc(
 	stem: string,
 	abs_entry: string,
 	virtual_clock: bool,
+	cfg_hash: u64,
 ) -> bool {
 	l0, ok0 := next_cache_line(text, pos)
 	l1, ok1 := next_cache_line(text, pos)
 	l2, ok2 := next_cache_line(text, pos)
 	l3, ok3 := next_cache_line(text, pos)
 	l4, ok4 := next_cache_line(text, pos)
-	if !(ok0 && ok1 && ok2 && ok3 && ok4) {
+	l5, ok5 := next_cache_line(text, pos)
+	if !(ok0 && ok1 && ok2 && ok3 && ok4 && ok5) {
 		return false
 	}
 	if l0 != BUILD_CACHE_MAGIC {
@@ -120,7 +122,11 @@ verify_cache_header :: proc(
 	if !strings.has_prefix(l4, "entry=") || l4[len("entry="):] != abs_entry {
 		return false
 	}
-	return true
+	if !strings.has_prefix(l5, "cfg=") {
+		return false
+	}
+	got_cfg, ok_cfg := parse_u64_hex16(l5[len("cfg="):])
+	return ok_cfg && got_cfg == cfg_hash
 }
 
 @(private = "package")
@@ -134,6 +140,7 @@ build_cache_is_hit :: proc(
 	dmts_name: string,
 	entry_path: string,
 	virtual_clock: bool,
+	cfg_hash: u64 = 0,
 ) -> bool {
 	comp := sess.lifetimes.compilation
 	if !outputs_all_exist(out_dir, js_name, map_name, dts_name, dmts_name, comp) {
@@ -153,7 +160,7 @@ build_cache_is_hit :: proc(
 	}
 	text := string(raw)
 	pos := 0
-	if !verify_cache_header(text, &pos, stem, abs_entry, virtual_clock) {
+	if !verify_cache_header(text, &pos, stem, abs_entry, virtual_clock, cfg_hash) {
 		return false
 	}
 	checked: u32 = 0
@@ -196,6 +203,7 @@ build_cache_write :: proc(
 	virtual_clock: bool,
 	inputs: []Build_Input_Hash,
 	scratch: mem.Allocator,
+	cfg_hash: u64 = 0,
 ) -> bool {
 	if len(inputs) == 0 {
 		return false
@@ -217,6 +225,8 @@ build_cache_write :: proc(
 		base.push_byte(&bb, '\n')
 	ok = ok && base.push_string(&bb, "vclock=1\n" if virtual_clock else "vclock=0\n")
 	ok = ok && base.push_string(&bb, "entry=") && base.push_string(&bb, abs_entry) &&
+		base.push_byte(&bb, '\n')
+	ok = ok && base.push_string(&bb, "cfg=") && push_u64_hex16(&bb, cfg_hash) &&
 		base.push_byte(&bb, '\n')
 	for inp in inputs {
 		ok = ok && push_u64_hex16(&bb, inp.content_hash) && base.push_byte(&bb, ' ') &&

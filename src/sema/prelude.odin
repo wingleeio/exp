@@ -263,6 +263,7 @@ Prelude_Syms :: struct {
 	s_tail:          base.Str_Id,
 	s_inline_blocks: base.Str_Id,
 	s_extern:        base.Str_Id,
+	s_macro:         base.Str_Id,
 	s_js:            base.Str_Id,
 	s_module:        base.Str_Id,
 	s_global:        base.Str_Id,
@@ -448,6 +449,7 @@ prelude_syms_init_methods_b :: proc(ps: ^Prelude_Syms, it: ^base.String_Interner
 	ps.s_tail = intern_req(it, "tail", ok)
 	ps.s_inline_blocks = intern_req(it, "inline_blocks", ok)
 	ps.s_extern = intern_req(it, "extern", ok)
+	ps.s_macro = intern_req(it, "macro", ok)
 	ps.s_js = intern_req(it, "js", ok)
 	ps.s_module = intern_req(it, "module", ok)
 	ps.s_global = intern_req(it, "global", ok)

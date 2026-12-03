@@ -770,3 +770,153 @@ end
 	p_ok, c_ok, _, vres := run_check_and_lower(&e, src, base.Module_Id(1), "many_locals_resume")
 	testing.expect(t, p_ok && c_ok && vres.ok)
 }
+
+@(test)
+test_macro_decl_registration_and_runtime_call_rejection :: proc(t: ^testing.T) {
+	decl_src := `
+#macro(
+    package: "./macros/ui",
+    entry: "ui_component",
+    kind: "attribute",
+    targets: ["fn"],
+    phases: ["syntax", "semantic", "specialize"],
+)
+export fn component(shadow: Bool)
+end
+
+#macro(kind: "inert", targets: ["effect_op"])
+export fn reactive()
+end
+
+export fn helper(x: Int) -> Int
+    x + 1
+end
+`
+	e: Sema_Test_Env
+	testing.expect(t, env_init(&e, decl_src))
+	defer env_destroy(t, &e)
+	p_ok, c_ok, core_mod, vres := run_check_and_lower(&e, decl_src, base.Module_Id(1), "macro_mod")
+	testing.expect(t, p_ok && c_ok && vres.ok)
+	testing.expect_value(t, e.sema_ctx.macro_defs.count, u32(3))
+	testing.expect_value(t, e.sema_ctx.macro_defs.items[1].kind, Macro_Kind.Attribute)
+	testing.expect(t, .Semantic_Transform in e.sema_ctx.macro_defs.items[1].phases)
+	testing.expect(t, .Specialize in e.sema_ctx.macro_defs.items[1].phases)
+	testing.expect_value(t, e.sema_ctx.macro_defs.items[2].kind, Macro_Kind.Inert)
+	testing.expect_value(t, len(core_mod.funcs), 2)
+
+	bad_call := `
+#macro(package: "./m", entry: "x", kind: "attribute")
+export fn myMacro(flag: Bool)
+end
+fn main()
+    _ = myMacro(true)
+end
+`
+	expect_error_code(t, bad_call, .E0070_Macro_Called_As_Value, "macro_runtime_call")
+
+	bad_body := `
+#macro(package: "./m", entry: "x", kind: "attribute")
+export fn badMacro() -> Int
+    42
+end
+`
+	expect_error_code(t, bad_body, .E0019_Invalid_Attribute, "macro_nonempty_body")
+}
+
+@(test)
+test_record_calls_generic_named_record_and_field_escape :: proc(t: ^testing.T) {
+	good := `
+struct Point
+    x: Int
+    y: Int
+end
+
+type BoxProps<c> = {
+    label: String = ""
+    children: () -> c
+}
+
+fn renderBox<c>(props: BoxProps<c>) -> c
+    props.children()
+end
+
+type TxOpts = {
+    timeout: Int = 5000
+    setup: () -> ()
+    onDone: () -> ()
+}
+
+fn runTx(opts: TxOpts) -> () -> ()
+    opts.setup()
+    opts.onDone
+end
+
+fn main() -> Int
+    p = Point { x: 10, y: 20 }
+    Point { x, y } = p
+    count = 0
+    saved = runTx {
+        setup: do
+            count = count + x
+            count = count + y
+        end,
+        onDone: => (),
+    }
+    saved()
+    renderBox {
+        label: "sum",
+        children: do
+            count + 12
+        end,
+    }
+end
+`
+	e: Sema_Test_Env
+	testing.expect(t, env_init(&e, good))
+	defer env_destroy(t, &e)
+	p_ok, c_ok, _, vres := run_check_and_lower(&e, good, base.Module_Id(1), "rec_call_ok")
+	testing.expect(t, p_ok && c_ok && vres.ok)
+}
+
+@(test)
+test_record_field_escape_rejection :: proc(t: ^testing.T) {
+	bad_outer_write := `
+type BtnProps = {
+    label: String
+    onClick: () -> ()
+}
+fn registerBtn(props: BtnProps) -> Ref<() -> ()>
+    Ref.new(props.onClick)
+end
+fn main()
+    count = 0
+    _ = registerBtn {
+        label: "Inc",
+        onClick: do
+            count = count + 1
+        end,
+    }
+end
+`
+	expect_error_code(t, bad_outer_write, .E0048_Closure_Assigns_Outer_Local, "rec_esc_outer_write")
+
+	bad_scoped_cap := `
+type BtnProps = {
+    onClick: () -> ()
+}
+fn registerBtn(props: BtnProps) -> Ref<() -> ()>
+    Ref.new(props.onClick)
+end
+fn main() -> Int
+    escape do |exit|
+        _ = registerBtn {
+            onClick: do
+                exit(1)
+            end,
+        }
+        0
+    end
+end
+`
+	expect_error_code(t, bad_scoped_cap, .E0047_Escaped_Scoped_Capability, "rec_esc_scoped_cap")
+}

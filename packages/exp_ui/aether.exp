@@ -1,0 +1,198 @@
+-- exp/ui/aether: Native C99 / Arena Scene Graph target runtime for macro-specialized EXP UI.
+-- Zero HTML, zero CSS parser, zero DOM, zero JS: compiles to standalone native C99!
+
+export struct AetherLayoutStyle
+    dir: Int
+    gap: Int
+    pad: Int
+    alignCenter: Bool
+    fontSize: Int
+    bold: Bool
+    variant: Int
+end
+
+export struct AetherNode
+    id: Int
+    kind: Int
+    parent: Int
+    style: AetherLayoutStyle
+    mut text: String
+    mut onPress: Option<() -> Unit>
+end
+
+export struct AetherScene
+    mut nextId: Int
+    mut nodes: List<AetherNode>
+end
+
+struct AetherRuntime
+    mut active: Option<AetherScene>
+    mut parentId: Int
+end
+
+aeRt = AetherRuntime { active: None, parentId: 0 }
+
+export fn newScene() -> AetherScene
+    AetherScene { nextId: 1, nodes: [] }
+end
+
+export fn defaultStyle() -> AetherLayoutStyle
+    AetherLayoutStyle {
+        dir: 0,
+        gap: 0,
+        pad: 0,
+        alignCenter: false,
+        fontSize: 14,
+        bold: false,
+        variant: 0,
+    }
+end
+
+fn pushNode(kind: Int, parent: Int, style: AetherLayoutStyle, text: String) -> Int
+    match aeRt.active with
+        None then 0
+        Some(sc) then
+            nid = sc.nextId
+            sc.nextId = nid + 1
+            nd = AetherNode {
+                id: nid,
+                kind: kind,
+                parent: parent,
+                style: style,
+                text: text,
+                onPress: None,
+            }
+            sc.nodes = sc.nodes.push(nd)
+            nid
+    end
+end
+
+export fn currentParent() -> Int
+    aeRt.parentId
+end
+
+export fn allocContainer(parent: Int, style: AetherLayoutStyle) -> Int
+    pushNode(1, parent, style, "")
+end
+
+export fn allocText(parent: Int, style: AetherLayoutStyle, text: String) -> Int
+    pushNode(2, parent, style, text)
+end
+
+export fn allocButton(parent: Int, style: AetherLayoutStyle, label: String) -> Int
+    pushNode(3, parent, style, label)
+end
+
+export fn withParent(parentId: Int, body: () -> Unit ! e) ! e
+    prev = aeRt.parentId
+    aeRt.parentId = parentId
+    defer do
+        aeRt.parentId = prev
+    end
+    body()
+end
+
+export fn setText(nodeId: Int, text: String)
+    match aeRt.active with
+        None then ()
+        Some(sc) then
+            for nd in sc.nodes do
+                if nd.id == nodeId then
+                    nd.text = text
+                    return ()
+                end
+            end
+    end
+end
+
+export fn onPress(nodeId: Int, cb: () -> Unit)
+    match aeRt.active with
+        None then ()
+        Some(sc) then
+            for nd in sc.nodes do
+                if nd.id == nodeId then
+                    nd.onPress = Some(cb)
+                    return ()
+                end
+            end
+    end
+end
+
+export fn mountAether(body: () -> Unit ! e) -> AetherScene ! e
+    sc = newScene()
+    prevSc = aeRt.active
+    prevP = aeRt.parentId
+    aeRt.active = Some(sc)
+    aeRt.parentId = 0
+    defer do
+        aeRt.active = prevSc
+        aeRt.parentId = prevP
+    end
+    body()
+    sc
+end
+
+export fn press(sc: AetherScene, nodeId: Int)
+    prevSc = aeRt.active
+    aeRt.active = Some(sc)
+    defer do
+        aeRt.active = prevSc
+    end
+    for nd in sc.nodes do
+        if nd.id == nodeId then
+            match nd.onPress with
+                Some(cb) then cb()
+                None then ()
+            end
+            return ()
+        end
+    end
+end
+
+export fn pressByLabel(sc: AetherScene, label: String) -> Bool
+    prevSc = aeRt.active
+    aeRt.active = Some(sc)
+    defer do
+        aeRt.active = prevSc
+    end
+    for nd in sc.nodes do
+        if nd.kind == 3 and nd.text == label then
+            match nd.onPress with
+                Some(cb) then
+                    cb()
+                    return true
+                None then return false
+            end
+        end
+    end
+    false
+end
+
+export fn firstText(sc: AetherScene) -> String
+    for nd in sc.nodes do
+        if nd.kind == 2 then
+            return nd.text
+        end
+    end
+    ""
+end
+
+export fn nodeCount(sc: AetherScene) -> Int
+    sc.nodes.len()
+end
+
+export fn dumpScene(sc: AetherScene) -> String
+    parts: List<String> = []
+    for nd in sc.nodes do
+        kName = if nd.kind == 1 then
+            "box"
+        else if nd.kind == 2 then
+            "text"
+        else
+            "button"
+        end
+        dName = if nd.style.dir == 1 then "col" else "row" end
+        parts = parts.push("{kName}#{nd.id}(p={nd.parent},dir={dName},gap={nd.style.gap},fs={nd.style.fontSize},txt=\"{nd.text}\")")
+    end
+    parts.join("\n")
+end

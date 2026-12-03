@@ -84,11 +84,44 @@ current_fn_scope_base :: proc(s: ^Sema) -> u32 {
 	return 0
 }
 
-find_local_in_scopes :: proc(s: ^Sema, name: base.Str_Id) -> (Local_Sym, u32, bool) {
+node_syntax_ctx :: proc(s: ^Sema, node: base.Node_Id) -> base.Syntax_Ctx_Id {
+	if s.ast_mod.node_provenance.len_count == 0 || node == base.INVALID_NODE {
+		return base.SYNTAX_CTX_ROOT
+	}
+	if prov, ok := ast.ast_find_provenance(s.ast_mod, node); ok {
+		return prov.syntax_ctx
+	}
+	return base.SYNTAX_CTX_ROOT
+}
+
+@(private = "file")
+syntax_ctx_compatible :: proc(
+	s: ^Sema,
+	def_ctx: base.Syntax_Ctx_Id,
+	use_ctx: base.Syntax_Ctx_Id,
+) -> bool {
+	if def_ctx == use_ctx || s.ast_mod.syntax_ctxs.len_count == 0 {
+		return true
+	}
+	de, _ := ast.ast_get_syntax_ctx(s.ast_mod, def_ctx)
+	ue, _ := ast.ast_get_syntax_ctx(s.ast_mod, use_ctx)
+	if de.kind == .Def_Site || ue.kind == .Def_Site {
+		return de.kind == .Def_Site && ue.kind == .Def_Site &&
+			de.expansion_id == ue.expansion_id
+	}
+	return true
+}
+
+find_local_in_scopes :: proc(
+	s: ^Sema,
+	name: base.Str_Id,
+	use_ctx := base.SYNTAX_CTX_ROOT,
+) -> (Local_Sym, u32, bool) {
 	base_idx := current_fn_scope_base(s)
+	has_hyg := s.ast_mod.syntax_ctxs.len_count > 0
 	for i := int(s.scopes.count) - 1; i >= int(base_idx); i -= 1 {
 		se := s.scopes.items[i]
-		if se.name == name {
+		if se.name == name && (!has_hyg || syntax_ctx_compatible(s, se.syntax_ctx, use_ctx)) {
 			return se.local_sym, se.depth, true
 		}
 	}
@@ -121,8 +154,9 @@ declare_local :: proc(
 ) -> Local_Sym {
 	is_ref := false
 	prev_loc := INVALID_LOCAL
+	decl_ctx := node_syntax_ctx(s, decl_node)
 	if !is_ignored_var_name(s, name) {
-		if existing, _, found := find_local_in_scopes(s, name); found {
+		if existing, _, found := find_local_in_scopes(s, name, decl_ctx); found {
 			if allow_refinement {
 				if scrut, is_sc := find_enclosing_scrutinee_refinement(s, name); is_sc {
 					is_ref = true
@@ -160,6 +194,7 @@ declare_local :: proc(
 			name          = name,
 			local_sym     = lsym,
 			depth         = s.scope_frames.count,
+			syntax_ctx    = decl_ctx,
 			is_refinement = is_ref,
 			shadowed_prev = prev_loc,
 		})
@@ -343,8 +378,8 @@ infer_stmt :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> base
 	case .Defer_Stmt:
 		s.has_any_defer = true
 		return infer_defer_stmt(s, node)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -410,7 +445,8 @@ infer_assign_ident :: proc(
 ) -> base.Type_Id {
 	span := ast.ast_get_span(s.ast_mod, assign_node)
 	name := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, ident_node).a))
-	if existing, _, found := find_local_in_scopes(s, name); found {
+	use_ctx := node_syntax_ctx(s, ident_node)
+	if existing, _, found := find_local_in_scopes(s, name, use_ctx); found {
 		if annot_ty != base.INVALID_TYPE {
 			emit_sema_error(
 				s, .E0034_Variable_Shadowing, span, "cannot redeclare existing local variable",
@@ -681,6 +717,45 @@ infer_assign_stmt :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 }
 
 @(private = "file")
+propagate_pat_esc :: proc(s: ^Sema, pat: base.Node_Id, rhs_esc: Esc_Node_Id) {
+	if pat == base.INVALID_NODE || rhs_esc == INVALID_ESC_NODE {
+		return
+	}
+	k := ast.ast_get_kind(s.ast_mod, pat)
+	d := ast.ast_get_data(s.ast_mod, pat)
+	if k == .Pat_Ident {
+		if s.node_res[u32(pat)].kind == .Local {
+			loc := s.locals.items[s.node_res[u32(pat)].id]
+			add_esc_flow_edge(s, rhs_esc, loc.esc_node)
+		}
+		return
+	}
+	if k == .Pat_Record {
+		for raw in ast.ast_get_extra_slice(s.ast_mod, d.a, d.b) {
+			fn_node := base.Node_Id(raw)
+			if ast.ast_get_kind(s.ast_mod, fn_node) != .Pat_Record_Field {
+				continue
+			}
+			fd := ast.ast_get_data(s.ast_mod, fn_node)
+			fname := map_ast_str(s, base.Str_Id(fd.a))
+			fe := ensure_field_esc(s, rhs_esc, fname)
+			propagate_pat_esc(s, base.Node_Id(fd.b), fe)
+		}
+		return
+	}
+	if k == .Pat_Ctor && s.node_res[u32(pat)].kind == .Named_Record_Ctor {
+		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(items) >= 2 {
+			propagate_pat_esc(s, base.Node_Id(items[1]), rhs_esc)
+		}
+		return
+	}
+	if k != .Pat_Wildcard && k != .Pat_Unit {
+		mark_esc_first_class(s, rhs_esc)
+	}
+}
+
+@(private = "file")
 infer_bind_pattern_stmt :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 	d := ast.ast_get_data(s.ast_mod, node)
 	span := ast.ast_get_span(s.ast_mod, node)
@@ -698,6 +773,7 @@ infer_bind_pattern_stmt :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 		rhs_ty = annot_ty
 	}
 	infer_pattern(s, pat, rhs_ty, false)
+	propagate_pat_esc(s, pat, s.node_esc[u32(rhs)])
 	if !pat_is_irrefutable(s, pat, rhs_ty) {
 		emit_sema_error(
 			s, .E0037_Refutable_Assignment_Pattern, ast.ast_get_span(s.ast_mod, pat),
@@ -879,8 +955,8 @@ infer_pattern :: proc(
 		infer_pat_ctor(s, pat, expected, allow_refinement)
 	case .Pat_Or:
 		infer_pat_or(s, pat, expected, allow_refinement)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -1012,16 +1088,32 @@ infer_pat_ctor :: proc(
 			infer_pattern(s, base.Node_Id(args[0]), resolve_type_root(&s.tp, elem), allow_refinement)
 			return
 		}
-		if def_id, ok := find_local_type_def(s, cname); ok &&
-		   s.type_defs.items[u32(def_id)].kind == .Distinct {
-			s.node_res[u32(pat)] = Node_Res{kind = .Distinct_Ctor, id = u32(def_id)}
+		if def_id, ok := find_local_type_def(s, cname); ok {
 			td := s.type_defs.items[u32(def_id)]
-			dty, _ := tp_new_nominal(&s.tp, .Distinct, def_id, nil)
-			emit_unify_diag(s, unify_types(&s.uc, dty, expected), span)
-			if len(args) == 1 {
-				infer_pattern(s, base.Node_Id(args[0]), td.underlying_type, allow_refinement)
+			if td.kind == .Distinct {
+				s.node_res[u32(pat)] = Node_Res{kind = .Distinct_Ctor, id = u32(def_id)}
+				dty, _ := tp_new_nominal(&s.tp, .Distinct, def_id, nil)
+				emit_unify_diag(s, unify_types(&s.uc, dty, expected), span)
+				if len(args) == 1 {
+					infer_pattern(s, base.Node_Id(args[0]), td.underlying_type, allow_refinement)
+				}
+				return
 			}
-			return
+			if td.kind == .Record && len(args) == 1 &&
+			   ast.ast_get_kind(s.ast_mod, base.Node_Id(args[0])) == .Pat_Record {
+				s.node_res[u32(pat)] = Node_Res{kind = .Named_Record_Ctor, id = u32(def_id)}
+				targs: Dyn_Buf(base.Type_Id)
+				buf_init(&targs, max(u32(1), u32(td.tparams_len)))
+				defer buf_destroy(&targs, s.scratch_alloc)
+				for i := u16(0); i < td.tparams_len; i += 1 {
+					v, _ := tp_new_var(&s.tp, s.current_level)
+					_, _ = buf_push(&targs, s.scratch_alloc, v)
+				}
+				rec_ty := build_named_record_type(s, def_id, buf_slice(&targs))
+				emit_unify_diag(s, unify_types(&s.uc, rec_ty, expected), span)
+				infer_pattern(s, base.Node_Id(args[0]), rec_ty, allow_refinement)
+				return
+			}
 		}
 	}
 	ctor_id, ok := resolve_ctor_path(s, head, expected, span)

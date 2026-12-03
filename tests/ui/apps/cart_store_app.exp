@@ -1,0 +1,85 @@
+-- EXP UI Signals-in-Services App (#ui.store + algebraic effect service + reactive component)
+import ui = "exp/ui"
+
+export struct CartItem
+    sku: String
+    priceCents: Int
+    qty: Int
+end
+
+#ui.store
+export struct CartStore
+    items: List<CartItem> = []
+end
+
+export effect ThemeService
+    #ui.reactive
+    mode() -> ui.ReadSignal<String>
+    toggle() -> Unit
+end
+
+export handler LiveTheme(initial: String): ThemeService
+    current = ui.signal(initial)
+    fn mode() => current.readOnly()
+    fn toggle() => current.update(m => if m == "dark" then "light" else "dark" end)
+end
+
+export handler StaticTheme(initial: String): ThemeService
+    current = ui.signal(initial)
+    fn mode() => current.readOnly()
+    fn toggle() => ()
+end
+
+export fn liveTheme(initial: String) -> Handler<ThemeService>
+    LiveTheme(initial)
+end
+
+export fn staticTheme(initial: String) -> Handler<ThemeService>
+    StaticTheme(initial)
+end
+
+export fn cartTotalCents() -> Int ! {CartStore}
+    total = 0
+    for it in CartStore.items().get() do
+        total = total + it.priceCents * it.qty
+    end
+    total
+end
+
+#ui.component
+export fn CartHeader()
+    ui.div {
+        class: "header theme-{ThemeService.mode().get()}",
+        testId: "cart-header",
+        children: do
+            ui.text {
+                class: "text-xl font-bold",
+                testId: "cart-title",
+                children: => "Checkout"
+            }
+            ui.text {
+                class: "badge",
+                testId: "cart-count",
+                children: => "{CartStore.items().get().len()} items"
+            }
+            ui.text {
+                testId: "cart-total",
+                children: => "Total: {cartTotalCents()} cents"
+            }
+            ui.button {
+                class: "btn-secondary",
+                testId: "btn-theme",
+                onClick: => ThemeService.toggle(),
+                children: => "Toggle Theme"
+            }
+            ui.button {
+                class: "btn-danger",
+                testId: "btn-clear",
+                onClick: do
+                    CartStore.setItems([])
+                end,
+                children: => "Clear"
+            }
+        end
+    }
+end

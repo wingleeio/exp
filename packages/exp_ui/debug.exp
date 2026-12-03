@@ -1,0 +1,647 @@
+-- exp/ui/debug: AI-friendly UiInspector, Headless TestHost, and composable Locator API.
+-- Only imported when --cfg ui_debug=true or --cfg ui=headless (0 bytes in production builds).
+-- 100% pure EXP: works identically in T0 (exp eval), Node/Bun, and Chromium.
+
+import ui = "exp/ui"
+
+export struct UiEvent
+    seq: Int
+    kind: String
+    path: String
+    src: String
+    detail: String
+    before: String
+    after: String
+end
+
+export struct VNode
+    id: Int
+    tag: String
+    path: String
+    src: String
+    role: String
+    testId: String
+    domId: String
+    mut className: String
+    ariaLabel: String
+    key: String
+    mut text: String
+    mut value: String
+    mut disabled: Bool
+    parentId: Int
+    mut children: List<Int>
+    mut disposed: Bool
+    mut onClick: Option<() -> Unit>
+    mut onInput: Option<(String) -> Unit>
+end
+
+export struct SignalEntry
+    path: String
+    src: String
+    readStr: () -> String
+    writeStr: Option<(String) -> Unit>
+end
+
+export struct TestHost
+    mut nextId: Int
+    mut nextSeq: Int
+    mut nodes: List<VNode>
+    mut events: List<UiEvent>
+    mut signals: List<SignalEntry>
+    mut rootIds: List<Int>
+end
+
+struct DebugRuntime
+    mut active: Option<TestHost>
+    mut parentId: Int
+    mut compCounter: Int
+end
+
+dbgRt = DebugRuntime { active: None, parentId: 0, compCounter: 0 }
+
+export fn newHost() -> TestHost
+    TestHost {
+        nextId: 1,
+        nextSeq: 1,
+        nodes: [],
+        events: [],
+        signals: [],
+        rootIds: [],
+    }
+end
+
+export fn activeHost() -> Option<TestHost>
+    dbgRt.active
+end
+
+export fn ensureActiveHost() -> TestHost
+    match dbgRt.active with
+        Some(h) then h
+        None then
+            h = newHost()
+            dbgRt.active = Some(h)
+            h
+    end
+end
+
+export fn nextInstanceTag(compName: String) -> String
+    id = dbgRt.compCounter
+    dbgRt.compCounter = id + 1
+    "{compName}#{id}"
+end
+
+export fn recordEvent(
+    kind: String,
+    path: String,
+    src: String,
+    detail: String,
+    before: String,
+    after: String,
+)
+    h = ensureActiveHost()
+    s = h.nextSeq
+    h.nextSeq = s + 1
+    ev = UiEvent {
+        seq: s,
+        kind: kind,
+        path: path,
+        src: src,
+        detail: detail,
+        before: before,
+        after: after,
+    }
+    h.events = h.events.push(ev)
+end
+
+export fn registerSignal(
+    path: String,
+    src: String,
+    readStr: () -> String,
+    writeStr: Option<(String) -> Unit>,
+)
+    h = ensureActiveHost()
+    h.signals = h.signals.push(SignalEntry {
+        path: path,
+        src: src,
+        readStr: readStr,
+        writeStr: writeStr,
+    })
+end
+
+fn inferRole(tag: String, explicit: String) -> String
+    if explicit.len() > 0 then
+        return explicit
+    end
+    if tag == "button" then
+        "button"
+    else if tag == "a" then
+        "link"
+    else if tag == "input" then
+        "textbox"
+    else if tag == "table" then
+        "table"
+    else if tag == "tr" then
+        "row"
+    else if tag == "td" then
+        "cell"
+    else if tag == "th" then
+        "columnheader"
+    else if tag == "img" then
+        "img"
+    else if tag == "ul" then
+        "list"
+    else if tag == "li" then
+        "listitem"
+    else if tag == "nav" then
+        "navigation"
+    else if tag == "main" then
+        "main"
+    else if tag == "h1" or tag == "h2" or tag == "h3" then
+        "heading"
+    else
+        ""
+    end
+end
+
+export fn currentParent() -> Int
+    dbgRt.parentId
+end
+
+export fn findNodeById(host: TestHost, nid: Int) -> Option<VNode>
+    for n in host.nodes do
+        if n.id == nid and not n.disposed then
+            return Some(n)
+        end
+    end
+    None
+end
+
+export fn allocNodeIn(
+    pid: Int,
+    tag: String,
+    path: String,
+    src: String,
+    role: String,
+    testId: String,
+    domId: String,
+    className: String,
+    ariaLabel: String,
+    key: String,
+    text: String,
+) -> Int
+    h = ensureActiveHost()
+    nid = h.nextId
+    h.nextId = nid + 1
+    nd = VNode {
+        id: nid,
+        tag: tag,
+        path: path,
+        src: src,
+        role: inferRole(tag, role),
+        testId: testId,
+        domId: domId,
+        className: className,
+        ariaLabel: ariaLabel,
+        key: key,
+        text: text,
+        value: "",
+        disabled: false,
+        parentId: pid,
+        children: [],
+        disposed: false,
+        onClick: None,
+        onInput: None,
+    }
+    h.nodes = h.nodes.push(nd)
+    if pid == 0 then
+        h.rootIds = h.rootIds.push(nid)
+    else
+        match findNodeById(h, pid) with
+            Some(p) then p.children = p.children.push(nid)
+            None then ()
+        end
+    end
+    recordEvent("mount", path, src, tag, "", text)
+    nid
+end
+
+export fn allocNode(
+    tag: String,
+    path: String,
+    src: String,
+    role: String,
+    testId: String,
+    domId: String,
+    className: String,
+    ariaLabel: String,
+    key: String,
+    text: String,
+) -> Int
+    allocNodeIn(dbgRt.parentId, tag, path, src, role, testId, domId, className, ariaLabel, key, text)
+end
+
+export fn withParent(nid: Int, body: () -> Unit ! e) ! e
+    prev = dbgRt.parentId
+    dbgRt.parentId = nid
+    defer do
+        dbgRt.parentId = prev
+    end
+    body()
+end
+
+export fn clearChildren(nid: Int)
+    h = ensureActiveHost()
+    match findNodeById(h, nid) with
+        None then ()
+        Some(p) then
+            for cid in p.children do
+                disposeSubtree(h, cid)
+            end
+            p.children = []
+    end
+end
+
+fn disposeSubtree(h: TestHost, nid: Int)
+    match findNodeById(h, nid) with
+        None then ()
+        Some(n) then
+            for cid in n.children do
+                disposeSubtree(h, cid)
+            end
+            n.disposed = true
+            recordEvent("unmount", n.path, n.src, n.tag, n.text, "")
+    end
+end
+
+export fn setNodeText(nid: Int, next: String)
+    h = ensureActiveHost()
+    match findNodeById(h, nid) with
+        None then ()
+        Some(n) then
+            if n.text != next then
+                old = n.text
+                n.text = next
+                recordEvent("dom:text", n.path, n.src, n.tag, old, next)
+            end
+    end
+end
+
+export fn setNodeClass(nid: Int, next: String)
+    h = ensureActiveHost()
+    match findNodeById(h, nid) with
+        None then ()
+        Some(n) then
+            if n.className != next then
+                old = n.className
+                n.className = next
+                recordEvent("dom:class", n.path, n.src, n.tag, old, next)
+            end
+    end
+end
+
+export fn setNodeDisabled(nid: Int, next: Bool)
+    h = ensureActiveHost()
+    match findNodeById(h, nid) with
+        None then ()
+        Some(n) then
+            n.disabled = next
+    end
+end
+
+export fn setNodeClick(nid: Int, cb: () -> Unit)
+    h = ensureActiveHost()
+    match findNodeById(h, nid) with
+        None then ()
+        Some(n) then n.onClick = Some(cb)
+    end
+end
+
+export fn setNodeInput(nid: Int, cb: (String) -> Unit)
+    h = ensureActiveHost()
+    match findNodeById(h, nid) with
+        None then ()
+        Some(n) then n.onInput = Some(cb)
+    end
+end
+
+export fn mountHeadless(body: () -> Unit ! e) -> TestHost ! e
+    h = newHost()
+    prevH = dbgRt.active
+    prevP = dbgRt.parentId
+    prevC = dbgRt.compCounter
+    dbgRt.active = Some(h)
+    dbgRt.parentId = 0
+    dbgRt.compCounter = 0
+    defer do
+        dbgRt.active = prevH
+        dbgRt.parentId = prevP
+        dbgRt.compCounter = prevC
+    end
+    body()
+    h
+end
+
+-- Composable Locator API (Effect-UI-inspired AI navigation)
+export struct Locator
+    host: TestHost
+    pred: (TestHost, VNode) -> Bool
+end
+
+fn nodeFullText(host: TestHost, n: VNode) -> String
+    if n.children.len() == 0 then
+        return n.text
+    end
+    parts: List<String> = if n.text.len() > 0 then [n.text] else [] end
+    for cid in n.children do
+        match findNodeById(host, cid) with
+            Some(ch) then
+                ct = nodeFullText(host, ch)
+                if ct.len() > 0 then
+                    parts = parts.push(ct)
+                end
+            None then ()
+        end
+    end
+    parts.join("")
+end
+
+fn hasMatchingAncestor(host: TestHost, n: VNode, parentPred: (TestHost, VNode) -> Bool) -> Bool
+    cur = n.parentId
+    while cur > 0 do
+        match findNodeById(host, cur) with
+            None then break
+            Some(p) then
+                if parentPred(host, p) then
+                    return true
+                end
+                cur = p.parentId
+        end
+    end
+    false
+end
+
+export fn TestHost.byPath(self, pathSub: String) -> Locator
+    Locator {
+        host: self,
+        pred: do |_h: TestHost, n: VNode| n.path.contains(pathSub) end,
+    }
+end
+
+export fn TestHost.byTestId(self, tid: String) -> Locator
+    Locator {
+        host: self,
+        pred: do |_h: TestHost, n: VNode| n.testId == tid end,
+    }
+end
+
+export fn TestHost.byId(self, domId: String) -> Locator
+    Locator {
+        host: self,
+        pred: do |_h: TestHost, n: VNode| n.domId == domId end,
+    }
+end
+
+export fn TestHost.byText(self, needle: String) -> Locator
+    Locator {
+        host: self,
+        pred: do |h: TestHost, n: VNode|
+            n.text.contains(needle) or (n.children.len() == 0 and nodeFullText(h, n).contains(needle))
+        end,
+    }
+end
+
+export fn TestHost.byRole(self, role: String) -> Locator
+    Locator {
+        host: self,
+        pred: do |_h: TestHost, n: VNode| n.role == role end,
+    }
+end
+
+export fn TestHost.byTag(self, tag: String) -> Locator
+    Locator {
+        host: self,
+        pred: do |_h: TestHost, n: VNode| n.tag == tag end,
+    }
+end
+
+export fn Locator.inside(self, parent: Locator) -> Locator
+    p1 = self.pred
+    p2 = parent.pred
+    Locator {
+        host: self.host,
+        pred: do |h: TestHost, n: VNode|
+            p1(h, n) and hasMatchingAncestor(h, n, p2)
+        end,
+    }
+end
+
+export fn Locator.and(self, other: Locator) -> Locator
+    p1 = self.pred
+    p2 = other.pred
+    Locator {
+        host: self.host,
+        pred: do |h: TestHost, n: VNode|
+            p1(h, n) and p2(h, n)
+        end,
+    }
+end
+
+export fn Locator.not(self, other: Locator) -> Locator
+    p1 = self.pred
+    p2 = other.pred
+    Locator {
+        host: self.host,
+        pred: do |h: TestHost, n: VNode|
+            p1(h, n) and not p2(h, n)
+        end,
+    }
+end
+
+export fn Locator.all(self) -> List<VNode>
+    out: List<VNode> = []
+    fn_p = self.pred
+    for n in self.host.nodes do
+        if not n.disposed and fn_p(self.host, n) then
+            out = out.push(n)
+        end
+    end
+    out
+end
+
+export fn Locator.first(self) -> Option<VNode>
+    fn_p = self.pred
+    for n in self.host.nodes do
+        if not n.disposed and fn_p(self.host, n) then
+            return Some(n)
+        end
+    end
+    None
+end
+
+export fn Locator.count(self) -> Int
+    self.all().len()
+end
+
+export fn Locator.exists(self) -> Bool
+    match self.first() with
+        Some(_) then true
+        None then false
+    end
+end
+
+export fn Locator.text(self) -> String
+    match self.first() with
+        Some(n) then nodeFullText(self.host, n)
+        None then ""
+    end
+end
+
+export fn TestHost.click(self, loc: Locator) -> Bool
+    match loc.first() with
+        None then false
+        Some(n) then
+            prevH = dbgRt.active
+            dbgRt.active = Some(self)
+            defer do
+                dbgRt.active = prevH
+            end
+            recordEvent("event:click", n.path, n.src, n.tag, "", n.text)
+            match n.onClick with
+                Some(cb) then
+                    cb()
+                    true
+                None then false
+            end
+    end
+end
+
+export fn TestHost.input(self, loc: Locator, value: String) -> Bool
+    match loc.first() with
+        None then false
+        Some(n) then
+            prevH = dbgRt.active
+            dbgRt.active = Some(self)
+            defer do
+                dbgRt.active = prevH
+            end
+            old = n.value
+            n.value = value
+            recordEvent("event:input", n.path, n.src, n.tag, old, value)
+            match n.onInput with
+                Some(cb) then
+                    cb(value)
+                    true
+                None then false
+            end
+    end
+end
+
+export fn TestHost.setSignal(self, pathSub: String, value: String) -> Bool
+    prevH = dbgRt.active
+    dbgRt.active = Some(self)
+    defer do
+        dbgRt.active = prevH
+    end
+    for sig in self.signals do
+        if sig.path.contains(pathSub) then
+            match sig.writeStr with
+                Some(wr) then
+                    old = sig.readStr()
+                    wr(value)
+                    recordEvent("signal:set", sig.path, sig.src, "setSignal", old, value)
+                    return true
+                None then return false
+            end
+        end
+    end
+    false
+end
+
+export fn TestHost.settle(self)
+    _ = self.nextSeq
+    ui.batch(do () end)
+end
+
+export fn TestHost.log(self) -> List<UiEvent>
+    self.events
+end
+
+export fn TestHost.since(self, seq: Int) -> List<UiEvent>
+    out: List<UiEvent> = []
+    for e in self.events do
+        if e.seq > seq then
+            out = out.push(e)
+        end
+    end
+    out
+end
+
+export fn TestHost.clearLog(self)
+    self.events = []
+end
+
+export fn TestHost.formatLog(self) -> String
+    lines: List<String> = []
+    for e in self.events do
+        lines = lines.push("#{e.seq} [{e.kind}] {e.path} ({e.src}) {e.detail}: \"{e.before}\" -> \"{e.after}\"")
+    end
+    lines.join("\n")
+end
+
+fn renderTreeNode(host: TestHost, nid: Int, depth: Int, out: Ref<List<String>>)
+    match findNodeById(host, nid) with
+        None then ()
+        Some(n) then
+            indent = ""
+            for _ in 0..depth do
+                indent = indent ++ "  "
+            end
+            rolePart = if n.role.len() > 0 then "[role={n.role}]" else "" end
+            tidPart = if n.testId.len() > 0 then "[testId={n.testId}]" else "" end
+            clsPart = if n.className.len() > 0 then " class=\"{n.className}\"" else "" end
+            txtPart = if n.text.len() > 0 then " \"{n.text}\"" else "" end
+            line = "{indent}{n.tag}{rolePart}{tidPart}{clsPart}{txtPart} @ {n.path} ({n.src})"
+            out.set(out.get().push(line))
+            for cid in n.children do
+                renderTreeNode(host, cid, depth + 1, out)
+            end
+    end
+end
+
+export fn TestHost.tree(self) -> String
+    lines: Ref<List<String>> = Ref.new([])
+    for rid in self.rootIds do
+        renderTreeNode(self, rid, 0, lines)
+    end
+    lines.get().join("\n")
+end
+
+fn escJson(s: String) -> String
+    a = s.replace("\\", "\\\\")
+    b = a.replace("\"", "\\\"")
+    c = b.replace("\n", "\\n")
+    c.replace("\t", "\\t")
+end
+
+export fn TestHost.snapshotJson(self) -> String
+    nodeParts: List<String> = []
+    for n in self.nodes do
+        if not n.disposed then
+            nodeParts = nodeParts.push(
+                "\{\"id\":{n.id},\"tag\":\"{escJson(n.tag)}\",\"path\":\"{escJson(n.path)}\",\"src\":\"{escJson(n.src)}\",\"role\":\"{escJson(n.role)}\",\"testId\":\"{escJson(n.testId)}\",\"class\":\"{escJson(n.className)}\",\"text\":\"{escJson(n.text)}\"\}"
+            )
+        end
+    end
+    sigParts: List<String> = []
+    for s in self.signals do
+        val = s.readStr()
+        sigParts = sigParts.push("\{\"path\":\"{escJson(s.path)}\",\"src\":\"{escJson(s.src)}\",\"value\":\"{escJson(val)}\"\}")
+    end
+    evParts: List<String> = []
+    for e in self.events do
+        evParts = evParts.push(
+            "\{\"seq\":{e.seq},\"kind\":\"{escJson(e.kind)}\",\"path\":\"{escJson(e.path)}\",\"src\":\"{escJson(e.src)}\",\"before\":\"{escJson(e.before)}\",\"after\":\"{escJson(e.after)}\"\}"
+        )
+    end
+    "\{\"nodes\":[{nodeParts.join(",")}],\"signals\":[{sigParts.join(",")}],\"events\":[{evParts.join(",")}]\}"
+end

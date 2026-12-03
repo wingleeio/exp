@@ -777,6 +777,53 @@ populate_core_variant_type_def :: proc(lc: ^Lower_Ctx, idx: u32, td: Type_Def) {
 }
 
 @(private = "file")
+register_extern_fn_stub :: proc(
+	lc: ^Lower_Ctx,
+	fn_idx: u32,
+	fd: Fn_Def,
+	cfn: base.Func_Id,
+	ptys: ^Dyn_Buf(base.Type_Id),
+	ret_ty: base.Type_Id,
+) {
+	s := lc.s
+	val_cnt := ptys.count
+	if fd.is_imported && !(.Extern in fd.attrs) {
+		for _ in 0 ..< u32(fd.abil_params_len) {
+			_, _ = buf_push(ptys, lc.scratch, lc.cty_poly)
+		}
+		for ci := u32(0); ci < u32(fd.eff_caps_len); ci += 1 {
+			eid := s.fn_eff_caps.items[fd.eff_caps_start + ci].eff_def
+			hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+				kind = .Handler, handler_effect_id = lc.eff_def_to_core[u32(eid)],
+			})
+			_, _ = buf_push(ptys, lc.scratch, hty)
+		}
+	}
+	meta := fd.ext_meta
+	if js_meta, is_js := meta.(core_ir.Js_Extern_Meta); is_js {
+		if fd.throws_sema_ty != base.INVALID_TYPE {
+			js_meta.throws_fail_ty = lower_type(lc, fd.throws_sema_ty)
+			js_meta.throws_ctor_tag = fd.throws_ctor_tag
+		}
+		meta = js_meta
+	}
+	ext_id, _ := core_ir.add_extern(
+		lc.b, fd.name, buf_slice(ptys), ret_ty, fd.effect_flags, fd.abi_mode, meta, fd.span,
+	)
+	lc.fn_def_to_ext[fn_idx] = ext_id
+	core_ir.set_func_extern(lc.b, cfn, ext_id)
+	core_ir.begin_func_locals(lc.b, cfn)
+	for pi := u32(0); pi < val_cnt; pi += 1 {
+		_, _ = core_ir.add_func_param(lc.b, cfn, core_ir.Core_Local{type_id = ptys.items[pi]})
+	}
+	for pi := val_cnt; pi < ptys.count; pi += 1 {
+		_, _ = core_ir.add_func_cap_param(
+			lc.b, cfn, core_ir.Core_Local{type_id = ptys.items[pi], is_cap = true},
+		)
+	}
+}
+
+@(private = "file")
 reserve_all_funcs_and_globals :: proc(lc: ^Lower_Ctx) {
 	s := lc.s
 	ptys: Dyn_Buf(base.Type_Id)
@@ -784,6 +831,9 @@ reserve_all_funcs_and_globals :: proc(lc: ^Lower_Ctx) {
 	defer buf_destroy(&ptys, lc.scratch)
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
+		if .Macro in fd.attrs {
+			continue
+		}
 		ret_ty := lc.cty_unit
 		buf_clear(&ptys)
 		if fd.fn_type != base.INVALID_TYPE {
@@ -807,25 +857,9 @@ reserve_all_funcs_and_globals :: proc(lc: ^Lower_Ctx) {
 			lc.b, fd.name, ret_ty, fd.effect_flags, fd.abi_mode, flags, fd.span,
 		)
 		lc.fn_def_to_core[i] = cfn
-		if fd.is_imported || (.Extern in fd.attrs) {
-			meta := fd.ext_meta
-			if js_meta, is_js := meta.(core_ir.Js_Extern_Meta); is_js {
-				if fd.throws_sema_ty != base.INVALID_TYPE {
-					js_meta.throws_fail_ty = lower_type(lc, fd.throws_sema_ty)
-					js_meta.throws_ctor_tag = fd.throws_ctor_tag
-				}
-				meta = js_meta
-			}
-			ext_id, _ := core_ir.add_extern(
-				lc.b, fd.name, buf_slice(&ptys), ret_ty, fd.effect_flags, fd.abi_mode,
-				meta, fd.span,
-			)
-			lc.fn_def_to_ext[i] = ext_id
-			core_ir.set_func_extern(lc.b, cfn, ext_id)
-			core_ir.begin_func_locals(lc.b, cfn)
-			for pt in buf_slice(&ptys) {
-				_, _ = core_ir.add_func_param(lc.b, cfn, core_ir.Core_Local{type_id = pt})
-			}
+		s.fn_defs.items[i].core_fn_id = cfn
+		if fd.is_imported || (.Extern in fd.attrs) || (.Macro in fd.attrs) {
+			register_extern_fn_stub(lc, i, fd, cfn, &ptys, ret_ty)
 		}
 	}
 	for i := u32(1); i < s.bind_defs.count; i += 1 {
@@ -883,8 +917,8 @@ try_lower_simple_const :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> (base.Core
 	case .Lit_String:
 		id, _ := core_ir.emit_const_string(lc.b, lc.cty_string, get_ast_string_lit(s, node), sp)
 		return id, true
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.String_Interp,
 		.Format_Part, .Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op,
@@ -1051,7 +1085,8 @@ lower_all_local_fns :: proc(lc: ^Lower_Ctx) {
 	s := lc.s
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || (.Extern in fd.attrs) || fd.ast_node == base.INVALID_NODE {
+		if fd.is_imported || (.Extern in fd.attrs) || (.Macro in fd.attrs) ||
+			fd.ast_node == base.INVALID_NODE {
 			continue
 		}
 		if fd.is_synth_default {
@@ -1186,7 +1221,7 @@ populate_exports :: proc(lc: ^Lower_Ctx) {
 	s := lc.s
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if !fd.is_imported && fd.is_exported {
+		if !fd.is_imported && fd.is_exported && !(.Macro in fd.attrs) {
 			_ = core_ir.add_export(lc.b, core_ir.Core_Export_Desc{
 				name = fd.name, kind = .Func, func_id = lc.fn_def_to_core[i], span = fd.span,
 			})

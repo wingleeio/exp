@@ -132,8 +132,8 @@ lower_stmt :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 			lc.b, .Return_Val, lc.cty_never, core_ir.Core_Node_Data{a = u32(val)}, {}, {}, .Pure, sp,
 		)
 		return res
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -687,8 +687,8 @@ lower_expr :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		return lower_match_expr(lc, node)
 	case .Handle_Expr:
 		return lower_handle_expr(lc, node)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Format_Part, .Wildcard, .Assign,
 		.Bind_Pattern, .Named_Arg, .Record_Field, .Record_Spread, .Map_Entry, .Match_Arm,

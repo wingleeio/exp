@@ -369,8 +369,11 @@ infer_named_record_ctor_call :: proc(
 	s.node_res[u32(call_node)] = Node_Res{kind = .Named_Record_Ctor, id = u32(def_id)}
 	if len(args) == 1 && ast.ast_get_kind(s.ast_mod, base.Node_Id(args[0])) == .Record_Lit {
 		_ = infer_record_lit_against_named(s, base.Node_Id(args[0]), def_id, rec_ty, ta_slice)
+		s.node_esc[u32(call_node)] = s.node_esc[u32(base.Node_Id(args[0]))]
 		return rec_ty
 	}
+	rec_esc := new_esc_node(s, .Second_Class)
+	s.node_esc[u32(call_node)] = rec_esc
 	seen_mask: u64 = 0
 	for raw in args {
 		an := base.Node_Id(raw)
@@ -397,6 +400,8 @@ infer_named_record_ctor_call :: proc(
 				ft := subst_gen_args(s, fd.type_id, ta_slice) if len(ta_slice) > 0 else fd.type_id
 				vty := infer_expr(s, val_node, ft)
 				emit_unify_diag(s, unify_assignable(s, vty, ft), ast.ast_get_span(s.ast_mod, val_node))
+				fe := ensure_field_esc(s, rec_esc, fname)
+				add_esc_flow_edge(s, s.node_esc[u32(val_node)], fe)
 				matched = true
 				break
 			}
@@ -1072,6 +1077,49 @@ inst_fn_def_for_call :: proc(
 }
 
 @(private = "file")
+can_omit_last_record_arg :: proc(s: ^Sema, fparams: []base.Type_Id, provided: int) -> bool {
+	if provided + 1 != len(fparams) {
+		return false
+	}
+	last_p := resolve_type_root(&s.tp, fparams[len(fparams) - 1])
+	if last_p == base.INVALID_TYPE || s.tp.kinds.items[u32(last_p)] != .Record {
+		return false
+	}
+	nd := Type_Def_Id(s.tp.b.items[u32(last_p)])
+	return nd != INVALID_TYPE_DEF && named_record_all_defaulted(s, nd)
+}
+
+@(private = "file")
+apply_imported_param_esc :: proc(s: ^Sema, fd: Fn_Def, p_idx: u32, arg_esc: Esc_Node_Id) {
+	if arg_esc == INVALID_ESC_NODE {
+		return
+	}
+	if p_idx < 64 && (fd.param_esc_mask & (u64(1) << p_idx)) != 0 {
+		mark_esc_first_class(s, arg_esc)
+		return
+	}
+	for i := u32(0); i < u32(fd.param_field_esc_len); i += 1 {
+		pfe := s.fn_param_f_escs.items[fd.param_field_esc_start + i]
+		if u32(pfe.param_idx) == p_idx {
+			fe := ensure_field_esc(s, arg_esc, pfe.field_sym)
+			mark_esc_first_class(s, fe)
+		}
+	}
+}
+
+@(private = "file")
+connect_fn_arg_esc :: proc(s: ^Sema, fd: Fn_Def, p_idx: u32, arg_esc: Esc_Node_Id) {
+	if .Extern in fd.attrs {
+		mark_esc_first_class(s, arg_esc)
+	} else if fd.is_imported {
+		apply_imported_param_esc(s, fd, p_idx, arg_esc)
+	} else if fd.params_start + p_idx < s.fn_param_locals.count {
+		ploc := s.fn_param_locals.items[fd.params_start + p_idx]
+		add_esc_flow_edge(s, arg_esc, s.locals.items[u32(ploc)].esc_node)
+	}
+}
+
+@(private = "file")
 infer_fn_def_call :: proc(
 	s: ^Sema,
 	call_node: base.Node_Id,
@@ -1085,6 +1133,10 @@ infer_fn_def_call :: proc(
 ) -> base.Type_Id {
 	span := ast.ast_get_span(s.ast_mod, call_node)
 	fd := s.fn_defs.items[u32(fn_id)]
+	if .Macro in fd.attrs {
+		emit_sema_error(s, .E0070_Macro_Called_As_Value, span, "cannot call macro at runtime")
+		return base.INVALID_TYPE
+	}
 	rfn := inst_fn_def_for_call(s, call_node, fd, span)
 	if rfn == base.INVALID_TYPE || s.tp.kinds.items[u32(rfn)] != .Fn {
 		return base.INVALID_TYPE
@@ -1092,16 +1144,7 @@ infer_fn_def_call :: proc(
 	fdesc := get_fn_desc(&s.tp, rfn)
 	fparams := get_fn_params(&s.tp, fdesc)
 	provided := len(args) + (1 if has_recv else 0) + (1 if has_extra_cb else 0)
-	omitted_named := false
-	if provided + 1 == len(fparams) {
-		last_p := resolve_type_root(&s.tp, fparams[len(fparams) - 1])
-		if last_p != base.INVALID_TYPE && s.tp.kinds.items[u32(last_p)] == .Record {
-			nd := Type_Def_Id(s.tp.b.items[u32(last_p)])
-			if nd != INVALID_TYPE_DEF && named_record_all_defaulted(s, nd) {
-				omitted_named = true
-			}
-		}
-	}
+	omitted_named := can_omit_last_record_arg(s, fparams, provided)
 	if provided != len(fparams) && !omitted_named {
 		emit_sema_error(s, .E0040_Arity_Mismatch, span, "function argument count mismatch")
 		return fdesc.ret_type
@@ -1115,22 +1158,12 @@ infer_fn_def_call :: proc(
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, fparams[p_idx])
 		emit_unify_diag(s, unify_assignable(s, aty, fparams[p_idx]), ast.ast_get_span(s.ast_mod, an))
-		if .Extern in fd.attrs {
-			mark_esc_first_class(s, s.node_esc[u32(an)])
-		} else if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
-			ploc := s.fn_param_locals.items[fd.params_start + u32(p_idx)]
-			add_esc_flow_edge(s, s.node_esc[u32(an)], s.locals.items[u32(ploc)].esc_node)
-		}
+		connect_fn_arg_esc(s, fd, u32(p_idx), s.node_esc[u32(an)])
 		p_idx += 1
 	}
 	if has_extra_cb {
 		emit_unify_diag(s, unify_assignable(s, extra_cb_ty, fparams[p_idx]), span)
-		if .Extern in fd.attrs {
-			mark_esc_first_class(s, extra_cb_esc)
-		} else if !fd.is_imported && fd.params_start + u32(p_idx) < s.fn_param_locals.count {
-			ploc := s.fn_param_locals.items[fd.params_start + u32(p_idx)]
-			add_esc_flow_edge(s, extra_cb_esc, s.locals.items[u32(ploc)].esc_node)
-		}
+		connect_fn_arg_esc(s, fd, u32(p_idx), extra_cb_esc)
 	}
 	if omitted_named {
 		s.node_res[u32(call_node)].flags |= NODE_FLAG_OMITTED_REC

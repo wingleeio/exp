@@ -588,7 +588,7 @@ test_byte_builder_primitives_json_and_limits :: proc(t: ^testing.T) {
 
 @(test)
 test_diag_codes_and_utf16_columns :: proc(t: ^testing.T) {
-	seen: [70]string
+	seen: [len(Diag_Code)]string
 	count := 0
 	for code in Diag_Code {
 		s := get_diag_code_string(code)
@@ -600,11 +600,13 @@ test_diag_codes_and_utf16_columns :: proc(t: ^testing.T) {
 		seen[count] = s
 		count += 1
 	}
-	testing.expect_value(t, count, 70)
+	testing.expect_value(t, count, len(Diag_Code))
 	testing.expect_value(t, get_diag_code_string(.E0001_Invalid_Character), "E0001")
 	testing.expect_value(t, get_diag_code_string(.E0060_Inline_Blocks_Proof_Failed), "E0060")
+	testing.expect_value(t, get_diag_code_string(.E0070_Macro_Called_As_Value), "E0070")
+	testing.expect_value(t, get_diag_code_string(.E0080_Macro_Artifact_Integrity), "E0080")
 	testing.expect_value(t, get_diag_code_string(.W0001_Unused_Handler), "W0001")
-	testing.expect_value(t, get_diag_code_string(.W0010_Foreign_Idiom_Rewrite), "W0010")
+	testing.expect_value(t, get_diag_code_string(.W0011_Macro_Warning), "W0011")
 
 	l, bc, uc := compute_line_col_utf16("", 0)
 	testing.expect(t, l == 1 && bc == 1 && uc == 1)

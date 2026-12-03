@@ -36,20 +36,22 @@ function readVersion(pkg) {
   return JSON.parse(fs.readFileSync(path.join(TOOLCHAIN, ...pkg.split("/"), "package.json"), "utf8")).version;
 }
 
-const FRAMEWORKS = ["vanilla", "exp", "solid", "svelte", "effect_ui"];
-// Perfectly balanced 10-round Latin square (forward + reverse):
-// every framework appears exactly twice in each slot (0..4) and in both relative orders.
+const FRAMEWORKS = ["vanilla", "exp", "exp_ui", "solid", "svelte", "effect_ui"];
+// Perfectly balanced 12-round Latin square (forward + reverse):
+// every framework appears exactly twice in each slot (0..5) and in both relative orders.
 const ROUND_ORDERS = [
-  ["vanilla", "exp", "solid", "svelte", "effect_ui"],
-  ["exp", "solid", "svelte", "effect_ui", "vanilla"],
-  ["solid", "svelte", "effect_ui", "vanilla", "exp"],
-  ["svelte", "effect_ui", "vanilla", "exp", "solid"],
-  ["effect_ui", "vanilla", "exp", "solid", "svelte"],
-  ["effect_ui", "svelte", "solid", "exp", "vanilla"],
-  ["svelte", "solid", "exp", "vanilla", "effect_ui"],
-  ["solid", "exp", "vanilla", "effect_ui", "svelte"],
-  ["exp", "vanilla", "effect_ui", "svelte", "solid"],
-  ["vanilla", "effect_ui", "svelte", "solid", "exp"],
+  ["vanilla", "exp", "exp_ui", "solid", "svelte", "effect_ui"],
+  ["exp", "exp_ui", "solid", "svelte", "effect_ui", "vanilla"],
+  ["exp_ui", "solid", "svelte", "effect_ui", "vanilla", "exp"],
+  ["solid", "svelte", "effect_ui", "vanilla", "exp", "exp_ui"],
+  ["svelte", "effect_ui", "vanilla", "exp", "exp_ui", "solid"],
+  ["effect_ui", "vanilla", "exp", "exp_ui", "solid", "svelte"],
+  ["effect_ui", "svelte", "solid", "exp_ui", "exp", "vanilla"],
+  ["svelte", "solid", "exp_ui", "exp", "vanilla", "effect_ui"],
+  ["solid", "exp_ui", "exp", "vanilla", "effect_ui", "svelte"],
+  ["exp_ui", "exp", "vanilla", "effect_ui", "svelte", "solid"],
+  ["exp", "vanilla", "effect_ui", "svelte", "solid", "exp_ui"],
+  ["vanilla", "effect_ui", "svelte", "solid", "exp_ui", "exp"],
 ];
 const ROUNDS = ROUND_ORDERS.length;
 const WARMUPS_PER_ROUND = 1;
@@ -83,6 +85,32 @@ async function buildBundles() {
     write: false,
   });
   bundles.exp = expRes.outputFiles[0].contents;
+
+  // A2. Exp UI (declarative #ui.component macro package compiled with --cfg ui=web + esbuild)
+  const expUiTmp = path.join(buildDir, "exp_ui_raw");
+  fs.mkdirSync(expUiTmp, { recursive: true });
+  execFileSync(
+    EXP_BIN,
+    [
+      "build",
+      path.join(APPS_DIR, "exp_ui_bench.exp"),
+      "--cfg",
+      "ui=web",
+      "--no-cache",
+      "--out-dir",
+      expUiTmp,
+    ],
+    { stdio: "inherit" },
+  );
+  const expUiMjs = path.join(expUiTmp, "exp_ui_bench.mjs");
+  const expUiRes = await esbuild.build({
+    entryPoints: [expUiMjs],
+    bundle: true,
+    format: "esm",
+    minify: true,
+    write: false,
+  });
+  bundles.exp_ui = expUiRes.outputFiles[0].contents;
 
   // B. Optimized Vanilla JS
   const vanRes = await esbuild.build({
@@ -556,7 +584,7 @@ async function runFrameworkRound(browser, fw) {
         }
         return elapsed;
       },
-      { expSum: expectedSum, isExp: fw === "exp" },
+      { expSum: expectedSum, isExp: fw === "exp" || fw === "exp_ui" },
     );
     if (r >= DIAMOND_WARMUPS_PER_ROUND) samples.diamond10k_ms.push(dt);
   }
@@ -708,11 +736,12 @@ console.log(
   "Metric".padEnd(28) +
     "Vanilla JS".padStart(12) +
     "Exp".padStart(12) +
+    "Exp UI".padStart(12) +
     "SolidJS".padStart(12) +
     "Svelte 5".padStart(12) +
     "Effect UI".padStart(12),
 );
-console.log("-".repeat(88));
+console.log("-".repeat(100));
 for (const [label, key, fmt] of rows) {
   const cell = (v) =>
     fmt === "diamond" ? v.toFixed(3) : fmt === "mb" ? v.toFixed(2) : formatMsDisplay(v);
@@ -720,16 +749,18 @@ for (const [label, key, fmt] of rows) {
     label.padEnd(28) +
       cell(results.vanilla.metrics[key]).padStart(12) +
       cell(results.exp.metrics[key]).padStart(12) +
+      cell(results.exp_ui.metrics[key]).padStart(12) +
       cell(results.solid.metrics[key]).padStart(12) +
       cell(results.svelte.metrics[key]).padStart(12) +
       cell(results.effect_ui.metrics[key]).padStart(12),
   );
 }
-console.log("-".repeat(88));
+console.log("-".repeat(100));
 console.log(
   "Bundle min (bytes)".padEnd(28) +
     String(results.vanilla.bundle.minifiedBytes).padStart(12) +
     String(results.exp.bundle.minifiedBytes).padStart(12) +
+    String(results.exp_ui.bundle.minifiedBytes).padStart(12) +
     String(results.solid.bundle.minifiedBytes).padStart(12) +
     String(results.svelte.bundle.minifiedBytes).padStart(12) +
     String(results.effect_ui.bundle.minifiedBytes).padStart(12),
@@ -738,6 +769,7 @@ console.log(
   "Bundle gzip (bytes)".padEnd(28) +
     String(results.vanilla.bundle.gzipBytes).padStart(12) +
     String(results.exp.bundle.gzipBytes).padStart(12) +
+    String(results.exp_ui.bundle.gzipBytes).padStart(12) +
     String(results.solid.bundle.gzipBytes).padStart(12) +
     String(results.svelte.bundle.gzipBytes).padStart(12) +
     String(results.effect_ui.bundle.gzipBytes).padStart(12),
@@ -746,6 +778,7 @@ console.log(
   "DOM GeoMean vs Vanilla".padEnd(28) +
     `${results.vanilla.geoMeanVsVanilla}x`.padStart(12) +
     `${results.exp.geoMeanVsVanilla}x`.padStart(12) +
+    `${results.exp_ui.geoMeanVsVanilla}x`.padStart(12) +
     `${results.solid.geoMeanVsVanilla}x`.padStart(12) +
     `${results.svelte.geoMeanVsVanilla}x`.padStart(12) +
     `${results.effect_ui.geoMeanVsVanilla}x`.padStart(12),

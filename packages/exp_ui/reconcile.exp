@@ -1,0 +1,552 @@
+-- exp/ui/reconcile: Reactive Web DOM bindings, O(1) Selectors, O(1) Delegated Clicks,
+-- and O(N log N) LIS Keyed List Reconciler (only imported by reactive EXP UI components).
+
+import col = "web/collections"
+import dom = "web/dom"
+import ev = "web/events"
+import html = "web/html"
+import ui = "exp/ui"
+import wdom = "exp/ui/web_dom"
+
+#extern(js, get: "length", raw: true)
+fn rawListLen<t>(xs: List<t>) -> Int
+end
+
+#extern(js, index_get: true, raw: true)
+fn rawListAt<t>(xs: List<t>, idx: Int) -> t
+end
+
+#extern(js, set: "__exp_item", raw: true)
+export fn setRowItem<t>(n: dom.Node, item: t)
+end
+
+#extern(js, get: "__exp_item", raw: true)
+fn getRowItem<t>(n: dom.Node) -> t
+end
+
+#extern(js, get: "__exp_item", raw: true)
+fn hasRowItemRaw(n: dom.Node) -> Option<dom.Node>
+end
+
+#extern(js, method: "closest", raw: true)
+fn elClosest(el: dom.Element, sel: String) -> Option<dom.Element>
+end
+
+#extern(js, global: "parseInt", raw: true, range: "i32")
+fn parseInt10(s: String, radix: Int) -> Int
+end
+
+#extern(js, method: "removeChild", raw: true)
+fn removeChildRaw(p: dom.Node, c: dom.Node) -> dom.Node
+end
+
+#extern(js, get: "parentNode", raw: true)
+fn parentNodeOpt(n: dom.Node) -> Option<dom.Node>
+end
+
+#extern(js, identity: true, raw: true)
+fn boxServiceThunk<a>(f: () -> a ! e) -> (() -> a) ! e
+end
+
+#extern(js, identity: true, raw: true)
+fn boxServiceFn1<a, b>(f: (a) -> b ! e) -> ((a) -> b) ! e
+end
+
+#extern(js, identity: true, raw: true)
+fn boxServiceFn2<a, b, c>(f: (a, b) -> c ! e) -> ((a, b) -> c) ! e
+end
+
+-- Fine-grained reactive DOM leaf bindings
+export fn bindText(node: dom.Node, read: () -> String ! e) ! e
+    rd = boxServiceThunk(read)
+    prev: Ref<Option<String>> = Ref.new(None)
+    _ = ui.createRenderEffect(do
+        nxt = rd()
+        changed = match prev.get() with
+            Some(p) then p != nxt
+            None then true
+        end
+        if changed then
+            prev.set(Some(nxt))
+            wdom.setTextData(node, nxt)
+        end
+    end)
+end
+
+export fn bindTextContent(node: dom.Node, read: () -> String ! e) ! e
+    rd = boxServiceThunk(read)
+    prev: Ref<Option<String>> = Ref.new(None)
+    _ = ui.createRenderEffect(do
+        nxt = rd()
+        changed = match prev.get() with
+            Some(p) then p != nxt
+            None then true
+        end
+        if changed then
+            prev.set(Some(nxt))
+            wdom.setTextContent(node, nxt)
+        end
+    end)
+end
+
+export fn bindClassName(node: dom.Node, read: () -> String ! e) ! e
+    rd = boxServiceThunk(read)
+    prev: Ref<Option<String>> = Ref.new(None)
+    _ = ui.createRenderEffect(do
+        nxt = rd()
+        changed = match prev.get() with
+            Some(p) then p != nxt
+            None then true
+        end
+        if changed then
+            prev.set(Some(nxt))
+            wdom.setClassName(node, nxt)
+        end
+    end)
+end
+
+export fn bindAttr(node: dom.Node, name: String, read: () -> String ! e) ! e
+    rd = boxServiceThunk(read)
+    prev: Ref<Option<String>> = Ref.new(None)
+    _ = ui.createRenderEffect(do
+        nxt = rd()
+        changed = match prev.get() with
+            Some(p) then p != nxt
+            None then true
+        end
+        if changed then
+            prev.set(Some(nxt))
+            wdom.setAttr(node, name, nxt)
+        end
+    end)
+end
+
+export fn bindDisabled(node: dom.Node, read: () -> Bool ! e) ! e
+    rd = boxServiceThunk(read)
+    _ = ui.createRenderEffect(do
+        wdom.setDisabled(node, rd())
+    end)
+end
+
+export fn bindBranch(
+    parent: dom.Node,
+    anchor: dom.Node,
+    cond: () -> Bool ! e1,
+    renderThen: () -> dom.Node ! e2,
+    renderElse: () -> Option<dom.Node> ! e3,
+) ! { | e1 }
+    cFn = boxServiceThunk(cond)
+    tFn = boxServiceThunk(renderThen)
+    eFn = boxServiceThunk(renderElse)
+    curNode: Ref<Option<dom.Node>> = Ref.new(None)
+    curDisp: Ref<Option<() -> Unit>> = Ref.new(None)
+    curState = Ref.new(-1)
+    _ = ui.createRenderEffect(do
+        active = cFn()
+        want = if active then 1 else 0 end
+        if curState.get() != want then
+            curState.set(want)
+            match curDisp.get() with
+                Some(d) then d()
+                None then ()
+            end
+            match curNode.get() with
+                Some(n) then wdom.removeNode(n)
+                None then ()
+            end
+            curNode.set(None)
+            curDisp.set(None)
+            if active then
+                ui.createRoot(do |disp: () -> Unit|
+                    n = tFn()
+                    _ = wdom.insertBeforeRaw(parent, n, Some(anchor))
+                    curNode.set(Some(n))
+                    curDisp.set(Some(disp))
+                end)
+            else
+                ui.createRoot(do |disp: () -> Unit|
+                    match eFn() with
+                        Some(n) then
+                            _ = wdom.insertBeforeRaw(parent, n, Some(anchor))
+                            curNode.set(Some(n))
+                            curDisp.set(Some(disp))
+                        None then disp()
+                    end
+                end)
+            end
+        end
+    end)
+    ui.onCleanup(do
+        match curDisp.get() with
+            Some(d) then d()
+            None then ()
+        end
+        match curNode.get() with
+            Some(n) then wdom.removeNode(n)
+            None then ()
+        end
+    end)
+end
+
+-- O(1) Reactive Selector (exact 2-write selection swap across 10,000 rows, 0 per-row render effects!)
+export struct Selector<k>
+    mut current: k
+    subs: col.MutMap<k, (Bool) -> Unit>
+end
+
+export fn createSelector<k>(read: () -> k ! e) -> Selector<k> ! e where k: Eq
+    rd = boxServiceThunk(read)
+    subs: col.MutMap<k, (Bool) -> Unit> = col.newMutMap()
+    initVal = ui.untrack(rd)
+    sel = Selector { current: initVal, subs: subs }
+    inited = Ref.new(false)
+    _ = ui.createRenderEffect(do
+        nextVal = rd()
+        if not inited.get() then
+            inited.set(true)
+            sel.current = nextVal
+        else
+            prevVal = sel.current
+            if prevVal != nextVal then
+                sel.current = nextVal
+                match sel.subs.get(prevVal) with
+                    Some(cb) then cb(false)
+                    None then ()
+                end
+                match sel.subs.get(nextVal) with
+                    Some(cb) then cb(true)
+                    None then ()
+                end
+            end
+        end
+    end)
+    sel
+end
+
+export fn Selector.bind<k>(self, key: k, apply: (Bool) -> Unit) where k: Eq
+    if self.current == key then
+        apply(true)
+    end
+    _ = self.subs.set(key, apply)
+    ui.onCleanup(do
+        _ = self.subs.delete(key)
+    end)
+end
+
+-- O(1) Delegated click listener for keyed loops (ONE listener on parent, direct __exp_item lookup)
+export fn bindDelegatedClick<t>(parent: dom.Node, dispatch: (Int, t) -> Unit ! e) ! e
+    disp = boxServiceFn2(dispatch)
+    rootEl = wdom.asEl(parent)
+    listener = do |e: ev.Event|
+        match e.target with
+            Some(tgt) then
+                el = html.targetAsElement(tgt)
+                if dom.isElement(html.nodeAsHTMLElement(el)) then
+                    match elClosest(el, "[data-ec]") with
+                        Some(hit) then
+                            match hit.getAttribute("data-ec") with
+                                Some(rawIdx) then
+                                    idx = parseInt10(rawIdx, 10)
+                                    cur: Option<dom.Node> = Some(hit)
+                                    while true do
+                                        match cur with
+                                            None then break
+                                            Some(cn) then
+                                                if refEq(cn, parent) then
+                                                    break
+                                                end
+                                                match hasRowItemRaw(cn) with
+                                                    Some(_) then
+                                                        disp(idx, getRowItem(cn))
+                                                        break
+                                                    None then cur = parentNodeOpt(cn)
+                                                end
+                                        end
+                                    end
+                                None then ()
+                            end
+                        None then ()
+                    end
+                end
+            None then ()
+        end
+    end
+    rootEl.addEventListener("click", listener)
+    ui.onCleanup(do
+        rootEl.removeEventListener("click", listener)
+    end)
+end
+
+-- O(N log N) LIS Keyed List Reconciler (operating directly on EXP List<t> with 0 copies!)
+struct KeyedEntry<k>
+    key: k
+    node: dom.Node
+    disposeFn: () -> Unit
+end
+
+fn computeLisFlags(seq: col.MutArray<Int>, inLis: col.MutArray<Int>)
+    n = seq.length
+    inLis.length = n
+    for i in 0..n do
+        inLis[i] = 0
+    end
+    if n == 0 then
+        return ()
+    end
+    tails: col.MutArray<Int> = col.newMutArray()
+    prevIdx: col.MutArray<Int> = col.newMutArraySized(n)
+    for i in 0..n do
+        v = seq[i]
+        if v < 0 then
+            prevIdx[i] = -1
+            continue
+        end
+        lo = 0
+        hi = tails.length
+        while lo < hi do
+            mid = (lo + hi) / 2
+            if seq[tails[mid]] < v then
+                lo = mid + 1
+            else
+                hi = mid
+            end
+        end
+        if lo > 0 then
+            prevIdx[i] = tails[lo - 1]
+        else
+            prevIdx[i] = -1
+        end
+        if lo == tails.length then
+            _ = tails.push(i)
+        else
+            tails[lo] = i
+        end
+    end
+    if tails.length > 0 then
+        cur = tails[tails.length - 1]
+        while cur >= 0 do
+            inLis[cur] = 1
+            cur = prevIdx[cur]
+        end
+    end
+end
+
+fn reconcileMiddle<t, k>(
+    parent: dom.Node,
+    prev: col.MutArray<KeyedEntry<k>>,
+    nextItems: List<t>,
+    start: Int,
+    prevEnd: Int,
+    nextEnd: Int,
+    nextLen: Int,
+    keyOf: (t) -> k,
+    renderItem: (t) -> dom.Node,
+) -> col.MutArray<KeyedEntry<k>> where k: Eq
+    nextEntries: col.MutArray<KeyedEntry<k>> = col.newMutArraySized(nextLen)
+    for i in 0..start do
+        nextEntries[i] = prev[i]
+    end
+    suffixCount = (prev.length - 1) - prevEnd
+    for i in 0..suffixCount do
+        nextEntries[nextLen - suffixCount + i] = prev[prev.length - suffixCount + i]
+    end
+    if start > prevEnd then
+        anchor: Option<dom.Node> = if nextEnd + 1 < nextLen then
+            Some(nextEntries[nextEnd + 1].node)
+        else
+            None
+        end
+        frag = dom.document().createDocumentFragment()
+        for i in start..=nextEnd do
+            item = rawListAt(nextItems, i)
+            kVal = keyOf(item)
+            entry = ui.createRoot(do |disp: () -> Unit|
+                n = renderItem(item)
+                _ = wdom.appendRaw(frag, n)
+                KeyedEntry { key: kVal, node: n, disposeFn: disp }
+            end)
+            nextEntries[i] = entry
+        end
+        _ = wdom.insertBeforeRaw(parent, frag, anchor)
+        return nextEntries
+    end
+    if start > nextEnd then
+        for i in start..=prevEnd do
+            oldEnt = prev[i]
+            d = oldEnt.disposeFn
+            d()
+            _ = removeChildRaw(parent, oldEnt.node)
+        end
+        return nextEntries
+    end
+    keyToOld: col.MutMap<k, Int> = col.newMutMap()
+    for i in start..=prevEnd do
+        _ = keyToOld.set(prev[i].key, i)
+    end
+    nextSpan = nextEnd - start + 1
+    prevSpan = prevEnd - start + 1
+    newIndexToOld: col.MutArray<Int> = col.newMutArraySized(nextSpan)
+    usedOld: col.MutArray<Bool> = col.newMutArraySized(prevSpan)
+    for i in 0..prevSpan do
+        usedOld[i] = false
+    end
+    moved = false
+    maxOldPos = -1
+    reusedCount = 0
+    for j in 0..nextSpan do
+        pos = start + j
+        item = rawListAt(nextItems, pos)
+        kVal = keyOf(item)
+        match keyToOld.get(kVal) with
+            Some(oldPos) then
+                newIndexToOld[j] = oldPos
+                usedOld[oldPos - start] = true
+                nextEntries[pos] = prev[oldPos]
+                reusedCount = reusedCount + 1
+                if oldPos < maxOldPos then
+                    moved = true
+                else
+                    maxOldPos = oldPos
+                end
+            None then
+                newIndexToOld[j] = -1
+        end
+    end
+    if reusedCount == 0 and start == 0 and suffixCount == 0 then
+        sameChildren = parent.childNodes.length == prev.length
+        for i in 0..prev.length do
+            d = prev[i].disposeFn
+            d()
+        end
+        if sameChildren then
+            wdom.setTextContent(parent, "")
+        else
+            for i in 0..prev.length do
+                _ = removeChildRaw(parent, prev[i].node)
+            end
+        end
+        frag = dom.document().createDocumentFragment()
+        for i in 0..nextLen do
+            item = rawListAt(nextItems, i)
+            kVal = keyOf(item)
+            entry = ui.createRoot(do |disp: () -> Unit|
+                n = renderItem(item)
+                _ = wdom.appendRaw(frag, n)
+                KeyedEntry { key: kVal, node: n, disposeFn: disp }
+            end)
+            nextEntries[i] = entry
+        end
+        _ = wdom.appendRaw(parent, frag)
+        return nextEntries
+    end
+    for i in start..=prevEnd do
+        if not usedOld[i - start] then
+            oldEnt = prev[i]
+            d = oldEnt.disposeFn
+            d()
+            _ = removeChildRaw(parent, oldEnt.node)
+        end
+    end
+    inLis: col.MutArray<Int> = col.newMutArray()
+    if moved then
+        computeLisFlags(newIndexToOld, inLis)
+    end
+    j = nextSpan - 1
+    while j >= 0 do
+        pos = start + j
+        anchor: Option<dom.Node> = if pos + 1 < nextLen then
+            Some(nextEntries[pos + 1].node)
+        else
+            None
+        end
+        if newIndexToOld[j] == -1 then
+            item = rawListAt(nextItems, pos)
+            kVal = keyOf(item)
+            entry = ui.createRoot(do |disp: () -> Unit|
+                n = renderItem(item)
+                _ = wdom.insertBeforeRaw(parent, n, anchor)
+                KeyedEntry { key: kVal, node: n, disposeFn: disp }
+            end)
+            nextEntries[pos] = entry
+        else if moved and inLis[j] == 0 then
+            _ = wdom.insertBeforeRaw(parent, nextEntries[pos].node, anchor)
+        end
+        j = j - 1
+    end
+    nextEntries
+end
+
+export fn reconcileKeyed<t, k>(
+    parent: dom.Node,
+    items: () -> List<t> ! e1,
+    keyOf: (t) -> k,
+    renderItem: (t) -> dom.Node ! e2,
+) ! e1 where k: Eq
+    rdItems = boxServiceThunk(items)
+    rdItem = boxServiceFn1(renderItem)
+    prevRef: Ref<col.MutArray<KeyedEntry<k>>> = Ref.new(col.newMutArray())
+    _ = ui.createRenderEffect(do
+        nextItems = rdItems()
+        nextLen = rawListLen(nextItems)
+        prev = prevRef.get()
+        prevLen = prev.length
+        if nextLen == 0 then
+            if prevLen > 0 then
+                sameChildren = parent.childNodes.length == prevLen
+                for i in 0..prevLen do
+                    d = prev[i].disposeFn
+                    d()
+                end
+                if sameChildren then
+                    wdom.setTextContent(parent, "")
+                else
+                    for i in 0..prevLen do
+                        _ = removeChildRaw(parent, prev[i].node)
+                    end
+                end
+                prev.length = 0
+            end
+        else if prevLen == 0 then
+            frag = dom.document().createDocumentFragment()
+            nextEntries: col.MutArray<KeyedEntry<k>> = col.newMutArraySized(nextLen)
+            for i in 0..nextLen do
+                item = rawListAt(nextItems, i)
+                kVal = keyOf(item)
+                entry = ui.createRoot(do |disp: () -> Unit|
+                    n = rdItem(item)
+                    _ = wdom.appendRaw(frag, n)
+                    KeyedEntry { key: kVal, node: n, disposeFn: disp }
+                end)
+                nextEntries[i] = entry
+            end
+            _ = wdom.appendRaw(parent, frag)
+            prevRef.set(nextEntries)
+        else
+            start = 0
+            while start < prevLen and start < nextLen and prev[start].key == keyOf(rawListAt(nextItems, start)) do
+                start = start + 1
+            end
+            prevEnd = prevLen - 1
+            nextEnd = nextLen - 1
+            while prevEnd >= start and nextEnd >= start and prev[prevEnd].key == keyOf(rawListAt(nextItems, nextEnd)) do
+                prevEnd = prevEnd - 1
+                nextEnd = nextEnd - 1
+            end
+            if start > prevEnd and start > nextEnd then
+                ()
+            else
+                prevRef.set(reconcileMiddle(
+                    parent, prev, nextItems, start, prevEnd, nextEnd, nextLen, keyOf, rdItem,
+                ))
+            end
+        end
+    end)
+    ui.onCleanup(do
+        prev = prevRef.get()
+        for i in 0..prev.length do
+            d = prev[i].disposeFn
+            d()
+        end
+        prev.length = 0
+    end)
+end

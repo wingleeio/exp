@@ -1,0 +1,263 @@
+-- EXP UI Macro-Compiled Benchmark App (100% idiomatic first-class EXP UI syntax)
+-- Zero manual <template>, zero manual cloneNode, zero manual firstChild walks,
+-- zero manual delegated listener, zero manual O(1) selector, zero manual LIS reconciler!
+-- Compiled by packages/exp_ui/macros (Odin Wasm macro) to zero-abstraction-tax Web DOM JS.
+
+import dom = "web/dom"
+import ui = "exp/ui"
+import wdom = "exp/ui/web_dom"
+
+export struct BenchRow
+    id: Int
+    label: ui.Signal<String>
+end
+
+adjectives = [
+    "pretty", "large", "big", "small", "tall", "short", "long", "handsome",
+    "plain", "quaint", "clean", "elegant", "easy", "angry", "crazy", "helpful",
+    "mushy", "odd", "unsightly", "adorable", "important", "inexpensive", "cheap", "expensive", "fancy",
+]
+colours = ["red", "yellow", "blue", "green", "pink", "brown", "purple", "brown", "white", "black", "orange"]
+nouns = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse", "keyboard"]
+
+struct SeedState
+    mut seed: Int
+end
+
+rng = SeedState { seed: 1234567 }
+
+fn nextRand(maxVal: Int) -> Int
+    s = (rng.seed * 1664525 + 1013904223) % 2147483647
+    rng.seed = s
+    s % maxVal
+end
+
+#extern(js, new: "Array", raw: true)
+fn allocRowList(n: Int) -> List<BenchRow>
+end
+
+#extern(js, index_set: true, raw: true)
+fn setRowAt(xs: List<BenchRow>, i: Int, v: BenchRow)
+end
+
+#extern(js, index_get: true, raw: true)
+fn getRowAt(xs: List<BenchRow>, i: Int) -> BenchRow
+end
+
+#extern(js, get: "length", raw: true)
+fn rowListLen(xs: List<BenchRow>) -> Int
+end
+
+#extern(js, method: "push", raw: true)
+fn pushRowMut(xs: List<BenchRow>, v: BenchRow) -> Int
+end
+
+fn buildRows(startId: Int, count: Int) -> List<BenchRow>
+    out = allocRowList(count)
+    aLen = adjectives.len()
+    cLen = colours.len()
+    nLen = nouns.len()
+    for i in 0..count do
+        adj = match adjectives.get(nextRand(aLen)) with
+            Some(s) then s
+            None then "fast"
+        end
+        colr = match colours.get(nextRand(cLen)) with
+            Some(s) then s
+            None then "blue"
+        end
+        noun = match nouns.get(nextRand(nLen)) with
+            Some(s) then s
+            None then "item"
+        end
+        setRowAt(out, i, BenchRow {
+            id: startId + i,
+            label: ui.signal("{adj} {colr} {noun}"),
+        })
+    end
+    out
+end
+
+#ui.component
+fn BenchApp(rowsSig: ui.Signal<List<BenchRow>>, selectedId: ui.Signal<Int>, nextId: Ref<Int>)
+    ui.div {
+        id: "main",
+        children: do
+            ui.div {
+                children: do
+                    ui.button {
+                        id: "run",
+                        onClick: do
+                            base = nextId.get()
+                            nextId.set(base + 1000)
+                            selectedId.set(0)
+                            rowsSig.setForce(buildRows(base, 1000))
+                        end,
+                        children: => "Create 1,000 rows"
+                    }
+                    ui.button {
+                        id: "runlots",
+                        onClick: do
+                            base = nextId.get()
+                            nextId.set(base + 10000)
+                            selectedId.set(0)
+                            rowsSig.setForce(buildRows(base, 10000))
+                        end,
+                        children: => "Create 10,000 rows"
+                    }
+                    ui.button {
+                        id: "add",
+                        onClick: do
+                            cur = rowsSig.peek()
+                            cLen = rowListLen(cur)
+                            base = nextId.get()
+                            nextId.set(base + 1000)
+                            extra = buildRows(base, 1000)
+                            merged = allocRowList(cLen + 1000)
+                            for i in 0..cLen do
+                                setRowAt(merged, i, getRowAt(cur, i))
+                            end
+                            for i in 0..1000 do
+                                setRowAt(merged, cLen + i, getRowAt(extra, i))
+                            end
+                            rowsSig.setForce(merged)
+                        end,
+                        children: => "Append 1,000 rows"
+                    }
+                    ui.button {
+                        id: "update",
+                        onClick: do
+                            cur = rowsSig.peek()
+                            n = rowListLen(cur)
+                            ui.batch(do
+                                i = 0
+                                while i < n do
+                                    r = getRowAt(cur, i)
+                                    r.label.set("{r.label.peek()} !!!")
+                                    i = i + 10
+                                end
+                            end)
+                        end,
+                        children: => "Update every 10th row"
+                    }
+                    ui.button {
+                        id: "clear",
+                        onClick: do
+                            selectedId.set(0)
+                            rowsSig.setForce([])
+                        end,
+                        children: => "Clear"
+                    }
+                    ui.button {
+                        id: "swaprows",
+                        onClick: do
+                            cur = rowsSig.peek()
+                            n = rowListLen(cur)
+                            if n > 998 then
+                                copy = allocRowList(n)
+                                for i in 0..n do
+                                    setRowAt(copy, i, getRowAt(cur, i))
+                                end
+                                tmp = getRowAt(copy, 1)
+                                setRowAt(copy, 1, getRowAt(copy, 998))
+                                setRowAt(copy, 998, tmp)
+                                rowsSig.setForce(copy)
+                            end
+                        end,
+                        children: => "Swap Rows"
+                    }
+                end
+            }
+            ui.table {
+                children: do
+                    ui.tbody {
+                        id: "tbody",
+                        children: do
+                            for row in rowsSig.get() do
+                                isSelected = selectedId.get() == row.id
+                                ui.tr {
+                                    key: "{row.id}",
+                                    dataId: "{row.id}",
+                                    class: if isSelected then "danger" else "" end,
+                                    children: do
+                                        ui.td { class: "col-md-1", children: => "{row.id}" }
+                                        ui.td {
+                                            class: "col-md-4",
+                                            children: do
+                                                ui.a {
+                                                    class: "lbl",
+                                                    onClick: => selectedId.set(row.id),
+                                                    children: => row.label.get()
+                                                }
+                                            end
+                                        }
+                                        ui.td {
+                                            class: "col-md-1",
+                                            children: do
+                                                ui.a {
+                                                    class: "remove",
+                                                    onClick: do
+                                                        cur = rowsSig.peek()
+                                                        n = rowListLen(cur)
+                                                        next: List<BenchRow> = []
+                                                        for i in 0..n do
+                                                            r = getRowAt(cur, i)
+                                                            if r.id != row.id then
+                                                                _ = pushRowMut(next, r)
+                                                            end
+                                                        end
+                                                        rowsSig.setForce(next)
+                                                    end,
+                                                    children: do
+                                                        ui.span { class: "glyphicon", children: => "x" }
+                                                    end
+                                                }
+                                            end
+                                        }
+                                        ui.td { class: "col-md-6", children: => "" }
+                                    end
+                                }
+                            end
+                        end
+                    }
+                end
+            }
+        end
+    }
+end
+
+export fn mountBench(root: dom.Element)
+    rowsSig: ui.Signal<List<BenchRow>> = ui.signal([])
+    selectedId = ui.signal(0)
+    nextId = Ref.new(1)
+    _ = ui.createRoot(do |_disp: () -> Unit|
+        _ = wdom.mount(root, do
+            BenchApp(rowsSig, selectedId, nextId)
+        end)
+    end)
+end
+
+-- Pure EXP UI Reactive Diamond Fan-Out Benchmark (10,000 glitch-free updates)
+export fn runDiamondBench(iters: Int) -> Int
+    total = Ref.new(0)
+    ui.createRoot(do |disp: () -> Unit|
+        src = ui.signal(0)
+        left = ui.computed(do
+            src.get() * 2 + 1
+        end)
+        right = ui.computed(do
+            src.get() * 3 + 2
+        end)
+        joined = ui.computed(do
+            left.get() + right.get()
+        end)
+        _ = ui.createEffect(do
+            total.set(total.get() + joined.get())
+        end)
+        for i in 1..=iters do
+            src.set(i)
+        end
+        disp()
+    end)
+    total.get()
+end

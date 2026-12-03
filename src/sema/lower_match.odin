@@ -200,8 +200,8 @@ lower_irrefutable_pat_bind :: proc(
 		lower_pat_list_binds(lc, pat, val_core, out_stmts)
 	case .Pat_Or:
 		lower_irrefutable_pat_bind(lc, base.Node_Id(d.a), val_core, out_stmts)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -284,7 +284,7 @@ lower_pat_ctor_binds :: proc(
 		lower_irrefutable_pat_bind(lc, sub, unw, out_stmts)
 		return
 	}
-	if res.kind == .Distinct_Ctor && len(items) >= 2 {
+	if (res.kind == .Distinct_Ctor || res.kind == .Named_Record_Ctor) && len(items) >= 2 {
 		lower_irrefutable_pat_bind(lc, base.Node_Id(items[1]), val_core, out_stmts)
 		return
 	}
@@ -467,8 +467,8 @@ build_pat_cond :: proc(
 		return build_pat_tuple_cond(lc, pat, val_loc, val_ty, sp)
 	case .Pat_Record:
 		return build_pat_record_cond(lc, pat, val_loc, val_ty, sp)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -531,7 +531,7 @@ build_pat_ctor_cond :: proc(
 	if res.kind == .Option_None || res.kind == .Option_Some {
 		return build_pat_option_cond(lc, res.kind == .Option_Some, items, val_loc, val_ty, sp)
 	}
-	if res.kind == .Distinct_Ctor && len(items) >= 2 {
+	if (res.kind == .Distinct_Ctor || res.kind == .Named_Record_Ctor) && len(items) >= 2 {
 		return build_pat_cond(lc, base.Node_Id(items[1]), val_loc, val_ty, sp)
 	}
 	if res.kind != .Ctor {
@@ -1200,8 +1200,8 @@ reset_pat_locals :: proc(lc: ^Lower_Ctx, pat: base.Node_Id) {
 		}
 	case .Pat_List_Rest:
 		reset_pat_locals(lc, base.Node_Id(d.a))
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,

@@ -1,0 +1,37 @@
+-- End-to-end differential test for Odin compile-time macros:
+-- Phase 1 (#derive(json.Encode, json.Decode) + #json.rename + #json.skip),
+-- Phase 2A (#json.trace semantic transform + mixed-site hygiene),
+-- and Phase 2B (#json.check_schema read-only validation).
+import json = "exp/json"
+
+#derive(json.Encode(renameAll: "snake_case"), json.Decode(renameAll: "snake_case"))
+#json.check_schema
+struct User
+    id: Int
+    #json.rename("full_name")
+    displayName: String
+    isAdmin: Bool
+    #json.skip
+    password: String = ""
+end
+
+#json.trace
+fn compute(x: Int) -> Int
+    m_trace_res_1 = x * 3
+    m_trace_res_1 + 1
+end
+
+fn main()
+    u = User { id: 7, displayName: "Ada Lovelace", isAdmin: true, password: "hidden" }
+    encoded = u.toJson()
+    assertEq(encoded, "\{\"id\":7,\"full_name\":\"Ada Lovelace\",\"is_admin\":true\}")
+
+    decoded = User.fromJson(encoded)
+    assertEq(decoded.id, 7)
+    assertEq(decoded.displayName, "Ada Lovelace")
+    assertEq(decoded.isAdmin, true)
+    assertEq(decoded.password, "")
+
+    assertEq(compute(10), 31)
+    print("ok")
+end

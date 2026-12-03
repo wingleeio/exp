@@ -12,6 +12,7 @@ Ast_Kind :: enum u8 {
 	Module,
 	Import_Decl,
 	Attr,
+	Macro_Invoke,
 	Fn_Decl,
 	Type_Decl,
 	Effect_Decl,
@@ -160,6 +161,8 @@ Node_Flags :: bit_set[Node_Flag; u16]
 
 // INVARIANT: Is_Sink is only used on .Param; .Field_Decl reuses it to mark 'mut' fields.
 FIELD_FLAG_MUT :: Node_Flag.Is_Sink
+// INVARIANT: Is_Inclusive is only on .Range_Expr; .Call/.Pat_Ctor reuse it for record calls.
+CALL_FLAG_RECORD_CALL :: Node_Flag.Is_Inclusive
 
 Format_Spec :: struct {
 	fill:      u8,
@@ -196,6 +199,32 @@ Extra_Range :: struct {
 	end:   u32,
 }
 
+Hygiene_Kind :: enum u8 {
+	Root,
+	Def_Site,
+	Call_Site,
+}
+
+Member_Attr_Entry :: struct {
+	owner_node: base.Node_Id,
+	attr_node:  base.Node_Id,
+}
+
+Node_Provenance :: struct {
+	node_id:      base.Node_Id,
+	expansion_id: base.Expansion_Id,
+	syntax_ctx:   base.Syntax_Ctx_Id,
+	mapped_span:  base.Byte_Span,
+}
+
+Syntax_Ctx_Entry :: struct {
+	parent:       base.Syntax_Ctx_Id,
+	expansion_id: base.Expansion_Id,
+	def_module:   base.Module_Id,
+	kind:         Hygiene_Kind,
+	_pad:         [3]u8,
+}
+
 Parse_Cache_Key :: struct {
 	module_id:        base.Module_Id,
 	source_hash:      [16]u8,
@@ -218,6 +247,7 @@ AST_KIND_NAMES := [Ast_Kind]string{
 	.Module           = "Module",
 	.Import_Decl      = "Import_Decl",
 	.Attr             = "Attr",
+	.Macro_Invoke     = "Macro_Invoke",
 	.Fn_Decl          = "Fn_Decl",
 	.Type_Decl        = "Type_Decl",
 	.Effect_Decl      = "Effect_Decl",
@@ -346,8 +376,8 @@ OP_KIND_SYMBOLS := [Op_Kind]string{
 
 ast_kind_name :: proc(kind: Ast_Kind) -> string {
 	switch kind {
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque:
 		return AST_KIND_NAMES[kind]
 	case .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,

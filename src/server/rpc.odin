@@ -121,6 +121,17 @@ DIAG_EXPLANATIONS := [base.Diag_Code]string{
 	.E0058_Missing_Ability_Instance       = "Type does not implement the required trait.",
 	.E0059_Tail_Call_Proof_Failed         = "Function marked #tail contains a non-tail call.",
 	.E0060_Inline_Blocks_Proof_Failed     = "Function marked #inline_blocks captures a block arg.",
+	.E0070_Macro_Called_As_Value          = "Macro declaration cannot be called as a runtime value.",
+	.E0071_Macro_Fuel_Exceeded            = "Compile-time macro exceeded its instruction fuel limit.",
+	.E0072_Macro_Expansion_Depth_Exceeded = "Nested macro expansion exceeded maximum depth limit.",
+	.E0073_Macro_Expansion_Limit_Exceeded = "Module exceeded maximum macro expansion count.",
+	.E0074_Macro_Output_Too_Large         = "Macro emitted more AST nodes than allowed.",
+	.E0075_Macro_Semantic_Cycle           = "Cyclic semantic macro dependency or self-retrigger.",
+	.E0076_Macro_Capability_Denied        = "Macro requested host capability not granted in exp.toml.",
+	.E0077_Macro_Trap                     = "Compile-time macro trapped during execution.",
+	.E0078_Macro_Diagnostic               = "Compile-time macro reported a domain error.",
+	.E0079_Macro_Invalid_Target           = "Macro attribute applied to unsupported target kind.",
+	.E0080_Macro_Artifact_Integrity       = "Macro artifact missing or SHA-256 lock mismatch.",
 	.W0001_Unused_Handler                 = "Handler binding is installed but never invoked.",
 	.W0002_Unused_Import                  = "Imported module is not referenced in this file.",
 	.W0003_Unreachable_Pattern_Arm        = "Match arm is shadowed by earlier patterns.",
@@ -131,6 +142,7 @@ DIAG_EXPLANATIONS := [base.Diag_Code]string{
 	.W0008_Unused_Effect_Handler_Clause   = "Handler clause does not match any active operation.",
 	.W0009_Deprecated_Construct           = "Construct is deprecated and may be removed.",
 	.W0010_Foreign_Idiom_Rewrite          = "Foreign language idiom detected; use idiomatic Exp.",
+	.W0011_Macro_Warning                  = "Compile-time macro reported a domain warning.",
 }
 
 find_diag_code_by_string :: proc(raw: string) -> (base.Diag_Code, bool) {

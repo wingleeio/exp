@@ -21,8 +21,8 @@ compute_type_pat_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.A
 		.Pat_Unit, .Pat_Ctor, .Pat_Record, .Pat_Record_Field, .Pat_Tuple, .Pat_List,
 		.Pat_List_Rest, .Pat_Or:
 		return compute_pat_flat_width(f, id, kind)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int, .Lit_Float,
 		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -202,6 +202,9 @@ compute_pat_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_Ki
 			return 0
 		}
 		w := get_flat_width(f, base.Node_Id(items[0]))
+		if ast.CALL_FLAG_RECORD_CALL in ast.ast_get_flags(f.ast_mod, id) && len(items) == 2 {
+			return add_width(w, add_width(1, get_flat_width(f, base.Node_Id(items[1]))))
+		}
 		if len(items) > 1 {
 			w = add_width(w, add_width(2, sum_comma_widths(f, items[1:], 2)))
 		}
@@ -270,8 +273,8 @@ format_type :: proc(f: ^Formatter, id: base.Node_Id) {
 		emit_sym(f, base.Str_Id(d.a))
 	case .Path_Expr:
 		format_path_expr(f, id)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int, .Lit_Float,
 		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower, .Wildcard,
@@ -485,8 +488,8 @@ format_pattern :: proc(f: ^Formatter, id: base.Node_Id) {
 		format_pattern(f, base.Node_Id(d.a))
 		emit_str(f, ": ")
 		format_type(f, base.Node_Id(d.b))
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int, .Lit_Float,
 		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -512,6 +515,11 @@ format_pat_ctor :: proc(f: ^Formatter, id: base.Node_Id) {
 	}
 	format_expr(f, base.Node_Id(items[0]))
 	if len(items) == 1 {
+		return
+	}
+	if ast.CALL_FLAG_RECORD_CALL in ast.ast_get_flags(f.ast_mod, id) && len(items) == 2 {
+		emit_byte(f, ' ')
+		format_pattern(f, base.Node_Id(items[1]))
 		return
 	}
 	emit_byte(f, '(')

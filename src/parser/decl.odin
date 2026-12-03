@@ -37,52 +37,155 @@ parse_import_decl :: proc(p: ^Parser) -> base.Node_Id {
 }
 
 @(private = "file")
-parse_single_attr :: proc(p: ^Parser) -> base.Node_Id {
-	hash := next_tok(p)
-	start := hash.start_bytes
-	name_tok := peek_tok(p, 0)
-	if !lexer.is_field_name_token(name_tok.kind) && name_tok.kind != .Ident_Upper {
+parse_attr_path :: proc(p: ^Parser) -> (base.Str_Id, bool) {
+	first := peek_tok(p, 0)
+	if !lexer.is_field_name_token(first.kind) && first.kind != .Ident_Upper {
 		emit_error(p, .E0019_Invalid_Attribute, cur_span(p), "expected attribute name after '#'")
-		return emit_error_node(p, tok_span(p, hash))
+		return base.INVALID_STR, false
 	}
 	_ = next_tok(p)
-	mark := scratch_list_mark(&p.scratch)
-	_ = scratch_push(p, u32(lexer.get_token_str_id(name_tok)))
-	if !tok_has_newline(peek_tok(p, 0)) && eat(p, .LParen) {
-		p.in_delim_depth += 1
-		for !at(p, .RParen) && !at(p, .Eof) && !p.depth_exceeded {
-			p0 := peek_tok(p, 0)
-			if lexer.is_field_name_token(p0.kind) && peek_tok(p, 1).kind == .Colon {
-				_ = next_tok(p)
-				_ = next_tok(p)
-				val := parse_expr_rvalue(p)
-				nsp := make_span(p0.start_bytes, p.last_end_bytes)
-				na := emit_node(
-					p,
-					.Named_Arg,
-					{},
-					ast.Ast_Data{a = u32(lexer.get_token_str_id(p0)), b = u32(val)},
-					nsp,
-				)
-				_ = scratch_push(p, u32(na))
-			} else {
-				arg := parse_expr_rvalue(p)
-				_ = scratch_push(p, u32(arg))
-			}
-			if !eat(p, .Comma) {
-				break
-			}
+	path_start := first.start_bytes
+	path_end := tok_span(p, first).end_bytes
+	segments: u32 = 1
+	for segments < 8 && !tok_has_newline(peek_tok(p, 0)) && eat(p, .Dot) {
+		seg := peek_tok(p, 0)
+		if !lexer.is_field_name_token(seg.kind) && seg.kind != .Ident_Upper {
+			emit_error(p, .E0019_Invalid_Attribute, cur_span(p), "expected segment after '.'")
+			break
 		}
-		_, _ = expect_close_delim(p, .RParen)
-		p.in_delim_depth -= 1
+		_ = next_tok(p)
+		path_end = tok_span(p, seg).end_bytes
+		segments += 1
+	}
+	if segments == 1 {
+		return lexer.get_token_str_id(first), true
+	}
+	sym, ok := lexer.intern_slice(p.interner, p.lx.source, path_start, path_end - path_start)
+	if !ok {
+		emit_error(p, .E0028_Max_Capacity_Exceeded, make_span(path_start, path_end), "interner full")
+	}
+	return sym, true
+}
+
+@(private = "file")
+parse_attr_args :: proc(p: ^Parser) {
+	if tok_has_newline(peek_tok(p, 0)) || !eat(p, .LParen) {
+		return
+	}
+	p.in_delim_depth += 1
+	for !at(p, .RParen) && !at(p, .Eof) && !p.depth_exceeded {
+		p0 := peek_tok(p, 0)
+		if lexer.is_field_name_token(p0.kind) && peek_tok(p, 1).kind == .Colon {
+			_ = next_tok(p)
+			_ = next_tok(p)
+			val := parse_expr_rvalue(p)
+			nsp := make_span(p0.start_bytes, p.last_end_bytes)
+			na := emit_node(
+				p, .Named_Arg, {}, ast.Ast_Data{a = u32(lexer.get_token_str_id(p0)), b = u32(val)},
+				nsp,
+			)
+			_ = scratch_push(p, u32(na))
+		} else {
+			arg := parse_expr_rvalue(p)
+			_ = scratch_push(p, u32(arg))
+		}
+		if !eat(p, .Comma) {
+			break
+		}
+	}
+	_, _ = expect_close_delim(p, .RParen)
+	p.in_delim_depth -= 1
+}
+
+@(private = "file")
+finish_macro_invoke :: proc(p: ^Parser, start: u32, path_sym: base.Str_Id) -> base.Node_Id {
+	mark := scratch_list_mark(&p.scratch)
+	_ = scratch_push(p, u32(path_sym))
+	_ = scratch_push(p, u32(base.INVALID_NODE))
+	parse_attr_args(p)
+	if p.allow_trailing_do && !tok_has_newline(peek_tok(p, 0)) && at(p, .Kw_Do) {
+		blk := parse_do_block(p)
+		p.scratch.data[mark + 1] = u32(blk)
 	}
 	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
 	scratch_list_pop(&p.scratch, mark)
 	if !ok {
 		return base.INVALID_NODE
 	}
+	return emit_node(
+		p, .Macro_Invoke, {}, ast.Ast_Data{a = rng.start, b = rng.end},
+		make_span(start, p.last_end_bytes),
+	)
+}
+
+@(private = "file")
+parse_single_attr_or_invoke :: proc(p: ^Parser, allow_invoke: bool) -> (base.Node_Id, bool) {
+	hash := next_tok(p)
+	start := hash.start_bytes
+	path_sym, ok_path := parse_attr_path(p)
+	if !ok_path {
+		return emit_error_node(p, tok_span(p, hash)), false
+	}
+	if !tok_has_newline(peek_tok(p, 0)) && eat(p, .Bang) {
+		if !allow_invoke {
+			emit_error(
+				p, .E0019_Invalid_Attribute, make_span(start, p.last_end_bytes),
+				"freestanding macro invocation '!' cannot attach to a declaration",
+			)
+		}
+		return finish_macro_invoke(p, start, path_sym), true
+	}
+	mark := scratch_list_mark(&p.scratch)
+	_ = scratch_push(p, u32(path_sym))
+	parse_attr_args(p)
+	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+	scratch_list_pop(&p.scratch, mark)
+	if !ok {
+		return base.INVALID_NODE, false
+	}
 	sp := make_span(start, p.last_end_bytes)
-	return emit_node(p, .Attr, {}, ast.Ast_Data{a = rng.start, b = rng.end}, sp)
+	return emit_node(p, .Attr, {}, ast.Ast_Data{a = rng.start, b = rng.end}, sp), false
+}
+
+@(private = "package")
+parse_macro_invoke_expr :: proc(p: ^Parser) -> base.Node_Id {
+	hash := next_tok(p)
+	start := hash.start_bytes
+	path_sym, ok_path := parse_attr_path(p)
+	if !ok_path {
+		return emit_error_node(p, tok_span(p, hash))
+	}
+	if tok_has_newline(peek_tok(p, 0)) || !eat(p, .Bang) {
+		emit_error(
+			p, .E0019_Invalid_Attribute, make_span(start, p.last_end_bytes),
+			"expression macro invocation requires '!' after macro path",
+		)
+		return emit_error_node(p, make_span(start, p.last_end_bytes))
+	}
+	return finish_macro_invoke(p, start, path_sym)
+}
+
+@(private = "file")
+parse_member_attrs :: proc(p: ^Parser, out_attrs: ^[16]base.Node_Id) -> u32 {
+	count: u32 = 0
+	for at(p, .Hash) && !p.depth_exceeded {
+		attr, _ := parse_single_attr_or_invoke(p, false)
+		if attr != base.INVALID_NODE && count < 16 {
+			out_attrs[count] = attr
+			count += 1
+		}
+	}
+	return count
+}
+
+@(private = "file")
+attach_member_attrs :: proc(p: ^Parser, owner: base.Node_Id, attrs: []base.Node_Id) {
+	if owner == base.INVALID_NODE {
+		return
+	}
+	for a in attrs {
+		_ = ast.ast_push_member_attr(p.ast_mod, owner, a)
+	}
 }
 
 @(private = "file")
@@ -355,12 +458,16 @@ parse_record_alias_rhs :: proc(p: ^Parser, eq_start: u32) -> base.Node_Id {
 	mark := scratch_list_mark(&p.scratch)
 	_ = scratch_push(p, u32(base.INVALID_NODE))
 	for !at(p, .RBrace) && !at(p, .Pipe) && !at(p, .Eof) && !p.depth_exceeded {
+		mattrs: [16]base.Node_Id
+		mc := parse_member_attrs(p, &mattrs)
 		p0 := peek_tok(p, 0)
 		if !lexer.is_field_name_token(p0.kind) {
 			emit_error(p, .E0015_Expected_Identifier, cur_span(p), "expected record field name")
 			break
 		}
-		_ = scratch_push(p, u32(parse_field_decl(p)))
+		fld := parse_field_decl(p)
+		attach_member_attrs(p, fld, mattrs[:mc])
+		_ = scratch_push(p, u32(fld))
 		if !eat(p, .Comma) && !tok_has_newline(peek_tok(p, 0)) {
 			break
 		}
@@ -489,14 +596,20 @@ parse_struct_decl :: proc(
 	body_start := cur_span(p).start_bytes
 	mark := scratch_list_mark(&p.scratch)
 	for !(at(p, .Kw_End) && peek_tok(p, 1).kind != .Colon) && !at(p, .Eof) && !p.depth_exceeded {
+		mattrs: [16]base.Node_Id
+		mc := parse_member_attrs(p, &mattrs)
 		p0 := peek_tok(p, 0)
 		p1 := peek_tok(p, 1)
 		if p0.kind == .Ident_Lower && lexer.lexer_get_token_text(&p.lx, p0) == "mut" &&
 		   lexer.is_field_name_token(p1.kind) && peek_tok(p, 2).kind == .Colon {
 			_ = next_tok(p)
-			_ = scratch_push(p, u32(parse_field_decl(p, true, p0.start_bytes)))
+			fld := parse_field_decl(p, true, p0.start_bytes)
+			attach_member_attrs(p, fld, mattrs[:mc])
+			_ = scratch_push(p, u32(fld))
 		} else if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
-			_ = scratch_push(p, u32(parse_field_decl(p)))
+			fld := parse_field_decl(p)
+			attach_member_attrs(p, fld, mattrs[:mc])
+			_ = scratch_push(p, u32(fld))
 		} else if p0.kind == .Ident_Upper {
 			emit_error(
 				p, .E0011_Unexpected_Token, cur_span(p),
@@ -544,10 +657,14 @@ parse_enum_decl :: proc(
 	body_start := cur_span(p).start_bytes
 	mark := scratch_list_mark(&p.scratch)
 	for !at(p, .Kw_End) && !at(p, .Eof) && !p.depth_exceeded {
+		mattrs: [16]base.Node_Id
+		mc := parse_member_attrs(p, &mattrs)
 		p0 := peek_tok(p, 0)
 		p1 := peek_tok(p, 1)
 		if p0.kind == .Ident_Upper {
-			_ = scratch_push(p, u32(parse_ctor_decl(p)))
+			ct := parse_ctor_decl(p)
+			attach_member_attrs(p, ct, mattrs[:mc])
+			_ = scratch_push(p, u32(ct))
 		} else if lexer.is_field_name_token(p0.kind) && p1.kind == .Colon {
 			emit_error(
 				p, .E0011_Unexpected_Token, cur_span(p),
@@ -595,8 +712,12 @@ parse_trait_decl :: proc(
 	body_start := cur_span(p).start_bytes
 	mark := scratch_list_mark(&p.scratch)
 	for !at(p, .Kw_End) && !at(p, .Eof) && !p.depth_exceeded {
+		mattrs: [16]base.Node_Id
+		mc := parse_member_attrs(p, &mattrs)
 		if at(p, .Kw_Fn) {
-			_ = scratch_push(p, u32(parse_fn_sig_item(p, true)))
+			sig := parse_fn_sig_item(p, true)
+			attach_member_attrs(p, sig, mattrs[:mc])
+			_ = scratch_push(p, u32(sig))
 		} else {
 			emit_error(p, .E0011_Unexpected_Token, cur_span(p), "expected 'fn' signature in trait")
 			_ = next_tok(p)
@@ -632,7 +753,10 @@ parse_effect_decl :: proc(
 	op_count: u32 = 0
 	for !at(p, .Kw_End) && !at(p, .Eof) && !p.depth_exceeded {
 		before := peek_tok(p, 0)
+		mattrs: [16]base.Node_Id
+		mc := parse_member_attrs(p, &mattrs)
 		op := parse_fn_sig_item(p, false)
+		attach_member_attrs(p, op, mattrs[:mc])
 		if op != base.INVALID_NODE && scratch_push(p, u32(op)) {
 			op_count += 1
 		}
@@ -788,8 +912,12 @@ parse_module_item :: proc(p: ^Parser) -> base.Node_Id {
 	attr_mark := scratch_list_mark(&p.scratch)
 	attr_count: u32 = 0
 	for at(p, .Hash) && !p.depth_exceeded {
-		attr := parse_single_attr(p)
-		if attr != base.INVALID_NODE && scratch_push(p, u32(attr)) {
+		node, is_invoke := parse_single_attr_or_invoke(p, attr_count == 0)
+		if is_invoke {
+			scratch_list_pop(&p.scratch, attr_mark)
+			return node
+		}
+		if node != base.INVALID_NODE && scratch_push(p, u32(node)) {
 			attr_count += 1
 		}
 	}

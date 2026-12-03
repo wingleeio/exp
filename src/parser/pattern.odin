@@ -39,6 +39,7 @@ parse_pat_ctor :: proc(p: ^Parser) -> base.Node_Id {
 	path_node, start := parse_pat_ctor_path(p)
 	mark := scratch_list_mark(&p.scratch)
 	_ = scratch_push(p, u32(path_node))
+	flags := ast.Node_Flags{}
 	if eat(p, .LParen) {
 		for !at(p, .RParen) && !at(p, .Eof) && !p.depth_exceeded {
 			p0 := peek_tok(p, 0)
@@ -64,6 +65,10 @@ parse_pat_ctor :: proc(p: ^Parser) -> base.Node_Id {
 			}
 		}
 		_, _ = expect_close_delim(p, .RParen)
+	} else if at(p, .LBrace) && !tok_has_newline(peek_tok(p, 0)) {
+		rec_pat := parse_pat_record(p)
+		_ = scratch_push(p, u32(rec_pat))
+		flags += {ast.CALL_FLAG_RECORD_CALL}
 	}
 	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
 	scratch_list_pop(&p.scratch, mark)
@@ -71,7 +76,7 @@ parse_pat_ctor :: proc(p: ^Parser) -> base.Node_Id {
 		return base.INVALID_NODE
 	}
 	sp := make_span(start, p.last_end_bytes)
-	return emit_node(p, .Pat_Ctor, {}, ast.Ast_Data{a = rng.start, b = rng.end}, sp)
+	return emit_node(p, .Pat_Ctor, flags, ast.Ast_Data{a = rng.start, b = rng.end}, sp)
 }
 
 @(private = "file")
@@ -466,8 +471,12 @@ convert_call_lhs_to_pattern :: proc(p: ^Parser, expr: base.Node_Id) -> (base.Nod
 	if !ok {
 		return base.INVALID_NODE, false
 	}
+	flags := ast.Node_Flags{}
+	if ast.CALL_FLAG_RECORD_CALL in ast.ast_get_flags(p.ast_mod, expr) {
+		flags += {ast.CALL_FLAG_RECORD_CALL}
+	}
 	pat := emit_node(
-		p, .Pat_Ctor, {}, ast.Ast_Data{a = rng.start, b = rng.end}, node_span(p, expr),
+		p, .Pat_Ctor, flags, ast.Ast_Data{a = rng.start, b = rng.end}, node_span(p, expr),
 	)
 	return pat, all_ok
 }

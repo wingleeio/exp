@@ -12,6 +12,7 @@ import exp_fmt "exp:fmt"
 import "exp:incremental"
 import "exp:js_backend"
 import "exp:lexer"
+import "exp:macro_host"
 import "exp:parser"
 import "exp:sema"
 
@@ -32,10 +33,13 @@ Compile_Options :: struct {
 	emit_source_map: bool,
 	emit_dts:        bool,
 	emit_sig:        bool,
+	emit_expanded:   bool,
 	need_core_ir:    bool,
 	virtual_clock:   bool,
 	include_tests:   bool,
 	collect_edits:   bool,
+	safe_mode:       bool,
+	cfg_entries:     []macro_host.Config_KV,
 	js_file_name:    string,
 	c_file_name:     string,
 }
@@ -69,6 +73,7 @@ Compile_Result :: struct {
 	root_func_start: u32,
 	root_source:     string,
 	root_path:       string,
+	expanded_source: string,
 	inputs:          []Build_Input_Hash,
 	sig_text:        string,
 	js_bytes:        []u8,
@@ -80,26 +85,32 @@ Compile_Result :: struct {
 }
 
 Compile_Session :: struct {
-	lifetimes:   base.Lifetime_Allocators,
-	interner:    base.String_Interner,
-	initialized: bool,
+	lifetimes:      base.Lifetime_Allocators,
+	interner:       base.String_Interner,
+	macro_engine:   macro_host.Macro_Host_Engine,
+	macro_cache:    macro_host.Macro_Cache,
+	macro_deps:     [dynamic]string,
+	has_macro_host: bool,
+	initialized:    bool,
 }
 
-@(private = "file")
+@(private = "package")
 Import_Edge :: struct {
 	raw_path:   string,
+	alias_name: string,
 	span:       base.Byte_Span,
 	target_idx: u32,
 }
 
-@(private = "file")
+@(private = "package")
 Loaded_Module :: struct {
 	module_id:    base.Module_Id,
 	abs_path:     string,
 	display_path: string,
-	module_name:  base.Str_Id,
-	source:       string,
-	ast_mod:      ast.Ast_Module,
+	module_name:     base.Str_Id,
+	source:          string,
+	raw_source_hash: u64,
+	ast_mod:         ast.Ast_Module,
 	has_ast:      bool,
 	local_intr:   lexer.Local_Interner,
 	str_buf:      base.Byte_Builder,
@@ -155,6 +166,9 @@ session_reset_compilation :: proc(sess: ^Compile_Session, decommit := true) {
 	if !sess.initialized {
 		return
 	}
+	if decommit && sess.has_macro_host {
+		macro_host.macro_host_decommit_idle(&sess.macro_engine)
+	}
 	base.lifetimes_reset_compilation(&sess.lifetimes, decommit)
 }
 
@@ -162,6 +176,10 @@ session_destroy :: proc(sess: ^Compile_Session) {
 	assert(sess != nil)
 	if !sess.initialized {
 		return
+	}
+	if sess.has_macro_host {
+		macro_host.macro_cache_destroy(&sess.macro_cache)
+		macro_host.macro_host_destroy(&sess.macro_engine)
 	}
 	base.interner_destroy(&sess.interner)
 	base.lifetimes_destroy(&sess.lifetimes)
@@ -303,6 +321,57 @@ resolve_stdlib_import :: proc(
 }
 
 @(private = "file")
+resolve_package_import :: proc(
+	importer_abs: string,
+	raw_import: string,
+	alloc: mem.Allocator,
+) -> (string, bool) {
+	sub := ""
+	if strings.has_prefix(raw_import, "exp/") {
+		pkg := raw_import[len("exp/"):]
+		if !strings.contains(pkg, "/") {
+			sub = strings.concatenate({"packages/exp_", pkg, "/mod.exp"}, alloc)
+		} else if strings.has_suffix(pkg, ".exp") {
+			sub = strings.concatenate({"packages/exp_", pkg}, alloc)
+		} else {
+			sub = strings.concatenate({"packages/exp_", pkg, ".exp"}, alloc)
+		}
+	} else if strings.has_prefix(raw_import, "packages/") {
+		sub = raw_import if strings.has_suffix(raw_import, ".exp") else
+			strings.concatenate({raw_import, "/mod.exp"}, alloc)
+	} else {
+		return "", false
+	}
+	cur := os.dir(importer_abs)
+	if len(cur) == 0 {
+		cur = "."
+	}
+	for step := 0; step < 12; step += 1 {
+		parts := [2]string{cur, sub}
+		if cand, err := os.join_path(parts[:], alloc); err == nil {
+			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
+				return abs_c, true
+			}
+		}
+		parent := os.dir(cur)
+		if len(parent) == 0 || parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if exe_p, e_err := os.get_executable_path(alloc); e_err == nil {
+		exe_root := os.dir(os.dir(exe_p))
+		parts := [2]string{exe_root, sub}
+		if cand, err := os.join_path(parts[:], alloc); err == nil {
+			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
+				return abs_c, true
+			}
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
 resolve_import_path :: proc(
 	importer_abs: string,
 	raw_import: string,
@@ -333,6 +402,9 @@ resolve_import_path :: proc(
 	if !is_abs {
 		if std_res, std_ok := resolve_stdlib_import(importer_abs, with_ext, alloc); std_ok {
 			return std_res, true
+		}
+		if pkg_res, pkg_ok := resolve_package_import(importer_abs, raw_import, alloc); pkg_ok {
+			return pkg_res, true
 		}
 	}
 	return res, ok
@@ -389,8 +461,16 @@ extract_module_imports :: proc(m: ^Loaded_Module, comp_alloc: mem.Allocator) {
 		if len(raw_txt) == 0 {
 			continue
 		}
+		alias_txt := ""
+		if base.Str_Id(id.a) != base.INVALID_STR {
+			raw_al := lexer.get_interned_slice(&m.local_intr, base.Str_Id(id.a))
+			if copied, aok := clone_str_in(comp_alloc, raw_al); aok {
+				alias_txt = copied
+			}
+		}
 		edges[out_idx] = Import_Edge{
 			raw_path   = raw_txt,
+			alias_name = alias_txt,
 			span       = ast.ast_get_span(&m.ast_mod, nid),
 			target_idx = INVALID_MOD_IDX,
 		}
@@ -433,6 +513,7 @@ load_and_parse_module :: proc(
 		return true
 	}
 	m.source = string(raw_bytes)
+	m.raw_source_hash = xxhash.XXH3_64(raw_bytes) if len(raw_bytes) > 0 else 0
 	if err := ast.ast_module_init(&m.ast_mod, u32(len(m.source)), false, false); err != nil {
 		_ = base.push_diag(&m.diags, base.Diagnostic{
 			code     = .E0028_Max_Capacity_Exceeded,
@@ -535,17 +616,25 @@ step_load_import_edge :: proc(
 	stack_len^ += 1
 }
 
+@(private = "package")
+Module_Graph :: struct {
+	mods:       []Loaded_Module,
+	mod_count:  u32,
+	topo:       []u32,
+	topo_count: u32,
+}
+
 @(private = "file")
 load_module_graph :: proc(
 	sess: ^Compile_Session,
 	entry_path: string,
 	counters: ^base.Work_Counters,
-) -> ([]Loaded_Module, []u32, bool) {
+) -> (Module_Graph, bool) {
 	comp := sess.lifetimes.compilation
 	first_mod, fm_ok := alloc_zero_slice(comp, Loaded_Module, 1)
 	first_topo, ft_ok := alloc_zero_slice(comp, u32, 1)
 	if !fm_ok || !ft_ok {
-		return nil, nil, false
+		return {}, false
 	}
 	abs_entry, _ := resolve_abs_path(entry_path, comp)
 	disp_entry, _ := clone_str_in(comp, entry_path)
@@ -558,18 +647,18 @@ load_module_graph :: proc(
 			message  = fmt_concat2(comp, "cannot read source file: ", entry_path),
 		})
 		first_topo[0] = 0
-		return first_mod[:1], first_topo[:1], false
+		return Module_Graph{mods = first_mod, mod_count = 1, topo = first_topo, topo_count = 1}, false
 	}
 	if len(first_mod[0].imports) == 0 {
 		first_mod[0].visit_state = 2
 		first_topo[0] = 0
-		return first_mod[:1], first_topo[:1], true
+		return Module_Graph{mods = first_mod, mod_count = 1, topo = first_topo, topo_count = 1}, true
 	}
 	mods, m_ok := alloc_zero_slice(comp, Loaded_Module, MAX_IMPORT_MODULES)
 	topo, t_ok := alloc_zero_slice(comp, u32, MAX_IMPORT_MODULES)
 	stack, s_ok := alloc_zero_slice(comp, Load_Frame, MAX_IMPORT_DEPTH)
 	if !m_ok || !t_ok || !s_ok {
-		return nil, nil, false
+		return {}, false
 	}
 	mods[0] = first_mod[0]
 	mod_count: u32 = 1
@@ -595,7 +684,7 @@ load_module_graph :: proc(
 		topo_count += 1
 		stack_len -= 1
 	}
-	return mods[:mod_count], topo[:topo_count], true
+	return Module_Graph{mods = mods, mod_count = mod_count, topo = topo, topo_count = topo_count}, true
 }
 
 @(private = "file")
@@ -653,42 +742,156 @@ has_any_errors :: proc(mods: []Loaded_Module, topo: []u32) -> bool {
 }
 
 @(private = "file")
+build_sema_imports :: proc(
+	mods: []Loaded_Module,
+	m: ^Loaded_Module,
+	comp: mem.Allocator,
+) -> ([]sema.Imported_Module, bool) {
+	imp_count: u32 = 0
+	for e in m.imports {
+		if e.target_idx != INVALID_MOD_IDX && mods[e.target_idx].has_sema {
+			imp_count += 1
+		}
+	}
+	imps, i_ok := alloc_zero_slice(comp, sema.Imported_Module, imp_count)
+	if !i_ok {
+		return nil, false
+	}
+	pos: u32 = 0
+	for e in m.imports {
+		if e.target_idx != INVALID_MOD_IDX && mods[e.target_idx].has_sema {
+			dep := &mods[e.target_idx]
+			imps[pos] = sema.Imported_Module{
+				path      = e.raw_path,
+				module_id = dep.module_id,
+				sema_ctx  = &dep.sema_ctx,
+			}
+			pos += 1
+		}
+	}
+	return imps[:pos], true
+}
+
+@(private = "file")
+insert_topo_before :: proc(g: ^Module_Graph, target_idx: u32, new_ids: []u32) {
+	if len(new_ids) == 0 || g.topo_count + u32(len(new_ids)) > u32(len(g.topo)) {
+		return
+	}
+	ins := g.topo_count
+	for i := u32(0); i < g.topo_count; i += 1 {
+		if g.topo[i] == target_idx {
+			ins = i
+			break
+		}
+	}
+	n := u32(len(new_ids))
+	for i := g.topo_count; i > ins; i -= 1 {
+		g.topo[i + n - 1] = g.topo[i - 1]
+	}
+	for id, k in new_ids {
+		g.topo[ins + u32(k)] = id
+	}
+	g.topo_count += n
+}
+
+@(private = "package")
+load_macro_generated_imports :: proc(
+	sess: ^Compile_Session,
+	g: ^Module_Graph,
+	cur_idx: u32,
+	opts: Compile_Options,
+	counters: ^base.Work_Counters,
+) -> ([]sema.Imported_Module, bool) {
+	comp := sess.lifetimes.compilation
+	cur := &g.mods[cur_idx]
+	extract_module_imports(cur, comp)
+	new_topo := make([dynamic]u32, comp)
+	stack, s_ok := alloc_zero_slice(comp, Load_Frame, MAX_IMPORT_DEPTH)
+	if !s_ok {
+		return nil, false
+	}
+	for i := 0; i < len(cur.imports); i += 1 {
+		stack_len: u32 = 0
+		step_load_import_edge(
+			sess, g.mods, &g.mod_count, stack, &stack_len, cur_idx, &cur.imports[i], counters,
+		)
+		for steps := u32(0); stack_len > 0 && steps < MAX_IMPORT_MODULES * 64; steps += 1 {
+			fr := &stack[stack_len - 1]
+			fm := &g.mods[fr.mod_idx]
+			if fr.next_edge < u32(len(fm.imports)) {
+				ei := fr.next_edge
+				fr.next_edge += 1
+				step_load_import_edge(
+					sess, g.mods, &g.mod_count, stack, &stack_len,
+					fr.mod_idx, &fm.imports[ei], counters,
+				)
+				continue
+			}
+			fm.visit_state = 2
+			append(&new_topo, fr.mod_idx)
+			stack_len -= 1
+		}
+	}
+	for dep_idx in new_topo {
+		dep := &g.mods[dep_idx]
+		if dep.has_sema {
+			continue
+		}
+		dimps, dok := build_sema_imports(g.mods[:g.mod_count], dep, comp)
+		if !dok {
+			return nil, false
+		}
+		dname := base.get_interned_string(&sess.interner, dep.module_name)
+		if !sema.sema_init(
+			&dep.sema_ctx, &dep.ast_mod, dep.source, &dep.local_intr, &sess.interner,
+			&dep.diags, counters, comp, sess.lifetimes.pass_scratch,
+			dep.module_id, dname, dimps,
+		) {
+			return nil, false
+		}
+		dep.has_sema = true
+		_ = sema.check_module(&dep.sema_ctx, false)
+		base.lifetimes_reset_scratch(&sess.lifetimes, false)
+		if base.has_errors(&dep.diags) {
+			return nil, false
+		}
+	}
+	insert_topo_before(g, cur_idx, new_topo[:])
+	return build_sema_imports(g.mods[:g.mod_count], cur, comp)
+}
+
+@(private = "file")
 check_all_modules :: proc(
 	sess: ^Compile_Session,
-	mods: []Loaded_Module,
-	topo: []u32,
+	g: ^Module_Graph,
+	opts: Compile_Options,
 	counters: ^base.Work_Counters,
 ) -> bool {
 	comp := sess.lifetimes.compilation
-	for idx in topo {
-		m := &mods[idx]
-		imp_count: u32 = 0
-		for e in m.imports {
-			if e.target_idx != INVALID_MOD_IDX && mods[e.target_idx].has_sema {
-				imp_count += 1
-			}
+	for tpos := u32(0); tpos < g.topo_count; tpos += 1 {
+		idx := g.topo[tpos]
+		m := &g.mods[idx]
+		if m.has_sema {
+			continue
 		}
-		imps, i_ok := alloc_zero_slice(comp, sema.Imported_Module, imp_count)
+		imps, i_ok := build_sema_imports(g.mods[:g.mod_count], m, comp)
 		if !i_ok {
 			return false
 		}
-		pos: u32 = 0
-		for e in m.imports {
-			if e.target_idx != INVALID_MOD_IDX && mods[e.target_idx].has_sema {
-				dep := &mods[e.target_idx]
-				imps[pos] = sema.Imported_Module{
-					path      = e.raw_path,
-					module_id = dep.module_id,
-					sema_ctx  = &dep.sema_ctx,
-				}
-				pos += 1
-			}
-		}
 		mod_name_str := base.get_interned_string(&sess.interner, m.module_name)
+		if module_has_imported_macros(g.mods[:g.mod_count], m) {
+			if !run_module_macro_pipeline(sess, g, idx, imps, mod_name_str, opts, counters) {
+				return false
+			}
+			for tpos < g.topo_count && g.topo[tpos] != idx {
+				tpos += 1
+			}
+			continue
+		}
 		init_ok := sema.sema_init(
 			&m.sema_ctx, &m.ast_mod, m.source, &m.local_intr, &sess.interner,
 			&m.diags, counters, comp, sess.lifetimes.pass_scratch,
-			m.module_id, mod_name_str, imps[:pos],
+			m.module_id, mod_name_str, imps,
 		)
 		if !init_ok {
 			return false
@@ -833,6 +1036,22 @@ find_origin_mod_index :: proc(
 }
 
 @(private = "file")
+find_fn_def_for_core_fn :: proc(s: ^sema.Sema, cid: base.Func_Id) -> (sema.Fn_Def, bool) {
+	if cid == base.INVALID_FUNC {
+		return {}, false
+	}
+	if u32(cid) < s.fn_defs.count && s.fn_defs.items[u32(cid)].core_fn_id == cid {
+		return s.fn_defs.items[u32(cid)], true
+	}
+	for i := u32(1); i < s.fn_defs.count; i += 1 {
+		if s.fn_defs.items[i].core_fn_id == cid {
+			return s.fn_defs.items[i], true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file")
 find_linked_origin_fn :: proc(
 	mods: []Loaded_Module,
 	topo: []u32,
@@ -847,13 +1066,14 @@ find_linked_origin_fn :: proc(
 	orig_fmap := maps[orig_ti].func_map
 	for i := u32(1); i < orig_s.fn_defs.count; i += 1 {
 		cand := orig_s.fn_defs.items[i]
-		if cand.is_imported || !cand.is_exported {
+		if cand.is_imported || !cand.is_exported || .Macro in cand.attrs {
 			continue
 		}
 		if cand.name == fd.name && cand.is_method == fd.is_method &&
 			cand.is_static_fn == fd.is_static_fn && cand.recv_type_name == fd.recv_type_name {
-			if int(i) < len(orig_fmap) && orig_fmap[i] != base.INVALID_FUNC {
-				return orig_fmap[i], true
+			cf := u32(cand.core_fn_id)
+			if cf > 0 && int(cf) < len(orig_fmap) && orig_fmap[cf] != base.INVALID_FUNC {
+				return orig_fmap[cf], true
 			}
 		}
 	}
@@ -1305,7 +1525,7 @@ link_copy_externs :: proc(
 	}
 	for i := u32(1); int(i) < len(src.funcs); i += 1 {
 		fn := src.funcs[i]
-		if i < s.fn_defs.count && s.fn_defs.items[i].is_imported {
+		if fd, fok := find_fn_def_for_core_fn(s, base.Func_Id(i)); fok && fd.is_imported {
 			continue
 		}
 		if .Is_Extern in fn.flags && fn.extern_idx > 0 && int(fn.extern_idx) < len(m.ext_map) {
@@ -1332,8 +1552,8 @@ link_reserve_funcs_and_externs :: proc(
 	m.func_start = dst.funcs.count
 	for i := u32(1); int(i) < len(src.funcs); i += 1 {
 		fn := src.funcs[i]
-		if i < s.fn_defs.count && s.fn_defs.items[i].is_imported {
-			target, ok := find_linked_origin_fn(mods, topo, maps, s.fn_defs.items[i])
+		if fd, fok := find_fn_def_for_core_fn(s, base.Func_Id(i)); fok && fd.is_imported {
+			target, ok := find_linked_origin_fn(mods, topo, maps, fd)
 			if !ok {
 				return false
 			}
@@ -1801,8 +2021,11 @@ remap_call_extern :: proc(
 		if !b_ok {
 			return nd, false
 		}
-		buf[0] = ac
-		buf[1] = 0
+		pc := u32(target_fn.params_len)
+		cc := u32(target_fn.cap_params_len)
+		pass_cc: u32 = cc if (cc > 0 && ac == pc + cc) else 0
+		buf[0] = ac - pass_cc
+		buf[1] = pass_cc
 		for k := u32(0); k < ac; k += 1 {
 			buf[2 + k] = u32(remap_core_id(base.Core_Id(src.extra[d.a + 1 + k]), m.node_base))
 		}
@@ -2012,7 +2235,7 @@ link_finish_fn_bodies_and_exports :: proc(
 	src := &lm.core_mod
 	s := &lm.sema_ctx
 	for i := u32(1); int(i) < len(src.funcs); i += 1 {
-		if i < s.fn_defs.count && s.fn_defs.items[i].is_imported {
+		if fd, fok := find_fn_def_for_core_fn(s, base.Func_Id(i)); fok && fd.is_imported {
 			continue
 		}
 		fn := src.funcs[i]
@@ -2496,6 +2719,34 @@ attach_diagnostic_edits :: proc(mods: []Loaded_Module, topo: []u32, comp: mem.Al
 }
 
 @(private = "file")
+append_macro_dep_inputs :: proc(
+	sess: ^Compile_Session,
+	base_inputs: []Build_Input_Hash,
+	comp: mem.Allocator,
+) -> []Build_Input_Hash {
+	if len(sess.macro_deps) == 0 {
+		return base_inputs
+	}
+	total := u32(len(base_inputs) + len(sess.macro_deps))
+	out, ok := alloc_zero_slice(comp, Build_Input_Hash, total)
+	if !ok {
+		return base_inputs
+	}
+	for b, i in base_inputs {
+		out[i] = b
+	}
+	n := len(base_inputs)
+	for dep in sess.macro_deps {
+		if fdata, err := os.read_entire_file(dep, sess.lifetimes.pass_scratch); err == nil {
+			h := xxhash.XXH3_64(fdata) if len(fdata) > 0 else 0
+			out[n] = Build_Input_Hash{abs_path = dep, content_hash = h}
+			n += 1
+		}
+	}
+	return out[:n]
+}
+
+@(private = "file")
 collect_build_inputs :: proc(
 	mods: []Loaded_Module,
 	topo: []u32,
@@ -2512,7 +2763,7 @@ collect_build_inputs :: proc(
 		m := &mods[idx]
 		out[i] = Build_Input_Hash{
 			abs_path     = m.abs_path,
-			content_hash = xxhash.XXH3_64(transmute([]u8)m.source) if len(m.source) > 0 else 0,
+			content_hash = m.raw_source_hash,
 		}
 	}
 	return out
@@ -2588,28 +2839,38 @@ compile_file :: proc(
 ) -> Compile_Result {
 	assert(sess != nil && sess.initialized)
 	res := Compile_Result{root_path = entry_path}
-	mods, topo, load_ok := load_module_graph(sess, entry_path, &res.counters)
-	defer destroy_all_asts(mods)
+	g, load_ok := load_module_graph(sess, entry_path, &res.counters)
+	defer destroy_all_asts(g.mods[:g.mod_count])
 	comp := sess.lifetimes.compilation
-	if !load_ok || len(topo) == 0 || has_any_errors(mods, topo) {
+	if !load_ok || g.topo_count == 0 || has_any_errors(g.mods[:g.mod_count], g.topo[:g.topo_count]) {
 		if opts.collect_edits {
-			attach_diagnostic_edits(mods, topo, comp)
+			attach_diagnostic_edits(g.mods[:g.mod_count], g.topo[:g.topo_count], comp)
 		}
-		res.diags, res.error_count = collect_all_diags(mods, topo, comp)
+		res.diags, res.error_count = collect_all_diags(g.mods[:g.mod_count], g.topo[:g.topo_count], comp)
 		res.mem_stats = snapshot_mem_stats(sess)
 		return res
 	}
-	root := &mods[topo[len(topo) - 1]]
+	root := &g.mods[g.topo[g.topo_count - 1]]
 	res.root_source = root.source
 	res.root_path = root.display_path
-	res.inputs = collect_build_inputs(mods, topo, comp)
-	if !check_all_modules(sess, mods, topo, &res.counters) {
-		if opts.collect_edits {
-			attach_diagnostic_edits(mods, topo, comp)
+	sess.macro_deps = make([dynamic]string, comp)
+	if !check_all_modules(sess, &g, opts, &res.counters) {
+		if opts.emit_expanded {
+			res.expanded_source = root.source
 		}
-		res.diags, res.error_count = collect_all_diags(mods, topo, comp)
+		if opts.collect_edits {
+			attach_diagnostic_edits(g.mods[:g.mod_count], g.topo[:g.topo_count], comp)
+		}
+		res.diags, res.error_count = collect_all_diags(g.mods[:g.mod_count], g.topo[:g.topo_count], comp)
 		res.mem_stats = snapshot_mem_stats(sess)
 		return res
+	}
+	mods := g.mods[:g.mod_count]
+	topo := g.topo[:g.topo_count]
+	res.inputs = collect_build_inputs(mods, topo, comp)
+	res.inputs = append_macro_dep_inputs(sess, res.inputs, comp)
+	if opts.emit_expanded {
+		res.expanded_source = root.source
 	}
 	if opts.emit_sig {
 		res.sig_text = collect_root_signatures(&root.sema_ctx, comp)

@@ -1,0 +1,204 @@
+-- exp/ui/web_dom: Zero-reactive-overhead Web DOM runtime for macro-specialized EXP UI components.
+-- Deliberately imports ZERO reactive runtime so non-escaping components (e.g. Counter) emit 0 B of signals.
+
+import dom = "web/dom"
+import html = "web/html"
+
+#extern(js, identity: true, raw: true)
+export fn asEl(n: dom.Node) -> dom.Element
+end
+
+#extern(js, get: "firstChild", raw: true)
+export fn firstChild(n: dom.Node) -> dom.Node
+end
+
+#extern(js, get: "nextSibling", raw: true)
+export fn nextSibling(n: dom.Node) -> dom.Node
+end
+
+#extern(js, set: "data", raw: true)
+export fn setTextData(n: dom.Node, v: String)
+end
+
+#extern(js, set: "textContent", raw: true)
+export fn setTextContent(n: dom.Node, v: String)
+end
+
+#extern(js, set: "className", raw: true)
+export fn setClassName(n: dom.Node, v: String)
+end
+
+#extern(js, set: "disabled", raw: true)
+export fn setDisabled(n: dom.Node, v: Bool)
+end
+
+#extern(js, set: "value", raw: true)
+export fn setInputValue(n: dom.Node, v: String)
+end
+
+#extern(js, method: "setAttribute", raw: true)
+export fn setAttr(n: dom.Node, name: String, val: String)
+end
+
+#extern(js, method: "removeAttribute", raw: true)
+export fn removeAttr(n: dom.Node, name: String)
+end
+
+#extern(js, set: "onclick", raw: true)
+export fn setOnClick(n: dom.Node, cb: () -> Unit ! e) ! e
+end
+
+#extern(js, method: "remove", raw: true)
+export fn removeNode(n: dom.Node)
+end
+
+#extern(js, method: "appendChild", raw: true)
+export fn appendRaw(parent: dom.Node, child: dom.Node) -> dom.Node
+end
+
+#extern(js, method: "insertBefore", raw: true)
+export fn insertBeforeRaw(parent: dom.Node, child: dom.Node, ref: Option<dom.Node>) -> dom.Node
+end
+
+#extern(js, method: "addEventListener", raw: true)
+fn addInputEvt(n: dom.Node, evName: String, cb: (dom.Node) -> Unit)
+end
+
+#extern(js, get: "target", raw: true)
+fn evtTarget(e: dom.Node) -> dom.Node
+end
+
+#extern(js, get: "value", raw: true)
+fn targetValue(n: dom.Node) -> String
+end
+
+export fn setOnInput(n: dom.Node, cb: (String) -> Unit ! e) ! e
+    addInputEvt(n, "input", do |e: dom.Node|
+        cb(targetValue(evtTarget(e)))
+    end)
+end
+
+export struct Template
+    htmlStr: String
+    mut proto: Option<dom.Node>
+end
+
+export fn createTemplate(htmlStr: String) -> Template
+    Template { htmlStr: htmlStr, proto: None }
+end
+
+export fn Template.clone(self) -> dom.Node
+    match self.proto with
+        Some(n) then n.cloneDeep(true)
+        None then
+            tpl = html.createTemplate(dom.document(), "template")
+            tpl.innerHTML = self.htmlStr
+            first = match tpl.content.firstChild with
+                Some(n) then n
+                None then dom.document().createTextNode("")
+            end
+            self.proto = Some(first)
+            first.cloneDeep(true)
+    end
+end
+
+export fn createText(initial: String) -> dom.Node
+    dom.document().createTextNode(initial)
+end
+
+export fn createComment(label: String) -> dom.Node
+    dom.document().createComment(label)
+end
+
+struct MountState
+    mut parent: Option<dom.Node>
+    mut lastNode: Option<dom.Node>
+    mut lastDispose: Option<() -> Unit>
+end
+
+ms = MountState { parent: None, lastNode: None, lastDispose: None }
+
+export struct MountHandle
+    root: Option<dom.Node>
+    disposeFn: () -> Unit
+end
+
+export fn MountHandle.dispose(self)
+    f = self.disposeFn
+    f()
+end
+
+fn noopDispose()
+    ()
+end
+
+export fn attachRoot(node: dom.Node, disposeFn: () -> Unit)
+    match ms.parent with
+        Some(p) then _ = appendRaw(p, node)
+        None then ()
+    end
+    ms.lastNode = Some(node)
+    ms.lastDispose = Some(disposeFn)
+end
+
+export fn attachNode(node: dom.Node)
+    match ms.parent with
+        Some(p) then _ = appendRaw(p, node)
+        None then ()
+    end
+    ms.lastNode = Some(node)
+end
+
+export fn mountInto(parent: dom.Node, body: () -> Unit ! e) ! e
+    prevP = ms.parent
+    prevN = ms.lastNode
+    prevD = ms.lastDispose
+    ms.parent = Some(parent)
+    ms.lastNode = None
+    ms.lastDispose = None
+    defer do
+        ms.parent = prevP
+        ms.lastNode = prevN
+        ms.lastDispose = prevD
+    end
+    body()
+end
+
+export fn captureNode(body: () -> Unit ! e) -> dom.Node ! e
+    prevP = ms.parent
+    prevN = ms.lastNode
+    prevD = ms.lastDispose
+    ms.parent = None
+    ms.lastNode = None
+    ms.lastDispose = None
+    defer do
+        ms.parent = prevP
+        ms.lastNode = prevN
+        ms.lastDispose = prevD
+    end
+    body()
+    match ms.lastNode with
+        Some(n) then n
+        None then dom.document().createComment("exp:empty")
+    end
+end
+
+export fn mount(parent: dom.Element, body: () -> Unit ! e) -> MountHandle ! e
+    prevP = ms.parent
+    prevN = ms.lastNode
+    prevD = ms.lastDispose
+    ms.parent = Some(parent)
+    ms.lastNode = None
+    ms.lastDispose = None
+    defer do
+        ms.parent = prevP
+        ms.lastNode = prevN
+        ms.lastDispose = prevD
+    end
+    body()
+    d = match ms.lastDispose with
+        Some(f) then f
+        None then noopDispose
+    end
+    MountHandle { root: ms.lastNode, disposeFn: d }
+end

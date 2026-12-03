@@ -13,7 +13,7 @@ is_simple_rvalue_expr :: proc(mod: ^ast.Ast_Module, id: base.Node_Id) -> bool {
 	case .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Ident_Lower,
 		.Ident_Upper, .Field_Accessor, .Unary_Op, .Binary_Op, .Field_Access, .Index_Access,
 		.Call, .Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit, .Range_Expr, .Lambda, .Path_Expr,
-		.Paren_Expr:
+		.Paren_Expr, .Macro_Invoke:
 		return true
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
@@ -104,8 +104,8 @@ compute_stmt_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_K
 		return compute_use_flat_width(f, id, kind)
 	case .Match_Expr, .Match_Arm, .For_Expr, .While_Expr, .Loop_Expr:
 		return FLAT_MULTILINE
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int, .Lit_Float,
 		.Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -363,7 +363,7 @@ format_stmt :: proc(f: ^Formatter, id: base.Node_Id) {
 		.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op,
 		.Field_Access, .Index_Access, .Call, .Named_Arg, .Record_Lit, .Record_Field,
 		.Record_Spread, .Tuple_Lit, .List_Lit, .Map_Lit, .Map_Entry, .Range_Expr, .Lambda,
-		.Path_Expr, .Typed_Expr, .Paren_Expr:
+		.Path_Expr, .Typed_Expr, .Paren_Expr, .Macro_Invoke:
 		format_expr(f, id)
 	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
 		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,

@@ -1,0 +1,143 @@
+-- Differential conformance test for first-class record-based function invocation,
+-- standalone multiline `do ... end` anonymous functions, generic named records,
+-- field-sensitive escape inference, and symmetric struct/record destructuring.
+
+struct Point
+    x: Int
+    y: Int
+end
+
+type UserRecord = {
+    name: String
+    score: Int = 10
+}
+
+type ButtonProps = {
+    label: String
+    disabled: Bool = false
+    onClick: () -> Int
+}
+
+type BoxProps<c> = {
+    prefix: String = ""
+    children: () -> c
+}
+
+fn Button(props: ButtonProps) -> String
+    if props.disabled then
+        "disabled:" ++ props.label
+    else
+        props.label ++ ":" ++ show(props.onClick())
+    end
+end
+
+fn render_box<c>(props: BoxProps<c>) -> (String, c)
+    (props.prefix, props.children())
+end
+
+fn with_retry(opts: { attempts: Int, onStep: (Int) -> Int }) -> Int
+    acc = 0
+    for i in 0..opts.attempts do
+        acc = acc + opts.onStep(i)
+    end
+    acc
+end
+
+struct Db
+    tag: String
+end
+
+type TxOpts = {
+    timeout: Int = 5000
+    body: (String) -> Int
+}
+
+type EmptyOpt = {
+    flag: Bool = true
+}
+
+fn Db.transaction(self: Db, opts: TxOpts) -> Int
+    opts.body(self.tag) + opts.timeout
+end
+
+fn empty_opt(opts: EmptyOpt) -> Bool
+    opts.flag
+end
+
+fn main()
+    -- 1. Struct construction & symmetric destructuring
+    p = Point { x: 3, y: 4 }
+    Point { x, y } = p
+    assertEq(x + y, 7)
+
+    m = match p with
+        Point { x: 3, y: yy } then yy * 10
+        Point { x: _, y: _ } then 0
+    end
+    assertEq(m, 40)
+
+    -- 2. Named record construction & destructuring
+    u = UserRecord { name: "Ada" }
+    UserRecord { name, score } = u
+    assertEq(name, "Ada")
+    assertEq(score, 10)
+
+    -- 3. Uppercase function with record call + multiline do block
+    clicks = 0
+    s1 = Button {
+        label: "Save",
+        onClick: do
+            clicks = clicks + 1
+            clicks * 5
+        end,
+    }
+    assertEq(s1, "Save:5")
+    assertEq(clicks, 1)
+
+    s2 = Button { label: "Wait", disabled: true, onClick: => 99 }
+    assertEq(s2, "disabled:Wait")
+
+    -- 4. Generic function with generic named record parameter (F4)
+    (pref, val) = render_box {
+        prefix: "ok",
+        children: do
+            a = 20
+            b = 22
+            a + b
+        end,
+    }
+    assertEq(pref, "ok")
+    assertEq(val, 42)
+
+    -- 5. Structural anonymous record parameter with parameterized do |i| block & outer mutation (F3)
+    steps = 0
+    total = with_retry {
+        attempts: 4,
+        onStep: do |i|
+            steps = steps + 1
+            i * 2
+        end,
+    }
+    assertEq(steps, 4)
+    assertEq(total, 12)
+
+    -- 6. Method record call
+    db = Db { tag: "pg" }
+    tx_res = db.transaction {
+        timeout: 100,
+        body: do |tag|
+            if tag == "pg" then 7 else 0 end
+        end,
+    }
+    assertEq(tx_res, 107)
+
+    -- 7. Empty record call & standalone do expression
+    assertEq(empty_opt {}, true)
+    adder = do |a: Int, b: Int|
+        sum = a + b
+        sum * 2
+    end
+    assertEq(adder(3, 4), 14)
+
+    print("ok")
+end

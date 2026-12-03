@@ -463,8 +463,8 @@ compute_node_flat_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
 	case .Invalid, .Error, .Module, .Fn_Decl, .Effect_Decl, .Handler_Decl, .Type_Ability,
 		.Type_Struct, .Type_Variant:
 		return FLAT_MULTILINE
-	case .Import_Decl, .Attr, .Type_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig,
-		.Type_Alias, .Type_Distinct, .Type_Record, .Type_Opaque, .Param, .Type_Param:
+	case .Import_Decl, .Attr, .Macro_Invoke, .Type_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl,
+		.Fn_Sig, .Type_Alias, .Type_Distinct, .Type_Record, .Type_Opaque, .Param, .Type_Param:
 		return compute_decl_flat_width(f, id, kind)
 	case .Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
 		.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op,
@@ -528,6 +528,23 @@ compute_decl_flat_width :: proc(f: ^Formatter, id: base.Node_Id, kind: ast.Ast_K
 			w = add_width(w, 2)
 			for i := 1; i < len(items); i += 1 {
 				if i > 1 {
+					w = add_width(w, 2)
+				}
+				w = add_width(w, get_flat_width(f, base.Node_Id(items[i])))
+			}
+		}
+		return w
+	}
+	if kind == .Macro_Invoke {
+		items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
+		if len(items) < 2 || base.Node_Id(items[1]) != base.INVALID_NODE {
+			return FLAT_MULTILINE
+		}
+		w := u32(2) + u32(len(get_sym_text(f, base.Str_Id(items[0]))))
+		if len(items) > 2 {
+			w = add_width(w, 2)
+			for i := 2; i < len(items); i += 1 {
+				if i > 2 {
 					w = add_width(w, 2)
 				}
 				w = add_width(w, get_flat_width(f, base.Node_Id(items[i])))
@@ -651,6 +668,52 @@ format_import_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 		emit_str(f, " = ")
 	}
 	format_expr(f, base.Node_Id(d.b))
+}
+
+@(private = "file")
+format_member_attrs :: proc(f: ^Formatter, owner: base.Node_Id) {
+	entries := ast.ast_get_member_attrs(f.ast_mod)
+	if len(entries) == 0 {
+		return
+	}
+	for entry in entries {
+		if entry.owner_node != owner {
+			continue
+		}
+		sp := ast.ast_get_span(f.ast_mod, entry.attr_node)
+		_ = emit_comments_before(f, sp.start_bytes, true, false)
+		emit_indent(f)
+		format_attr(f, entry.attr_node)
+		emit_trailing_comment(f, sp.end_bytes)
+		emit_newline(f)
+	}
+}
+
+format_macro_invoke :: proc(f: ^Formatter, id: base.Node_Id) {
+	d := ast.ast_get_data(f.ast_mod, id)
+	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
+	if len(items) < 2 {
+		return
+	}
+	emit_byte(f, '#')
+	emit_sym(f, base.Str_Id(items[0]))
+	emit_byte(f, '!')
+	do_blk := base.Node_Id(items[1])
+	args := items[2:]
+	if len(args) > 0 {
+		emit_byte(f, '(')
+		for raw_arg, i in args {
+			if i > 0 {
+				emit_str(f, ", ")
+			}
+			format_expr(f, base.Node_Id(raw_arg))
+		}
+		emit_byte(f, ')')
+	}
+	if do_blk != base.INVALID_NODE {
+		emit_byte(f, ' ')
+		format_stmt(f, do_blk)
+	}
 }
 
 @(private = "file")
@@ -1034,7 +1097,7 @@ format_type_record_body :: proc(f: ^Formatter, body: base.Node_Id) {
 		emit_str(f, " = {}")
 		return
 	}
-	if fits_on_line(f, body, 3) {
+	if fits_on_line(f, body, 3) && len(ast.ast_get_member_attrs(f.ast_mod)) == 0 {
 		emit_str(f, " = { ")
 		for raw_m, i in members {
 			if i > 0 {
@@ -1057,6 +1120,7 @@ format_type_record_body :: proc(f: ^Formatter, body: base.Node_Id) {
 		if want_blank {
 			emit_newline(f)
 		}
+		format_member_attrs(f, m)
 		emit_indent(f)
 		format_field_decl(f, m)
 		emit_trailing_comment(f, msp.end_bytes)
@@ -1088,6 +1152,7 @@ format_type_block_body :: proc(
 		if want_blank {
 			emit_newline(f)
 		}
+		format_member_attrs(f, m)
 		emit_indent(f)
 		mk := ast.ast_get_kind(f.ast_mod, m)
 		if mk == .Ctor_Decl {
@@ -1189,6 +1254,7 @@ format_effect_decl :: proc(f: ^Formatter, id: base.Node_Id) {
 		if want_blank {
 			emit_newline(f)
 		}
+		format_member_attrs(f, op)
 		emit_indent(f)
 		format_fn_sig(f, op, false)
 		emit_trailing_comment(f, osp.end_bytes)

@@ -86,7 +86,7 @@ emit_call_sema_fn :: proc(
 	caps: []base.Core_Id = nil,
 ) -> base.Core_Id {
 	fd := lc.s.fn_defs.items[u32(fn_id)]
-	if fd.is_imported || (.Extern in fd.attrs) {
+	if fd.is_imported || (.Extern in fd.attrs) || (.Macro in fd.attrs) {
 		ext_id := lc.fn_def_to_ext[u32(fn_id)]
 		id, _ := core_ir.emit_call_extern(lc.b, ext_id, args, res_ty, fd.effect_flags, fd.abi_mode, sp)
 		return id

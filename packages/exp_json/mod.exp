@@ -1,0 +1,96 @@
+-- exp/json: General-purpose JSON serialization & validation package powered by Odin compile-time macros.
+
+#macro(package: "./macros", entry: "json_encode", kind: "derive", targets: ["struct"], phases: ["syntax"])
+export fn Encode()
+end
+
+#macro(package: "./macros", entry: "json_decode", kind: "derive", targets: ["struct"], phases: ["syntax"])
+export fn Decode()
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn rename(name: String)
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn skip()
+end
+
+#macro(package: "./macros", entry: "json_trace", kind: "attribute", targets: ["fn"], phases: ["semantic"])
+export fn trace()
+end
+
+#macro(package: "./macros", entry: "json_validate", kind: "attribute", targets: ["struct"], phases: ["validate"])
+export fn check_schema()
+end
+
+export fn escapeStr(s: String) -> String
+    a = s.replace("\\", "\\\\")
+    b = a.replace("\"", "\\\"")
+    c = b.replace("\n", "\\n")
+    c.replace("\t", "\\t")
+end
+
+export fn encodeStr(s: String) -> String
+    "\"" ++ escapeStr(s) ++ "\""
+end
+
+export fn encodeInt(v: Int) -> String
+    show(v)
+end
+
+export fn encodeBool(v: Bool) -> String
+    if v then "true" else "false" end
+end
+
+export fn extractRawField(raw: String, key: String) -> String
+    needle = "\"" ++ key ++ "\":"
+    match raw.indexOf(needle) with
+        None then ""
+        Some(pos) then
+            start = pos + needle.len()
+            rest = raw.slice(start, raw.len()).trim()
+            if rest.startsWith("\"") then
+                inner = rest.slice(1, rest.len())
+                match inner.indexOf("\"") with
+                    None then inner
+                    Some(endPos) then inner.slice(0, endPos)
+                end
+            else
+                cIdx = match rest.indexOf(",") with
+                    Some(i) then i
+                    None then rest.len()
+                end
+                bIdx = match rest.indexOf("\}") with
+                    Some(i) then i
+                    None then rest.len()
+                end
+                stop = if cIdx < bIdx then cIdx else bIdx end
+                rest.slice(0, stop).trim()
+            end
+    end
+end
+
+export fn decodeStrField(raw: String, key: String, fallback: String) -> String
+    v = extractRawField(raw, key)
+    if v.len() == 0 then fallback else v end
+end
+
+export fn decodeIntField(raw: String, key: String, fallback: Int) -> Int
+    v = extractRawField(raw, key)
+    match v.toInt() with
+        Some(n) then n
+        None then fallback
+    end
+end
+
+export fn decodeBoolField(raw: String, key: String, fallback: Bool) -> Bool
+    v = extractRawField(raw, key)
+    if v == "true" then
+        true
+    else if v == "false" then
+        false
+    else
+        fallback
+    end
+end

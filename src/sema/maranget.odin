@@ -132,7 +132,7 @@ extract_ctor_subpats :: proc(
 	if res.kind == .Option_None {
 		return expected_tag == 0
 	}
-	if res.kind == .Option_Some || res.kind == .Distinct_Ctor {
+	if res.kind == .Option_Some || res.kind == .Distinct_Ctor || res.kind == .Named_Record_Ctor {
 		if res.kind == .Option_Some && expected_tag != 1 {
 			return false
 		}
@@ -493,12 +493,19 @@ check_record_exhaustive :: proc(
 		head := m.cells.items[r_start]
 		tail := m.cells.items[r_start + 1:r_start + m.cols]
 		buf_clear(&tmp)
-		if pat_is_wildcard(s, head.pat) {
+		rec_pat := head.pat
+		if rec_pat != base.INVALID_NODE && ast.ast_get_kind(s.ast_mod, rec_pat) == .Pat_Ctor &&
+			s.node_res[u32(rec_pat)].kind == .Named_Record_Ctor {
+			cd := ast.ast_get_data(s.ast_mod, rec_pat)
+			citems := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
+			rec_pat = base.Node_Id(citems[1]) if len(citems) >= 2 else base.INVALID_NODE
+		}
+		if pat_is_wildcard(s, rec_pat) {
 			for e in entries {
 				_, _ = buf_push(&tmp, s.scratch_alloc, Pat_Col{pat = base.INVALID_NODE, ty = e.payload})
 			}
-		} else if ast.ast_get_kind(s.ast_mod, head.pat) == .Pat_Record {
-			d := ast.ast_get_data(s.ast_mod, head.pat)
+		} else if ast.ast_get_kind(s.ast_mod, rec_pat) == .Pat_Record {
+			d := ast.ast_get_data(s.ast_mod, rec_pat)
 			items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
 			for e in entries {
 				sp := find_named_pat_sub(s, items, e.label_sym)

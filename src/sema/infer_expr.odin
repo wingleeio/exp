@@ -75,8 +75,8 @@ infer_expr_inner :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 		return infer_handle_expr(s, node, expected)
 	case .Return_Stmt, .Break_Stmt, .Continue_Stmt:
 		return infer_stmt(s, node, expected)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Format_Part,
 		.Wildcard, .Assign, .Bind_Pattern, .Named_Arg, .Record_Field, .Record_Spread, .Map_Entry,
@@ -151,7 +151,8 @@ infer_ident_lower :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 	d := ast.ast_get_data(s.ast_mod, node)
 	span := ast.ast_get_span(s.ast_mod, node)
 	name := map_ast_str(s, base.Str_Id(d.a))
-	if lsym, _, found := find_local_in_scopes(s, name); found {
+	use_ctx := node_syntax_ctx(s, node)
+	if lsym, _, found := find_local_in_scopes(s, name, use_ctx); found {
 		loc := &s.locals.items[u32(lsym)]
 		loc.used = true
 		record_capture_if_outer(s, lsym)
@@ -160,6 +161,13 @@ infer_ident_lower :: proc(s: ^Sema, node: base.Node_Id) -> base.Type_Id {
 		return resolve_type_root(&s.tp, loc.type_id)
 	}
 	if fn_id, found := find_local_fn_def(s, name); found {
+		if .Macro in s.fn_defs.items[u32(fn_id)].attrs {
+			emit_sema_error(
+				s, .E0070_Macro_Called_As_Value, span,
+				"macro cannot be used as a runtime value; invoke with '#...'",
+			)
+			return base.INVALID_TYPE
+		}
 		if is_extern_val_fn(s, fn_id) {
 			return infer_extern_val_ref(s, node, fn_id, span)
 		}
@@ -247,6 +255,13 @@ infer_ident_upper :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) 
 		return resolve_type_root(&s.tp, opt)
 	}
 	if fn_id, found := find_local_fn_def(s, name); found {
+		if .Macro in s.fn_defs.items[u32(fn_id)].attrs {
+			emit_sema_error(
+				s, .E0070_Macro_Called_As_Value, span,
+				"macro cannot be used as a runtime value; invoke with '#...'",
+			)
+			return base.INVALID_TYPE
+		}
 		if is_extern_val_fn(s, fn_id) {
 			return infer_extern_val_ref(s, node, fn_id, span)
 		}
@@ -598,6 +613,27 @@ infer_map_lit :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -> b
 	return res
 }
 
+@(private = "file")
+lookup_named_record_field_ty :: proc(
+	s: ^Sema,
+	named_ty: base.Type_Id,
+	df: Field_Def,
+	targs: []base.Type_Id,
+) -> base.Type_Id {
+	if len(targs) > 0 {
+		return subst_gen_args(s, df.type_id, targs)
+	}
+	if named_ty != base.INVALID_TYPE && s.tp.kinds.items[u32(named_ty)] == .Record {
+		row := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(named_ty)]))
+		for e in get_row_entries(&s.tp, row) {
+			if e.label_sym == df.name {
+				return e.payload
+			}
+		}
+	}
+	return df.type_id
+}
+
 infer_record_lit_against_named :: proc(
 	s: ^Sema,
 	node: base.Node_Id,
@@ -609,6 +645,8 @@ infer_record_lit_against_named :: proc(
 	span := ast.ast_get_span(s.ast_mod, node)
 	items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
 	td := s.type_defs.items[u32(def_id)]
+	rec_esc := new_esc_node(s, .Second_Class)
+	s.node_esc[u32(node)] = rec_esc
 	seen_mask: u64 = 0
 	explicit_mask: u64 = 0
 	for raw in items {
@@ -617,6 +655,7 @@ infer_record_lit_against_named :: proc(
 			base_node := base.Node_Id(ast.ast_get_data(s.ast_mod, it).a)
 			base_ty := infer_expr(s, base_node, named_ty)
 			emit_unify_diag(s, unify_types(&s.uc, base_ty, named_ty), ast.ast_get_span(s.ast_mod, base_node))
+			add_esc_flow_edge(s, s.node_esc[u32(base_node)], rec_esc)
 			seen_mask = max(u64)
 			continue
 		}
@@ -637,10 +676,11 @@ infer_record_lit_against_named :: proc(
 					explicit_mask |= (u64(1) << f)
 					seen_mask |= (u64(1) << f)
 				}
-				ft := subst_gen_args(s, df.type_id, targs) if len(targs) > 0 else df.type_id
+				ft := lookup_named_record_field_ty(s, named_ty, df, targs)
 				vty := infer_expr(s, val, ft)
 				emit_unify_diag(s, unify_assignable(s, vty, ft), ast.ast_get_span(s.ast_mod, val))
-				mark_esc_first_class(s, s.node_esc[u32(val)])
+				fe := ensure_field_esc(s, rec_esc, fname)
+				add_esc_flow_edge(s, s.node_esc[u32(val)], fe)
 				matched = true
 				break
 			}
@@ -730,6 +770,9 @@ infer_record_spread_lit :: proc(
 	for e in get_row_entries(&s.tp, row_id) {
 		_, _ = buf_push(&entries, s.scratch_alloc, e)
 	}
+	rec_esc := new_esc_node(s, .Second_Class)
+	s.node_esc[u32(node)] = rec_esc
+	add_esc_flow_edge(s, s.node_esc[u32(base_expr)], rec_esc)
 	for raw in items {
 		it := base.Node_Id(raw)
 		if ast.ast_get_kind(s.ast_mod, it) != .Record_Field {
@@ -750,11 +793,30 @@ infer_record_spread_lit :: proc(
 			vty := infer_expr(s, val, base.INVALID_TYPE)
 			_, _ = buf_push(&entries, s.scratch_alloc, make_row_entry(s.interner, fname, vty))
 		}
+		fe := ensure_field_esc(s, rec_esc, fname)
+		add_esc_flow_edge(s, s.node_esc[u32(val)], fe)
 	}
 	tail := s.tp.row_descs.items[u32(row_id)].tail
 	nrow, _ := tp_new_row(&s.tp, .Record, buf_slice(&entries), tail)
 	nrec, _ := tp_new_record(&s.tp, nrow, Type_Def_Id(s.tp.b.items[u32(base_ty)]))
 	return nrec
+}
+
+@(private = "file")
+lookup_expected_rec_field :: proc(
+	s: ^Sema,
+	exp_row: base.Row_Id,
+	fname: base.Str_Id,
+) -> base.Type_Id {
+	if exp_row == base.INVALID_ROW {
+		return base.INVALID_TYPE
+	}
+	for e in get_row_entries(&s.tp, exp_row) {
+		if e.label_sym == fname {
+			return e.payload
+		}
+	}
+	return base.INVALID_TYPE
 }
 
 @(private = "file")
@@ -767,6 +829,7 @@ infer_record_lit :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 			return infer_record_spread_lit(s, node, items, it, expected)
 		}
 	}
+	exp_row := base.INVALID_ROW
 	if expected != base.INVALID_TYPE {
 		re := resolve_type_root(&s.tp, expected)
 		if re != base.INVALID_TYPE && s.tp.kinds.items[u32(re)] == .Record {
@@ -774,8 +837,11 @@ infer_record_lit :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 			if nd != INVALID_TYPE_DEF {
 				return infer_record_lit_against_named(s, node, nd, re)
 			}
+			exp_row = resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(re)]))
 		}
 	}
+	rec_esc := new_esc_node(s, .Second_Class)
+	s.node_esc[u32(node)] = rec_esc
 	entries: Dyn_Buf(Row_Entry)
 	buf_init(&entries, u32(MAX_ROW_LEN))
 	defer buf_destroy(&entries, s.scratch_alloc)
@@ -784,8 +850,9 @@ infer_record_lit :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 		fd := ast.ast_get_data(s.ast_mod, it)
 		fname := map_ast_str(s, base.Str_Id(fd.a))
 		val := base.Node_Id(fd.b)
-		vty := infer_expr(s, val, base.INVALID_TYPE)
-		mark_esc_first_class(s, s.node_esc[u32(val)])
+		vty := infer_expr(s, val, lookup_expected_rec_field(s, exp_row, fname))
+		fe := ensure_field_esc(s, rec_esc, fname)
+		add_esc_flow_edge(s, s.node_esc[u32(val)], fe)
 		_, _ = buf_push(&entries, s.scratch_alloc, make_row_entry(s.interner, fname, vty))
 	}
 	row, _ := tp_new_row(&s.tp, .Record, buf_slice(&entries), base.INVALID_ROW)
@@ -827,6 +894,13 @@ try_infer_imported_member :: proc(
 		return resolve_type_root(&s.tp, s.bind_defs.items[u32(bd)].type_id), true
 	}
 	if fn_id, fok := find_imported_fn(s, imp.module_id, fsym); fok {
+		if .Macro in s.fn_defs.items[u32(fn_id)].attrs {
+			emit_sema_error(
+				s, .E0070_Macro_Called_As_Value, span,
+				"macro cannot be used as a runtime value; invoke with '#...'",
+			)
+			return base.INVALID_TYPE, true
+		}
 		if is_extern_val_fn(s, fn_id) {
 			return infer_extern_val_ref(s, node, fn_id, span), true
 		}
@@ -933,6 +1007,7 @@ infer_field_access_from_obj :: proc(
 		return resolve_type_root(&s.tp, elems[idx])
 	}
 	if ok == .Record {
+		s.node_esc[u32(node)] = ensure_field_esc(s, s.node_esc[u32(obj)], fsym)
 		return infer_record_field_access(s, node, obj_ty, fsym, span)
 	}
 	if ok == .Var {
@@ -943,6 +1018,7 @@ infer_field_access_from_obj :: proc(
 		rec, _ := tp_new_record(&s.tp, row)
 		emit_unify_diag(s, unify_types(&s.uc, obj_ty, rec), span)
 		s.node_res[u32(node)] = Node_Res{kind = .Record_Field, id = u32(fsym)}
+		s.node_esc[u32(node)] = ensure_field_esc(s, s.node_esc[u32(obj)], fsym)
 		return resolve_type_root(&s.tp, ft)
 	}
 	if ok == .Variant || ok == .Distinct || ok == .Opaque_Extern {

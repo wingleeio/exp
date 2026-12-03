@@ -173,7 +173,8 @@ check_all_fn_effect_subsumption :: proc(s: ^Sema) {
 	async_only := make_async_only_eff_row(s)
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || .Extern in fd.attrs || fd.ast_node == base.INVALID_NODE {
+		if fd.is_imported || .Extern in fd.attrs || .Macro in fd.attrs ||
+			fd.ast_node == base.INVALID_NODE {
 			continue
 		}
 		is_main := get_sym_text(s, fd.name) == "main"

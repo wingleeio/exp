@@ -193,7 +193,7 @@ ast_nodes_equal_decl :: proc(
 	}
 	sa := ast.ast_get_extra_slice(&a.mod, da.a, da.b)
 	sb := ast.ast_get_extra_slice(&b.mod, db.a, db.b)
-	if kind == .Attr || kind == .Ctor_Decl {
+	if kind == .Attr || kind == .Ctor_Decl || kind == .Macro_Invoke {
 		return ast_structured_equal(a, sa, b, sb, 1, 0, 0, depth)
 	}
 	if kind == .Fn_Decl {
@@ -317,8 +317,9 @@ ast_nodes_equal :: proc(
 			}
 		}
 		return true
-	case .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl, .Handler_Decl, .Binding_Decl,
-		.Field_Decl, .Ctor_Decl, .Fn_Sig, .Handler_Clause, .Module, .Block, .String_Interp,
+	case .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl, .Effect_Decl, .Handler_Decl,
+		.Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Handler_Clause, .Module, .Block,
+		.String_Interp,
 		.Record_Lit, .Tuple_Lit, .List_Lit, .Map_Lit, .Type_Ability, .Type_Record, .Type_Struct,
 		.Type_Variant,
 		.Pat_Record, .Pat_Tuple, .Pat_List, .Ty_Tuple, .Ty_Error_Union, .Use_Handle, .Match_Expr,
@@ -975,4 +976,47 @@ test_format_and_fix_struct_enum_trait_and_record_alias :: proc(t: ^testing.T) {
 	parsed_ast_init(&re, fixed, h.scratch_alloc)
 	defer parsed_ast_destroy(&re)
 	testing.expect(t, re.ok)
+}
+
+@(test)
+test_format_macro_attributes_and_invocations :: proc(t: ^testing.T) {
+	canon := "import ui = \"exp/ui\"\n\n" +
+		"#proto.include!(\"schema/user.proto\")\n\n" +
+		"#derive(json.Encode, json.Decode)\n" +
+		"export struct User\n" +
+		"    #json.rename(\"user_id\")\n" +
+		"    id: Int\n" +
+		"end\n\n" +
+		"export effect Store\n" +
+		"    #ui.reactive\n" +
+		"    count() -> Int\n" +
+		"end\n\n" +
+		"#ui.component(shadow: true)\n" +
+		"export fn Counter()\n" +
+		"    x = #sql.query!(\"SELECT 1\", 42)\n" +
+		"    #ui.view!(gap: 8) do x end\n" +
+		"end\n"
+	expect_format_eq(t, canon, canon)
+}
+
+@(test)
+test_format_record_calls_and_standalone_do_blocks :: proc(t: ^testing.T) {
+	canon := "fn demo(p: Point)\n" +
+		"    Point { x, y } = p\n" +
+		"    s = ui.spinner {}\n" +
+		"    b = Button { label: \"Save\", disabled: false }\n" +
+		"    ui.div {\n" +
+		"        class: \"flex flex-col gap-4\",\n" +
+		"        onClick: do\n" +
+		"            save()\n" +
+		"            notify()\n" +
+		"        end,\n" +
+		"        onChange: do |v|\n" +
+		"            validate(v)\n" +
+		"            set(v)\n" +
+		"        end,\n" +
+		"        children: => \"Done\",\n" +
+		"    }\n" +
+		"end\n"
+	expect_format_eq(t, canon, canon)
 }

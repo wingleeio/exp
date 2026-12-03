@@ -1,0 +1,127 @@
+-- exp/ui/debug_web: Browser window.__EXP_UI__ inspector bridge for AI agents and DevTools.
+-- Only imported when --cfg ui=web --cfg ui_debug=true (0 bytes in production builds).
+
+import dom = "web/dom"
+import dbg = "exp/ui/debug"
+
+#extern(js, val: "globalThis", raw: true)
+fn getGlobal() -> dom.Node
+end
+
+#extern(js, set: "__EXP_UI__", raw: true)
+fn installGlobalApi(g: dom.Node, api: {
+    tree: () -> String,
+    snapshot: () -> String,
+    log: () -> String,
+    since: (Int) -> String,
+    clear: () -> Unit,
+    clickPath: (String) -> Bool,
+    clickText: (String) -> Bool,
+    clickRole: (String) -> Bool,
+    clickTestId: (String) -> Bool,
+    textOfPath: (String) -> String,
+    countRole: (String) -> Int,
+    setSignal: (String, String) -> Bool,
+})
+end
+
+#extern(js, method: "querySelector", raw: true)
+fn docQuery(doc: dom.Document, sel: String) -> Option<dom.Element>
+end
+
+#extern(js, method: "click", raw: true)
+fn elClick(el: dom.Element)
+end
+
+struct BridgeState
+    mut installed: Bool
+end
+
+bs = BridgeState { installed: false }
+
+fn clickDomByPath(pathSub: String) -> Bool
+    h = dbg.ensureActiveHost()
+    loc = h.byPath(pathSub)
+    match loc.first() with
+        None then false
+        Some(n) then
+            match docQuery(dom.document(), "[data-exp-path=\"{n.path}\"]") with
+                Some(el) then
+                    elClick(el)
+                    true
+                None then h.click(loc)
+            end
+    end
+end
+
+fn clickDomByLoc(loc: dbg.Locator) -> Bool
+    match loc.first() with
+        None then false
+        Some(n) then
+            match docQuery(dom.document(), "[data-exp-path=\"{n.path}\"]") with
+                Some(el) then
+                    elClick(el)
+                    true
+                None then loc.host.click(loc)
+            end
+    end
+end
+
+#extern(js, identity: true, raw: true)
+fn boxDbgThunk(f: () -> Unit ! e) -> (() -> Unit) ! e
+end
+
+export fn setNodeClickEff(nid: Int, cb: () -> Unit ! e) ! e
+    dbg.setNodeClick(nid, boxDbgThunk(cb))
+end
+
+export fn ensureBrowserBridge()
+    if bs.installed then
+        return ()
+    end
+    bs.installed = true
+    _ = dbg.ensureActiveHost()
+    installGlobalApi(getGlobal(), {
+        tree: do
+            dbg.ensureActiveHost().tree()
+        end,
+        snapshot: do
+            dbg.ensureActiveHost().snapshotJson()
+        end,
+        log: do
+            dbg.ensureActiveHost().formatLog()
+        end,
+        since: do |seq: Int|
+            evs = dbg.ensureActiveHost().since(seq)
+            lines: List<String> = []
+            for e in evs do
+                lines = lines.push("#{e.seq} [{e.kind}] {e.path} ({e.src}): \"{e.before}\" -> \"{e.after}\"")
+            end
+            lines.join("\n")
+        end,
+        clear: do
+            dbg.ensureActiveHost().clearLog()
+        end,
+        clickPath: do |p: String|
+            clickDomByPath(p)
+        end,
+        clickText: do |t: String|
+            clickDomByLoc(dbg.ensureActiveHost().byText(t))
+        end,
+        clickRole: do |r: String|
+            clickDomByLoc(dbg.ensureActiveHost().byRole(r))
+        end,
+        clickTestId: do |tid: String|
+            clickDomByLoc(dbg.ensureActiveHost().byTestId(tid))
+        end,
+        textOfPath: do |p: String|
+            dbg.ensureActiveHost().byPath(p).text()
+        end,
+        countRole: do |r: String|
+            dbg.ensureActiveHost().byRole(r).count()
+        end,
+        setSignal: do |p: String, v: String|
+            dbg.ensureActiveHost().setSignal(p, v)
+        end,
+    })
+end

@@ -1,0 +1,37 @@
+-- exp/ui/ssr: Zero-DOM, zero-signal, request-isolated SSR runtime for macro-specialized EXP UI.
+-- Uses O(1)-amortized V8/JSC ConsString rope accumulation; 100% pure EXP (JS, T0, C99).
+
+struct SsrState
+    mut out: String
+end
+
+ssrRt = SsrState { out: "" }
+
+export fn escapeHtml(s: String) -> String
+    if not s.contains("&") and not s.contains("<") and not s.contains(">") and not s.contains("\"") and not s.contains("'") then
+        return s
+    end
+    a = s.replace("&", "&amp;")
+    b = a.replace("<", "&lt;")
+    c = b.replace(">", "&gt;")
+    d = c.replace("\"", "&quot;")
+    d.replace("'", "&#39;")
+end
+
+export fn writeRaw(s: String)
+    ssrRt.out = ssrRt.out ++ s
+end
+
+export fn writeEscaped(s: String)
+    ssrRt.out = ssrRt.out ++ escapeHtml(s)
+end
+
+export fn renderToString(body: () -> Unit ! e) -> String ! e
+    prev = ssrRt.out
+    ssrRt.out = ""
+    defer do
+        ssrRt.out = prev
+    end
+    body()
+    ssrRt.out
+end

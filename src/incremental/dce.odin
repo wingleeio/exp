@@ -484,6 +484,8 @@ dce_remap_visited_nodes :: proc(
 	mod := st.mod
 	for i := u32(1); int(i) < len(mod.ops); i += 1 {
 		if !st.node_visited[i] {
+			mod.ops[i] = .Invalid
+			mod.data[i] = {}
 			continue
 		}
 		d := &mod.data[i]

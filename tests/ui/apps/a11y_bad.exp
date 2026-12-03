@@ -1,0 +1,25 @@
+-- Phase 2B validation test: accessibility errors (with machine fixes) + unkeyed reactive loop warning
+import ui = "exp/ui"
+
+#ui.component
+export fn BadCard(avatarUrl: String, items: ui.Signal<List<String>>)
+    ui.div {
+        class: "card",
+        children: do
+            ui.image { src: avatarUrl }
+            ui.button {
+                onClick: => (),
+                children: do
+                    ui.icon { name: "trash" }
+                end
+            }
+            ui.ul {
+                children: do
+                    for item in items.get() do
+                        ui.li { children: => item }
+                    end
+                end
+            }
+        end
+    }
+end

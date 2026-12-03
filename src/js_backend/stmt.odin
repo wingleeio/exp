@@ -2819,10 +2819,11 @@ emit_call_with_abi :: proc(
 	if !js_str(em, ";\n") {
 		return false
 	}
+	callee_sync_fail := !em.sync_fail_elided && callee_abi == .Fail
 	callee_cps_fail := !em.sync_fail_elided && callee_abi == .Cps &&
 		(is_indirect || fn_id == base.INVALID_FUNC || .Fail in em.mod.funcs[u32(fn_id)].effect_flags)
-	if callee_abi == .Fail || callee_async || cps_as_async || callee_cps_fail {
-		bridge := caller_async && (callee_abi == .Fail || (!em.sync_fail_elided && callee_abi == .Cps))
+	if callee_sync_fail || callee_async || cps_as_async || callee_cps_fail {
+		bridge := caller_async && (callee_sync_fail || (!em.sync_fail_elided && callee_abi == .Cps))
 		check_cancel := (callee_async || cps_as_async) && !caller_cps && caller_async
 		if !emit_await_check(em, res_t, check_cancel, bridge) {
 			return false

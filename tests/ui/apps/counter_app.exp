@@ -1,0 +1,35 @@
+-- EXP UI Counter App: Single source compiled across Web DOM, Web Debug, SSR, Aether C99, and Headless AI TestHost.
+import ui = "exp/ui"
+
+#ui.component
+export fn Counter(initial: Int)
+    count = ui.signal(initial)
+    ui.div {
+        class: "flex flex-col gap-4",
+        testId: "counter-root",
+        children: do
+            ui.text {
+                class: "text-lg font-semibold",
+                testId: "counter-display",
+                children: => "Count: {count.get()}"
+            }
+            ui.div {
+                class: "flex items-center gap-2",
+                children: do
+                    ui.button {
+                        class: "btn-secondary",
+                        testId: "btn-dec",
+                        onClick: => count.update(n => n - 1),
+                        children: => "Decrement"
+                    }
+                    ui.button {
+                        class: "btn-primary",
+                        testId: "btn-inc",
+                        onClick: => count.update(n => n + 1),
+                        children: => "Increment"
+                    }
+                end
+            }
+        end
+    }
+end

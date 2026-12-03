@@ -49,13 +49,15 @@ Meaningful only in position, otherwise ordinary identifiers: `value` (handler re
 - **Integer literal polymorphism:** an integer literal adopts `Int` or `Float` from context (`total = 0` followed by `total = total + 2.5` infers `Float`; `[1, 2.5]` is `List<Float>`). Unconstrained literals default to `Int` at generalization.
 - **Strings:** `"..."` with escapes `\n \t \r \0 \\ \" \{ \} \$` and `\u{1F600}` (1–6 hex digits). `{expr}` interpolates any value implementing `Show`; `{expr:spec}` checks Python/Rust-style format specs at compile time (`{price:.2}`, `{n:08x}`, `{s:>10}`, `{v:?}`). A `{` followed by `\`, `}`, end of line, or a regex count (`{3}`, `{2,5}`) is literal without escaping, so JSON and regex strings work cleanly. `'''...'''` delimits multi-line raw strings with no escapes or interpolation and leading indentation stripped to match the closing delimiter.
 
-### Attributes
+### Attributes and compile-time macros
 
-`#name` or `#name(args)` before a declaration. Attributes never silently change semantics; the compiler either proves the requested guarantee or emits a compile error:
+`#path` or `#path(args)` attaches an attribute to a declaration or member (`struct` field, `enum` constructor, `effect` operation, `trait` signature). Freestanding compile-time macro invocations use `#path!(args)` (with an optional trailing `do ... end` block) at module top level or in expression position (see `MACROS.md`). Attributes never silently change semantics; the compiler either proves the requested guarantee or emits a compile error:
 
 - `#tail` — every recursive/tail call in the function is proved to be a proper tail call.
 - `#inline_blocks` — every literal-block combinator call in the function is proved to inline without closure allocation.
 - `#extern(target, ...)` — declares a typed foreign binding across a backend boundary (§11).
+- `#derive(mod.Trait, ...)` — invokes one or more additive derive macros on a `struct` or `enum`.
+- `#macro(...)` — declares a compile-time macro exported by an Exp module (`MACROS.md`).
 
 ### Operators (loosest to tightest)
 
@@ -133,7 +135,7 @@ end
 - Type and effect annotations are optional everywhere except higher-rank parameters and polymorphic recursion. Any subset may be annotated (`fn transfer(a, b) ! {Ledger, Fail<BankError>}`).
 - Every call in tail position is a guaranteed proper tail call (except when a `defer` or affine resource close runs after the call; `#tail` turns that loss into an error).
 
-### Lambdas and `do` blocks
+### Lambdas, standalone `do` blocks, and record calls
 
 | Form | Syntax |
 |---|---|
@@ -141,9 +143,13 @@ end
 | Zero-argument thunk | `=> compute()` |
 | Field accessor | `.name` |
 | Multi-line trailing block | `xs.each do \|x\| ... end` |
+| Standalone anonymous block | `do ... end`, `do \|x\| ... end` |
+| Record-based function call | `Button { label: "Save", disabled: false }` |
 | Function reference | `xs.map(show)` |
 
-A `do ... end` block after a call expression is passed as that call's final argument.
+- A `do ... end` block after a call expression is passed as that call's final argument.
+- A standalone `do ... end` (or `do |params| ... end`) is a first-class multi-line anonymous function expression valid anywhere an expression is expected, including inside record literals (`onClick: do ... end`, `children: do ... end`). There is no implicit closure conversion; callback boundaries remain explicit.
+- `callee { field: value, ... }` on the same line is first-class syntactic sugar for `callee({ field: value, ... })` (and `callee {}` for `callee({})`). It works with ordinary functions, methods, constructors, generic functions, and qualified names under normal type checking, without requiring macros or special types. A trailing `do` block cannot follow a record call directly; pass callback fields explicitly inside the record.
 
 ### Flattening callbacks with `use`
 
@@ -165,10 +171,12 @@ end
 
 ### Escape modes (inferred)
 
-Every function-typed parameter is inferred as either:
+Every function-typed parameter and function-typed record field is inferred as either:
 
-- **Second-class (block):** only called or forwarded to other second-class parameters. May assign enclosing locals, may capture scoped-control capabilities, allocates no closure environment when inlined.
+- **Second-class (block):** only called or forwarded to other second-class parameters or record fields. May assign enclosing locals, may capture scoped-control capabilities, allocates no closure environment when inlined.
 - **First-class (closure):** may be stored, returned or captured by an escaping value. Cannot assign enclosing locals (use `Ref`) and cannot capture scoped-control capabilities (compile error).
+
+Escape inference is field-sensitive across record literals and function calls: passing `{ children: do ... end, onClick: => save() }` allows `children` to remain second-class while `onClick` escapes as a first-class closure.
 
 ### Method resolution
 
@@ -186,7 +194,7 @@ Every function-typed parameter is inferred as either:
 
 `if/then/else/end` and `match/with/end` are expressions. Omitting `else` gives `Unit`. `else if` chains share a single closing `end`.
 
-Patterns support constructors, literals, records (`{ name, age: a }`), tuples (`(a, b)`), lists (`[head, ...tail]`), or-patterns (`A | B`, nested as `Some(1 | 2)` with matching binder sets), guards (`Rect(w, h) if w == h then`), and `_`. Exhaustiveness is checked by Maranget's algorithm relative to the scrutinee's restricted constructor set (§6).
+Patterns support constructors, nominal struct and named-record destructuring (`Point { x, y }`, `Settings { theme }`), structural records (`{ name, age: a }`), literals, tuples (`(a, b)`), lists (`[head, ...tail]`), or-patterns (`A | B`, nested as `Some(1 | 2)` with matching binder sets), guards (`Rect(w, h) if w == h then`), and `_`. Exhaustiveness is checked by Maranget's algorithm relative to the scrutinee's restricted constructor set (§6).
 
 ### Loops and early exit
 
@@ -512,17 +520,19 @@ end
 
 ```ebnf
 module       ::= item*
-item         ::= importDecl | attr* 'export'? (fnDecl | typeDecl | structDecl | enumDecl | traitDecl | effectDecl | handlerDecl | binding) | expr
+item         ::= importDecl | macroInvoke | attr* 'export'? (fnDecl | typeDecl | structDecl | enumDecl | traitDecl | effectDecl | handlerDecl | binding) | expr
 importDecl   ::= 'import' (ident '=')? stringLit
-attr         ::= '#' ident ('(' args ')')?
+attrPath     ::= ident ('.' (ident | Upper))*
+attr         ::= '#' attrPath ('(' args ')')?
+macroInvoke  ::= '#' attrPath '!' ('(' args ')')? doBlock?
 fnDecl       ::= 'fn' fnName '(' params? ')' ('->' type ('!' row)?)? block 'end'
 typeDecl     ::= 'type' Upper typeParams? ('=' ( 'distinct' type | '{' fieldDecl* ('|' ident)? '}' | type ))?
 structDecl   ::= 'struct' Upper typeParams? fieldDecl* 'end'
 enumDecl     ::= 'enum' Upper typeParams? ctorDecl* 'end'
-traitDecl    ::= 'trait' Upper typeParams? fnSig* 'end'
-fieldDecl    ::= 'mut'? ident ':' type ('=' expr)?
+traitDecl    ::= 'trait' Upper typeParams? (attr* fnSig)* 'end'
+fieldDecl    ::= attr* 'mut'? ident ':' type ('=' expr)?
 binding      ::= (Upper '.')? ident (':' type)? '=' expr
-effectDecl   ::= 'effect' Upper typeParams? opSig* 'end'
+effectDecl   ::= 'effect' Upper typeParams? (attr* opSig)* 'end'
 handlerDecl   ::= 'handler' Upper ('(' params ')')? ':' type block? handlerMethod* 'end'
 handlerMethod ::= 'fn' (ident | 'value') '(' patterns? ')' ('with' ident)? ( '=>' expr | block 'end' )
 clauseHead    ::= ( Upper '.' ident | 'fail' | 'value' ) '(' patterns? ')' ('if' expr)? ('with' ident)?

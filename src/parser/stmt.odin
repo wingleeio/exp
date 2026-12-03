@@ -105,10 +105,14 @@ scan_use_bind_pat_end :: proc(p: ^Parser, start: u32) -> (u32, bool) {
 		return start + 1, true
 	}
 	if t0.kind == .Ident_Upper {
-		if peek_tok(p, start + 1).kind != .LParen {
-			return start + 1, true
+		nxt := peek_tok(p, start + 1)
+		if nxt.kind == .LParen {
+			return scan_delimited_pat_end(p, start + 1, .LParen, .RParen)
 		}
-		return scan_delimited_pat_end(p, start + 1, .LParen, .RParen)
+		if nxt.kind == .LBrace && !tok_has_newline(nxt) {
+			return scan_delimited_pat_end(p, start + 1, .LBrace, .RBrace)
+		}
+		return start + 1, true
 	}
 	if t0.kind == .LParen {
 		return scan_delimited_pat_end(p, start, .LParen, .RParen)
@@ -407,6 +411,34 @@ Pat_Scan_Step :: enum u8 {
 }
 
 @(private = "file")
+scan_pat_ctor_tail :: proc(
+	p: ^Parser,
+	idx: ^u32,
+	delims: []lexer.Token_Kind,
+	delim_depth: ^u32,
+) -> (Pat_Scan_Step, bool) {
+	for peek_tok(p, idx^).kind == .Dot && peek_tok(p, idx^ + 1).kind == .Ident_Upper {
+		idx^ += 2
+	}
+	nxt := peek_tok(p, idx^)
+	if nxt.kind == .LParen || (nxt.kind == .LBrace && !tok_has_newline(nxt)) {
+		close_k: lexer.Token_Kind = .RParen if nxt.kind == .LParen else .RBrace
+		if peek_tok(p, idx^ + 1).kind == close_k {
+			idx^ += 2
+			return .After_Atom, true
+		}
+		if delim_depth^ >= u32(len(delims)) {
+			return .Expect_Atom, false
+		}
+		delims[delim_depth^] = close_k
+		delim_depth^ += 1
+		idx^ += 1
+		return .Expect_Atom, true
+	}
+	return .After_Atom, true
+}
+
+@(private = "file")
 scan_pat_expect_atom :: proc(
 	p: ^Parser,
 	idx: ^u32,
@@ -433,43 +465,11 @@ scan_pat_expect_atom :: proc(
 	if t.kind == .Ident_Lower && peek_tok(p, idx^ + 1).kind == .Dot &&
 	   peek_tok(p, idx^ + 2).kind == .Ident_Upper {
 		idx^ += 3
-		for peek_tok(p, idx^).kind == .Dot && peek_tok(p, idx^ + 1).kind == .Ident_Upper {
-			idx^ += 2
-		}
-		if peek_tok(p, idx^).kind == .LParen {
-			if peek_tok(p, idx^ + 1).kind == .RParen {
-				idx^ += 2
-				return .After_Atom, true
-			}
-			if delim_depth^ >= u32(len(delims)) {
-				return .Expect_Atom, false
-			}
-			delims[delim_depth^] = .RParen
-			delim_depth^ += 1
-			idx^ += 1
-			return .Expect_Atom, true
-		}
-		return .After_Atom, true
+		return scan_pat_ctor_tail(p, idx, delims, delim_depth)
 	}
 	if t.kind == .Ident_Upper {
 		idx^ += 1
-		for peek_tok(p, idx^).kind == .Dot && peek_tok(p, idx^ + 1).kind == .Ident_Upper {
-			idx^ += 2
-		}
-		if peek_tok(p, idx^).kind == .LParen {
-			if peek_tok(p, idx^ + 1).kind == .RParen {
-				idx^ += 2
-				return .After_Atom, true
-			}
-			if delim_depth^ >= u32(len(delims)) {
-				return .Expect_Atom, false
-			}
-			delims[delim_depth^] = .RParen
-			delim_depth^ += 1
-			idx^ += 1
-			return .Expect_Atom, true
-		}
-		return .After_Atom, true
+		return scan_pat_ctor_tail(p, idx, delims, delim_depth)
 	}
 	return scan_pat_expect_simple(p, t.kind, idx, delims, delim_depth)
 }
@@ -679,6 +679,17 @@ parse_return_stmt :: proc(p: ^Parser) -> base.Node_Id {
 parse_do_block :: proc(p: ^Parser) -> base.Node_Id {
 	do_tok := next_tok(p)
 	start := do_tok.start_bytes
+	saved_delim := p.in_delim_depth
+	saved_lhs := p.in_lhs_cover
+	saved_do := p.allow_trailing_do
+	p.in_delim_depth = 0
+	p.in_lhs_cover = false
+	p.allow_trailing_do = true
+	defer {
+		p.in_delim_depth = saved_delim
+		p.in_lhs_cover = saved_lhs
+		p.allow_trailing_do = saved_do
+	}
 	mark := scratch_list_mark(&p.scratch)
 	_ = scratch_push(p, u32(base.INVALID_NODE))
 	if eat(p, .Pipe) {

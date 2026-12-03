@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-02T21:33:08.938Z",
+  "generatedAt": "2026-12-03T01:30:10.413Z",
   "environment": {
     "node": "v24.22.1",
     "chromium": "159.0.8154.6",
@@ -12,23 +12,26 @@
     "timerResolution": "5us (COOP same-origin + COEP require-corp)",
     "gcBeforeEachOp": "CDP HeapProfiler.collectGarbage",
     "measurementBoundary": "Action dispatched inside requestAnimationFrame(); end timestamp captured in MessageChannel macrotask after Blink microtask drain, UpdateLayoutTree, Layout, PrePaint, and Paint commit (zero VSync idle wait).",
-    "interleavedRounds": 10,
+    "interleavedRounds": 12,
     "roundOrders": [
       [
         "vanilla",
         "exp",
+        "exp_ui",
         "solid",
         "svelte",
         "effect_ui"
       ],
       [
         "exp",
+        "exp_ui",
         "solid",
         "svelte",
         "effect_ui",
         "vanilla"
       ],
       [
+        "exp_ui",
         "solid",
         "svelte",
         "effect_ui",
@@ -36,16 +39,26 @@
         "exp"
       ],
       [
+        "solid",
         "svelte",
         "effect_ui",
         "vanilla",
         "exp",
+        "exp_ui"
+      ],
+      [
+        "svelte",
+        "effect_ui",
+        "vanilla",
+        "exp",
+        "exp_ui",
         "solid"
       ],
       [
         "effect_ui",
         "vanilla",
         "exp",
+        "exp_ui",
         "solid",
         "svelte"
       ],
@@ -53,24 +66,28 @@
         "effect_ui",
         "svelte",
         "solid",
+        "exp_ui",
         "exp",
         "vanilla"
       ],
       [
         "svelte",
         "solid",
+        "exp_ui",
         "exp",
         "vanilla",
         "effect_ui"
       ],
       [
         "solid",
+        "exp_ui",
         "exp",
         "vanilla",
         "effect_ui",
         "svelte"
       ],
       [
+        "exp_ui",
         "exp",
         "vanilla",
         "effect_ui",
@@ -78,18 +95,27 @@
         "solid"
       ],
       [
+        "exp",
         "vanilla",
         "effect_ui",
         "svelte",
         "solid",
+        "exp_ui"
+      ],
+      [
+        "vanilla",
+        "effect_ui",
+        "svelte",
+        "solid",
+        "exp_ui",
         "exp"
       ]
     ],
     "warmupsPerRound": 1,
     "samplesPerRound": 1,
-    "fastOpSamplesTotal": 10,
-    "create10kSamplesTotal": 10,
-    "diamondSamplesTotal": 20
+    "fastOpSamplesTotal": 12,
+    "create10kSamplesTotal": 12,
+    "diamondSamplesTotal": 24
   },
   "frameworks": {
     "vanilla": {
@@ -98,19 +124,19 @@
         "gzipBytes": 1327
       },
       "metrics": {
-        "create1k_ms": 30.4,
-        "replace1k_ms": 31.33,
-        "partialUpdate_ms": 13.45,
-        "selectRow_ms": 0.862,
-        "swapRows_ms": 2.6,
-        "removeRow_ms": 7.21,
-        "append1k_ms": 32.42,
-        "clear1k_ms": 2.6,
-        "create10k_ms": 314.94,
+        "create1k_ms": 44.48,
+        "replace1k_ms": 43.67,
+        "partialUpdate_ms": 19.11,
+        "selectRow_ms": 1.61,
+        "swapRows_ms": 7.72,
+        "removeRow_ms": 9.38,
+        "append1k_ms": 52.24,
+        "clear1k_ms": 4.45,
+        "create10k_ms": 412.47,
         "heap_1k_mb": 2.16,
         "heap_delta_1k_mb": 0.18,
         "heap_after_clear_mb": 1.98,
-        "diamond10k_ms": 0.155
+        "diamond10k_ms": 0.23
       },
       "geoMeanVsVanilla": 1
     },
@@ -120,21 +146,43 @@
         "gzipBytes": 6288
       },
       "metrics": {
-        "create1k_ms": 33.06,
-        "replace1k_ms": 28.91,
-        "partialUpdate_ms": 11.62,
-        "selectRow_ms": 0.823,
-        "swapRows_ms": 3.01,
-        "removeRow_ms": 5.23,
-        "append1k_ms": 28.75,
-        "clear1k_ms": 2.86,
-        "create10k_ms": 361.55,
+        "create1k_ms": 48.1,
+        "replace1k_ms": 50.47,
+        "partialUpdate_ms": 19.2,
+        "selectRow_ms": 1.89,
+        "swapRows_ms": 7.7,
+        "removeRow_ms": 9.87,
+        "append1k_ms": 51.33,
+        "clear1k_ms": 4.76,
+        "create10k_ms": 454.12,
         "heap_1k_mb": 3.01,
         "heap_delta_1k_mb": 0.82,
         "heap_after_clear_mb": 2.18,
-        "diamond10k_ms": 2.8
+        "diamond10k_ms": 5.09
       },
-      "geoMeanVsVanilla": 0.973
+      "geoMeanVsVanilla": 1.067
+    },
+    "exp_ui": {
+      "bundle": {
+        "minifiedBytes": 16709,
+        "gzipBytes": 6572
+      },
+      "metrics": {
+        "create1k_ms": 45.27,
+        "replace1k_ms": 51.33,
+        "partialUpdate_ms": 20.11,
+        "selectRow_ms": 1.49,
+        "swapRows_ms": 7.16,
+        "removeRow_ms": 9.36,
+        "append1k_ms": 50.78,
+        "clear1k_ms": 5.2,
+        "create10k_ms": 425.2,
+        "heap_1k_mb": 2.94,
+        "heap_delta_1k_mb": 0.77,
+        "heap_after_clear_mb": 2.17,
+        "diamond10k_ms": 3.555
+      },
+      "geoMeanVsVanilla": 1.026
     },
     "solid": {
       "bundle": {
@@ -142,21 +190,21 @@
         "gzipBytes": 7076
       },
       "metrics": {
-        "create1k_ms": 34.76,
-        "replace1k_ms": 32.78,
-        "partialUpdate_ms": 8.77,
-        "selectRow_ms": 0.987,
-        "swapRows_ms": 3.54,
-        "removeRow_ms": 4.78,
-        "append1k_ms": 31.13,
-        "clear1k_ms": 3.62,
-        "create10k_ms": 329.42,
+        "create1k_ms": 52.47,
+        "replace1k_ms": 50.26,
+        "partialUpdate_ms": 21.53,
+        "selectRow_ms": 1.99,
+        "swapRows_ms": 7.27,
+        "removeRow_ms": 9.75,
+        "append1k_ms": 51.08,
+        "clear1k_ms": 6.48,
+        "create10k_ms": 481.13,
         "heap_1k_mb": 3.44,
         "heap_delta_1k_mb": 1.24,
         "heap_after_clear_mb": 2.21,
-        "diamond10k_ms": 7.203
+        "diamond10k_ms": 11.997
       },
-      "geoMeanVsVanilla": 1.013
+      "geoMeanVsVanilla": 1.133
     },
     "svelte": {
       "bundle": {
@@ -164,21 +212,21 @@
         "gzipBytes": 26486
       },
       "metrics": {
-        "create1k_ms": 35.27,
-        "replace1k_ms": 35.47,
-        "partialUpdate_ms": 10.15,
-        "selectRow_ms": 1.08,
-        "swapRows_ms": 2.73,
-        "removeRow_ms": 3.71,
-        "append1k_ms": 34.81,
-        "clear1k_ms": 3.2,
-        "create10k_ms": 334.73,
+        "create1k_ms": 56.9,
+        "replace1k_ms": 58.97,
+        "partialUpdate_ms": 23.07,
+        "selectRow_ms": 2.05,
+        "swapRows_ms": 8.04,
+        "removeRow_ms": 10.11,
+        "append1k_ms": 57.63,
+        "clear1k_ms": 5.78,
+        "create10k_ms": 501.25,
         "heap_1k_mb": 3.87,
         "heap_delta_1k_mb": 1.26,
         "heap_after_clear_mb": 2.6,
-        "diamond10k_ms": 36.048
+        "diamond10k_ms": 64.555
       },
-      "geoMeanVsVanilla": 0.993
+      "geoMeanVsVanilla": 1.201
     },
     "effect_ui": {
       "bundle": {
@@ -186,21 +234,21 @@
         "gzipBytes": 86543
       },
       "metrics": {
-        "create1k_ms": 36.33,
-        "replace1k_ms": 36.08,
-        "partialUpdate_ms": 10.07,
-        "selectRow_ms": 0.87,
-        "swapRows_ms": 3.36,
-        "removeRow_ms": 5.5,
-        "append1k_ms": 38.24,
-        "clear1k_ms": 2.72,
-        "create10k_ms": 362.89,
-        "heap_1k_mb": 4.84,
-        "heap_delta_1k_mb": 1.56,
+        "create1k_ms": 57.67,
+        "replace1k_ms": 60.96,
+        "partialUpdate_ms": 23.08,
+        "selectRow_ms": 2.22,
+        "swapRows_ms": 8.94,
+        "removeRow_ms": 10.58,
+        "append1k_ms": 57.59,
+        "clear1k_ms": 4.82,
+        "create10k_ms": 538.91,
+        "heap_1k_mb": 4.86,
+        "heap_delta_1k_mb": 1.58,
         "heap_after_clear_mb": 3.28,
-        "diamond10k_ms": 9.047
+        "diamond10k_ms": 15.17
       },
-      "geoMeanVsVanilla": 1.043
+      "geoMeanVsVanilla": 1.223
     }
   }
 }

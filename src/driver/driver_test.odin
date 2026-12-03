@@ -842,3 +842,175 @@ test_cli_inspect_arg_parsing :: proc(t: ^testing.T) {
 	e := parse_cli_args([]string{"exp", "inspect"})
 	testing.expect(t, len(e.parse_error) > 0)
 }
+
+@(test)
+test_macro_end_to_end_cache_fix_and_security :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_macro_e2e"
+	_ = os.make_directory_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	app_path := "/tmp/exp_driver_test_macro_e2e/app.exp"
+	cwd, cerr := os.get_working_directory(context.allocator)
+	testing.expect(t, cerr == nil)
+	defer delete(cwd)
+	json_mod := strings.concatenate({cwd, "/packages/exp_json/mod.exp"}, context.allocator)
+	defer delete(json_mod)
+
+	src1 := strings.concatenate({
+		"import json = \"", json_mod, "\"\n\n",
+		"#derive(json.Encode, json.Decode)\n",
+		"struct Item\n",
+		"    id: Int\n",
+		"    name: String\n",
+		"end\n\n",
+		"export fn main()\n",
+		"    it = Item { id: 3, name: \"ok\" }\n",
+		"    assertEq(it.toJson(), \"\\{\\\"id\\\":3,\\\"name\\\":\\\"ok\\\"\\}\")\n",
+		"    d = Item.fromJson(it.toJson())\n",
+		"    assertEq(d.id, 3)\n",
+		"    assertEq(d.name, \"ok\")\n",
+		"    print(\"macro-ok\")\n",
+		"end\n",
+	}, context.allocator)
+	defer delete(src1)
+	testing.expect(t, os.write_entire_file(app_path, transmute([]u8)src1) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	opts := Compile_Options{emit_js = true, need_core_ir = true, js_file_name = "app.mjs"}
+	res1 := compile_file(&sess, app_path, opts)
+	testing.expect(t, res1.ok && res1.error_count == 0)
+	testing.expect(t, res1.counters.macro_invocations >= 2)
+	testing.expect(t, res1.counters.macro_wasm_fuel_used > 0)
+
+	src2 := strings.concatenate({"-- leading comment shifting spans\n\n", src1}, context.allocator)
+	defer delete(src2)
+	testing.expect(t, os.write_entire_file(app_path, transmute([]u8)src2) == nil)
+	res2 := compile_file(&sess, app_path, opts)
+	testing.expect(t, res2.ok && res2.error_count == 0)
+	testing.expect(t, res2.counters.macro_cache_hits >= 2)
+	testing.expect_value(t, res2.counters.macro_wasm_fuel_used, u64(0))
+
+	sess_safe: Compile_Session
+	testing.expect(t, session_init(&sess_safe))
+	defer session_destroy(&sess_safe)
+	res_safe := compile_file(&sess_safe, app_path, Compile_Options{safe_mode = true})
+	testing.expect(t, !res_safe.ok && res_safe.error_count > 0)
+}
+
+@(test)
+test_macro_phase2b_validate_and_fix_and_lock_diff :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_macro_fix"
+	_ = os.make_directory_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	app_path := "/tmp/exp_driver_test_macro_fix/warn.exp"
+	cwd, cerr := os.get_working_directory(context.allocator)
+	testing.expect(t, cerr == nil)
+	defer delete(cwd)
+	json_mod := strings.concatenate({cwd, "/packages/exp_json/mod.exp"}, context.allocator)
+	defer delete(json_mod)
+
+	src := strings.concatenate({
+		"import json = \"", json_mod, "\"\n\n",
+		"#json.check_schema\n",
+		"struct Account\n",
+		"    id: Int\n",
+		"    password: String = \"\"\n",
+		"end\n",
+	}, context.allocator)
+	defer delete(src)
+	testing.expect(t, os.write_entire_file(app_path, transmute([]u8)src) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+
+	res := compile_file(&sess, app_path, Compile_Options{collect_edits = true})
+	testing.expect(t, res.ok)
+	found_warn := false
+	for md in res.diags {
+		if md.diag.code == .W0011_Macro_Warning && len(md.diag.edits) == 1 {
+			found_warn = true
+			break
+		}
+	}
+	testing.expect(t, found_warn)
+
+	parsed := Cli_Args{cmd = .Fix, file_path = app_path, write_in_place = true}
+	testing.expect_value(t, cmd_fix(&sess, parsed), 0)
+	after, rerr := os.read_entire_file(app_path, context.allocator)
+	testing.expect(t, rerr == nil)
+	defer delete(after)
+	testing.expect(t, strings.contains(string(after), "#json.skip"))
+}
+
+@(test)
+test_macro_lockfile_tamper_and_bare_attr_ambiguity :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/exp_driver_test_macro_sec"
+	_ = os.make_directory_all(tmp_dir)
+	defer _ = os.remove_all(tmp_dir)
+	cwd, cerr := os.get_working_directory(context.allocator)
+	testing.expect(t, cerr == nil)
+	defer delete(cwd)
+	json_mod := strings.concatenate({cwd, "/packages/exp_json/mod.exp"}, context.allocator)
+	defer delete(json_mod)
+
+	bad_lock := strings.concatenate({
+		"[[macro_package]]\nmodule = \"",
+		json_mod, "\"\nartifact = \"",
+		cwd, "/packages/exp_json/macros/macros.wasm\"\n",
+		"sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+		"abi_version = 1\n",
+		"capabilities = []\n",
+	}, context.allocator)
+	defer delete(bad_lock)
+	lock_path := "/tmp/exp_driver_test_macro_sec/exp.macros.lock"
+	testing.expect(t, os.write_entire_file(lock_path, transmute([]u8)bad_lock) == nil)
+	app_path := "/tmp/exp_driver_test_macro_sec/app.exp"
+	app_src := strings.concatenate({
+		"import json = \"", json_mod, "\"\n",
+		"#derive(json.Encode)\nstruct S\n    x: Int\nend\n",
+	}, context.allocator)
+	defer delete(app_src)
+	testing.expect(t, os.write_entire_file(app_path, transmute([]u8)app_src) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, app_path, Compile_Options{})
+	testing.expect(t, !res.ok)
+	found_lock := false
+	for md in res.diags {
+		if md.diag.code == .E0080_Macro_Artifact_Integrity {
+			found_lock = true
+			break
+		}
+	}
+	testing.expect(t, found_lock)
+
+	_ = os.remove(lock_path)
+	amb_src := strings.concatenate({
+		"import j1 = \"", json_mod, "\"\n",
+		"import j2 = \"", json_mod, "\"\n",
+		"#trace\nfn f(x: Int) -> Int\n    x\nend\n",
+	}, context.allocator)
+	defer delete(amb_src)
+	amb_path := "/tmp/exp_driver_test_macro_sec/amb.exp"
+	testing.expect(t, os.write_entire_file(amb_path, transmute([]u8)amb_src) == nil)
+
+	sess2: Compile_Session
+	testing.expect(t, session_init(&sess2))
+	defer session_destroy(&sess2)
+	res2 := compile_file(&sess2, amb_path, Compile_Options{})
+	testing.expect(t, !res2.ok)
+	found_amb := false
+	for md in res2.diags {
+		if md.diag.code == .E0032_Ambiguous_Constructor &&
+			strings.contains(md.diag.message, "ambiguous") {
+			found_amb = true
+			break
+		}
+	}
+	testing.expect(t, found_amb)
+}

@@ -278,6 +278,7 @@ Fn_Attr_Flag :: enum u8 {
 	Tail,
 	Inline_Blocks,
 	Extern,
+	Macro,
 }
 
 Fn_Attr_Flags :: bit_set[Fn_Attr_Flag; u8]
@@ -309,9 +310,12 @@ Fn_Def :: struct {
 	body_err_row:       base.Row_Id,
 	gen_ty_count:       u32,
 	gen_row_count:      u32,
-	params_start:       u32,
-	params_len:         u16,
-	param_esc_start:    u32,
+	params_start:          u32,
+	params_len:            u16,
+	param_esc_start:       u32,
+	param_esc_mask:        u64,
+	param_field_esc_start: u32,
+	param_field_esc_len:   u16,
 	abil_params_start:  u32,
 	abil_params_len:    u16,
 	eff_caps_start:     u32,
@@ -439,6 +443,18 @@ Esc_Edge :: struct {
 	next: u32,
 }
 
+Esc_Field_Node :: struct {
+	owner_esc: Esc_Node_Id,
+	field_sym: base.Str_Id,
+	field_esc: Esc_Node_Id,
+	next:      u32,
+}
+
+Param_Field_Esc :: struct {
+	param_idx: u16,
+	field_sym: base.Str_Id,
+}
+
 Outer_Write :: struct {
 	closure_node: base.Node_Id,
 	esc_node:     Esc_Node_Id,
@@ -490,6 +506,7 @@ Scope_Entry :: struct {
 	name:          base.Str_Id,
 	local_sym:     Local_Sym,
 	depth:         u32,
+	syntax_ctx:    base.Syntax_Ctx_Id,
 	is_refinement: bool,
 	shadowed_prev: Local_Sym,
 }
@@ -699,6 +716,7 @@ Sema :: struct {
 	eff_escape_id:    Eff_Def_Id,
 	eff_spawn_id:     Eff_Def_Id,
 	fn_defs:          Dyn_Buf(Fn_Def),
+	macro_defs:       Dyn_Buf(Macro_Def),
 	bind_defs:        Dyn_Buf(Bind_Def),
 	imports:          Dyn_Buf(Import_Binding),
 	top_exprs:        Dyn_Buf(base.Node_Id),
@@ -716,6 +734,11 @@ Sema :: struct {
 	esc_modes:        Dyn_Buf(core_ir.Escape_Mode),
 	esc_rev_head:     Dyn_Buf(u32),
 	esc_rev_edges:    Dyn_Buf(Esc_Edge),
+	esc_field_head:   Dyn_Buf(u32),
+	esc_field_owner:  Dyn_Buf(Esc_Node_Id),
+	esc_field_sym:    Dyn_Buf(base.Str_Id),
+	esc_field_nodes:  Dyn_Buf(Esc_Field_Node),
+	fn_param_f_escs:  Dyn_Buf(Param_Field_Esc),
 	outer_writes:     Dyn_Buf(Outer_Write),
 	captures:         Dyn_Buf(Capture_Entry),
 	abil_checks:      Dyn_Buf(Abil_Check_Task),
@@ -933,6 +956,7 @@ init_sema_tables :: proc(s: ^Sema) -> bool {
 	buf_init(&s.eff_ops)
 	buf_init(&s.hdl_defs)
 	buf_init(&s.fn_defs)
+	buf_init(&s.macro_defs)
 	buf_init(&s.bind_defs)
 	buf_init(&s.imports)
 	buf_init(&s.top_exprs)
@@ -947,6 +971,11 @@ init_sema_tables :: proc(s: ^Sema) -> bool {
 	buf_init(&s.esc_modes)
 	buf_init(&s.esc_rev_head)
 	buf_init(&s.esc_rev_edges)
+	buf_init(&s.esc_field_head)
+	buf_init(&s.esc_field_owner)
+	buf_init(&s.esc_field_sym)
+	buf_init(&s.esc_field_nodes)
+	buf_init(&s.fn_param_f_escs)
 	buf_init(&s.outer_writes)
 	buf_init(&s.captures)
 	buf_init(&s.abil_checks)
@@ -963,13 +992,18 @@ init_sema_tables :: proc(s: ^Sema) -> bool {
 	_, ok3 := buf_push(&s.eff_defs, c, Eff_Def{})
 	_, ok4 := buf_push(&s.hdl_defs, c, Hdl_Def{})
 	_, ok5 := buf_push(&s.fn_defs, c, Fn_Def{})
+	_, ok_m := buf_push(&s.macro_defs, c, Macro_Def{})
 	_, ok6 := buf_push(&s.bind_defs, c, Bind_Def{})
 	_, ok7 := buf_push(&s.locals, c, Local_Var_Desc{})
 	_, ok8 := buf_push(&s.esc_modes, c, core_ir.Escape_Mode.Second_Class)
 	_, ok9 := buf_push(&s.esc_rev_head, c, NO_EDGE)
+	_, ok9a := buf_push(&s.esc_field_head, c, NO_EDGE)
+	_, ok9b := buf_push(&s.esc_field_owner, c, INVALID_ESC_NODE)
+	_, ok9c := buf_push(&s.esc_field_sym, c, base.INVALID_STR)
 	_, ok10 := buf_push(&s.decision_nodes, c, Decision_Node{kind = .Fail})
 	ok11 := init_phase2_tables(s)
-	return ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11
+	return ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok_m && ok6 && ok7 &&
+		ok8 && ok9 && ok9a && ok9b && ok9c && ok10 && ok11
 }
 
 @(private = "file")
@@ -1127,6 +1161,7 @@ sema_destroy :: proc(s: ^Sema) {
 	buf_destroy(&s.eff_ops, c)
 	buf_destroy(&s.hdl_defs, c)
 	buf_destroy(&s.fn_defs, c)
+	buf_destroy(&s.macro_defs, c)
 	buf_destroy(&s.bind_defs, c)
 	buf_destroy(&s.imports, c)
 	buf_destroy(&s.top_exprs, c)
@@ -1141,6 +1176,11 @@ sema_destroy :: proc(s: ^Sema) {
 	buf_destroy(&s.esc_modes, c)
 	buf_destroy(&s.esc_rev_head, c)
 	buf_destroy(&s.esc_rev_edges, c)
+	buf_destroy(&s.esc_field_head, c)
+	buf_destroy(&s.esc_field_owner, c)
+	buf_destroy(&s.esc_field_sym, c)
+	buf_destroy(&s.esc_field_nodes, c)
+	buf_destroy(&s.fn_param_f_escs, c)
 	buf_destroy(&s.outer_writes, c)
 	buf_destroy(&s.captures, c)
 	buf_destroy(&s.abil_checks, c)
@@ -1253,10 +1293,54 @@ emit_unify_diag :: proc(s: ^Sema, res: Unify_Result, span: base.Byte_Span) {
 new_esc_node :: proc(s: ^Sema, mode: core_ir.Escape_Mode = .Second_Class) -> Esc_Node_Id {
 	idx, ok0 := buf_push(&s.esc_modes, s.comp_alloc, mode)
 	_, ok1 := buf_push(&s.esc_rev_head, s.comp_alloc, NO_EDGE)
-	if !(ok0 && ok1) {
+	_, ok2 := buf_push(&s.esc_field_head, s.comp_alloc, NO_EDGE)
+	_, ok3 := buf_push(&s.esc_field_owner, s.comp_alloc, INVALID_ESC_NODE)
+	_, ok4 := buf_push(&s.esc_field_sym, s.comp_alloc, base.INVALID_STR)
+	if !(ok0 && ok1 && ok2 && ok3 && ok4) {
 		return INVALID_ESC_NODE
 	}
 	return Esc_Node_Id(idx)
+}
+
+find_field_esc :: proc(s: ^Sema, owner: Esc_Node_Id, field_sym: base.Str_Id) -> Esc_Node_Id {
+	if owner == INVALID_ESC_NODE || field_sym == base.INVALID_STR ||
+		u32(owner) >= s.esc_field_head.count {
+		return INVALID_ESC_NODE
+	}
+	cur := s.esc_field_head.items[u32(owner)]
+	for cur != NO_EDGE {
+		n := s.esc_field_nodes.items[cur]
+		if n.field_sym == field_sym {
+			return n.field_esc
+		}
+		cur = n.next
+	}
+	return INVALID_ESC_NODE
+}
+
+ensure_field_esc :: proc(s: ^Sema, owner: Esc_Node_Id, field_sym: base.Str_Id) -> Esc_Node_Id {
+	if owner == INVALID_ESC_NODE || field_sym == base.INVALID_STR ||
+		u32(owner) >= s.esc_modes.count {
+		return INVALID_ESC_NODE
+	}
+	if existing := find_field_esc(s, owner, field_sym); existing != INVALID_ESC_NODE {
+		return existing
+	}
+	fe := new_esc_node(s, s.esc_modes.items[u32(owner)])
+	if fe == INVALID_ESC_NODE {
+		return INVALID_ESC_NODE
+	}
+	s.esc_field_owner.items[u32(fe)] = owner
+	s.esc_field_sym.items[u32(fe)] = field_sym
+	head := s.esc_field_head.items[u32(owner)]
+	n_idx, ok := buf_push(&s.esc_field_nodes, s.comp_alloc, Esc_Field_Node{
+		owner_esc = owner, field_sym = field_sym, field_esc = fe, next = head,
+	})
+	if ok {
+		s.esc_field_head.items[u32(owner)] = n_idx
+	}
+	add_esc_flow_edge(s, fe, owner)
+	return fe
 }
 
 add_esc_flow_edge :: proc(s: ^Sema, from: Esc_Node_Id, to: Esc_Node_Id) {

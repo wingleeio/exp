@@ -57,9 +57,12 @@ Ast_Module :: struct {
 	int_pool:   Reserved_Array(i64),
 	float_pool: Reserved_Array(f64),
 	str_arena:  Reserved_Array(u8),
-	fmt_specs:  Reserved_Array(Format_Spec),
-	trivia:     Reserved_Array(Trivia_Entry),
-	root:       base.Node_Id,
+	fmt_specs:       Reserved_Array(Format_Spec),
+	trivia:          Reserved_Array(Trivia_Entry),
+	member_attrs:    Reserved_Array(Member_Attr_Entry),
+	node_provenance: Reserved_Array(Node_Provenance),
+	syntax_ctxs:     Reserved_Array(Syntax_Ctx_Entry),
+	root:            base.Node_Id,
 }
 
 ast_get_extra_slice :: proc {
@@ -185,6 +188,9 @@ ast_module_init :: proc(
 
 ast_module_destroy :: proc(mod: ^Ast_Module) {
 	assert(mod != nil)
+	reserved_destroy(&mod.syntax_ctxs)
+	reserved_destroy(&mod.node_provenance)
+	reserved_destroy(&mod.member_attrs)
 	reserved_destroy(&mod.trivia)
 	reserved_destroy(&mod.fmt_specs)
 	reserved_destroy(&mod.str_arena)
@@ -442,7 +448,7 @@ ast_kind_verify_shape :: proc(kind: Ast_Kind) -> Node_Verify_Shape {
 		return .Extra_Nodes
 	case .Path_Expr:
 		return .Extra_Syms
-	case .Attr, .Ctor_Decl:
+	case .Attr, .Ctor_Decl, .Macro_Invoke:
 		return .Extra_Sym_Then_Nodes
 	case .Binary_Op:
 		return .Binary_Pair
@@ -618,4 +624,96 @@ ast_verify_post_order :: proc(mod: ^Ast_Module) -> bool {
 		}
 	}
 	return true
+}
+
+@(private = "file")
+MAX_COLD_MACRO_ENTRIES :: u32(65536)
+
+ast_push_member_attr :: proc(
+	mod: ^Ast_Module,
+	owner_node: base.Node_Id,
+	attr_node: base.Node_Id,
+) -> bool {
+	assert(mod != nil)
+	if owner_node == base.INVALID_NODE || attr_node == base.INVALID_NODE {
+		return false
+	}
+	if mod.member_attrs.max_count == 0 {
+		if reserved_init(&mod.member_attrs, MAX_COLD_MACRO_ENTRIES, 16, false) != nil {
+			return false
+		}
+	}
+	_, ok := reserved_push(&mod.member_attrs, Member_Attr_Entry{
+		owner_node = owner_node,
+		attr_node  = attr_node,
+	})
+	return ok
+}
+
+ast_get_member_attrs :: proc(mod: ^Ast_Module) -> []Member_Attr_Entry {
+	assert(mod != nil)
+	if mod.member_attrs.len_count == 0 {
+		return nil
+	}
+	return reserved_slice(&mod.member_attrs)
+}
+
+ast_push_provenance :: proc(mod: ^Ast_Module, prov: Node_Provenance) -> bool {
+	assert(mod != nil)
+	if mod.node_provenance.max_count == 0 {
+		if reserved_init(&mod.node_provenance, MAX_COLD_MACRO_ENTRIES, 32, false) != nil {
+			return false
+		}
+	}
+	_, ok := reserved_push(&mod.node_provenance, prov)
+	return ok
+}
+
+ast_find_provenance :: proc(
+	mod: ^Ast_Module,
+	node_id: base.Node_Id,
+) -> (Node_Provenance, bool) {
+	assert(mod != nil)
+	if mod.node_provenance.len_count == 0 || node_id == base.INVALID_NODE {
+		return Node_Provenance{}, false
+	}
+	entries := reserved_slice(&mod.node_provenance)
+	for i := len(entries) - 1; i >= 0; i -= 1 {
+		if entries[i].node_id == node_id {
+			return entries[i], true
+		}
+	}
+	return Node_Provenance{}, false
+}
+
+ast_push_syntax_ctx :: proc(
+	mod: ^Ast_Module,
+	entry: Syntax_Ctx_Entry,
+) -> (base.Syntax_Ctx_Id, bool) {
+	assert(mod != nil)
+	if mod.syntax_ctxs.max_count == 0 {
+		if reserved_init(&mod.syntax_ctxs, MAX_COLD_MACRO_ENTRIES, 16, false) != nil {
+			return base.SYNTAX_CTX_ROOT, false
+		}
+		_, root_ok := reserved_push(&mod.syntax_ctxs, Syntax_Ctx_Entry{kind = .Root})
+		if !root_ok {
+			return base.SYNTAX_CTX_ROOT, false
+		}
+	}
+	idx, ok := reserved_push(&mod.syntax_ctxs, entry)
+	if !ok {
+		return base.SYNTAX_CTX_ROOT, false
+	}
+	return base.Syntax_Ctx_Id(idx), true
+}
+
+ast_get_syntax_ctx :: proc(
+	mod: ^Ast_Module,
+	id: base.Syntax_Ctx_Id,
+) -> (Syntax_Ctx_Entry, bool) {
+	assert(mod != nil)
+	if id == base.SYNTAX_CTX_ROOT || u32(id) >= mod.syntax_ctxs.len_count {
+		return Syntax_Ctx_Entry{kind = .Root}, false
+	}
+	return mod.syntax_ctxs.data[u32(id)], true
 }

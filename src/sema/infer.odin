@@ -195,12 +195,16 @@ precheck_extern_fns :: proc(s: ^Sema) {
 	s.current_level = 1
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := &s.fn_defs.items[i]
-		if fd.is_imported || !(.Extern in fd.attrs) {
+		if fd.is_imported || (!(.Extern in fd.attrs) && !(.Macro in fd.attrs)) {
 			continue
 		}
 		fn_id := Fn_Def_Id(i)
 		setup_fn_sig(s, fn_id, &tp_binds)
-		validate_extern_fn_decl(s, fn_id)
+		if .Extern in fd.attrs {
+			validate_extern_fn_decl(s, fn_id)
+		} else {
+			validate_macro_fn_decl(s, fn_id)
+		}
 		close_unreferenced_fn_row_tails(s, fn_id)
 		ty_cnt, row_cnt := generalize_type(&s.uc, fd.fn_type, 1)
 		fd.gen_ty_count = ty_cnt
@@ -910,21 +914,23 @@ check_fn_sccs :: proc(s: ^Sema) {
 		s.current_level = 1
 		for k := start; k < end; k += 1 {
 			fn_id := s.scc_order.items[k]
-			if !(.Extern in s.fn_defs.items[u32(fn_id)].attrs) {
+			a := s.fn_defs.items[u32(fn_id)].attrs
+			if !(.Extern in a) && !(.Macro in a) {
 				setup_fn_sig(s, fn_id, &tp_binds)
 			}
 		}
 		buf_destroy(&tp_binds, s.scratch_alloc)
 		for k := start; k < end; k += 1 {
 			fn_id := s.scc_order.items[k]
-			if !(.Extern in s.fn_defs.items[u32(fn_id)].attrs) {
+			a := s.fn_defs.items[u32(fn_id)].attrs
+			if !(.Extern in a) && !(.Macro in a) {
 				infer_fn_body(s, fn_id)
 			}
 		}
 		for k := start; k < end; k += 1 {
 			fn_id := s.scc_order.items[k]
 			fd := &s.fn_defs.items[u32(fn_id)]
-			if .Extern in fd.attrs {
+			if .Extern in fd.attrs || .Macro in fd.attrs {
 				continue
 			}
 			close_unreferenced_fn_row_tails(s, fn_id)
@@ -944,7 +950,7 @@ check_fn_sccs :: proc(s: ^Sema) {
 @(private = "file")
 verify_fn_attributes :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
 	fd := s.fn_defs.items[u32(fn_id)]
-	if .Extern in fd.attrs || fd.ast_node == base.INVALID_NODE {
+	if .Extern in fd.attrs || .Macro in fd.attrs || fd.ast_node == base.INVALID_NODE {
 		return
 	}
 	need_tail := fd.has_recursive_call || (.Tail in fd.attrs)
@@ -1068,8 +1074,8 @@ check_tail_calls_walk :: proc(
 		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.a), false, depth + 1)
 	case .Assign, .Bind_Pattern:
 		check_tail_calls_walk(s, fn_id, scc_id, require_tail, base.Node_Id(d.b), false, depth + 1)
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -1122,16 +1128,109 @@ check_inline_blocks_walk :: proc(s: ^Sema, root: base.Node_Id, depth: u32) {
 }
 
 @(private = "file")
+propagate_field_escape_upstream :: proc(
+	s: ^Sema,
+	owner: Esc_Node_Id,
+	fsym: base.Str_Id,
+	queue: []Esc_Node_Id,
+	q_tail: ^u32,
+	up_q: []Esc_Node_Id,
+	up_vis: []u32,
+	vis_gen: u32,
+) {
+	up_head: u32 = 0
+	up_tail: u32 = 0
+	up_q[0] = owner
+	up_tail = 1
+	up_vis[u32(owner)] = vis_gen
+	for up_head < up_tail {
+		cur := up_q[up_head]
+		up_head += 1
+		edge := s.esc_rev_head.items[u32(cur)]
+		for edge != NO_EDGE {
+			e := s.esc_rev_edges.items[edge]
+			src := e.src
+			edge = e.next
+			if s.esc_field_owner.items[u32(src)] == cur {
+				continue
+			}
+			if up_vis[u32(src)] == vis_gen {
+				continue
+			}
+			up_vis[u32(src)] = vis_gen
+			up_q[up_tail] = src
+			up_tail += 1
+			src_fe := find_field_esc(s, src, fsym)
+			if src_fe != INVALID_ESC_NODE && s.esc_modes.items[u32(src_fe)] == .Second_Class {
+				s.esc_modes.items[u32(src_fe)] = .First_Class
+				queue[q_tail^] = src_fe
+				q_tail^ += 1
+			}
+		}
+	}
+}
+
+@(private = "file")
+summarize_fn_param_escapes :: proc(s: ^Sema) {
+	for i := u32(1); i < s.fn_defs.count; i += 1 {
+		fd := &s.fn_defs.items[i]
+		if fd.is_imported || .Extern in fd.attrs || .Macro in fd.attrs {
+			continue
+		}
+		mask: u64 = 0
+		f_start := s.fn_param_f_escs.count
+		for pi := u32(0); pi < u32(fd.params_len); pi += 1 {
+			if fd.params_start + pi >= s.fn_param_locals.count {
+				break
+			}
+			ploc := s.fn_param_locals.items[fd.params_start + pi]
+			pesc := s.locals.items[u32(ploc)].esc_node
+			if pesc == INVALID_ESC_NODE || u32(pesc) >= s.esc_modes.count {
+				continue
+			}
+			if s.esc_modes.items[u32(pesc)] == .First_Class {
+				if pi < 64 {
+					mask |= (u64(1) << pi)
+				}
+				continue
+			}
+			fi := s.esc_field_head.items[u32(pesc)]
+			for fi != NO_EDGE {
+				fn_n := s.esc_field_nodes.items[fi]
+				if s.esc_modes.items[u32(fn_n.field_esc)] == .First_Class {
+					_, _ = buf_push(&s.fn_param_f_escs, s.comp_alloc, Param_Field_Esc{
+						param_idx = u16(pi), field_sym = fn_n.field_sym,
+					})
+				}
+				fi = fn_n.next
+			}
+		}
+		fd.param_esc_mask = mask
+		fd.param_field_esc_start = f_start
+		fd.param_field_esc_len = u16(s.fn_param_f_escs.count - f_start)
+	}
+}
+
+@(private = "file")
 solve_escape_modes :: proc(s: ^Sema) {
 	n := s.esc_modes.count
 	if n <= 1 {
 		return
 	}
 	queue, ok := alloc_zero_slice(s.scratch_alloc, Esc_Node_Id, n)
-	if !ok {
+	up_q, ok2 := alloc_zero_slice(s.scratch_alloc, Esc_Node_Id, n)
+	up_vis, ok3 := alloc_zero_slice(s.scratch_alloc, u32, n)
+	if !(ok && ok2 && ok3) {
+		free_typed_slice(s.scratch_alloc, queue)
+		free_typed_slice(s.scratch_alloc, up_q)
+		free_typed_slice(s.scratch_alloc, up_vis)
 		return
 	}
-	defer free_typed_slice(s.scratch_alloc, queue)
+	defer {
+		free_typed_slice(s.scratch_alloc, queue)
+		free_typed_slice(s.scratch_alloc, up_q)
+		free_typed_slice(s.scratch_alloc, up_vis)
+	}
 	q_head: u32 = 0
 	q_tail: u32 = 0
 	for i := u32(1); i < n; i += 1 {
@@ -1140,6 +1239,7 @@ solve_escape_modes :: proc(s: ^Sema) {
 			q_tail += 1
 		}
 	}
+	vis_gen: u32 = 0
 	for q_head < q_tail {
 		v := queue[q_head]
 		q_head += 1
@@ -1153,7 +1253,15 @@ solve_escape_modes :: proc(s: ^Sema) {
 			}
 			edge = e.next
 		}
+		owner := s.esc_field_owner.items[u32(v)]
+		if owner != INVALID_ESC_NODE {
+			vis_gen += 1
+			propagate_field_escape_upstream(
+				s, owner, s.esc_field_sym.items[u32(v)], queue, &q_tail, up_q, up_vis, vis_gen,
+			)
+		}
 	}
+	summarize_fn_param_escapes(s)
 	for ow in buf_slice(&s.outer_writes) {
 		if ow.esc_node != INVALID_ESC_NODE && s.esc_modes.items[u32(ow.esc_node)] == .First_Class {
 			emit_sema_error(

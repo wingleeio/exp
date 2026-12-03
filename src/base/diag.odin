@@ -70,6 +70,17 @@ Diag_Code :: enum u16 {
 	E0058_Missing_Ability_Instance,
 	E0059_Tail_Call_Proof_Failed,
 	E0060_Inline_Blocks_Proof_Failed,
+	E0070_Macro_Called_As_Value,
+	E0071_Macro_Fuel_Exceeded,
+	E0072_Macro_Expansion_Depth_Exceeded,
+	E0073_Macro_Expansion_Limit_Exceeded,
+	E0074_Macro_Output_Too_Large,
+	E0075_Macro_Semantic_Cycle,
+	E0076_Macro_Capability_Denied,
+	E0077_Macro_Trap,
+	E0078_Macro_Diagnostic,
+	E0079_Macro_Invalid_Target,
+	E0080_Macro_Artifact_Integrity,
 	W0001_Unused_Handler,
 	W0002_Unused_Import,
 	W0003_Unreachable_Pattern_Arm,
@@ -80,6 +91,7 @@ Diag_Code :: enum u16 {
 	W0008_Unused_Effect_Handler_Clause,
 	W0009_Deprecated_Construct,
 	W0010_Foreign_Idiom_Rewrite,
+	W0011_Macro_Warning,
 }
 
 @(rodata)
@@ -144,6 +156,17 @@ DIAG_CODE_STRINGS := [Diag_Code]string{
 	.E0058_Missing_Ability_Instance       = "E0058",
 	.E0059_Tail_Call_Proof_Failed         = "E0059",
 	.E0060_Inline_Blocks_Proof_Failed     = "E0060",
+	.E0070_Macro_Called_As_Value          = "E0070",
+	.E0071_Macro_Fuel_Exceeded            = "E0071",
+	.E0072_Macro_Expansion_Depth_Exceeded = "E0072",
+	.E0073_Macro_Expansion_Limit_Exceeded = "E0073",
+	.E0074_Macro_Output_Too_Large         = "E0074",
+	.E0075_Macro_Semantic_Cycle           = "E0075",
+	.E0076_Macro_Capability_Denied        = "E0076",
+	.E0077_Macro_Trap                     = "E0077",
+	.E0078_Macro_Diagnostic               = "E0078",
+	.E0079_Macro_Invalid_Target           = "E0079",
+	.E0080_Macro_Artifact_Integrity       = "E0080",
 	.W0001_Unused_Handler                 = "W0001",
 	.W0002_Unused_Import                  = "W0002",
 	.W0003_Unreachable_Pattern_Arm        = "W0003",
@@ -154,6 +177,7 @@ DIAG_CODE_STRINGS := [Diag_Code]string{
 	.W0008_Unused_Effect_Handler_Clause   = "W0008",
 	.W0009_Deprecated_Construct           = "W0009",
 	.W0010_Foreign_Idiom_Rewrite          = "W0010",
+	.W0011_Macro_Warning                  = "W0011",
 }
 
 Text_Edit :: struct {
@@ -162,11 +186,12 @@ Text_Edit :: struct {
 }
 
 Diagnostic :: struct {
-	code:     Diag_Code,
-	severity: Severity,
-	span:     Byte_Span,
-	message:  string,
-	edits:    []Text_Edit,
+	code:       Diag_Code,
+	severity:   Severity,
+	span:       Byte_Span,
+	message:    string,
+	macro_code: string,
+	edits:      []Text_Edit,
 }
 
 Diag_List :: struct {
@@ -205,14 +230,18 @@ get_diag_code_string :: proc(code: Diag_Code) -> string {
 		.E0054_Async_In_Defer, .E0055_Invalid_Extern_Declaration,
 		.E0056_Ability_Orphan_Instance, .E0057_Ability_Overlapping_Instance,
 		.E0058_Missing_Ability_Instance, .E0059_Tail_Call_Proof_Failed,
-		.E0060_Inline_Blocks_Proof_Failed:
+		.E0060_Inline_Blocks_Proof_Failed, .E0070_Macro_Called_As_Value,
+		.E0071_Macro_Fuel_Exceeded, .E0072_Macro_Expansion_Depth_Exceeded,
+		.E0073_Macro_Expansion_Limit_Exceeded, .E0074_Macro_Output_Too_Large,
+		.E0075_Macro_Semantic_Cycle, .E0076_Macro_Capability_Denied, .E0077_Macro_Trap,
+		.E0078_Macro_Diagnostic, .E0079_Macro_Invalid_Target, .E0080_Macro_Artifact_Integrity:
 		code_str := DIAG_CODE_STRINGS[code]
 		assert(len(code_str) == 5)
 		return code_str
 	case .W0001_Unused_Handler, .W0002_Unused_Import, .W0003_Unreachable_Pattern_Arm,
 		.W0004_Unreachable_Code, .W0005_Redundant_Type_Annotation, .W0006_Unused_Function,
 		.W0007_Unused_Type, .W0008_Unused_Effect_Handler_Clause, .W0009_Deprecated_Construct,
-		.W0010_Foreign_Idiom_Rewrite:
+		.W0010_Foreign_Idiom_Rewrite, .W0011_Macro_Warning:
 		code_str := DIAG_CODE_STRINGS[code]
 		assert(len(code_str) == 5)
 		return code_str
@@ -457,6 +486,10 @@ format_diag_json :: proc(
 	ok = ok && format_span_json(builder, diag.span, source)
 	ok = ok && push_string(builder, ",\"message\":")
 	ok = ok && push_json_string(builder, diag.message)
+	if len(diag.macro_code) > 0 {
+		ok = ok && push_string(builder, ",\"macro_code\":")
+		ok = ok && push_json_string(builder, diag.macro_code)
+	}
 	ok = ok && push_string(builder, ",\"edits\":")
 	ok = ok && format_edits_json(builder, diag.edits)
 	ok = ok && push_byte(builder, '}')

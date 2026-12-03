@@ -1378,6 +1378,24 @@ scan_mark_handle_scope_needs :: proc(em: ^Js_Emitter, idx: u32, d: core_ir.Core_
 }
 
 @(private = "file")
+scan_mark_indirect_abi_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
+	switch effective_node_abi(em, id) {
+	case .Pure:
+	case .Fail:
+		em.needs += {.Fail_Sync}
+	case .Async, .Async_Fail:
+		em.needs += {.Async_Rt}
+	case .Cps:
+		em.needs += {.Cps_Rt}
+		if !em.sync_fail_elided {
+			em.needs += {.Fail_Sync}
+		}
+	case .Async_Cps:
+		em.needs += {.Async_Rt, .Async_Cps_Rt}
+	}
+}
+
+@(private = "file")
 scan_mark_call_eff_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 	mod := em.mod
 	idx := u32(id)
@@ -1386,6 +1404,8 @@ scan_mark_call_eff_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 	switch op {
 	case .Call_Direct:
 		scan_mark_call_direct_needs(em, idx, d.b)
+	case .Call_Indirect, .Dict_Call, .Perform_Service:
+		scan_mark_indirect_abi_needs(em, id)
 	case .Call_Extern:
 		scan_mark_extern_usage(em, d.b, mod.types[idx])
 	case .Perform_Fail:
@@ -1434,7 +1454,7 @@ scan_mark_call_eff_needs :: proc(em: ^Js_Emitter, id: base.Core_Id) {
 		.Let_Bind, .If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While,
 		.Loop_For_Range, .Loop_For_Each, .Loop_Infinite, .Break_Loop, .Continue_Loop,
 		.Return_Val, .Labeled_Block, .Labeled_Break, .Try_Finally, .Drop_Affine, .Defect_Trap,
-		.Closure_New, .Call_Indirect, .Dict_Make, .Dict_Call, .Handler_New, .Perform_Service,
+		.Closure_New, .Dict_Make, .Handler_New,
 		.Error_Unwrap, .Error_Match_Tag, .Print_Val, .Assert_Cond, .Assert_Eq:
 	}
 }
@@ -1490,8 +1510,8 @@ scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32
 		if !em.sync_fail_elided && .May_Touch_Sync_Fail in mod.flags[idx] {
 			em.needs += {.Fail_Sync}
 		}
-	case .Call_Direct, .Call_Extern, .Perform_Fail, .Error_Wrap, .Handle_Scope, .Perform_Control,
-		.Resume_Cont, .Async_Prim:
+	case .Call_Direct, .Call_Indirect, .Dict_Call, .Perform_Service, .Call_Extern, .Perform_Fail,
+		.Error_Wrap, .Handle_Scope, .Perform_Control, .Resume_Cont, .Async_Prim:
 		scan_mark_call_eff_needs(em, id)
 	case .Invalid, .Const_Unit, .Const_Bool, .Const_Int, .Const_Float, .Const_String,
 		.Const_Bytes, .Local_Get, .Global_Ref, .Fn_Ref, .Unary_Op, .Binary_Op,
@@ -1504,8 +1524,8 @@ scan_mark_ctrl_needs :: proc(em: ^Js_Emitter, id: base.Core_Id, block_depth: u32
 		.Map_Op, .String_Op, .Bytes_Op, .Ref_New, .Ref_Get, .Ref_Set, .Range_New, .Seq,
 		.If_Branch, .Switch_Tag, .Switch_Int, .Switch_Str, .Loop_While, .Loop_Infinite,
 		.Break_Loop, .Continue_Loop, .Return_Val, .Labeled_Block, .Labeled_Break,
-		.Drop_Affine, .Defect_Trap, .Closure_New, .Call_Indirect, .Dict_Make, .Dict_Call,
-		.Handler_New, .Perform_Service, .Error_Unwrap, .Error_Match_Tag,
+		.Drop_Affine, .Defect_Trap, .Closure_New, .Dict_Make,
+		.Handler_New, .Error_Unwrap, .Error_Match_Tag,
 		.Print_Val, .Assert_Cond, .Assert_Eq:
 	}
 }
@@ -2123,37 +2143,105 @@ roots_carry_foreign_callable :: proc(em: ^Js_Emitter, top: ^u32) -> bool {
 }
 
 @(private = "file")
+extern_blocks_sync_fail_elide :: proc(
+	em: ^Js_Emitter,
+	ext_idx: u32,
+	call_ret_ty: base.Type_Id,
+	top: ^u32,
+) -> bool {
+	mod := em.mod
+	if ext_idx == 0 || int(ext_idx) >= len(mod.externs) {
+		return false
+	}
+	ext := mod.externs[ext_idx]
+	if .Fail in ext.effect_flags || .Abortive in ext.effect_flags || .Async in ext.effect_flags {
+		return true
+	}
+	if meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta);
+		is_js && meta.throws_fail_ty != base.INVALID_TYPE {
+		return true
+	}
+	push_callable_visit(em, ext.ret_type, top)
+	if call_ret_ty != base.INVALID_TYPE {
+		push_callable_visit(em, call_ret_ty, top)
+	}
+	return false
+}
+
+@(private = "file")
+fn_ref_blocks_sync_fail_elide :: proc(
+	em: ^Js_Emitter,
+	fn_idx: u32,
+	call_ret_ty: base.Type_Id,
+	top: ^u32,
+) -> bool {
+	mod := em.mod
+	if fn_idx == 0 || int(fn_idx) >= len(mod.funcs) {
+		return false
+	}
+	fn := mod.funcs[fn_idx]
+	if !(.Is_Extern in fn.flags) {
+		return false
+	}
+	if .Fail in fn.effect_flags || .Abortive in fn.effect_flags {
+		return true
+	}
+	push_callable_visit(em, fn.ret_type, top)
+	return extern_blocks_sync_fail_elide(em, u32(fn.extern_idx), call_ret_ty, top)
+}
+
+@(private = "file")
+op_blocks_sync_fail_elide :: proc(em: ^Js_Emitter, idx: u32, top: ^u32) -> bool {
+	mod := em.mod
+	op := mod.ops[idx]
+	if op == .Invalid {
+		return false
+	}
+	if op == .Perform_Fail || op == .Async_Prim {
+		return true
+	}
+	m := mod.abi_modes[idx]
+	if m == .Async || m == .Async_Fail || m == .Async_Cps {
+		return true
+	}
+	d := mod.data[idx]
+	if op == .Handler_New {
+		return is_fail_handler(mod, base.Handler_Id(d.b))
+	}
+	if op == .Call_Extern {
+		return extern_blocks_sync_fail_elide(em, d.b, mod.types[idx], top)
+	}
+	if op == .Call_Direct {
+		return fn_ref_blocks_sync_fail_elide(em, d.b, mod.types[idx], top)
+	}
+	if op == .Fn_Ref || op == .Closure_New {
+		return fn_ref_blocks_sync_fail_elide(em, d.a, base.INVALID_TYPE, top)
+	}
+	if op == .Dict_Make {
+		for k := u32(0); k < d.b && int(d.a + k) < len(mod.extra); k += 1 {
+			if fn_ref_blocks_sync_fail_elide(em, mod.extra[d.a + k], base.INVALID_TYPE, top) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
 compute_sync_fail_elided :: proc(em: ^Js_Emitter) -> bool {
 	mod := em.mod
-	for i := 1; i < len(mod.handlers); i += 1 {
-		if is_fail_handler(mod, base.Handler_Id(i)) {
-			return false
-		}
-	}
 	mem.zero_slice(em.marshal_visit_bits)
 	top: u32 = 0
-	for i := 1; i < len(mod.externs); i += 1 {
-		ext := mod.externs[i]
-		if .Fail in ext.effect_flags || .Abortive in ext.effect_flags ||
-			.Async in ext.effect_flags {
-			return false
-		}
-		if meta, is_js := ext.target_meta.(core_ir.Js_Extern_Meta);
-			is_js && meta.throws_fail_ty != base.INVALID_TYPE {
-			return false
-		}
-		push_callable_visit(em, ext.ret_type, &top)
-	}
 	for i := 1; i < len(mod.funcs); i += 1 {
 		fn := mod.funcs[i]
 		if fn.abi_mode == .Async || fn.abi_mode == .Async_Fail || fn.abi_mode == .Async_Cps {
 			return false
 		}
 		if .Is_Extern in fn.flags {
-			if .Fail in fn.effect_flags || .Abortive in fn.effect_flags {
+			if em.fn_is_exported[i] &&
+				fn_ref_blocks_sync_fail_elide(em, u32(i), base.INVALID_TYPE, &top) {
 				return false
 			}
-			push_callable_visit(em, fn.ret_type, &top)
 			continue
 		}
 		if fn.body == base.INVALID_CORE && (.Fail in fn.effect_flags || fn.abi_mode == .Fail) {
@@ -2168,20 +2256,12 @@ compute_sync_fail_elided :: proc(em: ^Js_Emitter) -> bool {
 			}
 		}
 	}
-	if roots_carry_foreign_callable(em, &top) {
-		return false
-	}
 	for i := 1; i < len(mod.ops); i += 1 {
-		op := mod.ops[i]
-		if op == .Perform_Fail || op == .Async_Prim {
-			return false
-		}
-		m := mod.abi_modes[i]
-		if m == .Async || m == .Async_Fail || m == .Async_Cps {
+		if op_blocks_sync_fail_elide(em, u32(i), &top) {
 			return false
 		}
 	}
-	return true
+	return !roots_carry_foreign_callable(em, &top)
 }
 
 @(private = "file")

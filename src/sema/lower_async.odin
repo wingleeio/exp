@@ -434,9 +434,27 @@ emit_call_sema_fn_at :: proc(
 ) -> base.Core_Id {
 	s := lc.s
 	fd := s.fn_defs.items[u32(fn_id)]
-	if fd.is_imported || (.Extern in fd.attrs) {
+	if fd.is_imported || (.Extern in fd.attrs) || (.Macro in fd.attrs) {
 		ext_id := lc.fn_def_to_ext[u32(fn_id)]
-		id, _ := core_ir.emit_call_extern(lc.b, ext_id, args, res_ty, fd.effect_flags, fd.abi_mode, sp)
+		call_args := args
+		if fd.is_imported && !(.Extern in fd.attrs) && len(caps) > 0 {
+			comb: Dyn_Buf(base.Core_Id)
+			buf_init(&comb, u32(len(args) + len(caps)))
+			defer buf_destroy(&comb, lc.scratch)
+			for a in args {
+				_, _ = buf_push(&comb, lc.scratch, a)
+			}
+			for c in caps {
+				_, _ = buf_push(&comb, lc.scratch, c)
+			}
+			id, _ := core_ir.emit_call_extern(
+				lc.b, ext_id, buf_slice(&comb), res_ty, fd.effect_flags, fd.abi_mode, sp,
+			)
+			return id
+		}
+		id, _ := core_ir.emit_call_extern(
+			lc.b, ext_id, call_args, res_ty, fd.effect_flags, fd.abi_mode, sp,
+		)
 		return id
 	}
 	need_async := false

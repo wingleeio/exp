@@ -15,6 +15,12 @@ Work_Counters :: struct {
 	emitted_runtime_helpers:     u64,
 	specialized_handler_calls:   u64,
 	unspecialized_handler_calls: u64,
+	macro_invocations:           u64,
+	macro_cache_hits:            u64,
+	macro_wasm_fuel_used:        u64,
+	macro_ast_nodes_emitted:     u64,
+	macro_rechecks:              u64,
+	macro_wasm_bytes_loaded:     u64,
 }
 
 work_counters_reset :: proc(counters: ^Work_Counters) {
@@ -43,4 +49,10 @@ work_counters_add :: proc(dst: ^Work_Counters, src: Work_Counters) {
 	dst.emitted_runtime_helpers += src.emitted_runtime_helpers
 	dst.specialized_handler_calls += src.specialized_handler_calls
 	dst.unspecialized_handler_calls += src.unspecialized_handler_calls
+	dst.macro_invocations += src.macro_invocations
+	dst.macro_cache_hits += src.macro_cache_hits
+	dst.macro_wasm_fuel_used += src.macro_wasm_fuel_used
+	dst.macro_ast_nodes_emitted += src.macro_ast_nodes_emitted
+	dst.macro_rechecks += src.macro_rechecks
+	dst.macro_wasm_bytes_loaded += src.macro_wasm_bytes_loaded
 }

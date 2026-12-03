@@ -12,23 +12,29 @@ Diag_Id    :: distinct u32
 Func_Id    :: distinct u32
 Handler_Id :: distinct u32
 Effect_Id  :: distinct u32
-Token_Id   :: distinct u32
-Var_Id     :: distinct u32
+Token_Id      :: distinct u32
+Var_Id        :: distinct u32
+Expansion_Id  :: distinct u32
+Syntax_Ctx_Id :: distinct u32
+Macro_Def_Id  :: distinct u32
 
-INVALID_NODE    :: Node_Id(0)
-INVALID_TYPE    :: Type_Id(0)
-INVALID_ROW     :: Row_Id(0)
-INVALID_SYM     :: Sym_Id(0)
-INVALID_MODULE  :: Module_Id(0)
-INVALID_CORE    :: Core_Id(0)
-INVALID_SPAN    :: Span_Id(0)
-INVALID_STR     :: Str_Id(0)
-INVALID_DIAG    :: Diag_Id(0)
-INVALID_FUNC    :: Func_Id(0)
-INVALID_HANDLER :: Handler_Id(0)
-INVALID_EFFECT  :: Effect_Id(0)
-INVALID_TOKEN   :: Token_Id(0)
-INVALID_VAR     :: Var_Id(0)
+INVALID_NODE       :: Node_Id(0)
+INVALID_TYPE       :: Type_Id(0)
+INVALID_ROW        :: Row_Id(0)
+INVALID_SYM        :: Sym_Id(0)
+INVALID_MODULE     :: Module_Id(0)
+INVALID_CORE       :: Core_Id(0)
+INVALID_SPAN       :: Span_Id(0)
+INVALID_STR        :: Str_Id(0)
+INVALID_DIAG       :: Diag_Id(0)
+INVALID_FUNC       :: Func_Id(0)
+INVALID_HANDLER    :: Handler_Id(0)
+INVALID_EFFECT     :: Effect_Id(0)
+INVALID_TOKEN      :: Token_Id(0)
+INVALID_VAR        :: Var_Id(0)
+INVALID_EXPANSION  :: Expansion_Id(0)
+SYNTAX_CTX_ROOT    :: Syntax_Ctx_Id(0)
+INVALID_MACRO_DEF  :: Macro_Def_Id(0)
 
 CANONICAL_NAN_BITS :: u64(0x7ff8_0000_0000_0000)
 

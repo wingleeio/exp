@@ -957,7 +957,7 @@ annotate_single_ast_node :: proc(tc: ^Token_Ctx, nid: base.Node_Id) {
 				set_tok_annot(tc.annots, ti, .Param, -1, 4)
 			}
 		}
-	case .Attr:
+	case .Attr, .Macro_Invoke:
 		if ti, ok := find_tok_at_start(tc.raw_toks, sp.start_bytes); ok {
 			set_tok_annot(tc.annots, ti, .Attr, -1, 8)
 			if int(ti + 1) < len(tc.raw_toks) && tc.raw_toks[ti + 1].end_bytes <= sp.end_bytes {

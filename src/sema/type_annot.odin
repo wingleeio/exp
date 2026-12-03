@@ -689,8 +689,8 @@ lower_type_node :: proc(
 		r, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
 		t, _ := tp_new_error_union(&s.tp, r)
 		return t
-	case .Error, .Invalid, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Error, .Invalid, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int,
 		.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part, .Ident_Lower,
@@ -790,7 +790,7 @@ clone_unary_in_dst :: proc(dst: ^Sema, k: Type_Kind, elem: base.Type_Id) -> base
 	return t
 }
 
-@(private = "file")
+@(private = "package")
 clone_row_from_sema :: proc(
 	dst: ^Sema,
 	src: ^Sema,

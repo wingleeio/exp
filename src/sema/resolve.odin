@@ -424,6 +424,59 @@ import_type_body_from_mod :: proc(
 }
 
 @(private = "file")
+import_effects_from_mod :: proc(
+	dst: ^Sema,
+	src: ^Sema,
+	mod_id: base.Module_Id,
+	type_map: []Type_Def_Id,
+) {
+	for i := u32(1); i < src.eff_defs.count; i += 1 {
+		se := src.eff_defs.items[i]
+		if !se.is_exported || se.is_builtin {
+			continue
+		}
+		if _, exists := find_eff_def(dst, se.name); exists {
+			continue
+		}
+		orig := se.origin_module if se.is_imported else mod_id
+		ops_start := dst.eff_ops.count
+		for oi := u32(0); oi < u32(se.ops_len); oi += 1 {
+			so := src.eff_ops.items[se.ops_start + oi]
+			ps_start := dst.eff_op_params.count
+			for pi := u32(0); pi < u32(so.params_len); pi += 1 {
+				pt := clone_type_from_sema(
+					dst, src, src.eff_op_params.items[so.params_start + pi], type_map,
+				)
+				_, _ = buf_push(&dst.eff_op_params, dst.comp_alloc, pt)
+			}
+			rt := clone_type_from_sema(dst, src, so.ret_type, type_map)
+			er := clone_row_from_sema(dst, src, so.effect_row, type_map, 0)
+			fr := clone_row_from_sema(dst, src, so.error_row, type_map, 0)
+			_, _ = buf_push(&dst.eff_ops, dst.comp_alloc, Eff_Op_Def{
+				name         = so.name,
+				op_index     = so.op_index,
+				params_start = ps_start,
+				params_len   = so.params_len,
+				ret_type     = rt,
+				effect_row   = er,
+				error_row    = fr,
+			})
+		}
+		e_idx, eok := buf_push(&dst.eff_defs, dst.comp_alloc, Eff_Def{
+			name          = se.name,
+			origin_module = orig,
+			is_imported   = true,
+			tparams_len   = se.tparams_len,
+			ops_start     = ops_start,
+			ops_len       = se.ops_len,
+		})
+		if eok {
+			dst.eff_defs.items[e_idx].id = Eff_Def_Id(e_idx)
+		}
+	}
+}
+
+@(private = "file")
 import_abils_from_mod :: proc(
 	dst: ^Sema,
 	src: ^Sema,
@@ -484,6 +537,19 @@ mark_exported_super_ancestors :: proc(src: ^Sema, dst: ^Sema) -> []bool {
 }
 
 @(private = "file")
+clone_fn_param_field_escs :: proc(dst: ^Sema, src: ^Sema, sf: Fn_Def) -> (u32, u16) {
+	pfe_start := dst.fn_param_f_escs.count
+	for fi := u32(0); fi < u32(sf.param_field_esc_len); fi += 1 {
+		pfe := src.fn_param_f_escs.items[sf.param_field_esc_start + fi]
+		fsym, _ := base.intern_string(dst.interner, get_sym_text(src, pfe.field_sym))
+		_, _ = buf_push(&dst.fn_param_f_escs, dst.comp_alloc, Param_Field_Esc{
+			param_idx = pfe.param_idx, field_sym = fsym,
+		})
+	}
+	return pfe_start, u16(dst.fn_param_f_escs.count - pfe_start)
+}
+
+@(private = "file")
 import_decls_from_mod :: proc(dst: ^Sema, imp: Imported_Module) {
 	src := imp.sema_ctx
 	if src == nil {
@@ -497,7 +563,9 @@ import_decls_from_mod :: proc(dst: ^Sema, imp: Imported_Module) {
 	anc_used := mark_exported_super_ancestors(src, dst)
 	defer free_typed_slice(dst.scratch_alloc, anc_used)
 	import_types_from_mod(dst, src, imp.module_id, type_map)
+	import_effects_from_mod(dst, src, imp.module_id, type_map)
 	import_abils_from_mod(dst, src, imp.module_id, type_map)
+	import_exported_macros(dst, src, imp.module_id)
 	for i := u32(1); i < src.fn_defs.count; i += 1 {
 		sf := src.fn_defs.items[i]
 		is_direct := sf.is_exported && !sf.is_imported
@@ -516,12 +584,15 @@ import_decls_from_mod :: proc(dst: ^Sema, imp: Imported_Module) {
 		cloned_ty := clone_type_from_sema(dst, src, sf.fn_type, type_map)
 		throws_ty := clone_type_from_sema(dst, src, sf.throws_sema_ty, type_map)
 		orig_mod := sf.origin_module if sf.is_imported else imp.module_id
+		pfe_start, pfe_len := clone_fn_param_field_escs(dst, src, sf)
 		f_idx, fok := buf_push(&dst.fn_defs, dst.comp_alloc, Fn_Def{
 			name = sf.name, recv_type_name = sf.recv_type_name, recv_type_def = r_def,
 			origin_module = orig_mod, is_imported = true, is_method = sf.is_method,
 			is_static_fn = sf.is_static_fn, is_synth_default = sf.is_synth_default,
 			attrs = sf.attrs, ext_meta = sf.ext_meta, throws_sema_ty = throws_ty,
 			throws_ctor_tag = sf.throws_ctor_tag, fn_type = cloned_ty, params_len = sf.params_len,
+			param_esc_mask = sf.param_esc_mask,
+			param_field_esc_start = pfe_start, param_field_esc_len = pfe_len,
 		})
 		if fok {
 			dst.fn_defs.items[f_idx].id = Fn_Def_Id(f_idx)
@@ -661,6 +732,8 @@ parse_fn_attrs :: proc(s: ^Sema, extra: []u32, attr_cnt: u32) -> Fn_Attr_Flags {
 			res += {.Inline_Blocks}
 		} else if asym == s.prelude.s_extern {
 			res += {.Extern}
+		} else if asym == s.prelude.s_macro {
+			res += {.Macro}
 		}
 	}
 	return res
@@ -1153,12 +1226,21 @@ scan_fn_body_calls :: proc(
 		}
 		k := ast.ast_get_kind(s.ast_mod, cur)
 		d := ast.ast_get_data(s.ast_mod, cur)
-		if k == .Ident_Lower {
+		if k == .Ident_Lower || k == .Ident_Upper {
 			sym := map_ast_str(s, base.Str_Id(d.a))
 			if callee, found := find_local_fn_def(s, sym); found {
 				add_tarjan_edge(s, ts, from_fn, u32(callee))
 			}
 			continue
+		}
+		if k == .Field_Access {
+			msym := map_ast_str(s, base.Str_Id(d.b))
+			for i := u32(1); i < s.fn_defs.count; i += 1 {
+				fd := s.fn_defs.items[i]
+				if !fd.is_imported && (fd.is_method || fd.is_static_fn) && fd.name == msym {
+					add_tarjan_edge(s, ts, from_fn, i)
+				}
+			}
 		}
 		push_ast_children_for_scan(s.ast_mod, cur, stack, &sp)
 	}
@@ -1241,8 +1323,8 @@ push_ast_children_for_scan :: proc(
 		if len(items) >= 5 {
 			scan_push_one(base.Node_Id(items[4]), stack, sp, overflow)
 		}
-	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Fn_Decl, .Type_Decl, .Effect_Decl,
-		.Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
+	case .Invalid, .Error, .Module, .Import_Decl, .Attr, .Macro_Invoke, .Fn_Decl, .Type_Decl,
+		.Effect_Decl, .Handler_Decl, .Binding_Decl, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
 		.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
 		.Lit_Int, .Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .Ident_Lower, .Ident_Upper,
 		.Wildcard, .Field_Accessor, .Continue_Stmt, .Path_Expr, .Pat_Wildcard,
@@ -1689,8 +1771,9 @@ resolve_module_decls :: proc(s: ^Sema) {
 			collect_fn_decl_header(s, node, u32(idx))
 		case .Binding_Decl:
 			collect_binding_decl_header(s, node, u32(idx))
-		case .Invalid, .Error, .Module, .Attr, .Field_Decl, .Ctor_Decl, .Fn_Sig, .Type_Alias,
-			.Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant, .Type_Opaque,
+		case .Invalid, .Error, .Module, .Attr, .Macro_Invoke, .Field_Decl, .Ctor_Decl, .Fn_Sig,
+			.Type_Alias, .Type_Distinct, .Type_Ability, .Type_Record, .Type_Struct, .Type_Variant,
+			.Type_Opaque,
 		.Lit_Int,
 			.Lit_Float, .Lit_Bool, .Lit_String, .Lit_Unit, .String_Interp, .Format_Part,
 			.Ident_Lower, .Ident_Upper, .Wildcard, .Field_Accessor, .Unary_Op, .Binary_Op, .Assign,
