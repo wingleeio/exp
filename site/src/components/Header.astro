@@ -25,14 +25,16 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
         </a>
       </div>
 
-      <nav aria-label="Primary" class="hidden md:flex items-center gap-1">
+      <nav aria-label="Primary" class="hidden lg:flex items-center gap-1">
         {
           TOP_NAV.map((item) => {
             const active =
               item.href === "/docs/getting-started"
                 ? normalized.startsWith("/docs") &&
                   normalized !== "/docs/benchmarks" &&
-                  normalized !== "/docs/web-platform"
+                  normalized !== "/docs/web-platform" &&
+                  normalized !== "/docs/exp-ui" &&
+                  normalized !== "/docs/macros"
                 : normalized === item.href;
             return (
               <a
