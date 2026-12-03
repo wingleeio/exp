@@ -1,10 +1,11 @@
 import { DIAGNOSTIC_CATALOG } from "./diagnostics";
 import { FLAT_DOCS } from "./navigation";
 import { PLAYGROUND_PRESETS } from "./presets";
+import { UI_KIT_PRIMITIVES } from "./ui-kit";
 
 export interface SearchEntry {
   id: string;
-  group: "Pages" | "Language Concepts" | "Playground Presets" | "Diagnostics";
+  group: "Pages" | "Language Concepts" | "UI Kit Primitives" | "Playground Presets" | "Diagnostics";
   title: string;
   subtitle: string;
   href: string;
@@ -133,6 +134,86 @@ const CONCEPT_ENTRIES: SearchEntry[] = [
     href: "/docs/toolchain#backends",
     keywords: ["c99", "backend", "core ir", "t0", "oracle", "native"],
   },
+  {
+    id: "concept-exp-schema",
+    group: "Language Concepts",
+    title: "exp/schema — AOT Codecs, 5 Secret Policies & Live LSP Fixes",
+    subtitle: "#derive(schema.Codec), #schema.model(variants), Secret<T> redaction, schema/max-len & schema/pattern",
+    href: "/docs/fullstack#schema",
+    keywords: ["exp/schema", "schema", "codec", "secret", "redact", "alias", "unknownfieldpolicy", "lsp", "max-len", "pattern", "validation"],
+  },
+  {
+    id: "concept-exp-durable",
+    group: "Language Concepts",
+    title: "exp/durable — Durable Objects, CAS, Idempotency & Outbox",
+    subtitle: "#durable.export_class, IdempotencyStore, Versioned<T>, TransactionalOutbox, DoSockets, TestNamespace",
+    href: "/docs/fullstack#distributed",
+    keywords: ["exp/durable", "durable", "durable objects", "idempotency", "cas", "versioned", "outbox", "alarm", "websocket", "hibernatable", "testnamespace"],
+  },
+  {
+    id: "concept-exp-runtime-workerd",
+    group: "Language Concepts",
+    title: "exp/runtime/workerd — Cloudflare Workers & #cf.env Validation",
+    subtitle: "Compile-time wrangler.jsonc verification (workerd/unknown-binding), KV, R2, D1, Queues, DO",
+    href: "/docs/fullstack#runtimes",
+    keywords: ["exp/runtime/workerd", "workerd", "cloudflare", "workers", "wrangler", "kv", "r2", "d1", "queues", "cf.env"],
+  },
+  {
+    id: "concept-exp-runtime-bun",
+    group: "Language Concepts",
+    title: "exp/runtime/bun — Native Bun.serve, bun:sqlite & S3",
+    subtitle: "Zero-overhead Bun.serve WebSockets, affine SqliteDb, Argon2id, and Bun.s3",
+    href: "/docs/fullstack#runtimes",
+    keywords: ["exp/runtime/bun", "bun", "sqlite", "bun:sqlite", "bun.serve", "argon2", "s3"],
+  },
+  {
+    id: "concept-exp-runtime-node",
+    group: "Language Concepts",
+    title: "exp/runtime/node — Native node:http, fs/promises & node:sqlite",
+    subtitle: "Typed node:http server, affine FileHandle with FsError, TCP, and DatabaseSync",
+    href: "/docs/fullstack#runtimes",
+    keywords: ["exp/runtime/node", "node", "nodejs", "node:http", "fs/promises", "node:sqlite", "databasesync"],
+  },
+  {
+    id: "concept-exp-http-api",
+    group: "Language Concepts",
+    title: "exp/http & exp/http/api — Typed Endpoints, AuthGuard & OpenAPI 3.1",
+    subtitle: "#api.group contracts, server-side AuthGuard, OpenAPI 3.1.0 generation, 1.13M ops/s router",
+    href: "/docs/fullstack#distributed",
+    keywords: ["exp/http", "exp/http/api", "http", "api", "router", "openapi", "authguard", "bearer", "rest"],
+  },
+  {
+    id: "concept-exp-rpc",
+    group: "Language Concepts",
+    title: "exp/rpc — Typed Unary & Streaming RPC with TransportError",
+    subtitle: "Explicit TransportError / UnknownOutcome separation, NDJSON WireFrame, InProcessRpcTransport",
+    href: "/docs/fullstack#distributed",
+    keywords: ["exp/rpc", "rpc", "transport", "transporterror", "unknownoutcome", "stream", "ndjson"],
+  },
+  {
+    id: "concept-exp-ui-behaviors",
+    group: "Language Concepts",
+    title: "exp/ui/behaviors — Zero-DOM Portable UI State Machines & Hosts",
+    subtitle: "FocusHost, OverlayHost, AnnouncerHost, MediaHost, TimerHost across Web, SSR, Headless & C99 Aether",
+    href: "/docs/ui-kit#architecture",
+    keywords: ["exp/ui/behaviors", "behaviors", "focushost", "overlayhost", "announcerhost", "mediahost", "timerhost", "rovingfocus", "aether"],
+  },
+  {
+    id: "concept-exp-ui-agent",
+    group: "Language Concepts",
+    title: "exp/ui/agent — Semantic Agent Bridge, [REDACTED] & WebMCP",
+    subtitle: "snapshotJson(), policy-gated act(), strict secret redaction, navigator.modelContext WebMCP",
+    href: "/docs/ui-kit#agent-bridge",
+    keywords: ["exp/ui/agent", "agent", "agentbridge", "webmcp", "modelcontext", "redacted", "privacy", "llms.txt", "llms-ui-kit"],
+  },
+  {
+    id: "concept-exp-ui-testing",
+    group: "Language Concepts",
+    title: "exp/ui/testing — Sub-ms Headless Keyboard, Focus & ARIA Test Kit",
+    subtitle: "UiTestSession mount, pressKey, typeText, assertAria, assertFocused, assertAnnounced in exp test",
+    href: "/docs/ui-kit#testing",
+    keywords: ["exp/ui/testing", "testing", "headless", "aria", "keyboard", "focus", "uitestsession"],
+  },
 ];
 
 export const SEARCH_INDEX: SearchEntry[] = [
@@ -163,6 +244,22 @@ export const SEARCH_INDEX: SearchEntry[] = [
     badge: doc.badge,
   })),
   ...CONCEPT_ENTRIES,
+  ...UI_KIT_PRIMITIVES.map((p) => ({
+    id: `kit-${p.id}`,
+    group: "UI Kit Primitives" as const,
+    title: p.importPath,
+    subtitle: p.summary,
+    href: `/docs/ui-kit#kit-${p.id}`,
+    keywords: [
+      p.id,
+      p.importPath,
+      p.category.toLowerCase(),
+      ...(p.scope ? [p.scope.toLowerCase()] : []),
+      ...p.parts.map((part) => part.toLowerCase()),
+      ...p.agentActions.map((act) => act.toLowerCase()),
+    ],
+    badge: p.badge?.label ?? p.category,
+  })),
   ...PLAYGROUND_PRESETS.map((preset) => ({
     id: `preset-${preset.id}`,
     group: "Playground Presets" as const,

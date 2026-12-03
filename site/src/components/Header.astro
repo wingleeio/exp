@@ -25,7 +25,7 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
         </a>
       </div>
 
-      <nav aria-label="Primary" class="hidden lg:flex items-center gap-1">
+      <nav aria-label="Primary" class="hidden lg:flex items-center gap-0.5 xl:gap-1">
         {
           TOP_NAV.map((item) => {
             const active =
@@ -34,13 +34,17 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
                   normalized !== "/docs/benchmarks" &&
                   normalized !== "/docs/web-platform" &&
                   normalized !== "/docs/exp-ui" &&
+                  normalized !== "/docs/ui-kit" &&
+                  normalized !== "/docs/fullstack" &&
                   normalized !== "/docs/macros"
-                : normalized === item.href;
+                : item.href === "/docs/exp-ui"
+                  ? normalized === "/docs/exp-ui" || normalized === "/docs/ui-kit"
+                  : normalized === item.href;
             return (
               <a
                 href={item.href}
                 aria-current={active ? "page" : undefined}
-                class={`rounded-md px-2.5 py-1.5 text-[13.5px] font-medium transition-colors ${
+                class={`whitespace-nowrap rounded-md px-2 xl:px-2.5 py-1.5 text-[13px] xl:text-[13.5px] font-medium transition-colors ${
                   active
                     ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
                     : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
@@ -55,7 +59,7 @@ const normalized = currentPath.replace(/\/$/, "") || "/";
           href="https://github.com/wingleeio/exp"
           target="_blank"
           rel="noreferrer"
-          class="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-[13.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+          class="whitespace-nowrap inline-flex items-center gap-1 rounded-md px-2 xl:px-2.5 py-1.5 text-[13px] xl:text-[13.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
         >
           <span>GitHub</span>
           <svg

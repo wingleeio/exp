@@ -7,11 +7,14 @@ import {
   MemoryAndBundleCharts,
   EffectTsComparisonChart,
   CompilerOverheadChart,
+  FullStackFloorChart,
 } from "../../components/BenchmarkCharts";
 import {
   BENCHMARK_ROWS,
   CROSS_BROWSER_APPS,
   EFFECT_TS_B5,
+  FULLSTACK_BENCH_ENV,
+  FULLSTACK_BENCH_WORKLOADS,
   LOWERING_TIERS,
   VERIFIED_COUNTS,
   WEB_BENCH_ENV,
@@ -21,6 +24,7 @@ import {
 const headings = [
   { id: "summary", text: "Verification & measurement discipline", depth: 2 as const },
   { id: "web-benchmarks", text: "Chromium head-to-head web benchmarks", depth: 2 as const },
+  { id: "fullstack-benchmarks", text: "Full-stack ecosystem floor benchmarks", depth: 2 as const },
   { id: "compiler-charts", text: "Effect v4 & JS overhead visualizations", depth: 2 as const },
   { id: "tiers", text: "Stratified lowering tiers (Tiers 0 to 5)", depth: 2 as const },
   { id: "budgets", text: "Full B1 to B14 compiler & runtime budgets", depth: 2 as const },
@@ -140,6 +144,70 @@ const headings = [
             </td>
           ))}
         </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="fullstack-benchmarks">Full-stack ecosystem floor benchmarks</h2>
+  <p>
+    Measured in {FULLSTACK_BENCH_ENV.runtime} ({FULLSTACK_BENCH_ENV.platform},{" "}
+    {FULLSTACK_BENCH_ENV.warmups} warmup + {FULLSTACK_BENCH_ENV.rounds} GC-isolated rounds via{" "}
+    <code>node benchmarks/fullstack/run_bench.mjs</code>) comparing compiled <code>exp/*</code>{" "}
+    packages directly against hand-written ES2022 JS floors. See{" "}
+    <a href="/docs/fullstack#benchmarks">Full-Stack &amp; Runtimes</a> for full architectural
+    context and hotspot breakdowns.
+  </p>
+
+  <div class="my-6">
+    <FullStackFloorChart client:visible />
+  </div>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Workload</th>
+          <th>EXP ops/s</th>
+          <th>EXP median</th>
+          <th>JS Floor</th>
+          <th>Ratio</th>
+          <th>V8 Heap / op</th>
+          <th>Bundle (gz)</th>
+          <th>Cold Compile</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          FULLSTACK_BENCH_WORKLOADS.map((w) => (
+            <tr>
+              <td>
+                <div class="font-medium text-[var(--ink-primary)]">{w.shortLabel}</div>
+                <div class="font-mono text-[11px] text-[var(--ink-muted)]">{w.packageName}</div>
+              </td>
+              <td class="font-mono text-[12.5px] font-semibold tabular-nums text-[var(--accent-pure)] whitespace-nowrap">
+                {w.exp.opsPerSec.toLocaleString("en-US")}
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.exp.medianNsPerOp.toFixed(1)} ns
+              </td>
+              <td class="font-mono text-[12px] tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
+                {w.jsBaseline.medianNsPerOp.toFixed(1)} ns
+              </td>
+              <td class="font-mono text-[12px] font-semibold tabular-nums whitespace-nowrap">
+                {w.ratioVsJsFloor.toFixed(2)}x
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.exp.heapBytesPerOp.toFixed(1)} B
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {(w.exp.gzBytes / 1000).toFixed(1)} KB
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.compileMs.toFixed(1)} ms
+              </td>
+            </tr>
+          ))
+        }
       </tbody>
     </table>
   </div>

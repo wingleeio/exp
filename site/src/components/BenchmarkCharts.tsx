@@ -1,8 +1,11 @@
 import * as React from "react";
 import {
   EFFECT_TS_B5,
+  FULLSTACK_BENCH_ENV,
+  FULLSTACK_BENCH_WORKLOADS,
   WEB_BENCH_ENV,
   WEB_BENCH_FRAMEWORKS,
+  type FullStackBenchWorkload,
   type WebFrameworkResult,
 } from "../data/benchmarks";
 
@@ -939,6 +942,145 @@ export function CompilerOverheadChart() {
             </div>
           ))}
         </div>
+      </div>
+    </div>
+  );
+}
+
+const FULLSTACK_CHART_COLORS: Record<FullStackBenchWorkload["id"], string> = {
+  W2_http_router: "var(--chart-exp)",
+  W4_ui_kit: "var(--chart-exp-ui)",
+  W4b_ui_kit_headless_env: "var(--chart-solid)",
+  W3_durable: "var(--chart-effect-ui)",
+  W1_schema: "var(--chart-svelte)",
+};
+
+const FULLSTACK_SHORT_NAMES: Record<FullStackBenchWorkload["id"], string> = {
+  W2_http_router: "W2 · HTTP Router + Auth",
+  W4_ui_kit: "W4 · UI Kit (O(1) Host)",
+  W4b_ui_kit_headless_env: "W4b · UI Kit (Headless)",
+  W3_durable: "W3 · Durable RPC + Idem",
+  W1_schema: "W1 · Schema Codec",
+};
+
+/**
+ * Full-Stack Ecosystem Floor Benchmark Chart (Throughput ops/s + Gzipped Bundle Size)
+ * Sourced directly from /benchmarks/fullstack/results.json.
+ */
+export function FullStackFloorChart() {
+  const [view, setView] = React.useState<"throughput" | "bundle">("throughput");
+
+  const throughputRows: BarRowItem[] = FULLSTACK_BENCH_WORKLOADS.map((w) => ({
+    id: w.id,
+    label: FULLSTACK_SHORT_NAMES[w.id],
+    value: w.exp.opsPerSec / 1000,
+    color: FULLSTACK_CHART_COLORS[w.id],
+    highlight: w.id === "W2_http_router" || w.id === "W4_ui_kit",
+    valueNode: (
+      <span className="inline-flex items-baseline gap-1.5">
+        <span>{Math.round(w.exp.opsPerSec / 1000).toLocaleString("en-US")}k/s</span>
+        <span className="inline-block w-[68px] text-right font-normal text-[var(--ink-muted)]">
+          ({w.exp.medianNsPerOp >= 1000
+            ? `${(w.exp.medianNsPerOp / 1000).toFixed(2)} µs`
+            : `${w.exp.medianNsPerOp.toFixed(0)} ns`})
+        </span>
+      </span>
+    ),
+  }));
+
+  const throughputTicks: BarTick[] = [0, 300, 600, 900, 1200].map((v) => ({
+    value: v,
+    label: v === 0 ? "0" : v >= 1000 ? `${(v / 1000).toFixed(1)}M` : `${v}k`,
+  }));
+
+  const bundleRows: BarRowItem[] = FULLSTACK_BENCH_WORKLOADS.map((w) => ({
+    id: w.id,
+    label: FULLSTACK_SHORT_NAMES[w.id],
+    value: w.exp.gzBytes / 1000,
+    color: FULLSTACK_CHART_COLORS[w.id],
+    highlight: w.id === "W2_http_router" || w.id === "W3_durable",
+    valueNode: (
+      <span className="inline-flex items-baseline gap-1.5">
+        <span>{(w.exp.gzBytes / 1000).toFixed(1)} KB</span>
+        <span className="inline-block w-[74px] text-right font-normal text-[var(--ink-muted)]">
+          ({w.compileMs.toFixed(1)} ms)
+        </span>
+      </span>
+    ),
+  }));
+
+  const bundleTicks: BarTick[] = [0, 3, 6, 9, 12].map((v) => ({
+    value: v,
+    label: `${v} KB`,
+  }));
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 sm:px-5">
+        <div>
+          <div className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
+            Full-Stack Ecosystem Benchmarks (Compiled EXP)
+          </div>
+          <div className="mt-0.5 font-mono text-[11px] leading-[1.4] text-[var(--ink-muted)]">
+            {FULLSTACK_BENCH_ENV.runtime} · {FULLSTACK_BENCH_ENV.rounds} GC-isolated rounds ·{" "}
+            {view === "throughput" ? "higher is faster" : "esbuild min + gzip (cold compile ms)"}
+          </div>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Full-stack benchmark chart view"
+          className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "throughput"}
+            onClick={() => setView("throughput")}
+            className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+              view === "throughput"
+                ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            }`}
+          >
+            Throughput (ops/s)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "bundle"}
+            onClick={() => setView("bundle")}
+            className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+              view === "bundle"
+                ? "bg-[var(--bg-active)] text-[var(--ink-primary)]"
+                : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            }`}
+          >
+            Bundle (KB gz)
+          </button>
+        </div>
+      </div>
+
+      <div className="px-4 py-4 sm:px-5">
+        {view === "throughput" ? (
+          <HorizontalBarChart
+            rows={throughputRows}
+            max={1200}
+            ticks={throughputTicks}
+            ariaLabel={`Full-Stack EXP Throughput: ${FULLSTACK_BENCH_WORKLOADS.map(
+              (w) => `${FULLSTACK_SHORT_NAMES[w.id]} ${w.exp.opsPerSec.toLocaleString("en-US")} ops/s`
+            ).join(", ")}`}
+          />
+        ) : (
+          <HorizontalBarChart
+            rows={bundleRows}
+            max={12}
+            ticks={bundleTicks}
+            ariaLabel={`Full-Stack EXP Gzipped Bundle Sizes: ${FULLSTACK_BENCH_WORKLOADS.map(
+              (w) => `${FULLSTACK_SHORT_NAMES[w.id]} ${(w.exp.gzBytes / 1000).toFixed(1)} KB gz`
+            ).join(", ")}`}
+          />
+        )}
       </div>
     </div>
   );

@@ -1,0 +1,571 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+import { FullStackFloorChart } from "../../components/BenchmarkCharts";
+import { FULLSTACK_BENCH_ENV, FULLSTACK_BENCH_WORKLOADS } from "../../data/benchmarks";
+
+const headings = [
+  { id: "packages", text: "Package architecture (exp/*)", depth: 2 as const },
+  { id: "schema", text: "exp/schema & 5 secret policies", depth: 2 as const },
+  { id: "lsp-diagnostics", text: "Live exp lsp diagnostics & quick-fixes", depth: 2 as const },
+  { id: "runtimes", text: "Native runtimes (Bun, Node, Workerd)", depth: 2 as const },
+  { id: "distributed", text: "Distributed correctness (API, RPC, Durable)", depth: 2 as const },
+  { id: "benchmarks", text: "Measured full-stack floor benchmarks", depth: 2 as const },
+];
+
+const sharedModelSnippet = String.raw`import schema = "exp/schema"
+
+#derive(schema.Codec)
+#schema.uuidV4
+export type ProjectId = distinct String
+
+#derive(schema.Codec)
+#schema.pattern("^[a-z0-9-]{3,40}$")
+export type ProjectSlug = distinct String
+
+#schema.version(1)
+#schema.model(variants: [
+    "select", "insert", "public", "json", "create", "patch", "private", "database", "wire"
+])
+export struct Project
+    #schema.generated(uuidV4: true)
+    id: ProjectId
+
+    #schema.minLen(1)
+    #schema.maxLen(40)
+    #schema.alias("project_name")
+    name: String
+
+    slug: ProjectSlug
+    region: String = "iad"
+    autoDeploy: Bool = true
+
+    #schema.secret
+    #schema.minLen(8)
+    webhookSecret: schema.Secret<String>
+
+    #schema.generated(now: true)
+    createdAt: String
+end
+
+#derive(schema.Codec)
+export enum ProjectError
+    #schema.httpStatus(404)
+    NotFound(id: String)
+    #schema.httpStatus(409)
+    SlugTaken(slug: String)
+    #schema.httpStatus(429)
+    QuotaExceeded(limit: Int)
+end`;
+
+const lspBadSnippet = String.raw`-- 1. Literal exceeds #schema.maxLen(40) -> quick-fix truncates in place
+badName = ProjectCreate {
+    name: "This project display name is way longer than forty characters",
+    slug: ProjectSlug("INVALID_SLUG!"), -- violates #schema.pattern("^[a-z0-9-]{3,40}$")
+    webhookSecret: schema.Secret.wrap("whsec_live_1234"),
+}
+
+-- 2. Typo against wrangler.jsonc -> quick-fix rewrites field name
+#cf.env(wrangler: "wrangler.jsonc")
+export struct Env
+    db: cf.D1
+    cach: cf.KV -- not declared in wrangler.jsonc (available: db, cache, projects, appEnv)
+    projects: cf.DO
+end`;
+
+const lspDiagOutput = String.raw`error[schema/max-len]: ProjectCreate.name length 61 exceeds #schema.maxLen(40)
+  --> examples/fullstack_slice/app.exp:3:11
+   |
+ 3 |     name: "This project display name is way longer than forty characters",
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = quick-fix (CodeAction / exp fix): replace with "This project display name is way longer "
+
+error[schema/pattern]: ProjectSlug does not match #schema.pattern("^[a-z0-9-]{3,40}$")
+  --> examples/fullstack_slice/app.exp:4:23
+   |
+ 4 |     slug: ProjectSlug("INVALID_SLUG!"),
+   |                       ^^^^^^^^^^^^^^^
+
+error[workerd/unknown-binding]: field 'cach: cf.KV' is not declared in 'wrangler.jsonc'
+  (available bindings: db, cache, projects, appEnv); did you mean 'cache'?
+  --> examples/fullstack_slice/worker.exp:12:5
+   |
+12 |     cach: cf.KV
+   |     ^^^^^^^^^^^
+   = quick-fix (CodeAction / exp fix): replace 'cach' with 'cache'`;
+
+const bunRuntimeSnippet = String.raw`import bun = "exp/runtime/bun"
+import net = "web/network"
+
+export fn startBunEdge() -> Unit ! {Async}
+    -- Affine bun:sqlite handle: closed deterministically on scope exit via defer
+    db = bun.openSqlite("projects.sqlite")
+    defer do db.close() end
+    db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT)")
+
+    -- Native Argon2id password hashing + Bun.s3 client
+    digest = bun.hashPasswordArgon2("s3cr3t-pass", 65536, 2)
+    _ = bun.defaultS3().write("audit/boot.txt", digest)
+
+    -- Zero-overhead Bun.serve binding
+    server = bun.serveSync(8787, do |req: net.Request|
+        net.Response.json({ ok: true, url: req.url() })
+    end)
+    defer do server.stop() end
+end`;
+
+const nodeRuntimeSnippet = String.raw`import node = "exp/runtime/node"
+
+export fn startNodeService() -> Unit ! {Async, Fail<node.FsError>}
+    rt = node.nodeRuntime()
+    use handle rt.clock, rt.random, rt.logger
+
+    -- Native node:fs/promises with typed FsError & affine FileHandle
+    cfg = node.readTextFile("config/service.json")
+
+    -- Native node:sqlite DatabaseSync (affine handle)
+    db = node.openSqlite(":memory:")
+    defer do db.close() end
+    db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+
+    -- Native node:http server with typed IncomingMessage / ServerResponse
+    srv = node.createServer(do |req, res|
+        res.setHeader("content-type", "application/json")
+        res.endWithText(cfg)
+    end)
+    defer do srv.close() end
+    srv.listenHost(3000, "127.0.0.1")
+end`;
+
+const workerdRuntimeSnippet = String.raw`import cf = "exp/runtime/workerd"
+import http = "exp/http"
+import durable = "exp/durable"
+import projectDo = "./project_do"
+
+-- Compile-time checked against wrangler.jsonc (KV, R2, D1, Queue<T>, DO, vars)
+#cf.env(wrangler: "wrangler.jsonc")
+export struct Env
+    db: cf.D1
+    cache: cf.KV
+    projects: cf.DO
+    appEnv: String
+end
+
+fn handleFetch(req: cf.CfRequest, env: Env, _ctx: cf.ExecutionContext) -> cf.CfResponse ! {Async}
+    rt = cf.workerdRuntime()
+    use handle rt.clock, rt.random, rt.logger
+    dispatchFetch(req, env)
+end
+
+-- Emits real ES2022 module exports expected by Cloudflare Workers / workerd:
+--   export class ProjectStoreDO extends DurableObject { ... }
+--   export default { fetch: handleFetch }
+#durable.export_class(name: "ProjectStoreDO")
+export fn projectStoreDoClass()
+    projectDo.projectStoreDoClass()
+end
+
+#extern(js, export_default: true)
+export workerApp = cf.worker { fetch: handleFetch }`;
+
+const apiContractSnippet = String.raw`import http = "exp/http"
+import api = "exp/http/api"
+import shared = "./shared"
+
+#api.group(prefix: "/projects")
+export effect ProjectsApi
+    #api.get("/", status: 200)
+    list() -> shared.ProjectList
+
+    #api.get("/\{id\}", status: 200)
+    #api.error_status(variant: "NotFound", status: 404)
+    getById(id: String) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+
+    #api.post("/", status: 201)
+    #api.non_idempotent()
+    #api.auth("projects:write")
+    #api.error_status(variant: "SlugTaken", status: 409)
+    #api.error_status(variant: "QuotaExceeded", status: 429)
+    create(body: shared.ProjectCreate) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+end
+
+-- Server-side AuthGuard enforced independently of client types
+export fn projectsAuthGuard() -> http.AuthGuard
+    http.AuthGuard {
+        verifier: http.bearerVerifier(do |tok|
+            if tok == "tok-projects-writer" then
+                http.Principal { subject: "user-ada", roles: ["admin"], scopes: ["projects:write"] }
+            else
+                fail(http.AuthError.InvalidToken("unknown or revoked bearer token"))
+            end
+        end),
+        realm: "projects",
+    }
+end`;
+
+const durableSnippet = String.raw`import http = "exp/http"
+import durable = "exp/durable"
+import shared = "./shared"
+
+-- 1. Real Cloudflare Durable Object class + generated typed ProjectStoreDOStub
+#durable.export_class(name: "ProjectStoreDO")
+export fn projectStoreDoClass()
+    {
+        __init: cfProjectInit,
+        invokeJson: cfInvokeJson,
+        alarm: cfAlarm,
+    }
+end
+
+-- 2. Wire-safe RPC unwrapping: Fail<ProjectError> NEVER conflated with Fail<TransportError>
+export fn callProjectDo<req, res>(
+    env: Env,
+    method: String,
+    payload: req,
+    reqCodec: http.JsonCodec<req>,
+    resCodec: http.JsonCodec<res>,
+) -> res ! {Async, Fail<shared.ProjectError>, Fail<http.TransportError>}
+    stub = ProjectStoreDOStub.fromNamespace(env.projects, "workspace-default")
+    match stub.callJson(method, payload, reqCodec, resCodec, projectErrorCodec()) with
+        durable.RpcEnvelope.Ok(val) then val
+        durable.RpcEnvelope.Err(err) then fail(err)
+    end
+end
+
+-- 3. Deterministic fault-injection testing in exp test (0 network, 0 flakiness)
+ns = durable.TestNamespace.new(projectActorSpec(100, deliveredLog))
+ns.injectNextFault("ws-1", durable.Fault.DropReplyAfterCommit("link-drop"))
+-- First attempt returns Fail<TransportError.UnknownOutcome> AFTER committing;
+-- Retrying with the same IdempotencyKey replays the committed result without duplicating rows!
+ns.evict("ws-1")          -- wipes ephemeral slugCache; durable DoStorage/DoSql survive
+ns.advanceTimeMs(500)     -- fires alarm() to flush TransactionalOutbox (supports DuplicateAlarm)`;
+---
+
+<DocsLayout
+  title="Full-Stack & Runtimes"
+  description="Independently installable exp/* packages spanning AOT schemas with 5 secret policies, native Bun/Node/Cloudflare Workers bindings, typed HTTP/RPC contracts, and Durable Objects."
+  section="Guide"
+  headings={headings}
+  wide={true}
+>
+  <Callout tone="pure" title="One Language, Native Runtimes, Zero Lowest-Common-Denominator Compromise">
+    <p>
+      Every package under <code>packages/exp_*</code> is an ordinary external EXP library built on
+      algebraic effects, affine resources, and Odin Wasm32 compile-time macros. Shared domain
+      modules (<code>shared.exp</code>, <code>api.exp</code>) import zero server or DOM bindings
+      and compile identically across Cloudflare Workers, Bun, Node.js, browser JS, and C99, while
+      runtime packages expose the full native platform surface (<code>Bun.serve</code>,{" "}
+      <code>bun:sqlite</code>, <code>node:sqlite</code>, D1, KV, R2, Queues, and real{" "}
+      <code>extends DurableObject</code> classes).
+    </p>
+  </Callout>
+
+  <h2 id="packages">Package architecture (<code>exp/*</code>)</h2>
+  <p>
+    Packages are modular and independently installable: a Cloudflare Worker never bundles{" "}
+    <code>node:http</code>, a pure schema package imports zero network libraries, and portable
+    browser UI code never drags in server runtimes.
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Package</th>
+          <th>Responsibility</th>
+          <th>Key Compile-Time &amp; Runtime Capabilities</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>exp/schema</code></td>
+          <td>AOT codecs, projections &amp; validation</td>
+          <td><code>#derive(schema.Codec)</code>, <code>#schema.model(variants: [...])</code>, 5 orthogonal <code>Secret&lt;T&gt;</code> policies, schema evolution, live LSP checks</td>
+        </tr>
+        <tr>
+          <td><code>exp/platform</code></td>
+          <td>Portable core effects</td>
+          <td><code>Clock</code>, <code>Random</code>, <code>Logger</code>, <code>Tracer</code>, <code>Crypto</code>, <code>HttpClient</code> + deterministic pure/web handlers</td>
+        </tr>
+        <tr>
+          <td><code>exp/runtime/bun</code></td>
+          <td>Full native Bun runtime</td>
+          <td><code>Bun.serve</code> + pub/sub WebSockets, affine <code>bun:sqlite</code> <code>SqliteDb</code>, Argon2id/Bcrypt, <code>Bun.s3</code>, subprocesses, fast hashes</td>
+        </tr>
+        <tr>
+          <td><code>exp/runtime/node</code></td>
+          <td>Full native Node.js runtime</td>
+          <td><code>node:http</code>, <code>node:fs/promises</code> (affine <code>FileHandle</code> + typed <code>FsError</code>), <code>node:net</code> TCP, affine <code>node:sqlite</code> <code>DatabaseSync</code></td>
+        </tr>
+        <tr>
+          <td><code>exp/runtime/workerd</code></td>
+          <td>Full native Cloudflare Workers</td>
+          <td><code>#cf.env(wrangler: "wrangler.jsonc")</code> static binding validation, <code>cf.KV</code>, <code>cf.R2</code>, <code>cf.D1</code>, <code>cf.Queue&lt;T&gt;</code>, <code>cf.DO</code>, <code>cf.worker</code></td>
+        </tr>
+        <tr>
+          <td><code>exp/http</code> &amp; <code>exp/http/api</code></td>
+          <td>Typed HTTP, routing &amp; OpenAPI</td>
+          <td><code>#api.group</code> contracts, OpenAPI 3.1.0 generator, server-side <code>AuthGuard</code>, <code>RetrySafety</code>, explicit <code>TransportError</code></td>
+        </tr>
+        <tr>
+          <td><code>exp/rpc</code></td>
+          <td>Unary &amp; streaming RPC</td>
+          <td><code>unaryCall</code>, <code>streamCall</code>, NDJSON <code>WireFrame</code>, <code>callKeyedWithRetry</code>, fault-injecting <code>InProcessRpcTransport</code></td>
+        </tr>
+        <tr>
+          <td><code>exp/durable</code></td>
+          <td>Cloudflare Durable Objects</td>
+          <td><code>#durable.export_class</code>, <code>DoStorage</code>/<code>DoSql</code>/<code>DoAlarms</code>/<code>DoSockets</code>, <code>IdempotencyStore</code>, <code>Versioned&lt;T&gt;</code> CAS, <code>TransactionalOutbox</code>, <code>TestNamespace</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="schema"><code>exp/schema</code>, 5 secret policies &amp; evolution</h2>
+  <p>
+    Domain entities, branded distinct types, and HTTP-mapped error enums live once in a zero-dependency
+    shared module (such as <code>examples/fullstack_slice/shared.exp</code>). At compile time,{" "}
+    <code>#schema.model(variants: [...])</code> synthesizes typed projections (
+    <code>ProjectPublic</code>, <code>ProjectCreate</code>, <code>ProjectPatch</code>,{" "}
+    <code>ProjectJson</code>, etc.) alongside AOT encoders, decoders, and JSON Schema emitters.
+    The exact same <code>ProjectCreate.decodeJson</code> powers server boundary validation and
+    client form field errors via <code>err.fieldErrors()</code>.
+  </p>
+
+  <CodeBlock code={sharedModelSnippet} lang="exp" title="examples/fullstack_slice/shared.exp" />
+
+  <h3>Five explicit orthogonal serialization policies for <code>Secret&lt;T&gt;</code></h3>
+  <p>
+    Secrets cannot rely on a single global <code>toJSON</code> hook: redacting everywhere corrupts
+    database writes and outbound signed RPCs, while exposing everywhere leaks credentials into
+    public API responses and logs. <code>exp/schema</code> separates all five boundaries explicitly:
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Policy</th>
+          <th>API / Method</th>
+          <th>Behavior for <code>#schema.secret</code> / <code>Secret&lt;T&gt;</code></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">1</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Show / Log</td>
+          <td><code>Secret.show()</code>, <code>Secret.formatForLog()</code></td>
+          <td><strong>Always</strong> emits <code>"[REDACTED]"</code>. Logs, error messages, and debug formatters can never accidentally dump plaintext.</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">2</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Public</td>
+          <td><code>ProjectPublic</code>, <code>encodePublicJson()</code></td>
+          <td>Statically omits <code>#schema.secret</code> fields from the public projection (<code>schema/secret-in-public</code> compile error unless explicitly opted in).</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">3</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Private</td>
+          <td><code>encodePrivateJson()</code>, <code>Secret.exposePrivate()</code></td>
+          <td>Carries secret fields across trusted internal service-to-service boundaries inside your private network.</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">4</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Database</td>
+          <td><code>encodeDbJson()</code>, <code>exposeForDb()</code> / <code>exposeForDbWith(encrypt)</code></td>
+          <td>Persists intact or passes through an explicit encryption callback &mdash; never silently writes <code>"[REDACTED]"</code> to storage.</td>
+        </tr>
+        <tr>
+          <td class="font-mono font-semibold text-[var(--ink-primary)]">5</td>
+          <td class="font-semibold text-[var(--ink-primary)]">Wire</td>
+          <td><code>encodeWireJson()</code>, <code>Secret.exposeForWire()</code></td>
+          <td>Transports credentials across explicit HTTPS/RPC wire codecs (such as <code>ProjectCreate</code> and <code>DoCreateCmd</code>).</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Schema evolution &amp; unknown-field discipline</h3>
+  <ul>
+    <li>
+      <strong>Explicit versioning:</strong> <code>#schema.version(1)</code> tags payloads and
+      durable storage records so migrations evolve forward deterministically.
+    </li>
+    <li>
+      <strong>Zero-downtime field renames:</strong> <code>#schema.alias("project_name")</code>{" "}
+      accepts legacy wire keys during decode while emitting the canonical field name on encode.
+    </li>
+    <li>
+      <strong>Configurable <code>UnknownFieldPolicy</code>:</strong> Every decoder honors{" "}
+      <code>UnknownFieldPolicy.Strip</code> (default), <code>UnknownFieldPolicy.Reject</code>{" "}
+      (strict external boundaries), or <code>UnknownFieldPolicy.Preserve</code> (forward-compatible
+      passthrough).
+    </li>
+  </ul>
+
+  <h2 id="lsp-diagnostics">Live <code>exp lsp</code> diagnostics &amp; quick-fixes</h2>
+  <p>
+    Because <code>exp/schema</code> and <code>exp/runtime/workerd</code> run Phase 2 semantic
+    validation macros directly inside the compiler and <code>exp lsp</code>, constraint violations
+    and Wrangler config typos surface inline as you type &mdash; complete with machine-applicable
+    CodeActions applied by your editor or <code>exp fix --write</code>:
+  </p>
+
+  <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+    <CodeBlock code={lspBadSnippet} lang="exp" title="Invalid literal constraints & Wrangler typo" />
+    <CodeBlock code={lspDiagOutput} lang="bash" title="exp lsp / exp check diagnostics + quick-fixes" />
+  </div>
+
+  <h2 id="runtimes">Native runtimes (<code>exp/runtime/&#123;bun,node,workerd&#125;</code>)</h2>
+  <p>
+    Shared effects live in <code>exp/platform</code> (<code>Clock</code>, <code>Random</code>,{" "}
+    <code>Logger</code>, <code>Tracer</code>, <code>Crypto</code>, <code>HttpClient</code>), while
+    each host runtime exposes its complete native API without forcing lowest-common-denominator
+    wrappers. Resources with <code>.close(self)</code> (like <code>SqliteDb</code>,{" "}
+    <code>FileHandle</code>, and <code>DatabaseSync</code>) obey EXP's affine linearity rules and
+    LIFO <code>defer</code> cleanup.
+  </p>
+
+  <CodeBlock code={workerdRuntimeSnippet} lang="exp" title="Cloudflare Workers — examples/fullstack_slice/worker.exp" />
+
+  <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+    <CodeBlock code={bunRuntimeSnippet} lang="exp" title="Bun — exp/runtime/bun (Bun.serve + bun:sqlite)" />
+    <CodeBlock code={nodeRuntimeSnippet} lang="exp" title="Node.js — exp/runtime/node (node:http + fs + sqlite)" />
+  </div>
+
+  <h2 id="distributed">Distributed correctness (<code>exp/http/api</code>, <code>exp/rpc</code>, <code>exp/durable</code>)</h2>
+  <p>
+    Typed RPC abstractions routinely fail in production by hiding network partial failure behind
+    ordinary function calls or trusting client-side auth checks. EXP models distributed boundaries
+    explicitly in the effect row and separates transport uncertainty from domain errors.
+  </p>
+
+  <CodeBlock code={apiContractSnippet} lang="exp" title="Declarative #api.group & server-side AuthGuard (examples/fullstack_slice/api.exp)" />
+
+  <p>
+    Calling <code>api.generateOpenApi(...)</code> emits a complete OpenAPI 3.1.0 specification
+    directly from <code>ProjectsApi_spec()</code>, while <code>#api.non_idempotent()</code> and{" "}
+    <code>#api.auth("projects:write")</code> declare retry safety and required scopes once for
+    both server dispatch and typed clients.
+  </p>
+
+  <CodeBlock code={durableSnippet} lang="exp" title="Cloudflare Durable Objects & TestNamespace (examples/fullstack_slice/project_do.exp)" />
+
+  <h3>Distributed-systems invariants built into <code>exp/durable</code> &amp; <code>exp/rpc</code></h3>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Primitive</th>
+          <th>Guarantee</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>Fail&lt;TransportError&gt;</code> vs <code>Fail&lt;DomainErr&gt;</code></td>
+          <td><code>RpcEnvelope&lt;V, E&gt;</code> separates <code>TransportError</code> (<code>Unreachable</code>, <code>Timeout</code>, <code>Reset</code>, <code>Evicted</code>, <code>Overloaded</code>, <code>UnknownOutcome</code>, <code>DecodeError</code>) from typed domain errors like <code>ProjectError</code>. Non-idempotent calls never blindly retry after <code>UnknownOutcome</code> without an <code>IdempotencyKey</code>.</td>
+        </tr>
+        <tr>
+          <td><code>IdempotencyStore</code></td>
+          <td><code>durable.runIdempotent</code> persists <code>(key, status, responseJson, expiresAt)</code> atomically with the mutation so retries after <code>DropReplyAfterCommit</code> or eviction replay the exact committed reply without double-executing side effects.</td>
+        </tr>
+        <tr>
+          <td><code>Versioned&lt;T&gt;</code> CAS</td>
+          <td><code>initVersioned</code>, <code>loadVersioned</code>, and <code>casPut</code> enforce optimistic compare-and-swap fencing across concurrent patches and stale clients.</td>
+        </tr>
+        <tr>
+          <td><code>TransactionalOutbox</code></td>
+          <td>Atomically enqueues domain events inside the local storage transaction and flushes them asynchronously from <code>alarm()</code> with at-least-once delivery and a dead-letter cap.</td>
+        </tr>
+        <tr>
+          <td><code>DoSockets</code> (Hibernatable WS)</td>
+          <td>First-class algebraic effect (<code>accept</code>, <code>send</code>, <code>broadcast</code>, <code>getAttachment</code>) preserving serialized socket attachments across DO hibernation &amp; eviction.</td>
+        </tr>
+        <tr>
+          <td><code>TestNamespace</code> &amp; <code>InProcessRpcTransport</code></td>
+          <td>Deterministic single-threaded fault-injection harness supporting <code>Fault.DropReplyAfterCommit</code>, <code>Fault.Evicted</code>, <code>Fault.Timeout</code>, <code>Fault.Reset</code>, <code>Fault.Overloaded</code>, <code>Fault.DuplicateAlarm</code>, manual <code>evict()</code>, and virtual <code>advanceTimeMs()</code> inside <code>exp test</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="benchmarks">Measured full-stack floor benchmarks</h2>
+  <p>
+    Every full-stack subsystem is measured directly against optimized hand-written ES2022 JS floors
+    in <code>benchmarks/fullstack/run_bench.mjs</code> ({FULLSTACK_BENCH_ENV.runtime},{" "}
+    {FULLSTACK_BENCH_ENV.platform}, {FULLSTACK_BENCH_ENV.warmups} warmup +{" "}
+    {FULLSTACK_BENCH_ENV.rounds} forced-GC rounds, exact checksum parity verified).
+  </p>
+
+  <div class="my-6">
+    <FullStackFloorChart client:visible />
+  </div>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Workload</th>
+          <th>EXP ops/s</th>
+          <th>EXP median</th>
+          <th>JS Floor</th>
+          <th>Ratio</th>
+          <th>V8 Heap / op</th>
+          <th>Bundle (gz)</th>
+          <th>Cold Compile</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          FULLSTACK_BENCH_WORKLOADS.map((w) => (
+            <tr>
+              <td>
+                <div class="font-medium text-[var(--ink-primary)]">{w.shortLabel}</div>
+                <div class="font-mono text-[11px] text-[var(--ink-muted)]">{w.packageName}</div>
+              </td>
+              <td class="font-mono text-[12.5px] font-semibold tabular-nums text-[var(--accent-pure)] whitespace-nowrap">
+                {w.exp.opsPerSec.toLocaleString("en-US")}
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.exp.medianNsPerOp.toFixed(1)} ns
+              </td>
+              <td class="font-mono text-[12px] tabular-nums text-[var(--ink-muted)] whitespace-nowrap">
+                {w.jsBaseline.medianNsPerOp.toFixed(1)} ns
+              </td>
+              <td class="font-mono text-[12px] font-semibold tabular-nums whitespace-nowrap">
+                {w.ratioVsJsFloor.toFixed(2)}x
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.exp.heapBytesPerOp.toFixed(1)} B
+                <span class="text-[var(--ink-muted)]"> (JS: {w.jsBaseline.heapBytesPerOp.toFixed(1)} B)</span>
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {(w.exp.gzBytes / 1000).toFixed(1)} KB
+              </td>
+              <td class="font-mono text-[12px] tabular-nums whitespace-nowrap">
+                {w.compileMs.toFixed(1)} ms
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <Callout tone="note" title="Transparent Floor Analysis (benchmarks/fullstack/RESULTS.md)">
+    <p>
+      <code>exp/http</code> routing + <code>AuthGuard</code> runs at{" "}
+      <strong>1.13M ops/s (1.98x</strong> of hand-written JS, <strong>13.8x lower</strong> V8
+      heap delta/op) in a <strong>4.4 KB</strong> gzipped bundle with a{" "}
+      <strong>7.1 ms</strong> cold compile. <code>exp/durable</code> RPC envelope +{" "}
+      <code>IdempotencyStore</code> hits <strong>378k ops/s (2.88x</strong> floor,{" "}
+      <strong>2.4x lower</strong> heap/op). <code>exp/schema</code> executes a 100% portable
+      pure-EXP RFC-8259 parser &amp; regex engine (identical across T0, JS, and C99) at{" "}
+      <strong>106k ops/s</strong> with <strong>35% lower</strong> V8 heap/op than the JS baseline,
+      and full 6-step <code>exp/ui/kit</code> Dialog + Select cycles execute in{" "}
+      <strong>1.23 &micro;s/op (816k ops/s)</strong>.
+    </p>
+  </Callout>
+</DocsLayout>

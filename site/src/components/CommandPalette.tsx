@@ -20,6 +20,7 @@ import {
   BookOpen,
   Code2,
   Cpu,
+  Layers,
   AlertCircle,
   Search,
   CornerDownLeft,
@@ -30,6 +31,7 @@ import { SEARCH_INDEX, type SearchEntry } from "../data/search-index";
 const GROUPS: SearchEntry["group"][] = [
   "Pages",
   "Language Concepts",
+  "UI Kit Primitives",
   "Playground Presets",
   "Diagnostics",
 ];
@@ -40,6 +42,8 @@ function GroupIcon({ group }: { group: SearchEntry["group"] }) {
       return <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />;
     case "Language Concepts":
       return <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--accent-effect)]" aria-hidden="true" />;
+    case "UI Kit Primitives":
+      return <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--accent-pure)]" aria-hidden="true" />;
     case "Playground Presets":
       return <Code2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-pure)]" aria-hidden="true" />;
     case "Diagnostics":
@@ -73,10 +77,15 @@ export function CommandPalette() {
       const items = SEARCH_INDEX.filter((item) => {
         if (item.group !== group) return false;
         if (!q) {
-          // Keep default view focused: show top 6 diagnostics when query is empty
+          // Keep default view focused: show top 6 diagnostics & top 4 UI kit primitives when query is empty
           if (group === "Diagnostics") {
             return ["E0034", "E0043", "E0046", "E0047", "E0049", "W0010"].some((c) =>
               item.title.startsWith(c)
+            );
+          }
+          if (group === "UI Kit Primitives") {
+            return ["kit-dialog", "kit-select", "kit-password_input", "kit-waterfall"].includes(
+              item.id
             );
           }
           return true;

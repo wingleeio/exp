@@ -12,6 +12,7 @@ export interface NavGroup {
 
 export const TOP_NAV = [
   { label: "Docs", href: "/docs/getting-started" },
+  { label: "Full-Stack", href: "/docs/fullstack" },
   { label: "EXP UI", href: "/docs/exp-ui" },
   { label: "Macros", href: "/docs/macros" },
   { label: "Playground", href: "/playground" },
@@ -28,10 +29,22 @@ export const DOCS_SIDEBAR: NavGroup[] = [
         description: "Build the Odin compiler, compile your first module, and inspect emitted ES2022+ JS and .d.ts.",
       },
       {
+        title: "Full-Stack & Runtimes",
+        href: "/docs/fullstack",
+        description: "exp/schema (5 secret policies + live LSP fixes), native Bun/Node/Workerd bindings, HTTP/RPC, and Durable Objects.",
+        badge: "exp/*",
+      },
+      {
         title: "EXP UI Framework",
         href: "/docs/exp-ui",
         description: "Multi-target UI macros (Web DOM, SSR, C99 Aether, Headless AI), #ui.store services, and 1.026x Chromium DOM.",
         badge: "1.026x",
+      },
+      {
+        title: "UI Kit (58 Primitives)",
+        href: "/docs/ui-kit",
+        description: "Zero-web_dom portable primitives, lexical scope effects, Web/SSR/Headless/Aether targets, Agent Bridge & WebMCP.",
+        badge: "58",
       },
       {
         title: "Web Platform & Reactive DOM",

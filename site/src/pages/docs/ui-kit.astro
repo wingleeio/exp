@@ -1,0 +1,330 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+import { UiKitExplorer } from "../../components/UiKitExplorer";
+
+const headings = [
+  { id: "architecture", text: "Zero web_dom in core & portable hosts", depth: 2 as const },
+  { id: "ordinary-exp", text: "Ordinary EXP semantics & async overlays", depth: 2 as const },
+  { id: "catalog", text: "Interactive 58-primitive catalog", depth: 2 as const },
+  { id: "agent-bridge", text: "Semantic Agent Bridge, privacy & WebMCP", depth: 2 as const },
+  { id: "testing", text: "Sub-ms headless keyboard, focus & ARIA testing", depth: 2 as const },
+];
+
+const compoundUiSnippet = String.raw`import ui = "exp/ui"
+import dialog = "exp/ui/kit/dialog"
+import form = "exp/ui/kit/form"
+import field = "exp/ui/kit/field"
+import input = "exp/ui/kit/input"
+import select = "exp/ui/kit/select"
+
+-- Calling dialog.Content or field.Error outside its enclosing Root
+-- is a COMPILE-TIME unhandled effect error (DialogScope / FieldScope)!
+export fn CreateProjectDialog(state: ProjectConsoleState) ! {Ui}
+    dialog.Root {
+        controller: Some(state.dialogCtrl),
+        children: do |dlgScope|
+            use handle dlgScope
+            dialog.Trigger { children: do Ui.emitText("New Project") end }
+            dialog.Backdrop {}
+            dialog.Content {
+                children: do
+                    dialog.Title { children: do Ui.emitText("Create Project") end }
+                    form.Root {
+                        controller: Some(state.formCtrl),
+                        children: do |fScope|
+                            use handle fScope
+                            field.Root {
+                                id: "fld-secret",
+                                name: "webhookSecret",
+                                required: true,
+                                children: do |fldScope|
+                                    use handle fldScope
+                                    field.Label { children: do Ui.emitText("Webhook Secret") end }
+                                    input.Root { type: "password", sensitive: true }
+                                    field.Error {}
+                                end,
+                            }
+                            -- Ordinary EXP for loop — zero <For> / <Show> wrapper components!
+                            select.Root {
+                                controller: Some(state.regionCtrl),
+                                children: do |selScope|
+                                    use handle selScope
+                                    select.Trigger { children: do select.Value {} end }
+                                    select.Content {
+                                        children: do
+                                            for opt in state.regionCtrl.options.get() do
+                                                select.Item {
+                                                    value: opt.value,
+                                                    label: opt.label,
+                                                    disabled: opt.disabled,
+                                                    children: do Ui.emitText(opt.label) end,
+                                                }
+                                            end
+                                        end,
+                                    }
+                                end,
+                            }
+                        end,
+                    }
+                end,
+            }
+        end,
+    }
+end`;
+
+const asyncOverlaySnippet = String.raw`import confirm = "exp/ui/kit/confirm"
+import dialog = "exp/ui/kit/dialog"
+import bt = "exp/ui/behaviors/types"
+
+-- Colorless async confirmation: auto-closes cleanly if the enclosing Async.scope
+-- cancels or times out (wired directly through Async.onCancel)!
+export fn deleteProjectFlow(confirmSvc: confirm.ConfirmService, slug: String) -> Bool ! {Async}
+    match confirmSvc.confirm {
+        title: "Delete {slug}?",
+        description: "This permanently removes the Durable Object state.",
+        confirmLabel: "Delete project",
+        cancelLabel: "Keep project",
+    } with
+        kit.ConfirmResult.Confirmed then true
+        kit.ConfirmResult.Cancelled then false
+    end
+end
+
+-- Module-level close(...) keeps .close reserved exclusively for affine resources:
+_ = dialog.close(dlgCtrl, bt.DismissReason.Programmatic, bt.InputSource.Programmatic)`;
+
+const agentBridgeSnippet = String.raw`import ag = "exp/ui/agent"
+import webAgent = "exp/ui/targets/web_agent" -- opt-in browser adapter (0 B when unimported)
+
+-- 1. Policy gate: authorize only explicit read/non-destructive actions
+policy = ag.customPolicy(do |req|
+    req.action != "submit" or req.ref == "create-project-form"
+end)
+bridge = ag.createAgentBridge(policy)
+
+-- 2. Compact semantic snapshot — password_input, otp_input, & sensitive: true
+--    are strictly masked as "[REDACTED]" in snapshots, traces, and events!
+snapJson = bridge.snapshotJson()
+-- => { "nodes": [
+--      { "ref": "fld-secret-input", "component": "input", "sensitive": true, "value": "[REDACTED]" },
+--      { "ref": "project-region", "component": "select", "value": "iad", "actions": ["open","close","setValue","clear"] }
+--    ] }
+
+-- 3. Ordered action execution honoring policy, disabled guards, & details.cancel()
+batch = bridge.act([
+    { ref: "create-project-dlg", action: "open", args: [] },
+    { ref: "project-region", action: "setValue", args: ["fra"] },
+])
+
+-- 4. Browser opt-in: attaches window.__EXP_UI__ and registers WebMCP tools
+--    ("ui_snapshot" and "ui_act") whenever navigator.modelContext.registerTool exists!
+handle = webAgent.installWebAgent(bridge)
+defer do handle.uninstall() end`;
+
+const headlessTestingSnippet = String.raw`import testing = "exp/ui/testing"
+import ag = "exp/ui/agent"
+
+-- Runs in sub-millisecond time inside \`exp test\` with ZERO browser or DOM!
+export fn testBookingFlow()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    session.mount(do |hUi|
+        use handle hUi
+        renderWorkspaceApp()
+    end)
+
+    -- Real keyboard, focus trap, roving tabindex, & ARIA assertions
+    session.clickByLabel("New Project")
+    session.assertAria("create-project-dlg-content", "role", "dialog")
+    session.pressKey("Escape")
+    session.flushFrames()
+
+    -- Semantic agent actions + verified [REDACTED] secret masking
+    res = session.act([
+        { ref: "booking-cal", action: "selectDate", args: ["2024-02-29"] },
+        { ref: "trace-wf", action: "expand", args: ["pay"] },
+    ])
+    assert(res.ok)
+    assert(not session.snapshotJson().contains("whsec_live"))
+end`;
+---
+
+<DocsLayout
+  title="EXP UI Kit (58 Primitives)"
+  description="Complete portable UI primitive library with zero web_dom imports in core, compile-time lexical scopes, 4 native target host handlers, a privacy-enforcing Semantic Agent Bridge, and sub-ms headless testing."
+  section="Guide"
+  headings={headings}
+  wide={true}
+>
+  <Callout tone="effect" title="AI-Agent & LLM Contract Index — /llms-ui-kit.txt">
+    <p>
+      Every primitive's exact import path, lexical scope, parts, controller signatures, and
+      authorized agent actions are published as a plain-text contract index for coding agents and
+      MCP tools at{" "}
+      <a
+        href="/llms-ui-kit.txt"
+        class="font-mono font-semibold text-[var(--accent-effect)] underline underline-offset-2"
+      >/llms-ui-kit.txt</a>{" "}
+      (<code>https://exp.zeron.sh/llms-ui-kit.txt</code>, mirrored directly from{" "}
+      <code>packages/exp_ui/kit/llms.txt</code>).
+    </p>
+  </Callout>
+
+  <h2 id="architecture">Zero <code>web_dom</code> in core &amp; portable host effects</h2>
+  <p>
+    Traditional headless UI libraries bake DOM APIs (<code>document.activeElement</code>,{" "}
+    <code>ResizeObserver</code>, <code>window.setTimeout</code>) directly into component hooks.
+    EXP UI Kit separates pure behavioral state machines (<code>exp/ui/behaviors/*</code>) and all
+    58 compound primitives (<code>exp/ui/kit/*</code>) from platform capabilities using five
+    ordinary EXP algebraic effects: <code>FocusHost</code>, <code>OverlayHost</code>,{" "}
+    <code>AnnouncerHost</code>, <code>MediaHost</code>, and <code>TimerHost</code>. One component
+    tree compiles cleanly to Web DOM, request-isolated SSR, in-memory Headless tests, and native
+    C99 Aether (<code>--target=c</code>).
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Layer</th>
+          <th>Import Path</th>
+          <th>Role &amp; Core Types</th>
+          <th>Platform Deps</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]">Core Signals &amp; Ui</td>
+          <td><code>exp/ui</code></td>
+          <td><code>Signal&lt;T&gt;</code>, <code>computed</code>, <code>effect</code>, <code>untrack</code>, <code>Ui</code> effect</td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-pure)]">None (portable)</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]">Host Effect Contracts</td>
+          <td><code>exp/ui/behaviors/hosts</code></td>
+          <td><code>FocusHost</code>, <code>OverlayHost</code>, <code>AnnouncerHost</code>, <code>MediaHost</code>, <code>TimerHost</code></td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-pure)]">None (portable)</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]">Behavior Engines</td>
+          <td><code>exp/ui/behaviors/*</code></td>
+          <td><code>FocusScope</code>, <code>RovingFocus</code>, <code>solvePosition</code>, <code>PresenceMachine</code>, <code>DismissController</code>, <code>SelectionModel</code>, <code>TypeaheadBuffer</code>, <code>ShortcutSpec</code>, <code>DragState</code></td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-pure)]">None (portable)</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]">58 UI Primitives</td>
+          <td><code>exp/ui/kit/*</code></td>
+          <td><code>ControlledState&lt;T&gt;</code>, <code>ChangeDetails</code>, <code>PartAttrs</code>, 58 accessible compound primitives</td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-pure)]">None (portable)</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]">Agent &amp; Testing</td>
+          <td><code>exp/ui/agent</code>, <code>exp/ui/testing</code></td>
+          <td><code>AgentBridge</code>, <code>AgentPolicy</code>, <code>[REDACTED]</code> enforcement, <code>UiTestSession</code></td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-pure)]">None (portable)</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]">Target Handlers</td>
+          <td><code>exp/ui/targets/*</code></td>
+          <td>Browser DOM + WebMCP (<code>web</code>, <code>web_agent</code>), <code>HeadlessBehaviorEnv</code>, <code>SsrBehaviorConfig</code>, C99 <code>AetherBehaviorHost</code></td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--ink-muted)]">Target-isolated</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="ordinary-exp">Ordinary EXP semantics &amp; async overlays</h2>
+  <p>
+    EXP UI Kit requires zero custom JSX syntax, zero Context provider boilerplate, and zero
+    control-flow wrapper components:
+  </p>
+  <ul>
+    <li>
+      <strong>Compile-time sub-part safety via lexical effects:</strong> Compound roots bind a
+      scoped EXP effect (<code>DialogScope</code>, <code>SelectScope</code>,{" "}
+      <code>FieldScope</code>, <code>FormScope</code>, <code>TreeScope</code>) via{" "}
+      <code>use handle</code>. Rendering an orphaned <code>dialog.Content</code> or{" "}
+      <code>select.Item</code> outside its parent <code>Root</code> is a{" "}
+      <strong>compile-time effect error</strong> &mdash; never a runtime null crash.
+    </li>
+    <li>
+      <strong>Record calls &amp; ordinary control flow:</strong> Every primitive accepts standard
+      EXP record arguments and renders lists or conditionals with regular <code>for</code>,{" "}
+      <code>if</code>, and <code>match</code>.
+    </li>
+    <li>
+      <strong>Unified state &amp; cancellable transitions:</strong> Every stateful primitive uses{" "}
+      <code>ControlledState&lt;T&gt;</code> supporting uncontrolled defaults, two-way{" "}
+      <code>Signal&lt;T&gt;</code> binding, or controlled callbacks where calling{" "}
+      <code>details.cancel()</code> aborts mutations identically across user events, controller
+      calls, and <code>AgentBridge.act(...)</code>.
+    </li>
+    <li>
+      <strong>Structured async overlays &amp; module-level <code>close(...)</code>:</strong>{" "}
+      <code>dialog.openAsync(payload)</code> and <code>confirm.confirm(opts)</code> suspend
+      colorlessly in <code>! &#123;Async&#125;</code> and auto-dismiss via{" "}
+      <code>Async.onCancel</code> when an enclosing scope cancels or times out. Because{" "}
+      <code>.close</code> is reserved for affine resources in EXP, dismissible overlays expose{" "}
+      <code>.dismiss(...)</code> on controllers plus module-level <code>dialog.close(...)</code>,{" "}
+      <code>select.close(...)</code>, and <code>popover.close(...)</code>.
+    </li>
+  </ul>
+
+  <CodeBlock code={compoundUiSnippet} lang="exp" title="Compound lexical scopes + ordinary for/if (examples/fullstack_slice/ui_app.exp)" />
+  <CodeBlock code={asyncOverlaySnippet} lang="exp" title="Async overlays with Async.onCancel auto-close & module-level close(...)" />
+
+  <h2 id="catalog">Interactive 58-primitive catalog</h2>
+  <p>
+    Search or filter all 58 portable primitives by category, import path, lexical scope, part name,
+    or authorized semantic agent action. Every entry matches{" "}
+    <code>packages/exp_ui/kit/llms.txt</code> verbatim.
+  </p>
+
+  <UiKitExplorer client:load />
+
+  <h2 id="agent-bridge">Semantic Agent Bridge, privacy &amp; WebMCP</h2>
+  <p>
+    <code>exp/ui/agent</code> gives AI coding agents, browser assistants, and E2E scripts a
+    compact, deterministic semantic interface over live UI state &mdash; bypassing brittle CSS
+    selectors and raw pixel scraping while compiling to <strong>0 bytes</strong> when unimported:
+  </p>
+  <ul>
+    <li>
+      <strong>Privacy by default (<code>[REDACTED]</code>):</strong>{" "}
+      <code>password_input</code> is hardcoded <code>sensitive: true</code>,{" "}
+      <code>otp_input</code> defaults to <code>sensitive: true</code>, and{" "}
+      <code>input</code> auto-enables <code>sensitive</code> for <code>type: "password"</code>.
+      Plaintext values are strictly masked as <code>"[REDACTED]"</code> across{" "}
+      <code>snapshot()</code>, <code>snapshotJson()</code>, <code>traceJson()</code>, event
+      streams, and enclosing <code>FormController</code> snapshots.
+    </li>
+    <li>
+      <strong>Explicit authorization gates:</strong> <code>AgentPolicy</code> (
+      <code>allowAllPolicy()</code>, <code>denyAllPolicy()</code>, <code>customPolicy(allow)</code>
+      ) inspects every <code>AgentActionReq</code> before dispatch; denied, disabled, or{" "}
+      <code>details.cancel()</code> actions halt cleanly with structured before/after diffs.
+    </li>
+    <li>
+      <strong>Native WebMCP registration:</strong> Calling{" "}
+      <code>web_agent.installWebAgent(bridge)</code> attaches <code>window.__EXP_UI__</code> and
+      automatically registers <code>ui_snapshot</code> and <code>ui_act</code> tools on{" "}
+      <code>navigator.modelContext</code> whenever WebMCP is available in the host browser.
+    </li>
+  </ul>
+
+  <CodeBlock code={agentBridgeSnippet} lang="exp" title="AgentBridge policy gate, [REDACTED] snapshots & WebMCP registration" />
+
+  <h2 id="testing">Sub-ms headless keyboard, focus &amp; ARIA testing</h2>
+  <p>
+    <code>exp/ui/testing</code> bundles <code>HeadlessBehaviorEnv</code>,{" "}
+    <code>TestHost</code>, and <code>AgentBridge</code> into a single portable{" "}
+    <code>UiTestSession</code>. Test focus traps, roving tabindex, Escape dismissal, live-region
+    announcements, timer advances, and agent workflows directly inside <code>exp test</code> in
+    sub-millisecond wall time with zero browser launch overhead.
+  </p>
+
+  <CodeBlock code={headlessTestingSnippet} lang="exp" title="Portable headless keyboard, focus, ARIA & agent test (exp/ui/testing)" />
+</DocsLayout>

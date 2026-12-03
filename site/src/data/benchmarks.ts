@@ -593,6 +593,181 @@ export const WEB_BENCH_FRAMEWORKS: WebFrameworkResult[] = [
   },
 ];
 
+export interface FullStackBenchWorkload {
+  id: "W1_schema" | "W2_http_router" | "W3_durable" | "W4_ui_kit" | "W4b_ui_kit_headless_env";
+  shortLabel: string;
+  title: string;
+  packageName: string;
+  batchOps: number;
+  compileMs: number;
+  exp: {
+    opsPerSec: number;
+    medianNsPerOp: number;
+    minNsPerOp: number;
+    heapBytesPerOp: number;
+    rawBytes: number;
+    minBytes: number;
+    gzBytes: number;
+  };
+  jsBaseline: {
+    opsPerSec: number;
+    medianNsPerOp: number;
+    minNsPerOp: number;
+    heapBytesPerOp: number;
+    minBytes: number;
+    gzBytes: number;
+  };
+  ratioVsJsFloor: number;
+  note: string;
+}
+
+export const FULLSTACK_BENCH_ENV = {
+  generatedAt: "2026-12-03",
+  runtime: "Node.js v24.22.1",
+  platform: "linux/x64",
+  rounds: 9,
+  warmups: 3,
+} as const;
+
+// Verified full-stack physical floor benchmark results from /benchmarks/fullstack/results.json
+export const FULLSTACK_BENCH_WORKLOADS: FullStackBenchWorkload[] = [
+  {
+    id: "W2_http_router",
+    shortLabel: "W2 · HTTP Router + AuthGuard",
+    title: "HTTP Router Dispatch (GET /projects/{id} + POST /projects + AuthGuard)",
+    packageName: "exp/http",
+    batchOps: 10000,
+    compileMs: 7.11,
+    exp: {
+      opsPerSec: 1129315,
+      medianNsPerOp: 885.5,
+      minNsPerOp: 809.6,
+      heapBytesPerOp: 9.2,
+      rawBytes: 25962,
+      minBytes: 11121,
+      gzBytes: 4393,
+    },
+    jsBaseline: {
+      opsPerSec: 2235013,
+      medianNsPerOp: 447.4,
+      minNsPerOp: 387.7,
+      heapBytesPerOp: 126.9,
+      minBytes: 1585,
+      gzBytes: 814,
+    },
+    ratioVsJsFloor: 1.98,
+    note: "1.98x vs hand-written ES2022 router; 13.8x lower V8 heap delta/op (9.2 B vs 126.9 B).",
+  },
+  {
+    id: "W4_ui_kit",
+    shortLabel: "W4 · UI Kit Dialog+Select (O(1))",
+    title: "UI Kit Dialog + Select Update Cycle — Steady-State O(1) Host (10,000 transitions)",
+    packageName: "exp/ui/kit",
+    batchOps: 10000,
+    compileMs: 94.35,
+    exp: {
+      opsPerSec: 816015,
+      medianNsPerOp: 1225.5,
+      minNsPerOp: 877.3,
+      heapBytesPerOp: 191.9,
+      rawBytes: 85962,
+      minBytes: 30021,
+      gzBytes: 10521,
+    },
+    jsBaseline: {
+      opsPerSec: 87179398,
+      medianNsPerOp: 11.5,
+      minNsPerOp: 9.9,
+      heapBytesPerOp: 48.1,
+      minBytes: 833,
+      gzBytes: 391,
+    },
+    ratioVsJsFloor: 106.84,
+    note: "~1.23 µs per full 6-step cycle (open dialog + position solve + select + moveNext x2 + close + flushFrame).",
+  },
+  {
+    id: "W4b_ui_kit_headless_env",
+    shortLabel: "W4b · UI Kit HeadlessEnv",
+    title: "UI Kit Dialog + Select Update Cycle — HeadlessBehaviorEnv",
+    packageName: "exp/ui/targets/headless",
+    batchOps: 10000,
+    compileMs: 89.79,
+    exp: {
+      opsPerSec: 770855,
+      medianNsPerOp: 1297.3,
+      minNsPerOp: 1207.4,
+      heapBytesPerOp: 104.4,
+      rawBytes: 85962,
+      minBytes: 29448,
+      gzBytes: 10334,
+    },
+    jsBaseline: {
+      opsPerSec: 214606091,
+      medianNsPerOp: 4.7,
+      minNsPerOp: 4.6,
+      heapBytesPerOp: 48.0,
+      minBytes: 833,
+      gzBytes: 391,
+    },
+    ratioVsJsFloor: 278.4,
+    note: "Full headless testing environment with focus/overlay/timer recording at ~1.30 µs per 6-step UI cycle.",
+  },
+  {
+    id: "W3_durable",
+    shortLabel: "W3 · Durable RPC + Idempotency",
+    title: "Durable Object RPC Envelope Wrap/Unwrap + IdempotencyStore Hit",
+    packageName: "exp/durable",
+    batchOps: 5000,
+    compileMs: 8.08,
+    exp: {
+      opsPerSec: 378309,
+      medianNsPerOp: 2643.3,
+      minNsPerOp: 2274.4,
+      heapBytesPerOp: 160.2,
+      rawBytes: 41661,
+      minBytes: 14284,
+      gzBytes: 5571,
+    },
+    jsBaseline: {
+      opsPerSec: 1088547,
+      medianNsPerOp: 918.7,
+      minNsPerOp: 898.5,
+      heapBytesPerOp: 384.0,
+      minBytes: 489,
+      gzBytes: 366,
+    },
+    ratioVsJsFloor: 2.88,
+    note: "2.88x vs bare JS JSON floor; 2.4x lower V8 heap delta/op (160.2 B vs 384.0 B) and 8.08 ms cold compile.",
+  },
+  {
+    id: "W1_schema",
+    shortLabel: "W1 · Schema Codec + Validate",
+    title: "Schema Decode + Validate + Encode (ProjectCreate & ProjectJson)",
+    packageName: "exp/schema",
+    batchOps: 2000,
+    compileMs: 110.37,
+    exp: {
+      opsPerSec: 105874,
+      medianNsPerOp: 9445.2,
+      minNsPerOp: 6768.1,
+      heapBytesPerOp: 512.3,
+      rawBytes: 82318,
+      minBytes: 26766,
+      gzBytes: 9045,
+    },
+    jsBaseline: {
+      opsPerSec: 1281587,
+      medianNsPerOp: 780.3,
+      minNsPerOp: 759.8,
+      heapBytesPerOp: 784.3,
+      minBytes: 1938,
+      gzBytes: 709,
+    },
+    ratioVsJsFloor: 12.1,
+    note: "100% portable pure-EXP RFC-8259 parser & regex engine (compiles identically to T0/JS/C99); 35% lower V8 heap/op than JS baseline.",
+  },
+];
+
 export const CROSS_BROWSER_APPS = [
   {
     id: "01_keyed_table",
