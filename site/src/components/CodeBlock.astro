@@ -10,53 +10,66 @@ import {
   highlightSig,
   renderExpCodeHtml,
 } from "../lib/highlight-targets";
+import { ExpCodeBlock } from "./ExpCodeBlock";
 
 interface Props {
   code: string;
   lang?: "exp" | "js" | "ts" | "dts" | "c" | "sig" | "ir" | "bash" | "ebnf" | "text";
   title?: string;
+  interactive?: boolean;
 }
 
-const { code, lang = "text", title } = Astro.props;
+const { code, lang = "text", title, interactive = true } = Astro.props;
 const trimmed = code.replace(/\r\n/g, "\n").trim();
 
-let html: string;
-switch (lang) {
-  case "exp": {
-    const { tokens } = analyzeExpFallback(trimmed);
-    html = renderExpCodeHtml(trimmed, tokens, [], false);
-    break;
+const expAnalyzed = lang === "exp" ? analyzeExpFallback(trimmed) : null;
+
+let html = "";
+if (expAnalyzed) {
+  html = renderExpCodeHtml(trimmed, expAnalyzed.tokens, [], false);
+} else {
+  switch (lang) {
+    case "js":
+    case "ts":
+      html = highlightJs(trimmed);
+      break;
+    case "dts":
+      html = highlightDts(trimmed);
+      break;
+    case "c":
+      html = highlightC(trimmed);
+      break;
+    case "sig":
+      html = highlightSig(trimmed);
+      break;
+    case "ir":
+      html = highlightCoreIr(trimmed);
+      break;
+    case "bash":
+      html = highlightShell(trimmed);
+      break;
+    default:
+      html = escapeHtml(trimmed);
   }
-  case "js":
-  case "ts":
-    html = highlightJs(trimmed);
-    break;
-  case "dts":
-    html = highlightDts(trimmed);
-    break;
-  case "c":
-    html = highlightC(trimmed);
-    break;
-  case "sig":
-    html = highlightSig(trimmed);
-    break;
-  case "ir":
-    html = highlightCoreIr(trimmed);
-    break;
-  case "bash":
-    html = highlightShell(trimmed);
-    break;
-  default:
-    html = escapeHtml(trimmed);
 }
 ---
 
-<div class="my-5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
-  {title && (
-    <div class="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2">
-      <span class="font-mono text-[11.5px] font-medium text-[var(--ink-secondary)]">{title}</span>
-      <span class="font-mono text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">{lang}</span>
-    </div>
-  )}
-  <pre class="m-0 overflow-x-auto bg-[var(--bg-code)] p-4 font-mono text-[13px] leading-[1.65] text-[var(--ink-primary)]"><code set:html={html} /></pre>
-</div>
+{expAnalyzed && interactive ? (
+  <ExpCodeBlock
+    client:visible
+    html={html}
+    hovers={expAnalyzed.hovers}
+    rawCode={trimmed}
+    title={title}
+  />
+) : (
+  <div class="my-5 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+    {title && (
+      <div class="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2">
+        <span class="font-mono text-[11.5px] font-medium text-[var(--ink-secondary)]">{title}</span>
+        <span class="font-mono text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">{lang}</span>
+      </div>
+    )}
+    <pre class="m-0 overflow-x-auto bg-[var(--bg-code)] p-4 font-mono text-[13px] leading-[1.65] text-[var(--ink-primary)]"><code set:html={html} /></pre>
+  </div>
+)}

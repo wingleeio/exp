@@ -1,4 +1,10 @@
 import type { ExpDiagnostic, ExpHoverEntry, ExpTokenTuple } from "./exp-types";
+import {
+  BUILTIN_TYPE_HOVERS,
+  lookupAttributeHover,
+  lookupPackageHover,
+  lookupQualifiedMemberHover,
+} from "./exp-ecosystem-hovers";
 
 export function escapeHtml(str: string): string {
   return str
@@ -58,9 +64,30 @@ const KNOWN_EFFECTS = new Set([
   "Choose",
   "Console",
   "Clock",
+  "Random",
+  "Tracer",
+  "Crypto",
+  "HttpClient",
   "Ledger",
   "Http",
   "Loop",
+  "Ui",
+  "DoStorage",
+  "DoSql",
+  "DoAlarms",
+  "DoSockets",
+  "DoClock",
+  "CurrentUser",
+  "FocusHost",
+  "OverlayHost",
+  "AnnouncerHost",
+  "MediaHost",
+  "TimerHost",
+  "DialogScope",
+  "SelectScope",
+  "FieldScope",
+  "FormScope",
+  "OverlayStackScope",
 ]);
 
 const TOKEN_CLASS_MAP: Record<string, string> = {
@@ -300,8 +327,9 @@ export function analyzeExpFallback(
     });
   }
 
-  // 2. Scan declarations and doc comments in source
+  // 2. Scan imports, attributes, declarations, fields, operations, and doc comments in source
   const lines = source.split("\n");
+  const importMap = new Map<string, string>();
   const declaredEffects = new Set<string>(KNOWN_EFFECTS);
   const declaredTypes = new Set<string>([
     "Int",
@@ -324,38 +352,109 @@ export function analyzeExpFallback(
   const declaredCtors = new Set<string>(["Some", "None"]);
 
   let pendingDoc: string[] = [];
+  let pendingAttrs: string[] = [];
+  let attrDepth = 0;
+  let blockKind: "none" | "struct" | "enum" | "effect" | "handler" = "none";
+  let blockName = "";
+  let blockDepth = 0;
+
+  const countDelims = (s: string): number => {
+    let d = 0;
+    let inStr = false;
+    for (let k = 0; k < s.length; k++) {
+      const c = s[k];
+      if (c === '"' && s[k - 1] !== "\\") inStr = !inStr;
+      if (inStr) continue;
+      if (c === "(" || c === "[") d++;
+      else if (c === ")" || c === "]") d--;
+    }
+    return d;
+  };
+
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
-    const trimmed = lines[idx].trim();
+    const rawLine = lines[idx];
+    const trimmed = rawLine.trim();
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (!trimmed) continue;
 
     if (trimmed.startsWith("---")) {
       pendingDoc.push(trimmed.slice(3).trim());
       continue;
     }
-
-    const docText = pendingDoc.join(" ");
-    if (trimmed && !trimmed.startsWith("#")) {
-      pendingDoc = [];
+    if (trimmed.startsWith("--")) {
+      continue;
     }
 
+    if (attrDepth > 0) {
+      if (pendingAttrs.length > 0) {
+        pendingAttrs[pendingAttrs.length - 1] = `${pendingAttrs[pendingAttrs.length - 1]} ${trimmed}`;
+      }
+      attrDepth = Math.max(0, attrDepth + countDelims(trimmed));
+      continue;
+    }
+
+    if (trimmed.startsWith("#")) {
+      pendingAttrs.push(trimmed);
+      attrDepth = Math.max(0, countDelims(trimmed));
+      continue;
+    }
+
+    if (trimmed === "end") {
+      if (blockDepth <= 1) {
+        blockKind = "none";
+        blockName = "";
+        blockDepth = 0;
+      } else {
+        blockDepth--;
+      }
+      pendingDoc = [];
+      pendingAttrs = [];
+      continue;
+    }
+
+    const docText = pendingDoc.join(" ");
+    const attrsNote = pendingAttrs.length > 0 ? pendingAttrs.join(" · ") : "";
+    const statusAttr = pendingAttrs
+      .map((a) => /#(?:schema|api)\.(?:httpStatus|status)\s*\(\s*(\d+)\s*\)/.exec(a)?.[1])
+      .find(Boolean);
+    const hasSecretAttr = pendingAttrs.some((a) => a.includes(".secret"));
+    const routeAttr = pendingAttrs
+      .map((a) => /#api\.(get|post|put|patch|delete)\s*\(\s*"([^"]+)"/.exec(a))
+      .find(Boolean);
+    pendingDoc = [];
+    pendingAttrs = [];
+
     let m: RegExpExecArray | null;
-    if ((m = /^(?:export\s+)?effect\s+([A-Z][A-Za-z0-9_]*)/.exec(trimmed))) {
+    if ((m = /^import\s+(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?"([^"]+)"/.exec(trimmed))) {
+      const pkgPath = m[2];
+      const alias = m[1] || pkgPath.split("/").pop()?.replace(/\.exp$/, "") || pkgPath;
+      importMap.set(alias, pkgPath);
+      registerHover(lookupPackageHover(pkgPath, alias));
+    } else if ((m = /^(?:export\s+)?effect\s+([A-Z][A-Za-z0-9_]*)/.exec(trimmed))) {
       const name = m[1];
       declaredEffects.add(name);
+      blockKind = "effect";
+      blockName = name;
+      blockDepth = 1;
       registerHover({
         name,
         kind: "effect",
         signature: `effect ${name}`,
-        type: `Effect`,
+        type: "Effect",
         effects: [name],
         errors: [],
         capability: "Capability",
-        doc: docText || `Lexically scoped algebraic effect ${name}.`,
+        doc: docText || (attrsNote ? `Algebraic effect ${name} (${attrsNote}).` : `Lexically scoped algebraic effect ${name}.`),
         def_line: lineNo,
       });
     } else if ((m = /^(?:export\s+)?handler\s+([A-Z][A-Za-z0-9_]*)(\([^)]*\))?\s*:\s*([A-Z][A-Za-z0-9_<>,\s]*)/.exec(trimmed))) {
       const [, name, params = "", target] = m;
       declaredTypes.add(name);
+      blockKind = "handler";
+      blockName = name;
+      blockDepth = 1;
       const isControl = source.slice(source.indexOf(trimmed)).includes("with resume");
       registerHover({
         name,
@@ -368,21 +467,33 @@ export function analyzeExpFallback(
         doc: docText || `Tail-resumptive service handler implementing ${target.trim()}.`,
         def_line: lineNo,
       });
-    } else if ((m = /^(?:export\s+)?(type|struct|enum|trait)\s+([A-Z][A-Za-z0-9_]*)(?:\s*=\s*(.+))?/.exec(trimmed))) {
-      const [, kw, name, rhs] = m;
+    } else if ((m = /^(?:export\s+)?(type|struct|enum|trait)\s+([A-Z][A-Za-z0-9_]*)(?:<([^>]+)>)?(?:\s*=\s*(.+))?/.exec(trimmed))) {
+      const [, kw, name, tparams, rhs] = m;
       declaredTypes.add(name);
+      if (kw === "struct" || kw === "enum") {
+        blockKind = kw;
+        blockName = name;
+        blockDepth = 1;
+      }
+      const genericStr = tparams ? `<${tparams}>` : "";
+      const isDistinct = Boolean(rhs && rhs.trim().startsWith("distinct "));
+      const defaultDoc = isDistinct
+        ? `Zero-cost nominal branded type ${name}${attrsNote ? ` (${attrsNote})` : ""}. Erased at runtime; validated at decode boundaries.`
+        : attrsNote
+          ? `Exp ${kw} ${name} annotated with ${attrsNote}.`
+          : `Exp ${kw} ${name}.`;
       registerHover({
         name,
-        kind: kw,
-        signature: rhs ? `${kw} ${name} = ${rhs.trim()}` : `${kw} ${name}`,
-        type: rhs ? rhs.trim() : name,
+        kind: isDistinct ? "distinct" : kw,
+        signature: rhs ? `${kw} ${name}${genericStr} = ${rhs.trim()}` : `${kw} ${name}${genericStr}`,
+        type: rhs ? rhs.trim() : `${name}${genericStr}`,
         effects: [],
         errors: [],
-        capability: "Type",
-        doc: docText || `Exp ${kw} ${name}.`,
+        capability: isDistinct ? "Pure" : "Type",
+        doc: docText || defaultDoc,
         def_line: lineNo,
       });
-    } else if ((m = /^(?:export\s+)?fn\s+([A-Za-z_][A-Za-z0-9_.]*)\s*\(([^)]*)\)(?:\s*->\s*([^!]+?))?(?:\s*!\s*(\{[^}]+\}))?\s*$/.exec(trimmed))) {
+    } else if ((m = /^(?:export\s+)?fn\s+([A-Za-z_][A-Za-z0-9_.]*)(?:<[^>]+>)?\s*\(([^)]*)\)(?:\s*->\s*([^!]+?))?(?:\s*!\s*(\{[^}]+\}))?\s*$/.exec(trimmed))) {
       const [, name, params, ret, effRow] = m;
       const sigStr = `fn ${name}(${params})${ret ? ` -> ${ret.trim()}` : ""}${effRow ? ` ! ${effRow.trim()}` : ""}`;
       const { effects, errors, cap } = parseEffectsAndErrors(effRow ? `! ${effRow}` : "");
@@ -399,24 +510,61 @@ export function analyzeExpFallback(
           effects,
           errors,
           capability: cap,
-          doc: docText,
+          doc: docText || (attrsNote ? `Annotated with ${attrsNote}.` : ""),
           def_line: lineNo,
         });
       }
+    } else if (blockKind === "struct" && indent > 0 && (m = /^(mut\s+)?([a-z_][A-Za-z0-9_]*)\s*:\s*([^=]+?)(?:\s*=\s*(.+))?$/.exec(trimmed))) {
+      const [, mutKw, fieldName, fieldType, defVal] = m;
+      const cleanType = fieldType.trim();
+      const sig = `${blockName}.${fieldName}: ${mutKw ? "mut " : ""}${cleanType}${defVal ? ` = ${defVal.trim()}` : ""}`;
+      const descParts: string[] = [];
+      if (hasSecretAttr || cleanType.includes("Secret<")) {
+        descParts.push("Secret-bearing field: masked as `[REDACTED]` in logs/Show, omitted from Public codecs, preserved explicitly in Private/Database/Wire.");
+      }
+      if (attrsNote) descParts.push(`Constraints: ${attrsNote}.`);
+      registerHover({
+        name: fieldName,
+        kind: "field",
+        signature: sig,
+        type: cleanType,
+        effects: [],
+        errors: [],
+        capability: hasSecretAttr ? "Service" : "Pure",
+        doc: docText || descParts.join(" ") || `Field \`${fieldName}\` on \`${blockName}\`.`,
+        def_line: lineNo,
+      });
+    } else if (blockKind === "effect" && indent > 0 && (m = /^([a-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*->\s*([^!]+?))?(?:\s*!\s*(\{[^}]+\}))?\s*$/.exec(trimmed))) {
+      const [, opName, params, ret, effRow] = m;
+      const sig = `${blockName}.${opName}(${params})${ret ? ` -> ${ret.trim()}` : ""}${effRow ? ` ! ${effRow.trim()}` : ""}`;
+      const { effects, errors, cap } = parseEffectsAndErrors(effRow ? `! ${effRow}` : "");
+      const routeNote = routeAttr ? `${routeAttr[1].toUpperCase()} ${routeAttr[2]}` : "";
+      registerHover({
+        name: opName,
+        kind: "op",
+        signature: sig,
+        type: `(${params}) -> ${ret ? ret.trim() : "Unit"}`,
+        effects: [blockName, ...effects],
+        errors,
+        capability: cap === "Pure" ? "Service" : cap,
+        doc: docText || (routeNote ? `HTTP endpoint \`${routeNote}\` on \`${blockName}\`.` : `Effect operation on \`${blockName}\`.`),
+        def_line: lineNo,
+      });
     } else if ((m = /^([A-Z][A-Za-z0-9_]*)\s*(\([^)]*\))?$/.exec(trimmed))) {
-      // Variant constructor inside a `type` block
+      // Variant constructor inside an `enum` or `type` block
       const [, ctorName, args = ""] = m;
       if (!EXP_KEYWORDS.has(ctorName)) {
         declaredCtors.add(ctorName);
+        const qualifiedSig = blockName ? `${blockName}.${ctorName}${args}` : `${ctorName}${args}`;
         registerHover({
           name: ctorName,
           kind: "ctor",
-          signature: `${ctorName}${args}`,
+          signature: qualifiedSig,
           type: args ? `Constructor${args}` : `Nullary Constructor`,
           effects: [],
-          errors: [],
-          capability: "Pure",
-          doc: docText || `Algebraic data constructor ${ctorName}.`,
+          errors: statusAttr ? [`HTTP ${statusAttr}`] : [],
+          capability: statusAttr ? "Error" : "Pure",
+          doc: docText || (statusAttr ? `Typed error variant mapped to HTTP ${statusAttr} (${attrsNote}).` : `Algebraic data constructor ${qualifiedSig}.`),
           def_line: lineNo,
         });
       }
@@ -528,11 +676,16 @@ export function analyzeExpFallback(
   for (const p of preludeHovers) {
     if (!hoverByName.has(p.name)) registerHover(p);
   }
+  for (const b of Object.values(BUILTIN_TYPE_HOVERS)) {
+    if (!hoverByName.has(b.name)) registerHover(b);
+  }
 
   // 3. Tokenize Exp source
   const tokens: ExpTokenTuple[] = [];
   const n = source.length;
   let i = 0;
+  let prevIdentWord = "";
+  let prevWasDot = false;
 
   while (i < n) {
     const ch = source[i];
@@ -585,12 +738,22 @@ export function analyzeExpFallback(
       continue;
     }
 
-    // Attribute #name
+    // Attribute #name or qualified #mod.attr (with optional trailing `!` for freestanding macros)
     if (ch === "#" && /[A-Za-z_]/.test(source[i + 1] ?? "")) {
       const start = i;
       i++;
       while (i < n && /[A-Za-z0-9_]/.test(source[i])) i++;
-      tokens.push([start, i, "attr", -1]);
+      if (source[i] === "." && /[A-Za-z_]/.test(source[i + 1] ?? "")) {
+        i++;
+        while (i < n && /[A-Za-z0-9_]/.test(source[i])) i++;
+      }
+      if (source[i] === "!") i++;
+      const attrText = source.slice(start, i);
+      const attrHover = lookupAttributeHover(attrText.replace(/!$/, ""), importMap);
+      const hId = attrHover ? registerHover(attrHover) : -1;
+      tokens.push([start, i, "attr", hId]);
+      prevIdentWord = "";
+      prevWasDot = false;
       continue;
     }
 
@@ -639,8 +802,19 @@ export function analyzeExpFallback(
         kind = "fn";
       }
 
-      const hId = hoverByName.get(word) ?? -1;
+      let hId = -1;
+      if (prevWasDot && prevIdentWord) {
+        const qual = lookupQualifiedMemberHover(prevIdentWord, word, importMap);
+        if (qual) {
+          hId = registerHover(qual);
+        }
+      }
+      if (hId === -1 && !(EXP_KEYWORDS.has(word) && prevChar !== ".")) {
+        hId = hoverByName.get(word) ?? -1;
+      }
       tokens.push([start, i, kind, hId]);
+      prevIdentWord = word;
+      prevWasDot = false;
       continue;
     }
 
@@ -649,6 +823,8 @@ export function analyzeExpFallback(
     const three = source.slice(i, i + 3);
     if (three === "..." || three === "..=" || three === ">>>") {
       tokens.push([i, i + 3, "operator", -1]);
+      prevIdentWord = "";
+      prevWasDot = false;
       i += 3;
       continue;
     }
@@ -668,18 +844,24 @@ export function analyzeExpFallback(
       two === ">>"
     ) {
       tokens.push([i, i + 2, "operator", -1]);
+      prevIdentWord = "";
+      prevWasDot = false;
       i += 2;
       continue;
     }
 
     if ("+-*/%!|&^~<>=".includes(ch)) {
       tokens.push([i, i + 1, "operator", -1]);
+      prevIdentWord = "";
+      prevWasDot = false;
       i++;
       continue;
     }
 
     if ("()[]{},:.;".includes(ch)) {
       tokens.push([i, i + 1, "punct", -1]);
+      prevWasDot = ch === ".";
+      if (ch !== ".") prevIdentWord = "";
       i++;
       continue;
     }

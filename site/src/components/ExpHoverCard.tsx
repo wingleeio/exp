@@ -31,6 +31,22 @@ function capabilityBadgeStyle(capability: string): string {
   return "border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] text-[var(--accent-effect)]";
 }
 
+function renderDocWithCode(text: string): React.ReactNode {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+      <code
+        key={idx}
+        className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 py-[0.5px] font-mono text-[11px] text-[var(--ink-primary)]"
+      >
+        {part.slice(1, -1)}
+      </code>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
+
 function ExpHoverCardBody({ entry }: { entry: ExpHoverEntry }) {
   const sigHtml = React.useMemo(
     () => highlightSig(entry.signature || `${entry.name} : ${entry.type}`),
@@ -90,8 +106,8 @@ function ExpHoverCardBody({ entry }: { entry: ExpHoverEntry }) {
         )}
 
         {entry.doc && (
-          <p className="m-0 text-[12px] leading-[1.5] text-[var(--ink-secondary)]">
-            {entry.doc}
+          <p className="m-0 text-[12px] leading-[1.55] text-[var(--ink-secondary)]">
+            {renderDocWithCode(entry.doc)}
           </p>
         )}
       </div>
