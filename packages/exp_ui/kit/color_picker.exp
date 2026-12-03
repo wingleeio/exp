@@ -1,8 +1,9 @@
 -- exp/ui/kit/color_picker: 100% portable ColorPicker primitive with pure RGBA/HSVA/HSL/Hex
--- color math (rgbaToHsva, hsvaToRgba, formatHex, parseHex, formatRgb, formatHsl), lexical
--- ColorPickerScope, 2D saturation/value Area + keyboard step, HueSlider, AlphaSlider,
--- Hex Input, preset Swatches, FieldScope/FormScope wiring, and AgentBridge actions
--- ("setHex", "setHsva"). Zero browser, DOM, or CSS assumptions.
+-- color math (rgbaToHsva, hsvaToRgba, formatHex, parseHex, formatRgb, formatHsl),
+-- callee-supplied lexical ColorPickerScope, unified state (defaultHsva/defaultHex + hsva +
+-- bindHsva + onChange), 2D saturation/value Area + keyboard step, HueSlider, AlphaSlider,
+-- Hex Input, preset Swatches, FieldScope/FormScope wiring, zero-allocation lazy fast paths,
+-- and AgentBridge actions ("setHex", "setHsva"). Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
 import bt = "../behaviors/types"
@@ -22,6 +23,10 @@ export struct ColorHsva
     s: Float
     v: Float
     a: Float
+end
+
+fn noopColorChange(_v: ColorHsva, _d: bt.ChangeDetails<String>)
+    ()
 end
 
 fn clampF(x: Float, lo: Float, hi: Float) -> Float
@@ -294,9 +299,9 @@ export type ColorPickerConfig = {
     name: String = ""
     defaultHex: String = "#000000"
     defaultHsva: Option<ColorHsva> = None
-    hsva: Option<ui.Signal<ColorHsva>> = None
-    controlledHsva: Option<() -> ColorHsva> = None
-    onChange: Option<(ColorHsva, bt.ChangeDetails<String>) -> Unit> = None
+    hsva: Option<() -> ColorHsva> = None
+    bindHsva: Option<ui.Signal<ColorHsva>> = None
+    onChange: (ColorHsva, bt.ChangeDetails<String>) -> Unit = noopColorChange
     disabled: Bool = false
     readOnly: Bool = false
     label: String = ""
@@ -322,10 +327,10 @@ export fn colorPickerController(cfg: ColorPickerConfig) -> ColorPickerController
                 None then colorHsva(0.0, 0.0, 0.0, 1.0)
             end
     end
-    st = kit.controlledState(
+    st = kit.resolveState(
         initHsva,
         cfg.hsva,
-        cfg.controlledHsva,
+        cfg.bindHsva,
         cfg.onChange,
     )
     ColorPickerController {
@@ -386,7 +391,9 @@ export fn ColorPickerController.setHsva(
             end
         None then ()
     end
-    kit.notifyAgentEvent(self.id, "colorChange", hexStr)
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "colorChange", hexStr)
+    end
     true
 end
 
@@ -518,10 +525,6 @@ handler ColorPickerScopeHandler(ctrl: ColorPickerController): ColorPickerScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: ColorPickerController) -> Handler<ColorPickerScope>
-    ColorPickerScopeHandler(ctrl)
-end
-
 fn parseFloatArg(args: List<String>, idx: Int, fallback: Float) -> Option<Float>
     match args.get(idx) with
         Some(s) then s.trim().toFloat()
@@ -572,59 +575,63 @@ fn performColorPickerAction(ctrl: ColorPickerController, req: kit.AgentActionReq
 end
 
 fn registerColorPickerAgent(ctrl: ColorPickerController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "color-picker",
-        label: ctrl.label,
-        role: "group",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            c = ctrl.peekHsva()
-            rgba = hsvaToRgba(c)
-            hexStr = formatHex(rgba, rgba.a < 0.999)
-            [
-                "hex": hexStr,
-                "rgb": formatRgb(rgba),
-                "hsl": formatHsl(rgba),
-                "hue": "{c.h:.1}",
-                "saturation": "{c.s:.2}",
-                "value": "{c.v:.2}",
-                "alpha": "{c.a:.2}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setHex", description: "Set color from hex (#RRGGBB or #RRGGBBAA)", paramNames: ["hex"] },
-            kit.ActionSpec { name: "setHsva", description: "Set color from HSVA channels", paramNames: ["h", "s", "v", "a"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performColorPickerAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "color-picker",
+            label: ctrl.label,
+            role: "group",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                c = ctrl.peekHsva()
+                rgba = hsvaToRgba(c)
+                hexStr = formatHex(rgba, rgba.a < 0.999)
+                [
+                    "hex": hexStr,
+                    "rgb": formatRgb(rgba),
+                    "hsl": formatHsl(rgba),
+                    "hue": "{c.h:.1}",
+                    "saturation": "{c.s:.2}",
+                    "value": "{c.v:.2}",
+                    "alpha": "{c.a:.2}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setHex", description: "Set color from hex (#RRGGBB or #RRGGBBAA)", paramNames: ["hex"] },
+                kit.ActionSpec { name: "setHsva", description: "Set color from HSVA channels", paramNames: ["h", "s", "v", "a"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performColorPickerAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Parts: Root, Area, AreaThumb, HueSlider, AlphaSlider, Input, Swatch
 -- ============================================================================
 
-export type ColorPickerRootProps<c> = {
+export type ColorPickerRootProps = {
     id: String = ""
     name: String = ""
     controller: Option<ColorPickerController> = None
     defaultHex: String = "#000000"
     defaultHsva: Option<ColorHsva> = None
-    hsva: Option<ui.Signal<ColorHsva>> = None
-    controlledHsva: Option<() -> ColorHsva> = None
-    onChange: Option<(ColorHsva, bt.ChangeDetails<String>) -> Unit> = None
+    hsva: Option<() -> ColorHsva> = None
+    bindHsva: Option<ui.Signal<ColorHsva>> = None
+    onChange: (ColorHsva, bt.ChangeDetails<String>) -> Unit = noopColorChange
     disabled: Bool = false
     readOnly: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<ColorPickerScope>) -> c ! e
 }
 
-export fn Root<c>(props: ColorPickerRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: ColorPickerRootProps,
+    children: () -> Unit ! {Ui, ColorPickerScope | e},
+) ! {Ui | e}
     fieldOpt = field.currentField()
     effName = if props.name.len() > 0 then
         props.name
@@ -669,7 +676,7 @@ export fn Root<c>(props: ColorPickerRootProps<c>) -> c ! {Ui | e}
                 defaultHex: props.defaultHex,
                 defaultHsva: props.defaultHsva,
                 hsva: props.hsva,
-                controlledHsva: props.controlledHsva,
+                bindHsva: props.bindHsva,
                 onChange: props.onChange,
                 disabled: effDis,
                 readOnly: props.readOnly,
@@ -688,22 +695,23 @@ export fn Root<c>(props: ColorPickerRootProps<c>) -> c ! {Ui | e}
         disabled: ctrl.disabled.get(),
         testId: props.testId,
     }
-    scopeH = ColorPickerScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle ColorPickerScopeHandler(ctrl)
+        children()
     end)
     registerColorPickerAgent(ctrl)
-    res
 end
 
-export type ColorAreaProps<c> = {
+export type ColorAreaProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Area<c>(props: ColorAreaProps<c>) -> c ! {Ui, ColorPickerScope | e}
+export fn Area(
+    props: ColorAreaProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, ColorPickerScope | e}
     ctrl = ColorPickerScope.controller()
     buildAttrs = do
         c = ctrl.hsva()
@@ -725,17 +733,22 @@ export fn Area<c>(props: ColorAreaProps<c>) -> c ! {Ui, ColorPickerScope | e}
             ],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleAreaKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleAreaKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+        children,
+    )
 end
 
 export type ColorAreaThumbProps = {
@@ -789,17 +802,21 @@ export fn HueSlider(props: ColorSliderProps) ! {Ui, ColorPickerScope}
             ],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleHueKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleHueKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+    )
 end
 
 export fn AlphaSlider(props: ColorSliderProps) ! {Ui, ColorPickerScope}
@@ -825,17 +842,21 @@ export fn AlphaSlider(props: ColorSliderProps) ! {Ui, ColorPickerScope}
             ],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleAlphaKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleAlphaKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+    )
 end
 
 export type ColorInputProps = {
@@ -862,17 +883,21 @@ export fn Input(props: ColorInputProps) ! {Ui, ColorPickerScope}
             extraAttrs: [("type", "text"), ("data-hex", ctrl.hex())],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: Some(do |raw: String|
-            _ = ctrl.setHex(raw, "input-change", bt.InputSource.Keyboard)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: Some(do |raw: String|
+                    _ = ctrl.setHex(raw, "input-change", bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+    )
 end
 
 export type ColorSwatchProps = {
@@ -903,15 +928,19 @@ export fn Swatch(props: ColorSwatchProps) ! {Ui, ColorPickerScope}
             extraAttrs: [("type", "button"), ("data-color", props.color)],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.setHex(props.color, "swatch", bt.InputSource.Mouse)
-        end),
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = ctrl.setHex(props.color, "swatch", bt.InputSource.Mouse)
+                end),
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+    )
 end

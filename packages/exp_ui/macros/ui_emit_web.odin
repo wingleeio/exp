@@ -21,6 +21,9 @@ emit_web_component :: proc(ctx: ^m.Context, ir: ^Ui_Comp_IR, ui_debug: bool) {
 	if ir.uses_reconcile {
 		m.add_hygienic_import(ctx, "m_rec", "exp/ui/reconcile")
 	}
+	if ir.uses_ui_effect {
+		m.add_hygienic_import(ctx, "m_ui", "exp/ui")
+	}
 	if ui_debug {
 		m.add_hygienic_import(ctx, "m_dbg", "exp/ui/debug")
 		m.add_hygienic_import(ctx, "m_dbgw", "exp/ui/debug_web")
@@ -97,6 +100,21 @@ emit_web_component :: proc(ctx: ^m.Context, ir: ^Ui_Comp_IR, ui_debug: bool) {
 			m.cb_str(&cb, "    m_web.attachNode(")
 			m.cb_str(&cb, r_var)
 			m.cb_str(&cb, ")\n")
+		} else if root.kind == .Text {
+			t_var := m.ident_hygienic(ctx, "rt")
+			m.cb_str(&cb, "    ")
+			m.cb_str(&cb, t_var)
+			if root.text_is_stat {
+				m.cb_str(&cb, " = m_web.createText(")
+				m.cb_quoted(&cb, root.text_static)
+				m.cb_str(&cb, ")\n")
+			} else {
+				m.cb_str(&cb, " = m_web.createText(\"\")\n")
+				emit_web_text_binding(&wctx, &cb, root, t_var, "0", "    ", false)
+			}
+			m.cb_str(&cb, "    m_web.attachNode(")
+			m.cb_str(&cb, t_var)
+			m.cb_str(&cb, ")\n")
 		} else if root.kind == .Comp_Call {
 			m.cb_str(&cb, "    ")
 			m.cb_str(&cb, root.raw_src)
@@ -107,9 +125,28 @@ emit_web_component :: proc(ctx: ^m.Context, ir: ^Ui_Comp_IR, ui_debug: bool) {
 	m.set_replacement(ctx, m.cb_string(&cb), .Mixed_Site)
 }
 
+sanitize_ident_part :: proc(ctx: ^m.Context, name: string) -> string {
+	if len(name) == 0 {
+		return "comp"
+	}
+	cb: m.Code_Builder
+	m.code_builder_init(&cb, ctx, len(name))
+	for i := 0; i < len(name); i += 1 {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			m.cb_byte(&cb, c)
+		} else {
+			m.cb_byte(&cb, '_')
+		}
+	}
+	return m.cb_string(&cb)
+}
+
 hoist_web_template :: proc(wctx: ^Web_Emit_Ctx, root: ^Ui_Node) -> string {
 	ctx := wctx.ctx
-	tpl_var := m.ident_hygienic(ctx, "tpl")
+	fn_part := sanitize_ident_part(ctx, wctx.ir.fv.name)
+	tpl_prefix := strings.concatenate({"tpl_", fn_part}, ctx.arena)
+	tpl_var := m.ident_hygienic(ctx, tpl_prefix)
 	html_cb: m.Code_Builder
 	m.code_builder_init(&html_cb, ctx, 256)
 	serialize_web_tpl_node(&html_cb, root, wctx.ui_debug)
@@ -147,6 +184,10 @@ serialize_web_tpl_node :: proc(cb: ^m.Code_Builder, nd: ^Ui_Node, ui_debug: bool
 		m.cb_str(cb, "<!--exp:if-->")
 		return
 	}
+	if nd.kind == .Match_Branch {
+		m.cb_str(cb, "<!--exp:match-->")
+		return
+	}
 	if nd.kind != .Element {
 		return
 	}
@@ -163,6 +204,27 @@ serialize_web_tpl_node :: proc(cb: ^m.Code_Builder, nd: ^Ui_Node, ui_debug: bool
 	emit_tpl_static_attr(cb, "alt", nd.alt_prop)
 	emit_tpl_static_attr(cb, "type", nd.type_prop)
 	emit_tpl_static_attr(cb, "placeholder", nd.ph_prop)
+	if len(nd.styles) > 0 {
+		has_stat_style := false
+		for se in nd.styles {
+			if se.prop.present && se.prop.is_static && len(se.prop.static_val) > 0 {
+				has_stat_style = true
+				break
+			}
+		}
+		if has_stat_style {
+			m.cb_str(cb, " style=\"")
+			for se in nd.styles {
+				if se.prop.present && se.prop.is_static && len(se.prop.static_val) > 0 {
+					html_escape_into(cb, se.css_name)
+					m.cb_byte(cb, ':')
+					html_escape_into(cb, se.prop.static_val)
+					m.cb_byte(cb, ';')
+				}
+			}
+			m.cb_byte(cb, '"')
+		}
+	}
 	if nd.disabled_prop.present && nd.disabled_prop.is_static && nd.disabled_prop.static_val == "true" {
 		m.cb_str(cb, " disabled")
 	}
@@ -182,8 +244,22 @@ serialize_web_tpl_node :: proc(cb: ^m.Code_Builder, nd: ^Ui_Node, ui_debug: bool
 	if nd.is_void {
 		return
 	}
+	prev_tpl_was_text := false
 	for ch in nd.children {
-		serialize_web_tpl_node(cb, ch, ui_debug)
+		if node_in_tpl_dom(ch) {
+			if ch.kind == .Text {
+				if prev_tpl_was_text {
+					m.cb_str(cb, "<!---->")
+				}
+				serialize_web_tpl_node(cb, ch, ui_debug)
+				prev_tpl_was_text = true
+			} else {
+				serialize_web_tpl_node(cb, ch, ui_debug)
+				prev_tpl_was_text = false
+			}
+		} else {
+			serialize_web_tpl_node(cb, ch, ui_debug)
+		}
 	}
 	m.cb_str(cb, "</")
 	m.cb_str(cb, nd.html_tag)
@@ -191,7 +267,7 @@ serialize_web_tpl_node :: proc(cb: ^m.Code_Builder, nd: ^Ui_Node, ui_debug: bool
 }
 
 node_in_tpl_dom :: proc(nd: ^Ui_Node) -> bool {
-	if nd.kind == .Element || nd.kind == .If_Branch {
+	if nd.kind == .Element || nd.kind == .If_Branch || nd.kind == .Match_Branch {
 		return true
 	}
 	if nd.kind == .Text {
@@ -207,11 +283,16 @@ node_needs_web_work :: proc(nd: ^Ui_Node, in_row: bool, ui_debug: bool) -> bool 
 	if ui_debug && nd.kind == .Element {
 		return true
 	}
-	if nd.kind == .If_Branch || nd.kind == .For_Loop || nd.kind == .Comp_Call {
+	if nd.kind == .If_Branch || nd.kind == .Match_Branch || nd.kind == .For_Loop || nd.kind == .Comp_Call {
 		return true
 	}
 	if nd.kind != .Element {
 		return false
+	}
+	for se in nd.styles {
+		if se.prop.present && !se.prop.is_static {
+			return true
+		}
 	}
 	if (nd.class_prop.present && !nd.class_prop.is_static) ||
 		(nd.id_prop.present && !nd.id_prop.is_static) ||
@@ -297,6 +378,7 @@ emit_web_el_bindings :: proc(
 	}
 
 	cur_dom := ""
+	prev_tpl_was_text := false
 	for ch, i in nd.children {
 		if ch.kind == .For_Loop {
 			emit_web_for_loop(wctx, cb, ch, el_var, ind)
@@ -320,12 +402,18 @@ emit_web_el_bindings :: proc(
 		if len(cur_dom) == 0 {
 			m.cb_str(cb, " = m_web.firstChild(")
 			m.cb_str(cb, el_var)
+			m.cb_str(cb, ")\n")
+		} else if ch.kind == .Text && prev_tpl_was_text {
+			m.cb_str(cb, " = m_web.nextSibling(m_web.nextSibling(")
+			m.cb_str(cb, cur_dom)
+			m.cb_str(cb, "))\n")
 		} else {
 			m.cb_str(cb, " = m_web.nextSibling(")
 			m.cb_str(cb, cur_dom)
+			m.cb_str(cb, ")\n")
 		}
-		m.cb_str(cb, ")\n")
 		cur_dom = c_var
+		prev_tpl_was_text = (ch.kind == .Text)
 
 		if !node_needs_web_work(ch, in_row, wctx.ui_debug) {
 			continue
@@ -337,6 +425,8 @@ emit_web_el_bindings :: proc(
 			emit_web_text_binding(wctx, cb, ch, c_var, dbg_nid, ind, in_row)
 		} else if ch.kind == .If_Branch {
 			emit_web_if_branch(wctx, cb, ch, el_var, c_var, ind)
+		} else if ch.kind == .Match_Branch {
+			emit_web_match_branch(wctx, cb, ch, el_var, c_var, ind)
 		}
 	}
 }
@@ -426,6 +516,39 @@ emit_web_dynamic_props :: proc(
 		m.cb_str(cb, expr)
 		m.cb_str(cb, ")\n")
 	}
+	for se in nd.styles {
+		if !se.prop.present || se.prop.is_static {
+			continue
+		}
+		expr := apply_service_hoists(wctx.ir, se.prop.raw_src, ctx.arena)
+		val_str := expr if se.is_string else strings.concatenate({"\"{", expr, "}\""}, ctx.arena)
+		if se.prop.is_reactive {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_web.setCssVar(m_web.asEl(")
+			m.cb_str(cb, el_var)
+			m.cb_str(cb, "), ")
+			m.cb_quoted(cb, se.css_name)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, val_str)
+			m.cb_str(cb, ") end)\n")
+		} else {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "m_web.setCssVar(m_web.asEl(")
+			m.cb_str(cb, el_var)
+			m.cb_str(cb, "), ")
+			m.cb_quoted(cb, se.css_name)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, val_str)
+			m.cb_str(cb, ")\n")
+			if se.prop.erased_mask != 0 {
+				sc := strings.concatenate(
+					{"m_web.setCssVar(m_web.asEl(", el_var, "), \"", se.css_name, "\", ", val_str, ")"},
+					ctx.arena,
+				)
+				append(&wctx.sync_actions, Sync_Action{sig_mask = se.prop.erased_mask, code = sc})
+			}
+		}
+	}
 	if nd.oninput_prop.present {
 		m.cb_str(cb, ind)
 		m.cb_str(cb, "m_web.setOnInput(")
@@ -484,16 +607,29 @@ emit_web_text_binding :: proc(
 		m.cb_str(cb, "end)\n")
 		return
 	}
-	m.cb_str(cb, ind)
-	m.cb_str(cb, "m_web.setTextData(")
-	m.cb_str(cb, txt_var)
-	m.cb_str(cb, ", ")
-	m.cb_str(cb, expr)
-	m.cb_str(cb, ")\n")
 	if wctx.ui_debug && len(parent_dbg_nid) > 0 && !in_row {
+		tv := m.ident_hygienic(ctx, "tv")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, tv)
+		m.cb_str(cb, " = ")
+		m.cb_str(cb, expr)
+		m.cb_byte(cb, '\n')
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "m_web.setTextData(")
+		m.cb_str(cb, txt_var)
+		m.cb_str(cb, ", ")
+		m.cb_str(cb, tv)
+		m.cb_str(cb, ")\n")
 		m.cb_str(cb, ind)
 		m.cb_str(cb, "m_dbg.setNodeText(")
 		m.cb_str(cb, parent_dbg_nid)
+		m.cb_str(cb, ", ")
+		m.cb_str(cb, tv)
+		m.cb_str(cb, ")\n")
+	} else {
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "m_web.setTextData(")
+		m.cb_str(cb, txt_var)
 		m.cb_str(cb, ", ")
 		m.cb_str(cb, expr)
 		m.cb_str(cb, ")\n")
@@ -501,14 +637,23 @@ emit_web_text_binding :: proc(
 	if nd.erased_mask != 0 {
 		sc: m.Code_Builder
 		m.code_builder_init(&sc, ctx, 96)
-		m.cb_str(&sc, "m_web.setTextData(")
-		m.cb_str(&sc, txt_var)
-		m.cb_str(&sc, ", ")
-		m.cb_str(&sc, expr)
-		m.cb_byte(&sc, ')')
 		if wctx.ui_debug && len(parent_dbg_nid) > 0 && !in_row {
-			m.cb_str(&sc, "\n        m_dbg.setNodeText(")
+			tv2 := m.ident_hygienic(ctx, "tv")
+			m.cb_str(&sc, tv2)
+			m.cb_str(&sc, " = ")
+			m.cb_str(&sc, expr)
+			m.cb_str(&sc, "\n        m_web.setTextData(")
+			m.cb_str(&sc, txt_var)
+			m.cb_str(&sc, ", ")
+			m.cb_str(&sc, tv2)
+			m.cb_str(&sc, ")\n        m_dbg.setNodeText(")
 			m.cb_str(&sc, parent_dbg_nid)
+			m.cb_str(&sc, ", ")
+			m.cb_str(&sc, tv2)
+			m.cb_byte(&sc, ')')
+		} else {
+			m.cb_str(&sc, "m_web.setTextData(")
+			m.cb_str(&sc, txt_var)
 			m.cb_str(&sc, ", ")
 			m.cb_str(&sc, expr)
 			m.cb_byte(&sc, ')')
@@ -716,38 +861,140 @@ emit_web_if_branch :: proc(
 	m.cb_str(cb, "if ")
 	m.cb_str(cb, cond)
 	m.cb_str(cb, " then\n")
-	if len(nd.then_nodes) > 0 && nd.then_nodes[0].kind == .Element {
-		tv := hoist_web_template(wctx, nd.then_nodes[0])
-		nv := m.ident_hygienic(ctx, "bn")
+	if len(nd.then_nodes) > 0 {
 		sub := strings.concatenate({ind, "    "}, ctx.arena)
-		m.cb_str(cb, sub)
-		m.cb_str(cb, nv)
-		m.cb_str(cb, " = ")
-		m.cb_str(cb, tv)
-		m.cb_str(cb, ".clone()\n")
-		emit_web_el_bindings(wctx, cb, nd.then_nodes[0], nv, "0", sub, false, "", {})
-		m.cb_str(cb, sub)
-		m.cb_str(cb, "_ = m_web.insertBeforeRaw(")
-		m.cb_str(cb, parent_var)
-		m.cb_str(cb, ", ")
-		m.cb_str(cb, nv)
-		m.cb_str(cb, ", Some(")
-		m.cb_str(cb, anchor_var)
-		m.cb_str(cb, "))\n")
+		emit_web_insert_nodes(wctx, cb, nd.then_nodes, parent_var, anchor_var, sub)
 	}
-	if len(nd.else_nodes) > 0 && nd.else_nodes[0].kind == .Element {
+	if len(nd.else_nodes) > 0 {
 		m.cb_str(cb, ind)
 		m.cb_str(cb, "else\n")
-		tv := hoist_web_template(wctx, nd.else_nodes[0])
-		nv := m.ident_hygienic(ctx, "bn")
+		sub := strings.concatenate({ind, "    "}, ctx.arena)
+		emit_web_insert_nodes(wctx, cb, nd.else_nodes, parent_var, anchor_var, sub)
+	}
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "end\n")
+}
+
+emit_web_insert_nodes :: proc(
+	wctx: ^Web_Emit_Ctx,
+	cb: ^m.Code_Builder,
+	nodes: []^Ui_Node,
+	parent_var: string,
+	anchor_var: string,
+	ind: string,
+) {
+	ctx := wctx.ctx
+	for n in nodes {
+		if n.kind == .Element {
+			tv := hoist_web_template(wctx, n)
+			nv := m.ident_hygienic(ctx, "bn")
+			m.cb_str(cb, ind)
+			m.cb_str(cb, nv)
+			m.cb_str(cb, " = ")
+			m.cb_str(cb, tv)
+			m.cb_str(cb, ".clone()\n")
+			emit_web_el_bindings(wctx, cb, n, nv, "0", ind, false, "", {})
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_web.insertBeforeRaw(")
+			m.cb_str(cb, parent_var)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, nv)
+			m.cb_str(cb, ", Some(")
+			m.cb_str(cb, anchor_var)
+			m.cb_str(cb, "))\n")
+		} else if n.kind == .Text {
+			nv := m.ident_hygienic(ctx, "bt")
+			m.cb_str(cb, ind)
+			m.cb_str(cb, nv)
+			if n.text_is_stat {
+				m.cb_str(cb, " = m_web.createText(")
+				m.cb_quoted(cb, n.text_static)
+				m.cb_str(cb, ")\n")
+			} else {
+				m.cb_str(cb, " = m_web.createText(\"\")\n")
+				emit_web_text_binding(wctx, cb, n, nv, "0", ind, false)
+			}
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_web.insertBeforeRaw(")
+			m.cb_str(cb, parent_var)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, nv)
+			m.cb_str(cb, ", Some(")
+			m.cb_str(cb, anchor_var)
+			m.cb_str(cb, "))\n")
+		} else if n.kind == .Comp_Call {
+			nv := m.ident_hygienic(ctx, "bc")
+			m.cb_str(cb, ind)
+			m.cb_str(cb, nv)
+			m.cb_str(cb, " = m_web.captureNode(do ")
+			m.cb_str(cb, n.raw_src)
+			m.cb_str(cb, " end)\n")
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_web.insertBeforeRaw(")
+			m.cb_str(cb, parent_var)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, nv)
+			m.cb_str(cb, ", Some(")
+			m.cb_str(cb, anchor_var)
+			m.cb_str(cb, "))\n")
+		}
+	}
+}
+
+emit_web_match_branch :: proc(
+	wctx: ^Web_Emit_Ctx,
+	cb: ^m.Code_Builder,
+	nd: ^Ui_Node,
+	parent_var: string,
+	anchor_var: string,
+	ind: string,
+) {
+	ctx := wctx.ctx
+	scrut := apply_service_hoists(wctx.ir, nd.match_scrut, ctx.arena)
+	if nd.match_rx {
+		cur_n := m.ident_hygienic(ctx, "mn")
+		cur_d := m.ident_hygienic(ctx, "md")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, cur_n)
+		m.cb_str(cb, " = Ref.new(None)\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, cur_d)
+		m.cb_str(cb, " = Ref.new(None)\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "_ = m_ui.createRenderEffect(do\n")
 		sub := strings.concatenate({ind, "    "}, ctx.arena)
 		m.cb_str(cb, sub)
-		m.cb_str(cb, nv)
-		m.cb_str(cb, " = ")
-		m.cb_str(cb, tv)
-		m.cb_str(cb, ".clone()\n")
-		emit_web_el_bindings(wctx, cb, nd.else_nodes[0], nv, "0", sub, false, "", {})
+		m.cb_str(cb, "match ")
+		m.cb_str(cb, cur_d)
+		m.cb_str(cb, ".get() with Some(d) then d() None then () end\n")
 		m.cb_str(cb, sub)
+		m.cb_str(cb, "match ")
+		m.cb_str(cb, cur_n)
+		m.cb_str(cb, ".get() with Some(old) then m_web.removeNode(old) None then () end\n")
+		m.cb_str(cb, sub)
+		m.cb_str(cb, "m_ui.createRoot(do |disp: () -> Unit|\n")
+		sub2 := strings.concatenate({sub, "    "}, ctx.arena)
+		nv := m.ident_hygienic(ctx, "mv")
+		m.cb_str(cb, sub2)
+		m.cb_str(cb, nv)
+		m.cb_str(cb, " = match ")
+		m.cb_str(cb, scrut)
+		m.cb_str(cb, " with\n")
+		sub3 := strings.concatenate({sub2, "    "}, ctx.arena)
+		sub4 := strings.concatenate({sub3, "    "}, ctx.arena)
+		for arm in nd.match_arms {
+			m.cb_str(cb, sub3)
+			m.cb_str(cb, arm.pat_src)
+			if len(arm.guard_src) > 0 {
+				m.cb_str(cb, " if ")
+				m.cb_str(cb, apply_service_hoists(wctx.ir, arm.guard_src, ctx.arena))
+			}
+			m.cb_str(cb, " then\n")
+			emit_branch_render_node(wctx, cb, arm.nodes, sub4)
+		}
+		m.cb_str(cb, sub2)
+		m.cb_str(cb, "end\n")
+		m.cb_str(cb, sub2)
 		m.cb_str(cb, "_ = m_web.insertBeforeRaw(")
 		m.cb_str(cb, parent_var)
 		m.cb_str(cb, ", ")
@@ -755,6 +1002,40 @@ emit_web_if_branch :: proc(
 		m.cb_str(cb, ", Some(")
 		m.cb_str(cb, anchor_var)
 		m.cb_str(cb, "))\n")
+		m.cb_str(cb, sub2)
+		m.cb_str(cb, cur_n)
+		m.cb_str(cb, ".set(Some(")
+		m.cb_str(cb, nv)
+		m.cb_str(cb, "))\n")
+		m.cb_str(cb, sub2)
+		m.cb_str(cb, cur_d)
+		m.cb_str(cb, ".set(Some(disp))\n")
+		m.cb_str(cb, sub)
+		m.cb_str(cb, "end)\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "end)\n")
+		return
+	}
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "match ")
+	m.cb_str(cb, scrut)
+	m.cb_str(cb, " with\n")
+	sub := strings.concatenate({ind, "    "}, ctx.arena)
+	sub2 := strings.concatenate({sub, "    "}, ctx.arena)
+	for arm in nd.match_arms {
+		m.cb_str(cb, sub)
+		m.cb_str(cb, arm.pat_src)
+		if len(arm.guard_src) > 0 {
+			m.cb_str(cb, " if ")
+			m.cb_str(cb, apply_service_hoists(wctx.ir, arm.guard_src, ctx.arena))
+		}
+		m.cb_str(cb, " then\n")
+		if len(arm.nodes) == 0 {
+			m.cb_str(cb, sub2)
+			m.cb_str(cb, "()\n")
+		} else {
+			emit_web_insert_nodes(wctx, cb, arm.nodes, parent_var, anchor_var, sub2)
+		}
 	}
 	m.cb_str(cb, ind)
 	m.cb_str(cb, "end\n")
@@ -780,6 +1061,22 @@ emit_branch_render_node :: proc(wctx: ^Web_Emit_Ctx, cb: ^m.Code_Builder, nodes:
 		m.cb_str(cb, ind)
 		m.cb_str(cb, nv)
 		m.cb_byte(cb, '\n')
+	} else if first.kind == .Text {
+		if first.text_is_stat {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "m_web.createText(")
+			m.cb_quoted(cb, first.text_static)
+			m.cb_str(cb, ")\n")
+		} else {
+			nv := m.ident_hygienic(ctx, "bt")
+			m.cb_str(cb, ind)
+			m.cb_str(cb, nv)
+			m.cb_str(cb, " = m_web.createText(\"\")\n")
+			emit_web_text_binding(wctx, cb, first, nv, "0", ind, false)
+			m.cb_str(cb, ind)
+			m.cb_str(cb, nv)
+			m.cb_byte(cb, '\n')
+		}
 	} else if first.kind == .Comp_Call {
 		m.cb_str(cb, ind)
 		m.cb_str(cb, "m_web.captureNode(do ")
@@ -788,6 +1085,54 @@ emit_branch_render_node :: proc(wctx: ^Web_Emit_Ctx, cb: ^m.Code_Builder, nodes:
 	} else {
 		m.cb_str(cb, ind)
 		m.cb_str(cb, "m_web.createComment(\"exp:branch\")\n")
+	}
+}
+
+emit_web_for_row_build :: proc(
+	wctx: ^Web_Emit_Ctx,
+	cb: ^m.Code_Builder,
+	nd: ^Ui_Node,
+	row_tpl: string,
+	rv: string,
+	sub: string,
+) {
+	rn := nd.row_node
+	if rn.kind == .Element {
+		m.cb_str(cb, sub)
+		m.cb_str(cb, rv)
+		m.cb_str(cb, " = ")
+		m.cb_str(cb, row_tpl)
+		m.cb_str(cb, ".clone()\n")
+		if len(nd.del_clicks) > 0 {
+			m.cb_str(cb, sub)
+			m.cb_str(cb, "m_rec.setRowItem(")
+			m.cb_str(cb, rv)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, nd.item_name)
+			m.cb_str(cb, ")\n")
+		}
+		emit_web_el_bindings(wctx, cb, rn, rv, "0", sub, true, nd.item_name, nd.selector)
+	} else if rn.kind == .Text {
+		m.cb_str(cb, sub)
+		m.cb_str(cb, rv)
+		if rn.text_is_stat {
+			m.cb_str(cb, " = m_web.createText(")
+			m.cb_quoted(cb, rn.text_static)
+			m.cb_str(cb, ")\n")
+		} else {
+			m.cb_str(cb, " = m_web.createText(\"\")\n")
+			emit_web_text_binding(wctx, cb, rn, rv, "0", sub, true)
+		}
+	} else if rn.kind == .Comp_Call {
+		m.cb_str(cb, sub)
+		m.cb_str(cb, rv)
+		m.cb_str(cb, " = m_web.captureNode(do ")
+		m.cb_str(cb, rn.raw_src)
+		m.cb_str(cb, " end)\n")
+	} else {
+		m.cb_str(cb, sub)
+		m.cb_str(cb, rv)
+		m.cb_str(cb, " = m_web.createComment(\"exp:row\")\n")
 	}
 }
 
@@ -802,7 +1147,7 @@ emit_web_for_loop :: proc(
 	if nd.row_node == nil {
 		return
 	}
-	row_tpl := hoist_web_template(wctx, nd.row_node)
+	row_tpl := hoist_web_template(wctx, nd.row_node) if nd.row_node.kind == .Element else ""
 	iter_s := apply_service_hoists(wctx.ir, nd.iter_src, ctx.arena)
 
 	if nd.selector.present {
@@ -876,20 +1221,7 @@ emit_web_for_loop :: proc(
 			m.cb_byte(cb, '\n')
 		}
 		rv := m.ident_hygienic(ctx, "row")
-		m.cb_str(cb, sub)
-		m.cb_str(cb, rv)
-		m.cb_str(cb, " = ")
-		m.cb_str(cb, row_tpl)
-		m.cb_str(cb, ".clone()\n")
-		if len(nd.del_clicks) > 0 {
-			m.cb_str(cb, sub)
-			m.cb_str(cb, "m_rec.setRowItem(")
-			m.cb_str(cb, rv)
-			m.cb_str(cb, ", ")
-			m.cb_str(cb, nd.item_name)
-			m.cb_str(cb, ")\n")
-		}
-		emit_web_el_bindings(wctx, cb, nd.row_node, rv, "0", sub, true, nd.item_name, nd.selector)
+		emit_web_for_row_build(wctx, cb, nd, row_tpl, rv, sub)
 		m.cb_str(cb, sub)
 		m.cb_str(cb, rv)
 		m.cb_byte(cb, '\n')
@@ -913,20 +1245,7 @@ emit_web_for_loop :: proc(
 		m.cb_byte(cb, '\n')
 	}
 	rv := m.ident_hygienic(ctx, "row")
-	m.cb_str(cb, sub)
-	m.cb_str(cb, rv)
-	m.cb_str(cb, " = ")
-	m.cb_str(cb, row_tpl)
-	m.cb_str(cb, ".clone()\n")
-	if len(nd.del_clicks) > 0 {
-		m.cb_str(cb, sub)
-		m.cb_str(cb, "m_rec.setRowItem(")
-		m.cb_str(cb, rv)
-		m.cb_str(cb, ", ")
-		m.cb_str(cb, nd.item_name)
-		m.cb_str(cb, ")\n")
-	}
-	emit_web_el_bindings(wctx, cb, nd.row_node, rv, "0", sub, true, nd.item_name, nd.selector)
+	emit_web_for_row_build(wctx, cb, nd, row_tpl, rv, sub)
 	m.cb_str(cb, sub)
 	m.cb_str(cb, "_ = m_web.appendRaw(")
 	m.cb_str(cb, parent_var)

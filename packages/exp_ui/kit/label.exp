@@ -4,27 +4,33 @@
 import ui = "exp/ui"
 import kit = "./common"
 
-export type LabelProps<c> = {
+export type LabelProps = {
     id: String = ""
     htmlFor: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Root<c>(props: LabelProps<c>) -> c ! {Ui | e}
-    extra: List<(String, String)> = if props.htmlFor.len() > 0 then
-        [("for", props.htmlFor)]
+export fn Root(props: LabelProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    if kit.hasPartObserver() then
+        extra: List<(String, String)> = if props.htmlFor.len() > 0 then
+            [("for", props.htmlFor)]
+        else
+            []
+        end
+        attrs = kit.PartAttrs {
+            tag: "label",
+            slot: "label",
+            id: props.id,
+            className: props.class,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+        kit.emitChildren(attrs, children)
     else
-        []
+        cls = if props.class.len() > 0 then "exp-label {props.class}" else "exp-label" end
+        Ui.emitOpen("label", cls, props.id)
+        children()
+        Ui.emitClose("label")
     end
-    attrs = kit.PartAttrs {
-        tag: "label",
-        slot: "label",
-        id: props.id,
-        className: props.class,
-        testId: props.testId,
-        extraAttrs: extra,
-    }
-    kit.emitPart(attrs, props.children)
 end

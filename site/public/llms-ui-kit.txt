@@ -1,6 +1,6 @@
 # EXP UI Kit — Agent-Ready Portable Primitive Contract Index
 
-> Complete architectural reference and exact API contract index for all **58** portable
+> Complete architectural reference and exact declarative API contract index for all **58** portable
 > UI primitives in `packages/exp_ui/kit/`. Zero `web_dom` or `web/*` imports inside
 > `behaviors/` and `kit/` — compiles cleanly to T0, Web/JS, SSR, Headless, and Native
 > C99 Aether.
@@ -10,11 +10,12 @@
 ## 1. Portable Architecture
 
 EXP UI separates pure behavioral state machines and semantic rendering from platform host
-capabilities using ordinary EXP algebraic effects (`effect` + `handler` + `use handle`).
+capabilities using standard EXP algebraic effects (`effect` + `handler` + callee-supplied
+latent scopes).
 
 | Layer | Import Path | Role | Platform Dependencies |
 |---|---|---|---|
-| Core Signals & Ui Effect | `exp/ui` | `Signal<T>`, `computed`, `effect`, `untrack`, `Ui` effect (`emitOpen`, `emitText`, `emitClose`) | None (100% portable) |
+| Core Signals & Declarative Elements | `exp/ui` | `Signal<T>`, `computed`, `batch`, `untrack`, `#ui.component` (2-stage text normalization), `#ui.store`, mixed-entry elements (`ElProps`, `StyleProps`, `VoidProps`, `ImageProps`, `IconProps`, `InputProps`), hidden `Ui` renderer effect | None (100% portable) |
 | Behavior Types | `exp/ui/behaviors/types` | `InputSource`, `Side`, `Align`, `Orientation`, `Direction`, `Presentation`, `DismissReason`, `InitialFocus`, `FinalFocus`, `Rect`, `Size`, `ChangeDetails<r>`, `PlacementConfig`, `PlacementResult`, `PresencePhase`, `AnnouncePoliteness`, `KeyEvent` | None |
 | Host Effect Contracts | `exp/ui/behaviors/hosts` | `FocusHost`, `OverlayHost`, `AnnouncerHost`, `MediaHost`, `TimerHost` | None |
 | Focus Engine | `exp/ui/behaviors/focus` | `FocusScope` (touch-aware `initialFocus`, Tab trap, `finalFocus` fallback chain), `RovingFocus` (single tab stop, RTL mirroring, disabled skipping) | None |
@@ -22,7 +23,7 @@ capabilities using ordinary EXP algebraic effects (`effect` + `handler` + `use h
 | Selection Engine | `exp/ui/behaviors/selection` | `SelectionModel` (single/multi/shift-range), `TypeaheadBuffer`, `textMatch` (scoring + highlight spans), `AsyncOptionsState<T>` | None |
 | Interaction Engine | `exp/ui/behaviors/interaction` | `ShortcutSpec` (`parseShortcut`, `matchesKey`, `formatShortcut`, `formatAriaKeyshortcuts`), `DragState` + `nearestSnap`, `UndoHistory<T>`, `UserPreferences` | None |
 | Behaviors Facade | `exp/ui/behaviors` (`behaviors/mod.exp`) | Re-exports core behavior helpers | None |
-| Kit Foundation | `exp/ui/kit/common` | `nextKitId`/`resetKitIds`, `ControlledState<t>`, `ConfirmResult`, `PartAttrs`, `partSemanticAttrs`, `HostBundle`, `PartObserver`, `emitInteractivePart`/`emitPart`, `PrimitiveNodeInfo`, `AgentActionReq`/`AgentActionRes`, `snapshotPrimitiveNode`, `redactValue` | None |
+| Kit Foundation | `exp/ui/kit/common` | `nextKitId`/`resetKitIds`, `ControlledState<t>` (`resolveState` / `bindState`), shared non-Option `noop*` callbacks, `ConfirmResult`, `PartAttrs`, `partSemanticAttrs`, `HostBundle`, `PartObserver`, `emitPartLazy`/`emitChildren`, `PrimitiveNodeInfo`, `AgentActionReq`/`AgentActionRes`, `snapshotPrimitiveNode`, `redactValue` | None |
 | Semantic Agent Bridge | `exp/ui/agent` (`agent/mod.exp`) | `AgentBridge`, `AgentPolicy` (`allowAllPolicy`, `denyAllPolicy`, `customPolicy`), `snapshot()`, `snapshotOf()`, `snapshotJson()`, `act(steps)`, `traceJson()`, strict `[REDACTED]` privacy enforcement | None |
 | Headless Test Kit | `exp/ui/testing` (`testing/mod.exp`) | `UiTestSession`, `mount`, `rerender`, `clickByLabel`, `focusById`, `pressKey`, `pressKeyWith`, `typeText`, `act`, `advanceMs`, `flushFrames`, `assertAria`, `assertFocused`, `assertAnnounced` | None (sub-ms in `./build/exp test`) |
 | Target: Web | `exp/ui/targets/web` | `WebFocusHost`, `WebOverlayHost`, `WebAnnouncerHost`, `WebMediaHost`, `WebTimerHost` (plus factory `web*Host()`) | Browser DOM / `web_dom` |
@@ -33,209 +34,233 @@ capabilities using ordinary EXP algebraic effects (`effect` + `handler` + `use h
 
 ---
 
-## 2. Core EXP UI Kit Conventions
+## 2. Core Declarative EXP UI Kit Conventions
 
-### 2.1 Lexical Scopes (`use handle`) — Compile-Time Sub-Part Safety
-Compound primitives expose a lexical EXP `effect` scope (e.g., `DialogScope`, `SelectScope`,
-`CalendarScope`, `TreeScope`) passed into `Root { children: do |s| use handle s ... end }`.
-Calling a sub-part outside its `Root` is a **compile-time effect error** (never a runtime null crash).
+### 2.1 Mixed-Entry Trailing Callbacks & Callee-Supplied Lexical Scopes
+Compound primitives supply their lexical EXP `effect` scope (`DialogScope`, `SelectScope`,
+`FieldScope`, `FormScope`, `CalendarScope`, `TreeScope`, `WaterfallScope`, etc.) automatically
+to their trailing mixed-entry block — **zero `do |s| use handle s`**, **zero `children: do ... end`**,
+**zero `Ui.emitText(...)`**, and **zero `Some(onClick)`** boilerplate!
+
+Internal `*ScopeHandler` constructors are unexported; calling a sub-part outside its enclosing
+`Root` is still caught at **compile time** with `E0046` (unhandled effect).
 
 ```exp
+import ui = "exp/ui"
 import dialog = "exp/ui/kit/dialog"
-import button = "exp/ui/kit/button"
 
-dialog.Root {
-    id: "confirm-dlg",
-    children: do |dlgScope|
-        use handle dlgScope
-        dialog.Trigger { children: do Ui.emitText("Delete") end }
+#ui.component
+export fn DeleteProjectDialog(projectName: String)
+    dialog.Root {
+        dialog.Trigger { class: "btn-destructive", "Delete project" }
         dialog.Backdrop {}
         dialog.Content {
-            children: do
-                dialog.Title { children: do Ui.emitText("Delete project?") end }
-                dialog.Description { children: do Ui.emitText("Cannot be undone.") end }
-                dialog.Close { children: do Ui.emitText("Cancel") end }
-            end,
+            class: "rounded-xl bg-surface p-6",
+            dialog.Title { "Delete {projectName}?" }
+            dialog.Description { "This action cannot be undone." }
+            dialog.Close { "Cancel" }
         }
-    end,
-}
-```
-
-### 2.2 Ordinary EXP Control Flow (No `ui.For`, No `ui.Show`, No Unnecessary Macros)
-Render lists, conditionals, and variants using ordinary EXP `for`, `if`, and `match`:
-
-```exp
-for item in ctrl.visibleItems() do
-    tree.Item { item: item }
+    }
 end
 ```
 
-### 2.3 Unified Controlled / Uncontrolled State & `details.cancel()`
-Every stateful primitive uses `kit.ControlledState<T>` supporting:
-- Uncontrolled (`defaultValue`)
-- Two-way reactive `Signal<T>` binding (`value: Some(sig)`)
-- Controlled getter (`controlledValue: Some(do ... end)`) + `onChange(next, details)`
-- Cancellable transitions: calling `details.cancel()` on `bt.ChangeDetails<String>` aborts
-  state mutation consistently for user input, controller calls, AND `AgentBridge.act(...)`!
+### 2.2 2-Stage `#ui.component` Text Normalization & Ordinary EXP Control Flow
+Inside any `#ui.component` function, bare string literals (`"Save"`), interpolations
+(`"Count: {count.get()}"`), and `String`-typed expressions are normalized automatically into
+target-specialized text output (low-level `Ui.emit*` operations remain strictly internal).
+Render lists, branches, and matches using ordinary EXP `for`, `if`, and `match`:
+
+```exp
+import ui = "exp/ui"
+import tree = "exp/ui/kit/tree"
+
+#ui.component
+export fn FileTree(nodes: List<tree.TreeNodeSpec>)
+    tree.Root {
+        nodes: nodes,
+        ariaLabel: "Project files",
+        for item in tree.TreeScope.visibleItems() do
+            tree.Item { item: item, item.label }
+        end
+    }
+end
+```
+
+Zero-boilerplate declarative compositions work out of the box across every primitive:
+- `cal.Root { cal.Header { cal.PrevButton { "Previous" }, cal.Heading {}, cal.NextButton { "Next" } }, cal.AutoGrid {} }`
+- `dp.Root { label: "Publish date", ariaLabel: "Publish date", dp.Input {}, dp.Trigger { ui.icon { name: "calendar" }, "Calendar" }, dp.Clear { "Clear" }, dp.Content {} }`
+- `di.Root { order: di.DateOrder.Ymd, ariaLabel: "Launch date", di.Segment { segment: di.DateSegment.Year }, "-", di.Segment { segment: di.DateSegment.Month }, "-", di.Segment { segment: di.DateSegment.Day } }`
+- `form.Root { schema: ProjectCreate, onSubmit: body => createProject(body), field.Root { name: "name", field.Label { "Project name" }, field.Input { placeholder: "My project" }, field.Error {} }, form.Submit { "Create project" } }`
+
+### 2.3 Unified Controlled / Uncontrolled State, Two-Way `bind`, Non-Option Callbacks & `details.cancel()`
+Every stateful primitive uses `kit.ControlledState<T>` (`resolveState` / `bindState`) supporting:
+- **Uncontrolled**: `defaultValue` / `defaultOpen` / `defaultChecked` / `defaultPage` / `defaultDate`
+- **Two-way reactive `Signal<T>` binding**: `bind: Some(sig)` (or `bindOpen`, `bindSelected`, `bindFiles`, `bindTokens`, `bindDate`, `bindHsva`, `bindCrop`, `bindZoom`, `bindExpanded`)
+- **Controlled getter**: `value: Some(=> ...)` / `open: Some(=> ...)` / `checked: Some(=> ...)` + non-Option `onValueChange` / `onOpenChange` / `onCheckedChange`
+- **Optional escape hatch**: `controller: Some(ctrl)` when you need imperative methods (`openAsync`, `confirmAsync`, custom `cal.Grid`, `dialog.DetachedTrigger`, etc.)
+- **Cancellable transitions**: calling `details.cancel()` on `bt.ChangeDetails<String>` aborts state mutation consistently across user input, controller calls, and `AgentBridge.act(...)`.
 
 ### 2.4 Module-Level `close(...)` Naming
 Because `.close` as an instance method is reserved for affine resources in EXP, overlay and
 dismissible primitives expose `.dismiss(...)` on the controller struct and a module-level
-`export fn close(ctrl, ...)` helper (e.g., `dialog.close(...)`, `select.close(...)`,
-`date_picker.close(...)`, `popover.close(...)`, `menu.close(...)`, `drawer.close(...)`).
+`export fn close(ctrl, ...)` helper (e.g., `dialog.close(ctrl, reason)`, `drawer.close(ctrl, reason)`,
+`popover.close(ctrl, reason)`, `select.close(ctrl, reason, source)`, `date_picker.close(ctrl, reason, source)`,
+`menu.close(ctrl, reason, source)`).
 
 ### 2.5 Privacy by Default (`sensitive: Bool` -> `"[REDACTED]"`)
-- `password_input` is **ALWAYS** `sensitive: true` (hardcoded; plaintext is never placed in
+- `password_input` is **ALWAYS** `sensitive: true` (hardcoded; plaintext never appears in
   agent snapshots, action return values, event streams, or enclosing `FormController` state).
 - `otp_input` defaults to `sensitive: true`.
-- `input` (automatically when `type: "password"`) and `textarea` accept `sensitive: Bool`.
+- `input` (automatically when `type: "password"`), `field.Input`, and `textarea` accept `sensitive: Bool`.
 - `kit.snapshotPrimitiveNode` and `AgentBridge` enforce `[REDACTED]` masking in depth across
   `snapshot()`, `snapshotJson()`, `traceJson()`, and `events`.
 
-### 2.6 Accessibility Integrity
-Primitives NEVER fabricate fake `aria-label` or `alt` strings. `image` requires explicit
-caller-supplied `alt` or `decorative: true` (`aria-hidden="true"`, `role="presentation"`).
-`progress` omits `aria-valuenow` strictly while indeterminate (`value: None`).
+### 2.6 Compile-Time Accessibility Integrity (`E0078`, `W0011`)
+Primitives NEVER fabricate fake `aria-label` or `alt` strings. Phase 2B validation enforces:
+- `ui.image` and `image.Root` require non-empty `alt` or `decorative: true` (`E0078`).
+- `dialog.Content`, `alert_dialog.Content`, and `drawer.Content` require a `.Title` child or `ariaLabel` (`E0078`).
+- Form input roots inside `#ui.component` require an enclosing `field.Root` with `field.Label` or an explicit `ariaLabel`/`ariaLabelledBy` (`E0078`).
+- `progress` omits `aria-valuenow` strictly while indeterminate (`value: None`).
+- Reactive `for` loops over `ui.*` elements warn if missing `key:` (`W0011`).
 
 ---
 
 ## 3. Complete Index of All 58 Portable UI Primitives
 
-### A. Actions, Toggles & Selection Controls (10)
+### A. Controls (10)
 
 1. **`exp/ui/kit/button`** (`component: "button"`)
    - Controller: `ButtonController` (`buttonController`)
    - Parts: `Root`
-   - State / Features: `disabled`, `loading` (`aria-busy="true"`, `data-loading`), `focusableWhenDisabled`, Space/Enter activation
+   - Props / Features: `disabled`, `loading` (`aria-busy="true"`, `data-loading`), `focusableWhenDisabled`, non-Option `onClick: () -> Unit`, Space/Enter activation
    - Agent actions: `press`
 
 2. **`exp/ui/kit/toggle`** (`component: "toggle"`)
-   - Scope: `ToggleGroupScope`
-   - Controllers: `ToggleController` (`toggleController`), `ToggleGroupController` (`toggleGroupController`)
-   - Enums / Reasons: `ToggleReason` (`Click | Keyboard | Programmatic | Agent | GroupChange`), `ToggleGroupMode` (`Single | Multiple`)
-   - Parts: `Root`, `ToggleGroup`
-   - State / Features: `aria-pressed`, `data-pressed`, `RovingFocus` inside `ToggleGroup`
+   - Scope: `ToggleGroupScope` (callee-supplied by `Group` / `ToggleGroup`)
+   - Controllers: `ToggleController`, `ToggleGroupController`
+   - Enums: `ToggleReason`, `ToggleGroupMode` (`Single | Multiple`)
+   - Parts: `Group` (alias `ToggleGroup`), `Root`
+   - Props / Features: `defaultPressed`/`pressed`/`bind`/`onPressedChange`, `aria-pressed`, `data-pressed`, `RovingFocus` inside `Group`
    - Agent actions: `toggle`, `setPressed(pressed)`
 
 3. **`exp/ui/kit/checkbox`** (`component: "checkbox"`, `"checkbox-group"`)
-   - Scope: `CheckboxGroupScope`
+   - Scope: `CheckboxGroupScope` (callee-supplied by `Group` / `CheckboxGroup`)
    - Controllers: `CheckboxController`, `CheckboxGroupController`
-   - Enums / Reasons: `CheckState` (`Unchecked | Checked | Indeterminate`), `CheckboxReason`
-   - Parts: `Root`, `Indicator`, `CheckboxGroup`
-   - State / Features: Tri-state (`aria-checked="true|false|mixed"`), select-all/clear group coordination, `FieldScope`/`FormScope` wiring
+   - Enums: `CheckState` (`Unchecked | Checked | Indeterminate`), `CheckboxReason`
+   - Parts: `Group` (alias `CheckboxGroup`), `Root`, `Indicator`
+   - Props / Features: `defaultChecked`/`checked`/`bind`/`onCheckedChange`, tri-state (`aria-checked="true|false|mixed"`), group `defaultValue`/`value`/`bind`/`onValueChange`, `FieldScope`/`FormScope` wiring
    - Agent actions: `toggle`, `setChecked(state)` (item); `selectAll`, `clear`, `setValues(values...)` (group)
 
 4. **`exp/ui/kit/switch`** (`component: "switch"`)
    - Controller: `SwitchController`
-   - Enums / Reasons: `SwitchReason`
+   - Enums: `SwitchReason`
    - Parts: `Root`, `Thumb`
-   - State / Features: `role="switch"`, `aria-checked`, Space/Enter toggle, `FieldScope`/`FormScope` wiring
+   - Props / Features: `defaultChecked`/`checked`/`bind`/`onCheckedChange`, `role="switch"`, `aria-checked`, Space/Enter toggle, `FieldScope`/`FormScope` wiring
    - Agent actions: `toggle`, `setChecked(checked)`
 
 5. **`exp/ui/kit/radio`** (`component: "radio-group"`)
-   - Scope: `RadioGroupScope`
+   - Scope: `RadioGroupScope` (callee-supplied by `Root` / `Group`)
    - Controller: `RadioGroupController`
-   - Enums / Reasons: `RadioReason`
-   - Parts: `Group`, `Item`, `Indicator`
-   - State / Features: `role="radiogroup"`/`"radio"`, `RovingFocus` with follow-focus selection, `FieldScope`/`FormScope` wiring
+   - Enums: `RadioReason`
+   - Parts: `Root` (alias `Group`), `Item`, `Indicator`
+   - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, `role="radiogroup"`/`"radio"`, `RovingFocus` follow-focus selection, `FieldScope`/`FormScope` wiring
    - Agent actions: `setValue(value)`
 
 6. **`exp/ui/kit/segmented_control`** (`component: "segmented_control"`)
-   - Scope: `SegmentedScope`
+   - Scope: `SegmentedScope` (callee-supplied by `Root`)
    - Controller: `SegmentedController`
    - Parts: `Root`, `Item`, `Indicator`
-   - State / Features: Single-select radio/tab-like segmented bar with `RovingFocus`
+   - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, single-select segmented bar with `RovingFocus`
    - Agent actions: `setValue(value)`
 
 7. **`exp/ui/kit/slider`** (`component: "slider"`)
-   - Scope: `SliderScope`
+   - Scope: `SliderScope` (callee-supplied by `Root`)
    - Controller: `SliderController`
-   - Enums / Reasons: `SliderReason`
+   - Enums: `SliderReason`
    - Parts: `Root`, `Track`, `Range`, `Thumb`
-   - State / Features: Single & multi-thumb range values, `min`/`max`/`step`/`largeStep`, Arrow/PageUp/PageDown/Home/End, `role="slider"`, `aria-valuenow`/`min`/`max`
+   - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`/`onValueCommit`, single & multi-thumb range values, `min`/`max`/`step`/`largeStep`, Arrow/PageUp/PageDown/Home/End, `role="slider"`
    - Agent actions: `setValue(value, thumbIndex?)`
 
 8. **`exp/ui/kit/rating`** (`component: "rating"`)
-   - Scope: `RatingScope`
+   - Scope: `RatingScope` (callee-supplied by `Root`)
    - Controller: `RatingController`
-   - Enums / Reasons: `RatingReason`
-   - Parts: `Root`, `Item`
-   - State / Features: Star/step rating with half-step & clearable support, keyboard arrows & Home/End
+   - Enums: `RatingReason`
+   - Parts: `Root`, `Item` (`value: Float`)
+   - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, `max`, `allowHalf`, `deselectable`, keyboard arrows & Home/End
    - Agent actions: `setValue(value)`, `clear`
 
 9. **`exp/ui/kit/label`** (passive semantic label)
    - Parts: `Root` (`htmlFor`)
-   - State / Features: Accessible `<label for="...">` association
+   - Features: Accessible `<label for="...">` association
 
 10. **`exp/ui/kit/separator`** (passive semantic divider)
     - Parts: `Root`
-    - State / Features: `role="separator"` (or `role="none"` when decorative), `aria-orientation` (`horizontal` | `vertical`)
+    - Features: `role="separator"` (or `role="none"` when `decorative: true`), `aria-orientation` (`horizontal` | `vertical`)
 
 ---
 
 ### B. Forms, Text, Code, File & Token Inputs (9)
 
 11. **`exp/ui/kit/form`** (`component: "form"`, `"form-submit"`)
-    - Scope: `FormScope`
+    - Scope: `FormScope` (callee-supplied by `Root` and `RawRoot`)
     - Controller: `FormController` (`formController`)
-    - Parts: `Root`, `Submit`
-    - State / Features: Reactive `values`/`errors`/`submitting`/`dirty`/`touched` signals, `validate` hook, effect-polymorphic `submitWith`, `markSensitiveField` redaction
+    - Parts: `Root` (`schema: schema.Codec<t>`, typed `onSubmit: (t) -> Unit`), `RawRoot` (`Map<String, String>` values + `validate`/`onSubmit`), `Submit`
+    - Features: Reactive `values`/`errors`/`submitting`/`dirty`/`touched` signals, automatic `SchemaError.fieldErrors()` validation, `submitTyped`/`submitWith`, `markSensitiveField` redaction
     - Agent actions: `setField(name, value)`, `submit`, `reset` (form); `press` (submit)
 
 12. **`exp/ui/kit/field`** (form field coordination)
-    - Scope: `FieldScope`
-    - Context: `FieldContext` (`currentField`)
-    - Parts: `Root`, `Label`, `Description`, `Error`
-    - State / Features: Auto-wires deterministic `controlId`/`labelId`/`descId`/`errorId`, `aria-labelledby`, `aria-describedby`, `aria-invalid`, `aria-required`, and enclosing `FormScope`
+    - Scope: `FieldScope` (`field() -> FieldContext`, callee-supplied by `Root`)
+    - Parts: `Root`, `Label`, `Input`, `Description`, `Error`
+    - Features: Auto-wires deterministic `controlId`/`labelId`/`descId`/`errorId`, `aria-labelledby`, `aria-describedby`, `aria-invalid`, `aria-required`, built-in `field.Input`, and enclosing `FormScope`
 
 13. **`exp/ui/kit/input`** (`component: "input"`)
     - Controller: `InputController` (`inputController`)
-    - Parts: `Root`
-    - State / Features: Single-line text input, `clearable` (Escape clears), `FieldScope`/`FormScope` wiring, auto-`sensitive` when `type: "password"`
+    - Parts: `Root` (void)
+    - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, `clearable` (Escape clears), `FieldScope`/`FormScope` wiring, auto-`sensitive` when `type: "password"`
     - Agent actions: `setValue(value)`, `clear`
 
 14. **`exp/ui/kit/textarea`** (`component: "textarea"`)
     - Controller: `TextareaController` (`textareaController`), `computeRows(text, minRows, maxRows)`
     - Enums: `TextareaSubmitShortcut` (`None | Enter | ModEnter`)
-    - Parts: `Root`
-    - State / Features: Multiline `aria-multiline="true"`, auto-grow row calculation (`minRows`/`maxRows`), optional `submitShortcut`, `FieldScope`/`FormScope` wiring, `sensitive: Bool = false`
+    - Parts: `Root` (void)
+    - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, `aria-multiline="true"`, auto-grow (`minRows`/`maxRows`), non-Option `onSubmit`, `sensitive: Bool = false`
     - Agent actions: `setValue(value)`, `clear`
 
 15. **`exp/ui/kit/number_input`** (`component: "number-input"`)
-    - Scope: `NumberInputScope`
-    - Controller: `NumberInputController` (`numberInputController`), `NumberFormatConfig`, `formatNumber`, `parseNumber`
+    - Scope: `NumberInputScope` (callee-supplied by `Root`)
+    - Controller: `NumberInputController`, `NumberFormatConfig`, `formatNumber`, `parseNumber`
     - Parts: `Root`, `Input`, `Increment`, `Decrement`, `Scrubber`
-    - State / Features: `min`/`max`/`step`/`largeStep`/`smallStep`, ArrowUp/Down, Shift/Alt/PageUp/PageDown/Home/End, clamp-on-blur, `role="spinbutton"`, `aria-valuenow`/`min`/`max`
+    - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, `min: Option<Float>`/`max: Option<Float>`/`step`/`largeStep`/`smallStep`, clamp-on-blur, `role="spinbutton"`
     - Agent actions: `setValue(value)`, `increment`, `decrement`
 
 16. **`exp/ui/kit/password_input`** (`component: "password-input"`, **ALWAYS `sensitive: true`**)
-    - Scope: `PasswordScope`
-    - Controller: `PasswordController` (`passwordController`), `evaluatePasswordStrength`
+    - Scope: `PasswordScope` (callee-supplied by `Root`)
+    - Controller: `PasswordController`, `evaluatePasswordStrength`
     - Enums: `PasswordStrength` (`Empty | Weak | Fair | Good | Strong`)
     - Parts: `Root`, `Input`, `Toggle`, `StrengthMeter`
-    - State / Features: `revealed: Signal<Bool>` toggle (`type="password"`/`"text"`), strength meter, `FieldScope`/`FormScope` wiring, **strict `[REDACTED]` masking everywhere**
+    - Features: `revealed: Signal<Bool>` toggle, strength meter, `FieldScope`/`FormScope` wiring, **strict `[REDACTED]` masking everywhere**
     - Agent actions: `setValue(value)` (redacted), `toggleVisibility` (never leaks plaintext)
 
 17. **`exp/ui/kit/otp_input`** (`component: "otp-input"`, **`sensitive: true` by default**)
-    - Scope: `OtpScope`
-    - Controller: `OtpController` (`otpController`)
-    - Parts: `Root`, `Group`, `Slot`, `Separator`
-    - State / Features: N-digit (or alphanumeric) slots, auto-advance on entry, Backspace moves back, `paste(code)` full-code distribution, `onComplete(code)`, `FieldScope`/`FormScope` wiring
+    - Scope: `OtpScope` (callee-supplied by `Root`)
+    - Controller: `OtpController`
+    - Parts: `Root`, `Group`, `Slot`, `Separator` (void), `CustomSeparator` (children)
+    - Props / Features: `length`, `defaultValue`/`value`/`bind`/`onValueChange`, non-Option `onComplete`, auto-advance, Backspace rewind, `paste(code, source)`, `FieldScope`/`FormScope` wiring
     - Agent actions: `setCode(code)` (redacted by default), `clear`
 
 18. **`exp/ui/kit/file_input`** (`component: "file-input"`)
-    - Scope: `FileInputScope`
-    - Controller: `FileInputController` (`fileInputController`), `FileEntry`, `FileRejected`, `matchesAcceptTypes`
-    - Enums / Reasons: `FileRejectReason` (`TooLarge | InvalidType | TooManyFiles`)
-    - Parts: `Root`, `Dropzone`, `Trigger`, `List`, `Item`, `ItemRemove`
-    - State / Features: `maxFiles`, `maxSizeBytes`, `acceptTypes` (MIME, `type/*`, `.ext`), `dropFiles`/`pasteFiles`, `RovingFocus` file list + Delete/Backspace
+    - Scope: `FileInputScope` (callee-supplied by `Root`)
+    - Controller: `FileInputController`, `FileEntry`, `FileRejected`, `matchesAcceptTypes`
+    - Enums: `FileRejectReason` (`TooLarge | InvalidType | TooManyFiles`)
+    - Parts: `Root`, `Dropzone`, `Trigger`, `List`, `Item` (`file: FileEntry`), `ItemRemove` (`fileId: String`)
+    - Props / Features: `defaultFiles`/`files`/`bindFiles`/`onFilesChange`/`onReject`, `maxFiles`, `maxSizeBytes`, `acceptTypes` (MIME, `type/*`, `.ext`), `RovingFocus` file list
     - Agent actions: `addFiles(files...)`, `removeFile(fileId)`, `clear`
 
 19. **`exp/ui/kit/token_input`** (`component: "token-input"`)
-    - Scope: `TokenInputScope`
-    - Controller: `TokenInputController` (`tokenInputController`), `TokenItem`
-    - Parts: `Root`, `Token`, `TokenRemove`, `Input`
-    - State / Features: Editable text + removable tokens, duplicate guard, Backspace on empty input highlights then removes last token, ArrowLeft/Right across tokens, `FieldScope`/`FormScope` wiring
+    - Scope: `TokenInputScope` (callee-supplied by `Root`)
+    - Controller: `TokenInputController`, `TokenItem` (`tokenItem`)
+    - Parts: `Root`, `Token` (`token: TokenItem`), `TokenRemove` (`tokenId: String`), `Input`
+    - Props / Features: `defaultTokens`/`tokens`/`bindTokens`/`onTokensChange`, duplicate guard, two-step Backspace deletion, ArrowLeft/Right across tokens
     - Agent actions: `addToken(label, kind?)`, `removeToken(id)`, `setInput(text)`, `clear`
 
 ---
@@ -243,41 +268,41 @@ caller-supplied `alt` or `decorative: true` (`aria-hidden="true"`, `role="presen
 ### C. Date, Time & Color Pickers (5)
 
 20. **`exp/ui/kit/date_input`** (`component: "date-input"`)
-    - Scope: `DateInputScope`
-    - Controller: `DateInputController` (`dateInputController`), `CalendarDate`, pure Gregorian math (`isLeapYear`, `daysInMonth`, `dayOfWeek`, `compareDate`, `addDays`, `addMonths`, `formatIsoDate`, `parseIsoDate`)
+    - Scope: `DateInputScope` (callee-supplied by `Root`)
+    - Controller: `DateInputController`, `CalendarDate`, pure Gregorian math (`isLeapYear`, `daysInMonth`, `dayOfWeek`, `compareDate`, `addDays`, `addMonths`, `formatIsoDate`, `parseIsoDate`)
     - Enums: `DateSegment` (`Year | Month | Day`), `DateOrder` (`Ymd | Mdy | Dmy`)
-    - Parts: `Root`, `Segment`
-    - State / Features: Locale-ordered spinbutton segments, ArrowUp/Down clamping, ArrowLeft/Right navigation, numeric typing, `FieldScope`/`FormScope` wiring
+    - Parts: `Root`, `Segment` (void)
+    - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, locale-ordered spinbutton segments, ArrowUp/Down clamping, numeric typing
     - Agent actions: `setDate(isoDate)`
 
 21. **`exp/ui/kit/time_input`** (`component: "time-input"`)
-    - Scope: `TimeInputScope`
-    - Controller: `TimeInputController` (`timeInputController`), `ClockTime`, `formatTime`, `parseTime`
+    - Scope: `TimeInputScope` (callee-supplied by `Root`)
+    - Controller: `TimeInputController`, `ClockTime`, `formatTime`, `parseTime`
     - Enums: `TimeSegment` (`Hour | Minute | Second | DayPeriod`)
-    - Parts: `Root`, `Segment`
-    - State / Features: 12h/24h (`hour12`) + optional seconds, AM/PM toggle (`a`/`p`/click), ArrowUp/Down wrap/step, `FieldScope`/`FormScope` wiring
+    - Parts: `Root`, `Segment` (void)
+    - Props / Features: `defaultValue`/`value`/`bind`/`onValueChange`, `hour12`, `showSeconds`, AM/PM (`a`/`p`), ArrowUp/Down wrap
     - Agent actions: `setTime(time)`
 
 22. **`exp/ui/kit/calendar`** (`component: "calendar"`)
-    - Scope: `CalendarScope`
-    - Controller: `CalendarController` (`calendarController`), `DateRange`, `CalendarCell`, `buildMonthGrid(year, month, weekStartsOn)`
+    - Scope: `CalendarScope` (`controller()`, `monthCells()`, callee-supplied by `Root`)
+    - Controller: `CalendarController`, `DateRange`, `CalendarCell`, `buildMonthGrid(year, month, weekStartsOn)`
     - Enums: `CalendarMode` (`Single | Multiple | Range`)
-    - Parts: `Root`, `Header`, `PrevButton`, `NextButton`, `Heading`, `Grid`, `Cell`
-    - State / Features: 6x7 Gregorian grid, Arrow (±1d/±7d), PageUp/Down (±1m/±1y), Home/End (week bounds), `minDate`/`maxDate`/disabled dates, Escape cancels unfinished range
+    - Parts: `Root`, `Header`, `PrevButton`, `NextButton`, `Heading` (void), `AutoGrid` (void zero-boilerplate 6x7 grid), `Grid`, `Cell` (void), `CustomCell`
+    - Props / Features: `defaultSelected`/`selected`/`bindSelected`/`onSelectedChange`, `defaultRange`/`range`/`bindRange`/`onRangeChange`, Arrow/PageUp/PageDown/Home/End, `minDate`/`maxDate`/`isDateDisabled`
     - Agent actions: `selectDate(isoDate)`, `nextMonth`, `prevMonth`
 
 23. **`exp/ui/kit/date_picker`** (`component: "date-picker"`)
-    - Scope: `DatePickerScope`
-    - Controller: `DatePickerController` (`datePickerController`), module-level `close(ctrl, reason, source)`
-    - Parts: `Root`, `Input`, `Trigger`, `Content`, `Clear`
-    - State / Features: Composes `date_input` + `calendar` + adaptive overlay (`Presentation.Auto -> Sheet`), `PresenceMachine`, `DismissController`, Single & Range modes, `FieldScope`/`FormScope` wiring
+    - Scope: `DatePickerScope` (callee-supplied by `Root`; `CustomContent` supplies `CalendarScope`)
+    - Controller: `DatePickerController`, module-level `close(ctrl, reason, source)`
+    - Parts: `Root`, `Input` (void), `Trigger`, `Content` (void default calendar popover), `CustomContent` (children with `CalendarScope`), `Clear`
+    - Features: Composes `date_input` + `calendar` + adaptive overlay (`Presentation.Auto -> Sheet`), `PresenceMachine`, `DismissController`, Single & Range modes
     - Agent actions: `open`, `close`, `setDate(isoDate)`, `clear`
 
 24. **`exp/ui/kit/color_picker`** (`component: "color-picker"`)
-    - Scope: `ColorPickerScope`
-    - Controller: `ColorPickerController` (`colorPickerController`), `ColorRgba`, `ColorHsva`, pure color math (`rgbaToHsva`, `hsvaToRgba`, `formatHex`, `parseHex`, `formatRgb`, `formatHsl`)
-    - Parts: `Root`, `Area`, `AreaThumb`, `HueSlider`, `AlphaSlider`, `Input`, `Swatch`
-    - State / Features: 2D saturation/value drag + keyboard step (Shift = 10x), hue/alpha sliders, CSS hex parser (`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`), preset swatches
+    - Scope: `ColorPickerScope` (callee-supplied by `Root`)
+    - Controller: `ColorPickerController`, `ColorRgba`, `ColorHsva`, pure color math (`rgbaToHsva`, `hsvaToRgba`, `formatHex`, `parseHex`, `formatRgb`, `formatHsl`)
+    - Parts: `Root`, `Area`, `AreaThumb`, `HueSlider`, `AlphaSlider`, `Input`, `Swatch` (`color: String`)
+    - Props / Features: `defaultHex`/`defaultHsva`/`hsva`/`bindHsva`/`onChange`, 2D saturation/value drag + Shift 10x keyboard step, preset swatches
     - Agent actions: `setHex(hex)`, `setHsva(h, s, v, a?)`
 
 ---
@@ -285,127 +310,127 @@ caller-supplied `alt` or `decorative: true` (`aria-hidden="true"`, `role="presen
 ### D. Overlays, Dialogs, Popovers, Menus & Toasts (12)
 
 25. **`exp/ui/kit/dialog`** (`component: "dialog"`)
-    - Scope: `DialogScope`
-    - Controller: `DialogController<p, r>` (`dialogController`), `openAsync(payload) ! {Async}` (auto-closes on `Async.onCancel`), module-level `close`
+    - Scope: `DialogScope` (callee-supplied by `Root`)
+    - Controller: `DialogController<p, r>` (`dialogController`), `openAsync(payload: Option<p>) ! {Async}`, module-level `close(ctrl, reason)`
     - Enums: `DialogOutcome<r>` (`Resolved(value) | Dismissed(reason)`)
-    - Parts: `Root`, `Trigger`, `DetachedTrigger`, `Backdrop`, `Content`, `Title`, `Description`, `Close`
-    - State / Features: `FocusScope` (touch-aware `initialFocus`, Tab trap, `finalFocus` fallback), `DismissController`, `PresenceMachine`, top-layer modal/inert
+    - Parts: `Root`, `Trigger`, `DetachedTrigger` (standalone, takes `controller`), `Backdrop`, `Content`, `Title`, `Description`, `Close`
+    - Features: `defaultOpen`/`open`/`bind`/`onOpenChange`/`onDismissAttempt`, `FocusScope` Tab trap, `DismissController`, `PresenceMachine`, top-layer modal/inert
     - Agent actions: `open`, `close`
 
 26. **`exp/ui/kit/alert_dialog`** (`component: "alert-dialog"`)
-    - Scope: `AlertDialogScope`
-    - Controller: `AlertDialogController<p, r>`, `openAsync`/`confirmAsync ! {Async}`, module-level `close`
-    - Enums: `AlertDialogOutcome<r>`
-    - Parts: `Root`, `Trigger`, `Backdrop`, `Content`, `Title`, `Description`, `Action`, `Cancel`
-    - State / Features: `role="alertdialog"`, non-outside-dismissible modal confirmation, safe initial focus on `Cancel`
+    - Scope: `AlertDialogScope` (callee-supplied by `Root`)
+    - Controller: `AlertDialogController<p, r>`, `openAsync`/`confirmAsync(payload: Option<p>) -> ConfirmResult ! {Async}`, module-level `close(ctrl, reason)`
+    - Enums: `AlertDialogOutcome<r>` (`Confirmed(value) | Cancelled(reason)`)
+    - Parts: `Root`, `Trigger`, `Backdrop`, `Content`, `Title`, `Description`, `Action` (`destructive`, non-Option `onConfirm`), `Cancel`
+    - Features: `role="alertdialog"`, non-outside-dismissible modal confirmation, safe initial focus on `Cancel`
     - Agent actions: `open`, `cancel`, `confirm`
 
 27. **`exp/ui/kit/confirm`** (imperative async confirm service)
-    - Service: `ConfirmService` (`createConfirmService`, `createConfirm`), `ConfirmOptions`, `ConfirmResult`
-    - Parts: `Host`
-    - State / Features: Imperative `confirm(opts) -> ConfirmResult ! {Async}` backed by `alert_dialog` + `OverlayManager`, auto-dismisses on `Async.scope` cancellation/timeout
+    - Service: `ConfirmService` (`createConfirmService`, `createConfirm`, `.ask(ConfirmOptions) -> ConfirmResult ! {Async}`), `ConfirmOptions`, `ConfirmResult` (`Confirmed | Dismissed(reason)`)
+    - Parts: `Host` (`service: ConfirmService`)
+    - Features: Imperative async confirmation backed by `alert_dialog` + `OverlayManager`, auto-dismisses on `Async.scope` cancellation / `Async.timeout`
 
 28. **`exp/ui/kit/drawer`** (`component: "drawer"`)
-    - Scope: `DrawerScope`
-    - Controller: `DrawerController`, module-level `close`
-    - Enums: `DrawerEdge`, `DrawerOutcome`
+    - Scope: `DrawerScope` (callee-supplied by `Root`)
+    - Controller: `DrawerController<p, r>`, module-level `close(ctrl, reason)`
+    - Enums: `DrawerEdge` (`Bottom | Top | Left | Right`), `DrawerOutcome<r>`
     - Parts: `Root`, `Trigger`, `Backdrop`, `Content`, `Handle`, `Title`, `Description`, `Close`
-    - State / Features: Edge sheet (`Bottom`/`Top`/`Left`/`Right`), snap points + swipe velocity dismiss (`DragState`), `FocusScope`, `PresenceMachine`
+    - Features: Snap points (`snapPoints`, `defaultSnap: Option<Float>`, `bindSnap`) + swipe velocity dismiss (`DragState`), `FocusScope`, `PresenceMachine`
     - Agent actions: `open`, `close`, `snapTo(snapPoint)`
 
 29. **`exp/ui/kit/popover`** (`component: "popover"`)
-    - Scope: `PopoverScope`
-    - Controller: `PopoverController`, module-level `close`
-    - Enums: `PopoverOutcome`
-    - Parts: `Root`, `Trigger`, `DetachedTrigger`, `Anchor`, `Content`, `Arrow`, `Title`, `Description`, `Close`
-    - State / Features: `solvePosition`, `Presentation.Auto -> Sheet`, `DismissController`, `PresenceMachine`
+    - Scope: `PopoverScope` (callee-supplied by `Root`)
+    - Controller: `PopoverController<p, r>`, module-level `close(ctrl, reason)`
+    - Enums: `PopoverOutcome<r>`
+    - Parts: `Root`, `Trigger`, `DetachedTrigger` (standalone, takes `controller`), `Anchor`, `Content`, `Arrow`, `Title`, `Description`, `Close`
+    - Features: `solvePosition`, `Presentation.Auto -> Sheet`, `DismissController`, `PresenceMachine`
     - Agent actions: `open`, `close`
 
 30. **`exp/ui/kit/tooltip`** (`component: "tooltip"`)
-    - Scopes: `TooltipGroupScope`, `TooltipScope`
-    - Controllers: `TooltipGroupController`, `TooltipController`, module-level `close`
-    - Parts: `Group`, `Root`, `Trigger`, `Content`, `Arrow`
-    - State / Features: `role="tooltip"`, open/close delay + group warm-skip via `TimerHost`, Escape dismiss
+    - Scopes: `TooltipGroupScope` (callee-supplied by `Group`), `TooltipScope` (callee-supplied by `Root`)
+    - Controllers: `TooltipGroupController`, `TooltipController`, module-level `close(ctrl, reason)`
+    - Parts: `Group` (`openDelayMs`, `closeDelayMs`, `cooldownMs`), `Root`, `Trigger`, `Content`, `Arrow`
+    - Features: `role="tooltip"`, open/close delay + group warm-skip via `TimerHost`, Escape dismiss
     - Agent actions: `open`, `close`
 
 31. **`exp/ui/kit/hover_card`** (`component: "hover-card"`)
-    - Scope: `HoverCardScope`
-    - Controller: `HoverCardController`, module-level `close`
+    - Scope: `HoverCardScope` (callee-supplied by `Root`)
+    - Controller: `HoverCardController<p>`, module-level `close(ctrl, reason)`
     - Parts: `Root`, `Trigger`, `Content`, `Arrow`
-    - State / Features: Timed hover preview card via `TimerHost`, `solvePosition`, `DismissController`
+    - Features: Timed hover preview card via `TimerHost`, `solvePosition`, `DismissController`
     - Agent actions: `open`, `close`
 
 32. **`exp/ui/kit/menu`** (`component: "menu"`)
-    - Scopes: `MenuScope`, `MenuSubScope`, `MenuRadioScope`
-    - Controllers: `MenuController`, `MenuRadioController`, module-level `close`
+    - Scopes: `MenuScope`, `MenuSubScope`, `MenuRadioScope` (all callee-supplied)
+    - Controllers: `MenuController`, `MenuRadioController`, module-level `close(ctrl, reason, source)`
     - Enums: `MenuItemKind`
-    - Parts: `Root`, `Trigger`, `ContextTrigger`, `Content`, `Group`, `GroupLabel`, `Item`, `CheckboxItem`, `RadioGroup`, `RadioItem`, `Separator`, `Sub`, `SubTrigger`, `SubContent`
-    - State / Features: Dropdown & context menus, nested submenus, checkbox/radio items, keyboard arrows + typeahead
+    - Parts: `Root`, `Trigger`, `ContextTrigger`, `Content`, `Group`, `GroupLabel`, `Item` (non-Option `onSelect`), `CheckboxItem` (`bind`), `RadioGroup` (`bind`), `RadioItem`, `Separator`, `Sub`, `SubTrigger`, `SubContent`
+    - Features: Dropdown & context menus, nested submenus, checkbox/radio items, keyboard arrows + typeahead
     - Agent actions: `open`, `close`, `activateItem(value)`
 
 33. **`exp/ui/kit/menubar`** (`component: "menubar"`)
-    - Scopes: `MenubarScope`, `MenubarMenuScope`
-    - Controller: `MenubarController`, module-level `close`
-    - Parts: `Root`, `Menu`, `Trigger`, `Content`, `Item`
-    - State / Features: Desktop application menu bar (`role="menubar"`), horizontal ArrowLeft/Right across menus, vertical navigation within open menu
+    - Scopes: `MenubarScope` (by `Root`), `MenubarMenuScope` (by `Menu`)
+    - Controller: `MenubarController`, module-level `close(ctrl, reason, source)`
+    - Parts: `Root`, `Menu` (`value: String`), `Trigger`, `Content`, `Item`
+    - Features: Desktop application menu bar (`role="menubar"`), horizontal ArrowLeft/Right across menus, vertical navigation within open menu
     - Agent actions: `openMenu(id)`, `close`
 
 34. **`exp/ui/kit/trigger_menu`** (`component: "trigger_menu"`)
-    - Scope: `TriggerMenuScope`
-    - Controller: `TriggerMenuController`, `TriggerRule`, `TriggerMatch`, `TriggerInsertion`, `TriggerOption`, module-level `close`
-    - Parts: `Root`, `Input`, `Content`, `Item`, `Empty`
-    - State / Features: Inline `@mention` / `/command` trigger detection at caret with fuzzy filtering and insertion
+    - Scope: `TriggerMenuScope` (callee-supplied by `Root`)
+    - Controller: `TriggerMenuController`, `TriggerRule`, `TriggerMatch`, `TriggerInsertion`, `TriggerOption`, module-level `close(ctrl, reason, source)`
+    - Parts: `Root`, `Input`, `Content`, `Item` (`value`, `trigger`, `label`, `insertText`), `Empty`
+    - Features: Inline `@mention` / `/command` trigger detection at caret with fuzzy filtering and insertion
     - Agent actions: `selectSuggestion(value)`, `close`
 
 35. **`exp/ui/kit/toast`** (accessible notification queue)
-    - Store: `ToastStore` (`toastStore`, `createToastStore`), `info`/`success`/`warning`/`error`/`dismiss`/`dismissAll`
+    - Store: `ToastStore` (`toastStore`, `createToastStore`), `.info`/`.success`/`.warning`/`.error`/`.dismiss`/`.dismissAll`
     - Enums: `ToastLevel` (`Info | Success | Warning | Error`)
-    - Parts: `Viewport`
-    - State / Features: Timed auto-dismiss via `TimerHost`, `AnnouncerHost` (`Polite` for Info/Success/Warning, `Assertive` for Error)
+    - Parts: `Viewport` (`store: ToastStore`)
+    - Features: Timed auto-dismiss via `TimerHost`, `AnnouncerHost` (`Polite` for Info/Success/Warning, `Assertive` for Error)
 
 36. **`exp/ui/kit/overlays`** (overlay stack host)
-    - Scope: `OverlayStackScope`
-    - Manager: `OverlayManager` (`createOverlayManager`), `OverlayItem`
-    - Parts: `OverlayHost`, `renderOverlayHost`
-    - State / Features: Renders stacked imperative overlays & active toast viewport using ordinary EXP `for` loops
+    - Scope: `OverlayStackScope` (callee-supplied by `OverlayHost`)
+    - Manager: `OverlayManager` (`createOverlayManager`), `OverlayItem` (`overlayItem`)
+    - Parts: `OverlayHost` (`manager: Option<OverlayManager> = None`), `renderOverlayHost`
+    - Features: Renders stacked imperative overlays & active toast viewport using ordinary EXP `for` loops
 
 ---
 
 ### E. Collections, Search & Selection Lists (5)
 
 37. **`exp/ui/kit/select`** (`component: "select"`)
-    - Scope: `SelectScope`
-    - Controller: `SelectController` (`selectController`), `SelectOption`, module-level `close`
-    - Parts: `Root`, `Trigger`, `Value`, `Content`, `Group`, `GroupLabel`, `Item`, `ItemIndicator`
-    - State / Features: Single & multiple selection, Arrow/Home/End/Enter/Space/Escape, `TypeaheadBuffer`, `solvePosition` + `Auto -> Sheet`, `FieldScope` wiring
+    - Scope: `SelectScope` (callee-supplied by `Root`)
+    - Controller: `SelectController`, `SelectOption` (`option`), module-level `close(ctrl, reason, source)`
+    - Parts: `Root`, `Trigger`, `Value`, `Content`, `Group`, `GroupLabel`, `Item`, `ItemIndicator` (`value: String`)
+    - Features: `defaultValue`/`value`/`bind`/`onValueChange`, single & multiple selection, `TypeaheadBuffer`, `solvePosition` + `Auto -> Sheet`, `FieldScope` wiring
     - Agent actions: `open`, `close`, `setValue(value)`, `clear`
 
 38. **`exp/ui/kit/combobox`** (`component: "combobox"`)
-    - Scope: `ComboboxScope`
-    - Controller: `ComboboxController`, module-level `close`
+    - Scope: `ComboboxScope` (callee-supplied by `Root`)
+    - Controller: `ComboboxController`, module-level `close(ctrl, reason, source)`
     - Parts: `Root`, `Input`, `Trigger`, `Clear`, `Content`, `Group`, `GroupLabel`, `Item`, `Empty`
-    - State / Features: Searchable single/multi select with `textMatch` filtering, `AsyncOptionsState<T>`, `FieldScope` wiring
+    - Features: Searchable single/multi select with `textMatch` filtering, `AsyncOptionsState<T>`, `bind` / `bindQuery`, `FieldScope` wiring
     - Agent actions: `setQuery(query)`, `select(value)`, `clear`, `open`, `close`
 
 39. **`exp/ui/kit/autocomplete`** (`component: "autocomplete"`)
-    - Scope: `AutocompleteScope`
-    - Controller: `AutocompleteController`, `AutocompleteSuggestion`, module-level `close`
+    - Scope: `AutocompleteScope` (callee-supplied by `Root`)
+    - Controller: `AutocompleteController`, `AutocompleteSuggestion`, module-level `close(ctrl, reason, source)`
     - Parts: `Root`, `Input`, `Content`, `Item`, `Empty`
-    - State / Features: Free-form text input with ranked `textMatch` suggestions and inline completion
+    - Features: Free-form text input with ranked `textMatch` suggestions and inline completion
     - Agent actions: `setValue(value)`, `selectSuggestion(value)`
 
 40. **`exp/ui/kit/listbox`** (`component: "listbox"`)
-    - Scope: `ListboxScope`
+    - Scope: `ListboxScope` (callee-supplied by `Root`)
     - Controller: `ListboxController`
-    - Parts: `Root`, `Group`, `GroupLabel`, `Option`
-    - State / Features: Standalone `role="listbox"`, single/multi/shift-range `SelectionModel`, `TypeaheadBuffer`
+    - Parts: `Root`, `Group`, `GroupLabel`, `Option` (alias `Item`)
+    - Features: Standalone `role="listbox"`, single/multi/shift-range `SelectionModel`, `TypeaheadBuffer`
     - Agent actions: `select(value)`, `toggle(value)`, `clear`
 
 41. **`exp/ui/kit/command`** (`component: "command"`)
-    - Scope: `CommandScope`
+    - Scope: `CommandScope` (callee-supplied by `Root`)
     - Controller: `CommandController`
-    - Parts: `Root`, `Input`, `List`, `Page`, `Group`, `Item`, `Empty`
-    - State / Features: Command palette with `textMatch` ranking, nested page stack (`pushPage`/`popPage`), keyboard execution
+    - Parts: `Root`, `Input`, `List`, `Page`, `Group` (`heading: String`), `Item` (`id`, `label`, `shortcut`, non-Option `onSelect`), `Empty`
+    - Features: Command palette with `textMatch` ranking, nested page stack (`pushPage`/`popPage`), keyboard execution
     - Agent actions: `setQuery(query)`, `runCommand(id)`, `pushPage(page)`, `popPage`
 
 ---
@@ -413,69 +438,69 @@ caller-supplied `alt` or `decorative: true` (`aria-hidden="true"`, `role="presen
 ### F. Disclosure, Navigation & Layout (9)
 
 42. **`exp/ui/kit/accordion`** (`component: "accordion"`)
-    - Scope: `AccordionScope`
+    - Scope: `AccordionScope` (callee-supplied by `Root`)
     - Controller: `AccordionController`
-    - Enums: `AccordionMode`
-    - Parts: `Root`, `Item`, `Header`, `Trigger`, `Content`
-    - State / Features: Single/multiple collapsible sections, `PresenceMachine`, Arrow/Home/End trigger navigation
+    - Enums: `AccordionMode` (`Single | Multiple`)
+    - Parts: `Root` (`defaultValue`/`value`/`bind`/`onValueChange`), `Item`, `Header`, `Trigger`, `Content`
+    - Features: Single/multiple collapsible sections, `PresenceMachine`, Arrow/Home/End trigger navigation
     - Agent actions: `toggle(value)`, `expand(value)`, `collapse(value)`
 
 43. **`exp/ui/kit/collapsible`** (`component: "collapsible"`)
-    - Scope: `CollapsibleScope`
-    - Controller: `CollapsibleController`, module-level `close`
+    - Scope: `CollapsibleScope` (callee-supplied by `Root`)
+    - Controller: `CollapsibleController`, module-level `close(ctrl, source)`
     - Parts: `Root`, `Trigger`, `Content`
-    - State / Features: Single disclosure panel with `PresenceMachine` and `aria-expanded`
+    - Features: Single disclosure panel with `PresenceMachine` and `aria-expanded`
     - Agent actions: `toggle`, `open`, `close`
 
 44. **`exp/ui/kit/tabs`** (`component: "tabs"`)
-    - Scope: `TabsScope`
+    - Scope: `TabsScope` (callee-supplied by `Root`)
     - Controller: `TabsController`
     - Enums: `TabsActivation` (`Automatic | Manual`)
     - Parts: `Root`, `List`, `Trigger`, `Indicator`, `Content`
-    - State / Features: `role="tablist"`/`"tab"`/`"tabpanel"`, horizontal/vertical `RovingFocus`, automatic or manual activation
+    - Features: `role="tablist"`/`"tab"`/`"tabpanel"`, horizontal/vertical `RovingFocus`, automatic or manual activation
     - Agent actions: `setValue(value)`
 
 45. **`exp/ui/kit/navigation_menu`** (`component: "navigation_menu"`)
-    - Scope: `NavMenuScope`
-    - Controller: `NavMenuController`, module-level `close`
-    - Parts: `Root`, `List`, `Item`, `Trigger`, `Content`, `Link`, `Viewport`, `Indicator`
-    - State / Features: Site navigation bar with timed hover/focus content panels and Escape dismiss
+    - Scope: `NavMenuScope` (callee-supplied by `Root`)
+    - Controller: `NavMenuController`, module-level `close(ctrl, reason, source)`
+    - Parts: `Root`, `List`, `Item` (`value`), `Trigger` (`value`), `Content` (`value`), `Link`, `Viewport` (children container), `Indicator`
+    - Features: Site navigation bar with timed hover/focus content panels and Escape dismiss
     - Agent actions: `openItem(id)`, `close`
 
 46. **`exp/ui/kit/toolbar`** (`component: "toolbar"`, `"toolbar-button"`, `"toolbar-link"`)
-    - Scope: `ToolbarScope`
+    - Scope: `ToolbarScope` (callee-supplied by `Root`)
     - Controller: `ToolbarController`
     - Parts: `Root`, `Button`, `Link`, `Separator`, `Group`
-    - State / Features: `role="toolbar"`, single-tab-stop `RovingFocus` across buttons & links
+    - Features: `role="toolbar"`, single-tab-stop `RovingFocus` across buttons & links
     - Agent actions: `focusNext`, `focusPrev`, `focusFirst`, `focusLast` (toolbar); `press` (button/link)
 
 47. **`exp/ui/kit/resizable`** (`component: "resizable"`)
-    - Scope: `ResizableScope`
+    - Scope: `ResizableScope` (callee-supplied by `Root` / `Group`)
     - Controller: `ResizableController`
-    - Parts: `Group`, `Panel`, `Handle`
-    - State / Features: Multi-pane split layout with min/max size constraints, collapsible panels, `role="separator"` drag & keyboard resizing
+    - Parts: `Group` (alias `Root`), `Panel`, `Handle` (`index: Int = 0`)
+    - Features: Multi-pane split layout with min/max size constraints, collapsible panels, `role="separator"` drag & keyboard resizing
     - Agent actions: `resize(panelId, size)`, `collapse(panelId)`, `expand(panelId)`
 
 48. **`exp/ui/kit/scroll_area`** (`component: "scroll_area"`)
-    - Scope: `ScrollAreaScope`
+    - Scope: `ScrollAreaScope` (callee-supplied by `Root`)
     - Controller: `ScrollAreaController`
     - Parts: `Root`, `Viewport`, `Scrollbar`, `Thumb`, `Corner`
-    - State / Features: Portable scroll offset/viewport/content geometry, thumb ratio & scroll-to helpers
+    - Features: Portable scroll offset/viewport/content geometry, thumb ratio & scroll-to helpers
     - Agent actions: `scrollToTop`, `scrollToBottom`
 
 49. **`exp/ui/kit/pagination`** (`component: "pagination"`)
-    - Scope: `PaginationScope`
-    - Controller: `PaginationController` (`paginationController`), `computePageRange(current, total, siblingCount, boundaryCount)`
+    - Scope: `PaginationScope` (callee-supplied by `Root`)
+    - Controller: `PaginationController`, `computePageRange(current, total, siblingCount, boundaryCount)`
     - Enums: `PageToken` (`PageNum(page) | Ellipsis`)
-    - Parts: `Root`, `Prev`, `Next`, `Item`, `Ellipsis`
-    - State / Features: Constant-width ellipsis range, `aria-current="page"`, first/last/prev/next clamping
+    - Parts: `Root` (`totalPages`, `defaultPage`, `page`, `bind`), `List`, `Prev`, `Next`, `Item`, `Ellipsis`
+    - Features: Constant-width ellipsis range, `aria-current="page"`, first/last/prev/next clamping
     - Agent actions: `goToPage(page)`, `next`, `prev`
 
 50. **`exp/ui/kit/carousel`** (`component: "carousel"`)
-    - Scope: `CarouselScope`
-    - Controller: `CarouselController` (`carouselController`)
+    - Scope: `CarouselScope` (callee-supplied by `Root`)
+    - Controller: `CarouselController`
     - Parts: `Root`, `Viewport`, `Slide`, `Prev`, `Next`, `Dots`, `Dot`
-    - State / Features: Loop/clamp navigation, `aria-roledescription="carousel"`, Arrow/Home/End + RTL support, `autoPlayMs` via `TimerHost` auto-pausing on hover, focus, and `MediaHost.prefersReducedMotion()`
+    - Features: Loop/clamp navigation, `aria-roledescription="carousel"`, Arrow/Home/End + RTL support, `autoPlayMs` via `TimerHost` auto-pausing on hover, focus, and `MediaHost.prefersReducedMotion()`
     - Agent actions: `next`, `prev`, `goTo(index)`
 
 ---
@@ -483,66 +508,66 @@ caller-supplied `alt` or `decorative: true` (`aria-hidden="true"`, `role="presen
 ### G. Media & Status Indicators (5)
 
 51. **`exp/ui/kit/avatar`** (loading-aware avatar)
-    - Scope: `AvatarScope`
-    - Controller: `AvatarController` (`avatarController`)
+    - Scope: `AvatarScope` (callee-supplied by `Root`)
+    - Controller: `AvatarController`
     - Enums: `ImageLoadStatus` (`Idle | Loading | Loaded | Error`)
     - Parts: `Root`, `Image`, `Fallback`
-    - State / Features: Shows `Fallback` while loading or on error; optional `delayMs` via `TimerHost` prevents fallback flash on fast loads
+    - Features: Shows `Fallback` while loading or on error; optional `delayMs` via `TimerHost` prevents fallback flash on fast loads
 
 52. **`exp/ui/kit/image`** (accessible image with fallback & retry)
-    - Scope: `ImageScope`
-    - Controller: `ImageController` (`imageController`)
+    - Scope: `ImageScope` (callee-supplied by `Container`)
+    - Controller: `ImageController`
     - Enums: `ImageLoadStatus` (`Idle | Loading | Loaded | Error`)
-    - Parts: `Root`, `Fallback`
-    - State / Features: Load status signal, aspect ratio metadata, `retry()`/`reset()`, explicit `alt` or `decorative: true` contract (never fabricates fake `alt`)
+    - Parts: `Container` (scoped wrapper for `Fallback`), `Root` (standalone void image), `Fallback`
+    - Features: Load status signal, aspect ratio metadata, `retry()`/`reset()`, explicit `alt` or `decorative: true` contract (never fabricates fake `alt`)
 
 53. **`exp/ui/kit/image_cropper`** (`component: "image-cropper"`)
-    - Scope: `CropperScope`
-    - Controller: `CropperController` (`cropperController`), `CropRect`, `clampCropRect`
+    - Scope: `CropperScope` (callee-supplied by `Root`)
+    - Controller: `CropperController`, `CropRect`, `clampCropRect`
     - Enums: `CropHandle` (`TopLeft | Top | TopRight | Right | BottomRight | Bottom | BottomLeft | Left`)
-    - Parts: `Root`, `Canvas`, `Selection`, `Handle`
-    - State / Features: Move & handle resize clamped to image bounds + optional `aspectRatio`, pan/zoom (`minZoom`/`maxZoom`), Arrow + Shift (10px) keyboard nudge
+    - Parts: `Root`, `Canvas`, `Selection`, `Handle` (`edge: CropHandle`)
+    - Features: Move & handle resize clamped to image bounds + optional `aspectRatio`, pan/zoom (`minZoom`/`maxZoom`), Arrow + Shift (10px) keyboard nudge
     - Agent actions: `setCrop(x, y, width, height)`, `setZoom(zoom)`, `reset`
 
 54. **`exp/ui/kit/progress`** (`component: "progress"`, read-only)
-    - Scope: `ProgressScope`
-    - Controller: `ProgressController` (`progressController`)
+    - Scope: `ProgressScope` (callee-supplied by `Root`)
+    - Controller: `ProgressController`
     - Enums: `ProgressState` (`Indeterminate | Loading | Complete`)
-    - Parts: `Root`, `Track`, `Indicator`
-    - State / Features: `value: Option<Float>` (`None` = indeterminate), `role="progressbar"`, **`aria-valuenow` strictly omitted when indeterminate**, percentage calculation
+    - Parts: `Root` (`value: Option<Float>`, `readValue`, `bind: Option<ui.Signal<Option<Float>>>`), `Track`, `Indicator`
+    - Features: `role="progressbar"`, **`aria-valuenow` strictly omitted when indeterminate (`None`)**, percentage calculation
 
 55. **`exp/ui/kit/meter`** (`component: "meter"`, read-only)
-    - Scope: `MeterScope`
-    - Controller: `MeterController` (`meterController`), `evaluateMeterOptimum`
+    - Scope: `MeterScope` (callee-supplied by `Root`)
+    - Controller: `MeterController`, `evaluateMeterOptimum`
     - Enums: `MeterOptimum` (`Optimal | Suboptimal | EvenLessOptimal`)
-    - Parts: `Root`, `Track`, `Indicator`
-    - State / Features: `role="meter"`, `value`/`min`/`max`/`low`/`high`/`optimum`, exact HTML `<meter>` optimum-zone evaluation
+    - Parts: `Root` (`value: Float`, `min`, `max`, `low: Option<Float>`, `high: Option<Float>`, `optimum: Option<Float>`), `Track`, `Indicator`
+    - Features: `role="meter"`, exact HTML `<meter>` optimum-zone evaluation
 
 ---
 
 ### H. Data, Hierarchy & IDE Diagnostics (3)
 
 56. **`exp/ui/kit/tree`** (`component: "tree"`)
-    - Scope: `TreeScope`
-    - Controller: `TreeController` (`treeController`), `TreeNodeSpec`, `VisibleTreeItem`, `flattenVisibleTree`
+    - Scope: `TreeScope` (`controller()`, `visibleItems()`, callee-supplied by `Root`)
+    - Controller: `TreeController`, `TreeNodeSpec`, `VisibleTreeItem`, `flattenVisibleTree`
     - Enums: `TreeSelectionMode` (`Single | Multiple | None`)
-    - Parts: `Root`, `Item`, `Branch`, `BranchTrigger`, `BranchContent`
-    - State / Features: Full WAI-ARIA TreeView: ArrowDown/Up visible traversal, ArrowRight expands or enters first child, ArrowLeft collapses or jumps to parent, Home/End, `TypeaheadBuffer`, single/multi selection, `aria-expanded`/`aria-level`/`aria-selected`
+    - Parts: `Root`, `Item`, `LeafItem`, `Branch`, `BranchTrigger`, `BranchContent`
+    - Features: Full WAI-ARIA TreeView: ArrowDown/Up visible traversal, ArrowRight expands or enters first child, ArrowLeft collapses or jumps to parent, Home/End, `TypeaheadBuffer`, single/multi selection
     - Agent actions: `expand(id)`, `collapse(id)`, `select(id)`
 
 57. **`exp/ui/kit/timeline`** (`component: "timeline"`)
-    - Scope: `TimelineScope`
-    - Controller: `TimelineController` (`timelineController`), `TimelineItemSpec`
+    - Scope: `TimelineScope` (callee-supplied by `Root`)
+    - Controller: `TimelineController`, `TimelineItemSpec` (`timelineItem`)
     - Enums: `TimelineStatus` (`Complete | Current | Upcoming`)
     - Parts: `Root`, `Item`, `Dot`, `Connector`, `Content`
-    - State / Features: Ordered activity/changelog/order events, `aria-current="step"` on `Current`, `RovingFocus` Arrow/Home/End navigation, active item inspection
+    - Features: Ordered activity/changelog/order events, `aria-current="step"` on `Current`, `RovingFocus` Arrow/Home/End navigation, active item inspection
     - Agent actions: `focusItem(id)`
 
 58. **`exp/ui/kit/waterfall`** (`component: "waterfall"`)
-    - Scope: `WaterfallScope`
-    - Controller: `WaterfallController` (`waterfallController`), `WaterfallSpan`, `WaterfallRow`, `computeTraceBounds`, `computeWaterfallRows`
-    - Parts: `Root`, `Axis`, `Row`, `Bar`, `Detail`
-    - State / Features: Request/trace span layout on shared `[minStartMs, maxEndMs]` axis (`offsetPct`, `widthPct`, `depth`), expandable nested child spans, keyboard tree navigation (ArrowUp/Down/Left/Right/Home/End/Enter), time-range zoom (`setZoomWindow`/`resetZoom`)
+    - Scope: `WaterfallScope` (`controller()`, `rows()`, callee-supplied by `Root`)
+    - Controller: `WaterfallController`, `WaterfallSpan`, `WaterfallRow`, `computeTraceBounds`, `computeWaterfallRows`
+    - Parts: `Root`, `Axis`, `Row` (alias `Span`), `Bar`, `Detail` (void), `CustomDetail`
+    - Features: Request/trace span layout on shared `[minStartMs, maxEndMs]` axis (`offsetPct`, `widthPct`, `depth`), expandable nested child spans, keyboard tree navigation (ArrowUp/Down/Left/Right/Home/End/Enter), time-range zoom
     - Agent actions: `expand(spanId)`, `collapse(spanId)`, `selectSpan(spanId)`
 
 ---
@@ -553,20 +578,27 @@ caller-supplied `alt` or `decorative: true` (`aria-hidden="true"`, `role="presen
 import testing = "exp/ui/testing"
 import ag = "exp/ui/agent"
 
-session = testing.createSession()
-defer do session.dispose() end
+export fn testWorkspaceFlows()
+    policy = ag.customPolicy(do |req|
+        req.action != "submit" or req.nodeId == "create-project-form"
+    end)
+    session = testing.createSessionWithPolicy(policy)
+    defer do session.dispose() end
 
-session.mount(do |hUi|
-    use handle hUi
-    -- render any combination of the 58 kit primitives here
-end)
+    session.mount(do |hUi|
+        use handle hUi
+        -- render any combination of the 58 declarative kit primitives here
+    end)
 
--- Inspect semantic state (all sensitive primitives masked as "[REDACTED]")
-json = session.snapshotJson()
+    -- Inspect semantic state (all sensitive primitives masked as "[REDACTED]")
+    snap = session.snapshotJson()
+    assert(not snap.contains("whsec_live"))
 
--- Execute authorized actions sequentially (stops cleanly on policy deny / disabled / details.cancel())
-res = session.act([
-    { ref: "booking-cal", action: "selectDate", args: ["2024-02-29"] },
-    { ref: "trace-wf", action: "expand", args: ["pay"] },
-])
+    -- Execute authorized actions sequentially (stops cleanly on policy deny / disabled / details.cancel())
+    res = session.act([
+        { ref: "booking-cal", action: "selectDate", args: ["2024-02-29"] },
+        { ref: "trace-wf", action: "expand", args: ["pay"] },
+    ])
+    assert(res.ok)
+end
 ```

@@ -28,12 +28,13 @@ export type SelectConfig = {
     options: List<SelectOption> = []
     multiple: Bool = false
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bindOpen: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     disabled: Bool = false
     loop: Bool = true
     presentation: bt.Presentation = bt.Presentation.Auto
@@ -105,16 +106,16 @@ export fn selectController(cfg: SelectConfig) -> SelectController
     trigId = "{sid}-trigger"
     cid = "{sid}-content"
 
-    valSt = kit.controlledList(
+    valSt = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
-    openSt = kit.controlledBool(
+    openSt = kit.resolveState(
         cfg.defaultOpen,
         cfg.open,
-        None,
+        cfg.bindOpen,
         cfg.onOpenChange,
     )
     mode = if cfg.multiple then bs.SelectionMode.Multiple else bs.SelectionMode.Single end
@@ -456,10 +457,6 @@ handler SelectScopeHandler(ctrl: SelectController): SelectScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: SelectController) -> Handler<SelectScope>
-    SelectScopeHandler(ctrl)
-end
-
 fn openSelectWithActiveHosts(ctrl: SelectController, source: bt.InputSource) -> Bool
     use handle
         kit.activeFocusHost()
@@ -552,65 +549,70 @@ fn performSelectAction(ctrl: SelectController, req: kit.AgentActionReq) -> kit.A
 end
 
 fn registerSelectAgent(ctrl: SelectController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "select",
-        label: ctrl.label,
-        role: "combobox",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            hl = match ctrl.selection.highlighted.peek() with
-                Some(v) then v
-                None then ""
-            end
-            [
-                "open": if ctrl.openState.peek() then "true" else "false" end,
-                "value": ctrl.valueState.peek().join(","),
-                "display": ctrl.displayLabel(),
-                "highlighted": hl,
-                "multiple": if ctrl.multiple then "true" else "false" end,
-                "presentation": bt.presentationName(ctrl.resolvedPresentation),
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "open", description: "Open select dropdown", paramNames: [] },
-            kit.ActionSpec { name: "close", description: "Close select dropdown", paramNames: [] },
-            kit.ActionSpec { name: "setValue", description: "Select an option value", paramNames: ["value"] },
-            kit.ActionSpec { name: "clear", description: "Clear selection", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performSelectAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "select",
+            label: ctrl.label,
+            role: "combobox",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                hl = match ctrl.selection.highlighted.peek() with
+                    Some(v) then v
+                    None then ""
+                end
+                [
+                    "open": if ctrl.openState.peek() then "true" else "false" end,
+                    "value": ctrl.valueState.peek().join(","),
+                    "display": ctrl.displayLabel(),
+                    "highlighted": hl,
+                    "multiple": if ctrl.multiple then "true" else "false" end,
+                    "presentation": bt.presentationName(ctrl.resolvedPresentation),
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "open", description: "Open select dropdown", paramNames: [] },
+                kit.ActionSpec { name: "close", description: "Close select dropdown", paramNames: [] },
+                kit.ActionSpec { name: "setValue", description: "Select an option value", paramNames: ["value"] },
+                kit.ActionSpec { name: "clear", description: "Clear selection", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performSelectAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Select Parts: Root, Trigger, Value, Content, Group, GroupLabel, Item, ItemIndicator
 -- ============================================================================
 
-export type SelectRootProps<c> = {
+export type SelectRootProps = {
     id: String = ""
     controller: Option<SelectController> = None
     options: List<SelectOption> = []
     multiple: Bool = false
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bindOpen: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     disabled: Bool = false
     loop: Bool = true
     presentation: bt.Presentation = bt.Presentation.Auto
     placement: bt.PlacementConfig = bt.defaultPlacementConfig()
     placeholder: String = "Select..."
     label: String = ""
-    children: (Handler<SelectScope>) -> c ! e
 }
 
-export fn Root<c>(props: SelectRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: SelectRootProps,
+    children: () -> Unit ! {Ui, SelectScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.options.len() > 0 then
@@ -627,10 +629,11 @@ export fn Root<c>(props: SelectRootProps<c>) -> c ! {Ui | e}
                 multiple: props.multiple,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
+                bindOpen: props.bindOpen,
                 onOpenChange: props.onOpenChange,
                 disabled: props.disabled,
                 loop: props.loop,
@@ -640,20 +643,21 @@ export fn Root<c>(props: SelectRootProps<c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = SelectScopeHandler(ctrl)
-    res = props.children(scopeH)
+    use handle SelectScopeHandler(ctrl)
+    children()
     registerSelectAgent(ctrl)
-    res
 end
 
-export type SelectTriggerProps<c> = {
+export type SelectTriggerProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: SelectTriggerProps<c>) -> c ! {Ui, SelectScope | e}
+export fn Trigger(
+    props: SelectTriggerProps,
+    children: () -> Unit ! {Ui, SelectScope | e},
+) ! {Ui, SelectScope | e}
     ctrl = SelectScope.controller()
     fieldOpt = field.currentField()
     if props.ariaLabel.len() > 0 then
@@ -671,68 +675,76 @@ export fn Trigger<c>(props: SelectTriggerProps<c>) -> c ! {Ui, SelectScope | e}
         Some(fc) then fc.controlId
         None then ctrl.triggerId
     end
-    buildAttrs = do
-        isDis = ctrl.disabled.get() or match fieldOpt with
-            Some(fc) then fc.disabled.get()
-            None then false
-        end
-        lblBy = match fieldOpt with
-            Some(fc) then if fc.hasLabel then fc.labelId else "" end
-            None then ""
-        end
-        descBy = match fieldOpt with
-            Some(fc) then fc.describedBy()
-            None then ""
-        end
-        extra: List<(String, String)> = [("type", "button"), ("aria-haspopup", "listbox")]
-        match fieldOpt with
-            Some(fc) then
-                if fc.isInvalid() then
-                    extra = extra.push(("aria-invalid", "true"))
-                end
-                if fc.required.get() then
-                    extra = extra.push(("aria-required", "true"))
-                end
-            None then ()
-        end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "select-trigger",
-            id: effTrigId,
-            className: props.class,
-            role: "combobox",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: lblBy,
-            ariaDescribedBy: descBy,
-            ariaControls: ctrl.contentId,
-            ariaExpanded: Some(ctrl.isOpen()),
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            open: ctrl.isOpen(),
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not ctrl.disabled.peek() then
-                if ctrl.openState.peek() then
-                    _ = dismissSelectWithActiveHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
-                else
-                    _ = openSelectWithActiveHosts(ctrl, bt.InputSource.Mouse)
-                end
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            isDis = ctrl.disabled.get() or match fieldOpt with
+                Some(fc) then fc.disabled.get()
+                None then false
             end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleSelectKeyWithActiveHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+            lblBy = match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end
+            descBy = match fieldOpt with
+                Some(fc) then fc.describedBy()
+                None then ""
+            end
+            extra: List<(String, String)> = [("type", "button"), ("aria-haspopup", "listbox")]
+            match fieldOpt with
+                Some(fc) then
+                    if fc.isInvalid() then
+                        extra = extra.push(("aria-invalid", "true"))
+                    end
+                    if fc.required.get() then
+                        extra = extra.push(("aria-required", "true"))
+                    end
+                None then ()
+            end
+            kit.PartAttrs {
+                tag: "button",
+                slot: "select-trigger",
+                id: effTrigId,
+                className: props.class,
+                role: "combobox",
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: lblBy,
+                ariaDescribedBy: descBy,
+                ariaControls: ctrl.contentId,
+                ariaExpanded: Some(ctrl.isOpen()),
+                ariaDisabled: isDis,
+                tabIndex: if isDis then None else Some(0) end,
+                open: ctrl.isOpen(),
+                disabled: isDis,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not ctrl.disabled.peek() then
+                        if ctrl.openState.peek() then
+                            _ = dismissSelectWithActiveHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                        else
+                            _ = openSelectWithActiveHosts(ctrl, bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleSelectKeyWithActiveHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-select-trigger {props.class}" else "exp-select-trigger" end
+        Ui.emitOpen("button", cls, effTrigId)
+        children()
+        Ui.emitClose("button")
+    end
 end
 
 export type SelectValueProps = {
@@ -748,117 +760,154 @@ export fn Value(props: SelectValueProps) ! {Ui, SelectScope}
     else
         ctrl.displayLabel()
     end
-    attrs = kit.PartAttrs {
-        tag: "span",
-        slot: "select-value",
-        className: props.class,
-        testId: props.testId,
-    }
-    kit.emitPartText(attrs, txt)
+    if kit.hasPartObserver() or kit.hasTextCapture() then
+        attrs = kit.PartAttrs {
+            tag: "span",
+            slot: "select-value",
+            className: props.class,
+            testId: props.testId,
+        }
+        kit.emitPartText(attrs, txt)
+    else
+        cls = if props.class.len() > 0 then "exp-select-value {props.class}" else "exp-select-value" end
+        Ui.emitOpen("span", cls, "")
+        Ui.emitText(txt)
+        Ui.emitClose("span")
+    end
 end
 
-export type SelectContentProps<c> = {
+export type SelectContentProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: SelectContentProps<c>) ! {Ui, SelectScope | e}
+export fn Content(
+    props: SelectContentProps,
+    children: () -> Unit ! {Ui, SelectScope | e},
+) ! {Ui, SelectScope | e}
     ctrl = SelectScope.controller()
     if not ctrl.isMounted() then
         return ()
     end
-    buildAttrs = do
-        sideStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(ctrl.placementCfg.side)
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            sideStr = match ctrl.lastPlacement.get() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(ctrl.placementCfg.side)
+            end
+            alignStr = match ctrl.lastPlacement.get() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(ctrl.placementCfg.align)
+            end
+            extra: List<(String, String)> = []
+            if ctrl.multiple then
+                extra = extra.push(("aria-multiselectable", "true"))
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "select-content",
+                id: ctrl.contentId,
+                className: props.class,
+                role: "listbox",
+                open: ctrl.isOpen(),
+                startingStyle: ctrl.presence.isStartingStyle(),
+                endingStyle: ctrl.presence.isEndingStyle(),
+                hidden: ctrl.presence.isHidden(),
+                side: sideStr,
+                align: alignStr,
+                presentation: bt.presentationName(ctrl.resolvedPresentation),
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        alignStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(ctrl.placementCfg.align)
-        end
-        extra: List<(String, String)> = []
-        if ctrl.multiple then
-            extra = extra.push(("aria-multiselectable", "true"))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "select-content",
-            id: ctrl.contentId,
-            className: props.class,
-            role: "listbox",
-            open: ctrl.isOpen(),
-            startingStyle: ctrl.presence.isStartingStyle(),
-            endingStyle: ctrl.presence.isEndingStyle(),
-            hidden: ctrl.presence.isHidden(),
-            side: sideStr,
-            align: alignStr,
-            presentation: bt.presentationName(ctrl.resolvedPresentation),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleSelectKeyWithActiveHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-select-content {props.class}" else "exp-select-content" end
+        Ui.emitOpen("div", cls, ctrl.contentId)
+        children()
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleSelectKeyWithActiveHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
-export type SelectGroupProps<c> = {
+export type SelectGroupProps = {
     id: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Group<c>(props: SelectGroupProps<c>) -> c ! {Ui, SelectScope | e}
+export fn Group(
+    props: SelectGroupProps,
+    children: () -> Unit ! {Ui, SelectScope | e},
+) ! {Ui, SelectScope | e}
     _ = SelectScope.controller()
-    attrs = kit.PartAttrs {
-        tag: "div",
-        slot: "select-group",
-        id: props.id,
-        className: props.class,
-        role: "group",
-        testId: props.testId,
-    }
-    kit.emitPart(attrs, props.children)
+    if kit.hasPartObserver() then
+        attrs = kit.PartAttrs {
+            tag: "div",
+            slot: "select-group",
+            id: props.id,
+            className: props.class,
+            role: "group",
+            testId: props.testId,
+        }
+        kit.emitChildren(attrs, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-select-group {props.class}" else "exp-select-group" end
+        Ui.emitOpen("div", cls, props.id)
+        children()
+        Ui.emitClose("div")
+    end
 end
 
-export type SelectGroupLabelProps<c> = {
+export type SelectGroupLabelProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn GroupLabel<c>(props: SelectGroupLabelProps<c>) -> c ! {Ui, SelectScope | e}
+export fn GroupLabel(
+    props: SelectGroupLabelProps,
+    children: () -> Unit ! {Ui, SelectScope | e},
+) ! {Ui, SelectScope | e}
     _ = SelectScope.controller()
-    attrs = kit.PartAttrs {
-        tag: "div",
-        slot: "select-group-label",
-        className: props.class,
-        role: "presentation",
-        testId: props.testId,
-    }
-    kit.emitPart(attrs, props.children)
+    if kit.hasPartObserver() then
+        attrs = kit.PartAttrs {
+            tag: "div",
+            slot: "select-group-label",
+            className: props.class,
+            role: "presentation",
+            testId: props.testId,
+        }
+        kit.emitChildren(attrs, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-select-group-label {props.class}" else "exp-select-group-label" end
+        Ui.emitOpen("div", cls, "")
+        children()
+        Ui.emitClose("div")
+    end
 end
 
-export type SelectItemProps<c> = {
+export type SelectItemProps = {
     value: String
     label: String = ""
     disabled: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: SelectItemProps<c>) -> c ! {Ui, SelectScope | e}
+export fn Item(
+    props: SelectItemProps,
+    children: () -> Unit ! {Ui, SelectScope | e},
+) ! {Ui, SelectScope | e}
     ctrl = SelectScope.controller()
     effLabel = if props.label.len() > 0 then props.label else props.value end
     ctrl.registerOption(SelectOption {
@@ -867,58 +916,75 @@ export fn Item<c>(props: SelectItemProps<c>) -> c ! {Ui, SelectScope | e}
         disabled: props.disabled,
     })
     itemId = "{ctrl.id}-opt-{props.value}"
-    buildAttrs = do
-        sel = ctrl.isSelected(props.value)
-        hl = ctrl.isHighlighted(props.value)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "select-item",
-            id: itemId,
-            className: props.class,
-            role: "option",
-            ariaSelected: Some(sel),
-            ariaDisabled: props.disabled,
-            selected: sel,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            sel = ctrl.isSelected(props.value)
+            hl = ctrl.isHighlighted(props.value)
+            kit.PartAttrs {
+                tag: "div",
+                slot: "select-item",
+                id: itemId,
+                className: props.class,
+                role: "option",
+                ariaSelected: Some(sel),
+                ariaDisabled: props.disabled,
+                selected: sel,
+                highlighted: hl,
+                disabled: props.disabled,
+                tabIndex: Some(-1),
+                testId: props.testId,
+                extraAttrs: [("data-value", props.value)],
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = setSelectValueWithActiveHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleSelectKeyWithActiveHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not props.disabled,
+                scopeId: ctrl.id,
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-select-item {props.class}" else "exp-select-item" end
+        Ui.emitOpen("div", cls, itemId)
+        children()
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = setSelectValueWithActiveHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleSelectKeyWithActiveHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
-export type SelectItemIndicatorProps<c> = {
+export type SelectItemIndicatorProps = {
     value: String
     class: String = ""
-    children: () -> c ! e
 }
 
-export fn ItemIndicator<c>(props: SelectItemIndicatorProps<c>) ! {Ui, SelectScope | e}
+export fn ItemIndicator(
+    props: SelectItemIndicatorProps,
+    children: () -> Unit ! {Ui, SelectScope | e},
+) ! {Ui, SelectScope | e}
     ctrl = SelectScope.controller()
     if not ctrl.isSelected(props.value) then
         return ()
     end
-    attrs = kit.PartAttrs {
-        tag: "span",
-        slot: "select-item-indicator",
-        className: props.class,
-        ariaHidden: true,
-    }
-    _ = kit.emitPart(attrs, props.children)
+    if kit.hasPartObserver() then
+        attrs = kit.PartAttrs {
+            tag: "span",
+            slot: "select-item-indicator",
+            className: props.class,
+            ariaHidden: true,
+        }
+        kit.emitChildren(attrs, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-select-item-indicator {props.class}" else "exp-select-item-indicator" end
+        Ui.emitOpen("span", cls, "")
+        children()
+        Ui.emitClose("span")
+    end
 end

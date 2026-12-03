@@ -1,14 +1,20 @@
--- exp/ui/kit/number_input: 100% portable NumberInput primitive with lexical NumberInputScope,
--- NumberFormatConfig (decimals, prefix, suffix, thousandsSep), min/max/step/largeStep/smallStep,
--- ArrowUp/Down/Shift/Alt/PageUp/PageDown/Home/End keyboard stepping, clamp-on-blur,
--- Scrubber drag support, FieldScope/FormScope wiring, and AgentBridge actions
--- ("setValue", "increment", "decrement"). Zero browser, DOM, or CSS assumptions.
+-- exp/ui/kit/number_input: 100% portable NumberInput primitive with callee-supplied
+-- lexical NumberInputScope, NumberFormatConfig (decimals, prefix, suffix, thousandsSep),
+-- unified state (defaultValue + value + bind + onValueChange), min/max/step/largeStep/
+-- smallStep, ArrowUp/Down/Shift/Alt/PageUp/PageDown/Home/End keyboard stepping,
+-- clamp-on-blur, Scrubber drag support, FieldScope/FormScope wiring, zero-allocation
+-- lazy fast paths, and AgentBridge actions ("setValue", "increment", "decrement").
+-- Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
 import bt = "../behaviors/types"
 import kit = "./common"
 import form = "./form"
 import field = "./field"
+
+fn noopOptFloatChange(_v: Option<Float>, _d: bt.ChangeDetails<String>)
+    ()
+end
 
 export struct NumberFormatConfig
     decimals: Int = 0
@@ -134,9 +140,9 @@ export type NumberInputConfig = {
     id: String = ""
     name: String = ""
     defaultValue: Option<Float> = None
-    value: Option<ui.Signal<Option<Float>>> = None
-    controlledValue: Option<() -> Option<Float>> = None
-    onValueChange: Option<(Option<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<Float>> = None
+    bind: Option<ui.Signal<Option<Float>>> = None
+    onValueChange: (Option<Float>, bt.ChangeDetails<String>) -> Unit = noopOptFloatChange
     min: Option<Float> = None
     max: Option<Float> = None
     step: Float = 1.0
@@ -188,10 +194,10 @@ end
 
 export fn numberInputController(cfg: NumberInputConfig) -> NumberInputController
     nid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("number-input") end
-    st = kit.controlledOption(
+    st = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     initText = match st.peek() with
@@ -294,7 +300,9 @@ export fn NumberInputController.setValue(
             end
         None then ()
     end
-    kit.notifyAgentEvent(self.id, "valueChange", formatted)
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "valueChange", formatted)
+    end
     true
 end
 
@@ -477,10 +485,6 @@ handler NumberInputScopeHandler(ctrl: NumberInputController): NumberInputScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: NumberInputController) -> Handler<NumberInputScope>
-    NumberInputScopeHandler(ctrl)
-end
-
 fn performNumberInputAction(ctrl: NumberInputController, req: kit.AgentActionReq) -> kit.AgentActionRes
     if ctrl.disabled.peek() then
         return kit.agentError("number input is disabled")
@@ -524,51 +528,53 @@ fn performNumberInputAction(ctrl: NumberInputController, req: kit.AgentActionReq
 end
 
 fn registerNumberInputAgent(ctrl: NumberInputController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "number-input",
-        label: ctrl.label,
-        role: "spinbutton",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            valStr = match ctrl.peekValue() with
-                Some(v) then "{v}"
-                None then ""
-            end
-            [
-                "value": valStr,
-                "formatted": match ctrl.peekValue() with
-                    Some(v) then formatNumber(v, ctrl.format)
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "number-input",
+            label: ctrl.label,
+            role: "spinbutton",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                valStr = match ctrl.peekValue() with
+                    Some(v) then "{v}"
                     None then ""
-                end,
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Set numeric value", paramNames: ["value"] },
-            kit.ActionSpec { name: "increment", description: "Increment by step", paramNames: [] },
-            kit.ActionSpec { name: "decrement", description: "Decrement by step", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performNumberInputAction(ctrl, req)
-        end,
-    })
+                end
+                [
+                    "value": valStr,
+                    "formatted": match ctrl.peekValue() with
+                        Some(v) then formatNumber(v, ctrl.format)
+                        None then ""
+                    end,
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Set numeric value", paramNames: ["value"] },
+                kit.ActionSpec { name: "increment", description: "Increment by step", paramNames: [] },
+                kit.ActionSpec { name: "decrement", description: "Decrement by step", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performNumberInputAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Parts: Root, Input, Increment, Decrement, Scrubber
 -- ============================================================================
 
-export type NumberInputRootProps<c> = {
+export type NumberInputRootProps = {
     id: String = ""
     name: String = ""
     controller: Option<NumberInputController> = None
     defaultValue: Option<Float> = None
-    value: Option<ui.Signal<Option<Float>>> = None
-    controlledValue: Option<() -> Option<Float>> = None
-    onValueChange: Option<(Option<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<Float>> = None
+    bind: Option<ui.Signal<Option<Float>>> = None
+    onValueChange: (Option<Float>, bt.ChangeDetails<String>) -> Unit = noopOptFloatChange
     min: Option<Float> = None
     max: Option<Float> = None
     step: Float = 1.0
@@ -582,10 +588,12 @@ export type NumberInputRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<NumberInputScope>) -> c ! e
 }
 
-export fn Root<c>(props: NumberInputRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: NumberInputRootProps,
+    children: () -> Unit ! {Ui, NumberInputScope | e},
+) ! {Ui | e}
     fieldOpt = field.currentField()
     effName = if props.name.len() > 0 then
         props.name
@@ -629,7 +637,7 @@ export fn Root<c>(props: NumberInputRootProps<c>) -> c ! {Ui | e}
                 name: effName,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 min: props.min,
                 max: props.max,
@@ -657,12 +665,11 @@ export fn Root<c>(props: NumberInputRootProps<c>) -> c ! {Ui | e}
         disabled: ctrl.disabled.get(),
         testId: props.testId,
     }
-    scopeH = NumberInputScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle NumberInputScopeHandler(ctrl)
+        children()
     end)
     registerNumberInputAgent(ctrl)
-    res
 end
 
 export type NumberInputControlProps = {
@@ -748,30 +755,36 @@ export fn Input(props: NumberInputControlProps) ! {Ui, NumberInputScope}
             extraAttrs: extra,
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: Some(do |raw: String|
-            ctrl.setInputText(raw)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: Some(do |raw: String|
+                    ctrl.setInputText(raw)
+                end),
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+    )
 end
 
-export type NumberInputButtonProps<c> = {
+export type NumberInputButtonProps = {
     id: String = ""
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Increment<c>(props: NumberInputButtonProps<c>) -> c ! {Ui, NumberInputScope | e}
+export fn Increment(
+    props: NumberInputButtonProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, NumberInputScope | e}
     ctrl = NumberInputScope.controller()
     bid = if props.id.len() > 0 then props.id else "{ctrl.id}-inc" end
     buildAttrs = do
@@ -790,20 +803,28 @@ export fn Increment<c>(props: NumberInputButtonProps<c>) -> c ! {Ui, NumberInput
             extraAttrs: [("type", "button")],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.increment(bt.InputSource.Mouse)
-        end),
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = ctrl.increment(bt.InputSource.Mouse)
+                end),
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        children,
+    )
 end
 
-export fn Decrement<c>(props: NumberInputButtonProps<c>) -> c ! {Ui, NumberInputScope | e}
+export fn Decrement(
+    props: NumberInputButtonProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, NumberInputScope | e}
     ctrl = NumberInputScope.controller()
     bid = if props.id.len() > 0 then props.id else "{ctrl.id}-dec" end
     buildAttrs = do
@@ -822,28 +843,35 @@ export fn Decrement<c>(props: NumberInputButtonProps<c>) -> c ! {Ui, NumberInput
             extraAttrs: [("type", "button")],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.decrement(bt.InputSource.Mouse)
-        end),
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = ctrl.decrement(bt.InputSource.Mouse)
+                end),
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        children,
+    )
 end
 
-export type ScrubberProps<c> = {
+export type ScrubberProps = {
     id: String = ""
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Scrubber<c>(props: ScrubberProps<c>) -> c ! {Ui, NumberInputScope | e}
+export fn Scrubber(
+    props: ScrubberProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, NumberInputScope | e}
     ctrl = NumberInputScope.controller()
     sid = if props.id.len() > 0 then props.id else "{ctrl.id}-scrubber" end
     buildAttrs = do
@@ -862,15 +890,20 @@ export fn Scrubber<c>(props: ScrubberProps<c>) -> c ! {Ui, NumberInputScope | e}
             extraAttrs: extra,
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        children,
+    )
 end

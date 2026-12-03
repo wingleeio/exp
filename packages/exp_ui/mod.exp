@@ -6,7 +6,7 @@
 export fn store()
 end
 
-#macro(package: "./macros", entry: "ui_component", kind: "attribute", targets: ["fn"], phases: ["validate", "specialize"])
+#macro(package: "./macros", entry: "ui_component", kind: "attribute", targets: ["fn"], phases: ["syntax", "semantic_transform", "validate", "specialize"])
 export fn component()
 end
 
@@ -642,7 +642,7 @@ export struct Memo<t>
     node: ReactiveNode
 end
 
-export fn computed<t>(compute: () -> t ! e) -> Memo<t> ! e where t: Eq
+export fn computed<t>(compute: () -> t) -> Memo<t> where t: Eq
     node = makeRxNode(1, 0, noopUpdate, rxRt.activeOwner)
     prevObs = rxRt.activeObserver
     prevOwner = rxRt.activeOwner
@@ -681,7 +681,7 @@ export fn Memo.peek<t>(self) -> t
     self.value
 end
 
-export fn createRenderEffect(run: () -> Unit ! e) -> ReactiveNode ! e
+export fn createRenderEffect(run: () -> Unit) -> ReactiveNode
     node = makeRxNode(2, 2, noopUpdate, rxRt.activeOwner)
     node.updateFn = do
         run()
@@ -691,11 +691,12 @@ export fn createRenderEffect(run: () -> Unit ! e) -> ReactiveNode ! e
     node
 end
 
-export fn createEffect(run: () -> Unit ! e) -> ReactiveNode ! e
+export fn createEffect(run: () -> Unit) -> ReactiveNode
     createRenderEffect(run)
 end
 
--- Explicit Ui effect and UiContent trait (preserves ordinary EXP block last-expression semantics)
+-- Low-level Ui effect for target renderers (SSR, Web DOM, Aether, Testing).
+-- Application code uses declarative elements and text literals directly.
 export effect Ui
     emitText(text: String) -> Unit
     emitOpen(tag: String, className: String, id: String) -> Unit
@@ -710,7 +711,35 @@ fn noopInput(_val: String)
     ()
 end
 
-export type ElProps<c> = {
+export type StyleProps = {
+    display: String = ""
+    color: String = ""
+    background: String = ""
+    padding: String = ""
+    margin: String = ""
+    gap: String = ""
+    width: String = ""
+    height: String = ""
+    opacity: Float = 1.0
+    flexDirection: String = ""
+    alignItems: String = ""
+    justifyContent: String = ""
+    fontSize: String = ""
+    fontWeight: String = ""
+    borderRadius: String = ""
+    border: String = ""
+    transform: String = ""
+    position: String = ""
+    top: String = ""
+    left: String = ""
+    right: String = ""
+    bottom: String = ""
+    overflow: String = ""
+    cursor: String = ""
+    pointerEvents: String = ""
+}
+
+export type ElProps = {
     id: String = ""
     class: String = ""
     key: String = ""
@@ -720,8 +749,8 @@ export type ElProps<c> = {
     dataId: String = ""
     href: String = ""
     disabled: Bool = false
+    style: StyleProps = {}
     onClick: () -> Unit ! e1 = noopClick
-    children: () -> c ! e2
 }
 
 export type ImageProps = {
@@ -731,6 +760,7 @@ export type ImageProps = {
     class: String = ""
     id: String = ""
     testId: String = ""
+    style: StyleProps = {}
 }
 
 export type InputProps = {
@@ -742,6 +772,7 @@ export type InputProps = {
     ariaLabel: String = ""
     testId: String = ""
     disabled: Bool = false
+    style: StyleProps = {}
     onInput: (String) -> Unit ! e = noopInput
 }
 
@@ -750,114 +781,215 @@ export type IconProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
+    style: StyleProps = {}
 }
 
 export type VoidProps = {
     id: String = ""
     class: String = ""
     testId: String = ""
+    style: StyleProps = {}
 }
 
-fn emitEl<c>(tag: String, props: ElProps<c>) ! {Ui | e}
-    Ui.emitOpen(tag, props.class, props.id)
-    _ = props.children()
+-- Public text emission helper & compiler-internal helpers for 2-stage text normalization
+export fn textNode(s: String) ! {Ui}
+    Ui.emitText(s)
+end
+
+export fn __emitText(s: String) ! {Ui}
+    Ui.emitText(s)
+end
+
+export fn __emitOpen(tag: String, className: String, id: String) ! {Ui}
+    Ui.emitOpen(tag, className, id)
+end
+
+export fn __emitClose(tag: String) ! {Ui}
     Ui.emitClose(tag)
 end
 
-export fn div<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("div", props)
+export fn __uiChild<t>(_v: t) -> Unit
+    ()
 end
 
-export fn span<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("span", props)
+fn emitEl(tag: String, props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    Ui.emitOpen(tag, props.class, props.id)
+    children()
+    Ui.emitClose(tag)
 end
 
-export fn text<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("span", props)
+export fn div(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("div", props, children)
 end
 
-export fn button<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("button", props)
+export fn span(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("span", props, children)
 end
 
-export fn a<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("a", props)
+export fn text(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("span", props, children)
 end
 
-export fn table<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("table", props)
+export fn button(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("button", props, children)
 end
 
-export fn tbody<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("tbody", props)
+export fn a(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("a", props, children)
 end
 
-export fn thead<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("thead", props)
+export fn table(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("table", props, children)
 end
 
-export fn tr<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("tr", props)
+export fn tbody(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("tbody", props, children)
 end
 
-export fn td<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("td", props)
+export fn thead(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("thead", props, children)
 end
 
-export fn th<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("th", props)
+export fn tfoot(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("tfoot", props, children)
 end
 
-export fn h1<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("h1", props)
+export fn tr(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("tr", props, children)
 end
 
-export fn h2<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("h2", props)
+export fn td(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("td", props, children)
 end
 
-export fn h3<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("h3", props)
+export fn th(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("th", props, children)
 end
 
-export fn p<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("p", props)
+export fn h1(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("h1", props, children)
 end
 
-export fn ul<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("ul", props)
+export fn h2(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("h2", props, children)
 end
 
-export fn li<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("li", props)
+export fn h3(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("h3", props, children)
 end
 
-export fn section<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("section", props)
+export fn h4(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("h4", props, children)
 end
 
-export fn header<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("header", props)
+export fn h5(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("h5", props, children)
 end
 
-export fn footer<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("footer", props)
+export fn h6(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("h6", props, children)
 end
 
-export fn nav<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("nav", props)
+export fn p(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("p", props, children)
 end
 
-export fn mainEl<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("main", props)
+export fn ul(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("ul", props, children)
 end
 
-export fn form<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("form", props)
+export fn ol(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("ol", props, children)
 end
 
-export fn label<c>(props: ElProps<c>) ! {Ui | e}
-    emitEl("label", props)
+export fn li(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("li", props, children)
+end
+
+export fn section(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("section", props, children)
+end
+
+export fn article(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("article", props, children)
+end
+
+export fn aside(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("aside", props, children)
+end
+
+export fn header(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("header", props, children)
+end
+
+export fn footer(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("footer", props, children)
+end
+
+export fn nav(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("nav", props, children)
+end
+
+export fn main(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("main", props, children)
+end
+
+export fn mainEl(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("main", props, children)
+end
+
+export fn form(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("form", props, children)
+end
+
+export fn label(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("label", props, children)
+end
+
+export fn vstack(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    cls = if props.class.len() > 0 then "flex flex-col {props.class}" else "flex flex-col" end
+    Ui.emitOpen("div", cls, props.id)
+    children()
+    Ui.emitClose("div")
+end
+
+export fn hstack(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    cls = if props.class.len() > 0 then "flex flex-row {props.class}" else "flex flex-row" end
+    Ui.emitOpen("div", cls, props.id)
+    children()
+    Ui.emitClose("div")
+end
+
+export fn code(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("code", props, children)
+end
+
+export fn pre(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("pre", props, children)
+end
+
+export fn strong(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("strong", props, children)
+end
+
+export fn em(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("em", props, children)
+end
+
+export fn small(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("small", props, children)
+end
+
+export fn blockquote(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("blockquote", props, children)
+end
+
+export fn figure(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("figure", props, children)
+end
+
+export fn figcaption(props: ElProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    emitEl("figcaption", props, children)
 end
 
 export fn image(props: ImageProps) ! {Ui}
@@ -874,6 +1006,16 @@ export fn icon(props: IconProps) ! {Ui}
     Ui.emitOpen("span", props.class, "")
     Ui.emitText(props.name)
     Ui.emitClose("span")
+end
+
+export fn hr(props: VoidProps) ! {Ui}
+    Ui.emitOpen("hr", props.class, props.id)
+    Ui.emitClose("hr")
+end
+
+export fn br(props: VoidProps) ! {Ui}
+    Ui.emitOpen("br", props.class, props.id)
+    Ui.emitClose("br")
 end
 
 export fn divider(props: VoidProps) ! {Ui}

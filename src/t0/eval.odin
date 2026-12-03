@@ -735,6 +735,9 @@ vm_invoke_callable :: proc(
 		copy(all_caps[c_len:], caps)
 		return vm_invoke_func(vm, f, cls.fn_id, args, all_caps, is_tail)
 	}
+	if int(fn.params_len) == a_len && int(fn.cap_params_len) == c_len {
+		return vm_invoke_func(vm, f, cls.fn_id, args, cls.captures, is_tail)
+	}
 	return vm_invoke_func(vm, f, cls.fn_id, args, caps, is_tail)
 }
 

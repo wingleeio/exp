@@ -26,6 +26,29 @@ handle_ui_kit_validate :: proc(ctx: ^m.Context) {
 	validate_module_kit_a11y(ctx, ctx.target_node)
 }
 
+NODE_FLAG_TRAILING_DO :: u16(1 << 5)
+
+is_mixed_entry_call :: proc(
+	ctx: ^m.Context,
+	ref: m.Node_Ref,
+) -> (rec_ref: m.Node_Ref, do_ref: m.Node_Ref, ok: bool) {
+	if !m.ast_valid(ctx, ref) || m.ast_kind(ctx, ref) != .Call {
+		return m.INVALID_NODE_REF, m.INVALID_NODE_REF, false
+	}
+	fl := m.ast_get(ctx, ref).flags
+	if (fl & m.NODE_FLAG_RECORD_CALL) == 0 || (fl & NODE_FLAG_TRAILING_DO) == 0 {
+		return m.INVALID_NODE_REF, m.INVALID_NODE_REF, false
+	}
+	ch := m.ast_children(ctx, ref)
+	if len(ch) != 3 {
+		return m.INVALID_NODE_REF, m.INVALID_NODE_REF, false
+	}
+	if m.ast_kind(ctx, ch[1]) != .Record_Lit || m.ast_kind(ctx, ch[2]) != .Do_Block {
+		return m.INVALID_NODE_REF, m.INVALID_NODE_REF, false
+	}
+	return ch[1], ch[2], true
+}
+
 handle_ui_component :: proc(ctx: ^m.Context) {
 	fv, ok := m.ast_fn_decl(ctx, ctx.target_node)
 	if !ok {
@@ -33,6 +56,14 @@ handle_ui_component :: proc(ctx: ^m.Context) {
 			ctx, "ui/invalid-target", m.ast_span(ctx, ctx.target_node),
 			"#ui.component can only be applied to fn declarations",
 		)
+		return
+	}
+	if ctx.phase == .Syntax {
+		transform_component_syntax(ctx, fv)
+		return
+	}
+	if ctx.phase == .Semantic_Transform {
+		transform_component_semantic(ctx, fv)
 		return
 	}
 	if ctx.phase == .Semantic_Validate {

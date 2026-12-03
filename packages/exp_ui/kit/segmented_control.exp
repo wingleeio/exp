@@ -26,9 +26,9 @@ end
 export type SegmentedConfig = {
     id: String = ""
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     loop: Bool = true
@@ -93,10 +93,10 @@ end
 
 export fn segmentedController(cfg: SegmentedConfig) -> SegmentedController
     sid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("segmented") end
-    valSt = kit.controlledString(
+    valSt = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     rf = bf.createRovingFocus(cfg.orientation, cfg.dir, cfg.loop, [])
@@ -289,10 +289,6 @@ handler SegmentedScopeHandler(ctrl: SegmentedController): SegmentedScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: SegmentedController) -> Handler<SegmentedScope>
-    SegmentedScopeHandler(ctrl)
-end
-
 fn setSegValueWithHosts(ctrl: SegmentedController, val: String, source: bt.InputSource) -> Bool
     use handle kit.activeOverlayHost()
     ctrl.setValue(val, source)
@@ -332,41 +328,43 @@ fn performSegmentedAction(ctrl: SegmentedController, req: kit.AgentActionReq) ->
 end
 
 fn registerSegmentedAgent(ctrl: SegmentedController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "segmented_control",
-        label: ctrl.label,
-        role: "radiogroup",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            [
-                "value": ctrl.valueState.peek(),
-                "orientation": bt.orientationName(ctrl.orientation),
-                "direction": ctrl.moveDirection.peek(),
-                "itemCount": "{ctrl.entries.len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Select a segmented control item", paramNames: ["value"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performSegmentedAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "segmented_control",
+            label: ctrl.label,
+            role: "radiogroup",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                [
+                    "value": ctrl.valueState.peek(),
+                    "orientation": bt.orientationName(ctrl.orientation),
+                    "direction": ctrl.moveDirection.peek(),
+                    "itemCount": "{ctrl.entries.len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Select a segmented control item", paramNames: ["value"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performSegmentedAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- SegmentedControl Parts: Root, Item, Indicator
 -- ============================================================================
 
-export type SegmentedRootProps<c> = {
+export type SegmentedRootProps = {
     id: String = ""
     controller: Option<SegmentedController> = None
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     loop: Bool = true
@@ -375,10 +373,12 @@ export type SegmentedRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<SegmentedScope>) -> c ! e
 }
 
-export fn Root<c>(props: SegmentedRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: SegmentedRootProps,
+    children: () -> Unit ! {Ui, SegmentedScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -390,7 +390,7 @@ export fn Root<c>(props: SegmentedRootProps<c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 orientation: props.orientation,
                 dir: props.dir,
@@ -413,69 +413,83 @@ export fn Root<c>(props: SegmentedRootProps<c>) -> c ! {Ui | e}
         testId: props.testId,
         extraAttrs: [("aria-orientation", bt.orientationName(ctrl.orientation))],
     }
-    scopeH = SegmentedScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle SegmentedScopeHandler(ctrl)
+        children()
     end)
     measureSegWithHosts(ctrl)
     registerSegmentedAgent(ctrl)
-    res
 end
 
-export type SegmentedItemProps<c> = {
+export type SegmentedItemProps = {
     value: String
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: SegmentedItemProps<c>) -> c ! {Ui, SegmentedScope | e}
+fn buildSegmentedItemAttrs(
+    ctrl: SegmentedController,
+    props: SegmentedItemProps,
+    itemId: String,
+) -> kit.PartAttrs
+    isDis = props.disabled or ctrl.disabled.get()
+    isChk = ctrl.isChecked(props.value)
+    ti = if isDis then None else Some(ctrl.roving.tabIndexFor(itemId)) end
+    kit.PartAttrs {
+        tag: "button",
+        slot: "segmented-control-item",
+        id: itemId,
+        className: props.class,
+        role: "radio",
+        ariaLabel: props.ariaLabel,
+        ariaChecked: if isChk then "true" else "false" end,
+        ariaDisabled: isDis,
+        tabIndex: ti,
+        checked: isChk,
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button"), ("data-value", props.value)],
+    }
+end
+
+export fn Item(
+    props: SegmentedItemProps,
+    children: () -> Unit ! {Ui, SegmentedScope | e},
+) ! {Ui, SegmentedScope | e}
     ctrl = SegmentedScope.controller()
     ctrl.registerItem(props.value, props.disabled)
     itemId = "{ctrl.id}-item-{props.value}"
     effDis = props.disabled or ctrl.disabled.peek()
 
-    buildAttrs = do
-        isDis = props.disabled or ctrl.disabled.get()
-        isChk = ctrl.isChecked(props.value)
-        ti = if isDis then None else Some(ctrl.roving.tabIndexFor(itemId)) end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "segmented-control-item",
-            id: itemId,
-            className: props.class,
-            role: "radio",
-            ariaLabel: props.ariaLabel,
-            ariaChecked: if isChk then "true" else "false" end,
-            ariaDisabled: isDis,
-            tabIndex: ti,
-            checked: isChk,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not effDis then
-                _ = setSegValueWithHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if effDis then
-                false
-            else
-                handleSegKeyWithHosts(ctrl, props.value, ev)
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not effDis,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildSegmentedItemAttrs(ctrl, props, itemId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not effDis then
+                        _ = setSegValueWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if effDis then
+                        false
+                    else
+                        handleSegKeyWithHosts(ctrl, props.value, ev)
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildSegmentedItemAttrs(ctrl, props, itemId) end),
+                focusable: not effDis,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle SegmentedScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
 export type SegmentedIndicatorProps = {
@@ -483,40 +497,48 @@ export type SegmentedIndicatorProps = {
     testId: String = ""
 }
 
+fn buildSegmentedIndicatorAttrs(
+    ctrl: SegmentedController,
+    props: SegmentedIndicatorProps,
+) -> kit.PartAttrs
+    extra: List<(String, String)> = [("data-direction", ctrl.moveDirection.get())]
+    match ctrl.indicator.get() with
+        Some(g) then
+            extra = extra.push(("--indicator-x", "{g.x:.1}px"))
+            extra = extra.push(("--indicator-width", "{g.width:.1}px"))
+            extra = extra.push(("--indicator-y", "{g.y:.1}px"))
+            extra = extra.push(("--indicator-height", "{g.height:.1}px"))
+            extra = extra.push((
+                "style",
+                "--indicator-x:{g.x:.1}px;--indicator-width:{g.width:.1}px;--indicator-y:{g.y:.1}px;--indicator-height:{g.height:.1}px",
+            ))
+        None then ()
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "segmented-control-indicator",
+        id: "{ctrl.id}-indicator",
+        className: props.class,
+        ariaHidden: true,
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
 export fn Indicator(props: SegmentedIndicatorProps) ! {Ui, SegmentedScope}
     ctrl = SegmentedScope.controller()
-    buildAttrs = do
-        extra: List<(String, String)> = [("data-direction", ctrl.moveDirection.get())]
-        match ctrl.indicator.get() with
-            Some(g) then
-                extra = extra.push(("--indicator-x", "{g.x:.1}px"))
-                extra = extra.push(("--indicator-width", "{g.width:.1}px"))
-                extra = extra.push(("--indicator-y", "{g.y:.1}px"))
-                extra = extra.push(("--indicator-height", "{g.height:.1}px"))
-                extra = extra.push((
-                    "style",
-                    "--indicator-x:{g.x:.1}px;--indicator-width:{g.width:.1}px;--indicator-y:{g.y:.1}px;--indicator-height:{g.height:.1}px",
-                ))
-            None then ()
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "segmented-control-indicator",
-            id: "{ctrl.id}-indicator",
-            className: props.class,
-            ariaHidden: true,
-            orientation: bt.orientationName(ctrl.orientation),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildSegmentedIndicatorAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildSegmentedIndicatorAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+    )
 end

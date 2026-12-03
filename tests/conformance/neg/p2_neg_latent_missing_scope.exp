@@ -1,0 +1,14 @@
+-- feature: p2.eff.lexical_tunneling
+-- expect-error: E0046
+
+effect DialogScope
+    id() -> String
+end
+
+fn title() -> String ! {DialogScope}
+    DialogScope.id()
+end
+
+export fn main() -> String
+    title()
+end

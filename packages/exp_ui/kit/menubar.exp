@@ -20,12 +20,15 @@ end
 
 export type MenubarConfig = {
     id: String = ""
+    defaultValue: String = ""
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     loop: Bool = true
     disabled: Bool = false
     label: String = ""
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
 }
 
 export struct MenubarController
@@ -74,7 +77,7 @@ end
 export fn menubarController(cfg: MenubarConfig) -> MenubarController
     bid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("menubar") end
     rf = bf.createRovingFocus(cfg.orientation, cfg.dir, cfg.loop, [])
-    act = kit.controlledString("", None, None, cfg.onValueChange)
+    act = kit.resolveState(cfg.defaultValue, cfg.value, cfg.bind, cfg.onValueChange)
     MenubarController {
         id: bid,
         orientation: cfg.orientation,
@@ -313,10 +316,6 @@ handler MenubarScopeHandler(ctrl: MenubarController): MenubarScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: MenubarController) -> Handler<MenubarScope>
-    MenubarScopeHandler(ctrl)
-end
-
 export effect MenubarMenuScope
     bar() -> MenubarController
     menuCtrl() -> menu.MenuController
@@ -401,37 +400,43 @@ fn performMenubarAction(ctrl: MenubarController, req: kit.AgentActionReq) -> kit
 end
 
 fn registerMenubarAgent(ctrl: MenubarController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "menubar",
-        label: ctrl.label,
-        role: "menubar",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            [
-                "activeMenu": ctrl.activeMenu.peek(),
-                "menuCount": "{ctrl.entries.len()}",
-                "orientation": bt.orientationName(ctrl.orientation),
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "openMenu", description: "Open a top-level menu in the menubar", paramNames: ["value"] },
-            kit.ActionSpec { name: "close", description: "Close the active menubar menu", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performMenubarAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "menubar",
+            label: ctrl.label,
+            role: "menubar",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                [
+                    "activeMenu": ctrl.activeMenu.peek(),
+                    "menuCount": "{ctrl.entries.len()}",
+                    "orientation": bt.orientationName(ctrl.orientation),
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "openMenu", description: "Open a top-level menu in the menubar", paramNames: ["value"] },
+                kit.ActionSpec { name: "close", description: "Close the active menubar menu", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performMenubarAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Menubar Parts: Root, Menu, Trigger, Content, Item
 -- ============================================================================
 
-export type MenubarRootProps<c> = {
+export type MenubarRootProps = {
     id: String = ""
     controller: Option<MenubarController> = None
+    defaultValue: String = ""
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     loop: Bool = true
@@ -439,10 +444,12 @@ export type MenubarRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<MenubarScope>) -> c ! e
 }
 
-export fn Root<c>(props: MenubarRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: MenubarRootProps,
+    children: () -> Unit ! {Ui, MenubarScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -452,6 +459,10 @@ export fn Root<c>(props: MenubarRootProps<c>) -> c ! {Ui | e}
         None then
             menubarController {
                 id: props.id,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                bind: props.bind,
+                onValueChange: props.onValueChange,
                 orientation: props.orientation,
                 dir: props.dir,
                 loop: props.loop,
@@ -471,22 +482,23 @@ export fn Root<c>(props: MenubarRootProps<c>) -> c ! {Ui | e}
         testId: props.testId,
         extraAttrs: [("aria-orientation", bt.orientationName(ctrl.orientation))],
     }
-    scopeH = MenubarScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle MenubarScopeHandler(ctrl)
+        children()
     end)
     registerMenubarAgent(ctrl)
-    res
 end
 
-export type MenubarMenuProps<c> = {
+export type MenubarMenuProps = {
     value: String
     controller: Option<menu.MenuController> = None
     disabled: Bool = false
-    children: (Handler<MenubarMenuScope>) -> c ! e
 }
 
-export fn Menu<c>(props: MenubarMenuProps<c>) -> c ! {Ui, MenubarScope | e}
+export fn Menu(
+    props: MenubarMenuProps,
+    children: () -> Unit ! {Ui, MenubarScope, MenubarMenuScope | e},
+) ! {Ui, MenubarScope | e}
     bar = MenubarScope.controller()
     mCtrl = match props.controller with
         Some(existing) then existing
@@ -503,109 +515,139 @@ export fn Menu<c>(props: MenubarMenuProps<c>) -> c ! {Ui, MenubarScope | e}
             end
     end
     bar.registerMenu(props.value, mCtrl, props.disabled)
-    ms = MenubarMenuScopeHandler(bar, mCtrl, props.value)
-    props.children(ms)
+    use handle MenubarMenuScopeHandler(bar, mCtrl, props.value)
+    children()
 end
 
-export type MenubarTriggerProps<c> = {
+export type MenubarTriggerProps = {
     class: String = ""
     ariaLabel: String = ""
     disabled: Bool = false
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: MenubarTriggerProps<c>) -> c ! {Ui, MenubarMenuScope | e}
+fn buildMenubarTriggerAttrs(
+    bar: MenubarController,
+    mCtrl: menu.MenuController,
+    val: String,
+    props: MenubarTriggerProps,
+) -> kit.PartAttrs
+    isDis = props.disabled or mCtrl.disabled.get() or bar.disabled.get()
+    isOpen = mCtrl.isOpen()
+    ti = if isDis then None else Some(bar.roving.tabIndexFor(mCtrl.triggerId)) end
+    kit.PartAttrs {
+        tag: "button",
+        slot: "menubar-trigger",
+        id: mCtrl.triggerId,
+        className: props.class,
+        role: "menuitem",
+        ariaLabel: props.ariaLabel,
+        ariaControls: mCtrl.contentId,
+        ariaExpanded: Some(isOpen),
+        ariaDisabled: isDis,
+        tabIndex: ti,
+        open: isOpen,
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button"), ("aria-haspopup", "menu"), ("data-value", val)],
+    }
+end
+
+export fn Trigger(
+    props: MenubarTriggerProps,
+    children: () -> Unit ! {Ui, MenubarMenuScope | e},
+) ! {Ui, MenubarMenuScope | e}
     bar = MenubarMenuScope.bar()
     mCtrl = MenubarMenuScope.menuCtrl()
     val = MenubarMenuScope.menuValue()
 
-    buildAttrs = do
-        isDis = props.disabled or mCtrl.disabled.get() or bar.disabled.get()
-        isOpen = mCtrl.isOpen()
-        ti = if isDis then None else Some(bar.roving.tabIndexFor(mCtrl.triggerId)) end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "menubar-trigger",
-            id: mCtrl.triggerId,
-            className: props.class,
-            role: "menuitem",
-            ariaLabel: props.ariaLabel,
-            ariaControls: mCtrl.contentId,
-            ariaExpanded: Some(isOpen),
-            ariaDisabled: isDis,
-            tabIndex: ti,
-            open: isOpen,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("aria-haspopup", "menu"), ("data-value", val)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled and not bar.disabled.peek() then
-                if mCtrl.openState.peek() then
-                    _ = closeBarWithHosts(bar, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
-                else
-                    _ = openBarMenuWithHosts(bar, val, bt.InputSource.Mouse)
-                end
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if props.disabled then
-                false
-            else
-                handleBarTriggerKeyWithHosts(bar, val, ev)
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled and not bar.disabled.peek(),
-        scopeId: bar.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildMenubarTriggerAttrs(bar, mCtrl, val, props),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled and not bar.disabled.peek() then
+                        if mCtrl.openState.peek() then
+                            _ = closeBarWithHosts(bar, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                        else
+                            _ = openBarMenuWithHosts(bar, val, bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if props.disabled then
+                        false
+                    else
+                        handleBarTriggerKeyWithHosts(bar, val, ev)
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenubarTriggerAttrs(bar, mCtrl, val, props) end),
+                focusable: not props.disabled and not bar.disabled.peek(),
+                scopeId: bar.id,
+            }
+        end,
+        do
+            use handle MenubarMenuScopeHandler(bar, mCtrl, val)
+            children()
+        end,
+    )
 end
 
-export type MenubarContentProps<c> = {
+export type MenubarContentProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: MenubarContentProps<c>) ! {Ui, MenubarMenuScope | e}
+export fn Content(
+    props: MenubarContentProps,
+    children: () -> Unit ! {Ui, MenubarMenuScope, menu.MenuScope | e},
+) ! {Ui, MenubarMenuScope | e}
+    bar = MenubarMenuScope.bar()
     mCtrl = MenubarMenuScope.menuCtrl()
-    use handle menu.scope(mCtrl)
-    menu.Content {
-        class: props.class,
-        testId: props.testId,
-        children: props.children,
-    }
+    val = MenubarMenuScope.menuValue()
+    menu.withUiScope(mCtrl, do
+        menu.Content({
+            class: props.class,
+            testId: props.testId,
+        }, do
+            use handle MenubarMenuScopeHandler(bar, mCtrl, val)
+            children()
+        end)
+    end)
 end
 
-export type MenubarItemProps<c> = {
+export type MenubarItemProps = {
     value: String
     label: String = ""
     disabled: Bool = false
     closeOnSelect: Bool = true
     shortcut: String = ""
-    onSelect: Option<() -> Unit> = None
+    onSelect: () -> Unit = kit.noop
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: MenubarItemProps<c>) -> c ! {Ui, MenubarMenuScope | e}
+export fn Item(
+    props: MenubarItemProps,
+    children: () -> Unit ! {Ui, MenubarMenuScope, menu.MenuScope | e},
+) ! {Ui, MenubarMenuScope | e}
+    bar = MenubarMenuScope.bar()
     mCtrl = MenubarMenuScope.menuCtrl()
-    use handle menu.scope(mCtrl)
-    menu.Item {
-        value: props.value,
-        label: props.label,
-        disabled: props.disabled,
-        closeOnSelect: props.closeOnSelect,
-        shortcut: props.shortcut,
-        onSelect: props.onSelect,
-        class: props.class,
-        testId: props.testId,
-        children: props.children,
-    }
+    val = MenubarMenuScope.menuValue()
+    menu.withUiScope(mCtrl, do
+        menu.Item({
+            value: props.value,
+            label: props.label,
+            disabled: props.disabled,
+            closeOnSelect: props.closeOnSelect,
+            shortcut: props.shortcut,
+            onSelect: props.onSelect,
+            class: props.class,
+            testId: props.testId,
+        }, do
+            use handle MenubarMenuScopeHandler(bar, mCtrl, val)
+            children()
+        end)
+    end)
 end

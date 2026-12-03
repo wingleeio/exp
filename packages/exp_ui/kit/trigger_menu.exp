@@ -258,15 +258,19 @@ fn findTriggerOption(opts: List<TriggerOption>, val: String) -> Option<TriggerOp
     None
 end
 
+fn noopTriggerInsert(_ins: TriggerInsertion)
+    ()
+end
+
 export type TriggerMenuConfig = {
     id: String = ""
     triggers: List<TriggerRule> = [defaultMentionRule(), defaultSlashRule(), defaultTagRule()]
     options: List<TriggerOption> = []
     defaultText: String = ""
-    text: Option<ui.Signal<String>> = None
-    controlledText: Option<() -> String> = None
-    onTextChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
-    onInsert: Option<(TriggerInsertion) -> Unit> = None
+    text: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onTextChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
+    onInsert: (TriggerInsertion) -> Unit = noopTriggerInsert
     disabled: Bool = false
     loop: Bool = true
     label: String = ""
@@ -286,17 +290,17 @@ export struct TriggerMenuController
     disabled: ui.Signal<Bool>
     selection: bs.SelectionModel
     lastInsertion: ui.Signal<Option<TriggerInsertion>>
-    onInsert: Option<(TriggerInsertion) -> Unit>
+    onInsert: (TriggerInsertion) -> Unit
     mut dismissedStartIndex: Option<Int>
     mut label: String
 end
 
 export fn triggerMenuController(cfg: TriggerMenuConfig) -> TriggerMenuController
     tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("trigger-menu") end
-    txtSt = kit.controlledString(
+    txtSt = kit.resolveState(
         cfg.defaultText,
         cfg.text,
-        cfg.controlledText,
+        cfg.bind,
         cfg.onTextChange,
     )
     sel = bs.createSelectionModel(bs.SelectionMode.Single, [], [], cfg.loop)
@@ -487,10 +491,8 @@ export fn TriggerMenuController.selectSuggestion(
     self.filtered.setForce([])
     self.selection.setItems([])
     self.openSig.set(false)
-    match self.onInsert with
-        Some(cb) then cb(ins)
-        None then ()
-    end
+    cb = self.onInsert
+    cb(ins)
     kit.notifyAgentEvent(self.id, "selectSuggestion", opt.value)
     Some(ins)
 end
@@ -546,10 +548,6 @@ handler TriggerMenuScopeHandler(ctrl: TriggerMenuController): TriggerMenuScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: TriggerMenuController) -> Handler<TriggerMenuScope>
-    TriggerMenuScopeHandler(ctrl)
-end
-
 fn performTriggerMenuAction(
     ctrl: TriggerMenuController,
     req: kit.AgentActionReq,
@@ -578,62 +576,66 @@ fn performTriggerMenuAction(
 end
 
 fn registerTriggerMenuAgent(ctrl: TriggerMenuController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "trigger_menu",
-        label: ctrl.label,
-        role: "combobox",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            trigStr = match ctrl.activeMatch.peek() with
-                Some(m) then m.trigger
-                None then ""
-            end
-            qStr = match ctrl.activeMatch.peek() with
-                Some(m) then m.query
-                None then ""
-            end
-            [
-                "open": if ctrl.openSig.peek() then "true" else "false" end,
-                "text": ctrl.textState.peek(),
-                "caret": "{ctrl.caretPos.peek()}",
-                "trigger": trigStr,
-                "query": qStr,
-                "matchCount": "{ctrl.filtered.peek().len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "selectSuggestion", description: "Insert a matching suggestion at caret", paramNames: ["value"] },
-            kit.ActionSpec { name: "close", description: "Dismiss the suggestion menu", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performTriggerMenuAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "trigger_menu",
+            label: ctrl.label,
+            role: "combobox",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                trigStr = match ctrl.activeMatch.peek() with
+                    Some(m) then m.trigger
+                    None then ""
+                end
+                qStr = match ctrl.activeMatch.peek() with
+                    Some(m) then m.query
+                    None then ""
+                end
+                [
+                    "open": if ctrl.openSig.peek() then "true" else "false" end,
+                    "text": ctrl.textState.peek(),
+                    "caret": "{ctrl.caretPos.peek()}",
+                    "trigger": trigStr,
+                    "query": qStr,
+                    "matchCount": "{ctrl.filtered.peek().len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "selectSuggestion", description: "Insert a matching suggestion at caret", paramNames: ["value"] },
+                kit.ActionSpec { name: "close", description: "Dismiss the suggestion menu", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performTriggerMenuAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- TriggerMenu Parts: Root, Input, Content, Item, Empty
 -- ============================================================================
 
-export type TriggerMenuRootProps<c> = {
+export type TriggerMenuRootProps = {
     id: String = ""
     controller: Option<TriggerMenuController> = None
     triggers: List<TriggerRule> = [defaultMentionRule(), defaultSlashRule(), defaultTagRule()]
     options: List<TriggerOption> = []
     defaultText: String = ""
-    text: Option<ui.Signal<String>> = None
-    controlledText: Option<() -> String> = None
-    onTextChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
-    onInsert: Option<(TriggerInsertion) -> Unit> = None
+    text: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onTextChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
+    onInsert: (TriggerInsertion) -> Unit = noopTriggerInsert
     disabled: Bool = false
     loop: Bool = true
     label: String = ""
-    children: (Handler<TriggerMenuScope>) -> c ! e
 }
 
-export fn Root<c>(props: TriggerMenuRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: TriggerMenuRootProps,
+    children: () -> Unit ! {Ui, TriggerMenuScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.options.len() > 0 then
@@ -650,7 +652,7 @@ export fn Root<c>(props: TriggerMenuRootProps<c>) -> c ! {Ui | e}
                 options: props.options,
                 defaultText: props.defaultText,
                 text: props.text,
-                controlledText: props.controlledText,
+                bind: props.bind,
                 onTextChange: props.onTextChange,
                 onInsert: props.onInsert,
                 disabled: props.disabled,
@@ -658,10 +660,8 @@ export fn Root<c>(props: TriggerMenuRootProps<c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = TriggerMenuScopeHandler(ctrl)
-    res = props.children(scopeH)
+    handle children() with TriggerMenuScopeHandler(ctrl)
     registerTriggerMenuAgent(ctrl)
-    res
 end
 
 export type TriggerMenuInputProps = {
@@ -671,93 +671,115 @@ export type TriggerMenuInputProps = {
     testId: String = ""
 }
 
+fn buildTriggerMenuInputAttrs(
+    ctrl: TriggerMenuController,
+    props: TriggerMenuInputProps,
+) -> kit.PartAttrs
+    isOpen = ctrl.isOpen()
+    isDis = ctrl.disabled.get()
+    extra: List<(String, String)> = [("aria-autocomplete", "list")]
+    if props.placeholder.len() > 0 then
+        extra = extra.push(("placeholder", props.placeholder))
+    end
+    if isOpen then
+        match ctrl.highlightedValue() with
+            Some(hl) then
+                extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
+            None then ()
+        end
+    end
+    kit.PartAttrs {
+        tag: "input",
+        slot: "trigger-menu-input",
+        id: ctrl.inputId,
+        className: props.class,
+        role: "combobox",
+        ariaLabel: props.ariaLabel,
+        ariaControls: if isOpen then ctrl.contentId else "" end,
+        ariaExpanded: Some(isOpen),
+        ariaDisabled: isDis,
+        tabIndex: if isDis then None else Some(0) end,
+        open: isOpen,
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
 export fn Input(props: TriggerMenuInputProps) ! {Ui, TriggerMenuScope}
     ctrl = TriggerMenuScope.controller()
     if props.ariaLabel.len() > 0 then
         ctrl.label = props.ariaLabel
     end
-    buildAttrs = do
-        isOpen = ctrl.isOpen()
-        isDis = ctrl.disabled.get()
-        extra: List<(String, String)> = [("aria-autocomplete", "list")]
-        if props.placeholder.len() > 0 then
-            extra = extra.push(("placeholder", props.placeholder))
-        end
-        if isOpen then
-            match ctrl.highlightedValue() with
-                Some(hl) then
-                    extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
-                None then ()
-            end
-        end
-        kit.PartAttrs {
-            tag: "input",
-            slot: "trigger-menu-input",
-            id: ctrl.inputId,
-            className: props.class,
-            role: "combobox",
-            ariaLabel: props.ariaLabel,
-            ariaControls: if isOpen then ctrl.contentId else "" end,
-            ariaExpanded: Some(isOpen),
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            open: isOpen,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: Some(do |nextText: String|
-            _ = ctrl.updateInput(nextText, nextText.lenChars(), bt.InputSource.Keyboard)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildTriggerMenuInputAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: Some(do |nextText: String|
+                    _ = ctrl.updateInput(nextText, nextText.lenChars(), bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(do buildTriggerMenuInputAttrs(ctrl, props) end),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end,
+    )
 end
 
-export type TriggerMenuContentProps<c> = {
+export type TriggerMenuContentProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: TriggerMenuContentProps<c>) ! {Ui, TriggerMenuScope | e}
+fn buildTriggerMenuContentAttrs(
+    ctrl: TriggerMenuController,
+    props: TriggerMenuContentProps,
+) -> kit.PartAttrs
+    kit.PartAttrs {
+        tag: "div",
+        slot: "trigger-menu-content",
+        id: ctrl.contentId,
+        className: props.class,
+        role: "listbox",
+        open: ctrl.isOpen(),
+        testId: props.testId,
+    }
+end
+
+export fn Content(
+    props: TriggerMenuContentProps,
+    children: () -> Unit ! {Ui, TriggerMenuScope | e},
+) ! {Ui, TriggerMenuScope | e}
     ctrl = TriggerMenuScope.controller()
     if not ctrl.isOpen() then
         return ()
     end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "trigger-menu-content",
-            id: ctrl.contentId,
-            className: props.class,
-            role: "listbox",
-            open: ctrl.isOpen(),
-            testId: props.testId,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildTriggerMenuContentAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildTriggerMenuContentAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle TriggerMenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type TriggerMenuItemProps<c> = {
+export type TriggerMenuItemProps = {
     value: String
     trigger: String = ""
     label: String = ""
@@ -765,10 +787,34 @@ export type TriggerMenuItemProps<c> = {
     disabled: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: TriggerMenuItemProps<c>) -> c ! {Ui, TriggerMenuScope | e}
+fn buildTriggerMenuItemAttrs(
+    ctrl: TriggerMenuController,
+    props: TriggerMenuItemProps,
+    itemId: String,
+) -> kit.PartAttrs
+    hl = ctrl.isHighlighted(props.value)
+    kit.PartAttrs {
+        tag: "div",
+        slot: "trigger-menu-item",
+        id: itemId,
+        className: props.class,
+        role: "option",
+        ariaSelected: Some(hl),
+        ariaDisabled: props.disabled,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+end
+
+export fn Item(
+    props: TriggerMenuItemProps,
+    children: () -> Unit ! {Ui, TriggerMenuScope | e},
+) ! {Ui, TriggerMenuScope | e}
     ctrl = TriggerMenuScope.controller()
     effLabel = if props.label.len() > 0 then props.label else props.value end
     effIns = if props.insertText.len() > 0 then props.insertText else props.value end
@@ -780,47 +826,40 @@ export fn Item<c>(props: TriggerMenuItemProps<c>) -> c ! {Ui, TriggerMenuScope |
         disabled: props.disabled,
     })
     itemId = "{ctrl.id}-opt-{props.value}"
-    buildAttrs = do
-        hl = ctrl.isHighlighted(props.value)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "trigger-menu-item",
-            id: itemId,
-            className: props.class,
-            role: "option",
-            ariaSelected: Some(hl),
-            ariaDisabled: props.disabled,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = ctrl.selectSuggestion(props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildTriggerMenuItemAttrs(ctrl, props, itemId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = ctrl.selectSuggestion(props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildTriggerMenuItemAttrs(ctrl, props, itemId) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle TriggerMenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type TriggerMenuEmptyProps<c> = {
+export type TriggerMenuEmptyProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Empty<c>(props: TriggerMenuEmptyProps<c>) ! {Ui, TriggerMenuScope | e}
+export fn Empty(
+    props: TriggerMenuEmptyProps,
+    children: () -> Unit ! {Ui, TriggerMenuScope | e},
+) ! {Ui, TriggerMenuScope | e}
     ctrl = TriggerMenuScope.controller()
     if not ctrl.isOpen() or ctrl.filtered.get().len() > 0 then
         return ()
@@ -833,5 +872,8 @@ export fn Empty<c>(props: TriggerMenuEmptyProps<c>) ! {Ui, TriggerMenuScope | e}
         role: "status",
         testId: props.testId,
     }
-    _ = kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle TriggerMenuScopeHandler(ctrl)
+        children()
+    end)
 end

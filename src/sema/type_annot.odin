@@ -4,29 +4,107 @@ import "exp:ast"
 import "exp:base"
 
 Ty_Param_Binding :: struct {
-	name:     base.Str_Id,
-	type_id:  base.Type_Id,
-	row_id:   base.Row_Id,
-	is_row:   bool,
+	name:       base.Str_Id,
+	type_id:    base.Type_Id,
+	row_id:     base.Row_Id,
+	err_row_id: base.Row_Id,
+	row_domain: Row_Domain,
+	is_row:     bool,
 }
 
 Ty_Env :: struct {
-	bindings: []Ty_Param_Binding,
-	level:    u16,
-	use_var:  bool,
-	self_ty:  base.Type_Id,
+	bindings:       []Ty_Param_Binding,
+	dyn_binds:      ^Dyn_Buf(Ty_Param_Binding),
+	level:          u16,
+	use_var:        bool,
+	use_rigid_rows: bool,
+	self_ty:        base.Type_Id,
 }
 
 find_ty_env_binding :: proc(env: ^Ty_Env, name: base.Str_Id) -> (Ty_Param_Binding, bool) {
 	if env == nil {
 		return Ty_Param_Binding{}, false
 	}
-	for b in env.bindings {
+	sl := buf_slice(env.dyn_binds) if env.dyn_binds != nil else env.bindings
+	for b in sl {
 		if b.name == name {
 			return b, true
 		}
 	}
 	return Ty_Param_Binding{}, false
+}
+
+@(private = "file")
+bind_implicit_row_var :: proc(
+	s: ^Sema,
+	env: ^Ty_Env,
+	sym: base.Str_Id,
+	domain: Row_Domain,
+) -> (base.Row_Id, base.Row_Id) {
+	if b, ok := find_ty_env_binding(env, sym); ok && b.is_row {
+		if domain == .Effect && b.row_domain == .Effect {
+			return b.row_id, b.err_row_id
+		}
+		if domain == .Error {
+			if b.row_domain == .Error {
+				return b.row_id, b.row_id
+			}
+			if b.row_domain == .Effect && b.err_row_id != base.INVALID_ROW {
+				return b.err_row_id, b.err_row_id
+			}
+		}
+		if domain == .Record && b.row_domain == .Record {
+			return b.row_id, base.INVALID_ROW
+		}
+	}
+	lvl := env.level if env != nil else s.current_level
+	use_rigid := env != nil && env.use_rigid_rows
+	row_id: base.Row_Id
+	err_id := base.INVALID_ROW
+	if use_rigid {
+		row_id, _ = tp_new_row_rigid(&s.tp, domain, sym, lvl)
+		if domain == .Effect {
+			err_id, _ = tp_new_row_rigid(&s.tp, .Error, sym, lvl)
+		}
+	} else {
+		row_id, _ = tp_new_row_var(&s.tp, domain, lvl)
+		if domain == .Effect {
+			err_id, _ = tp_new_row_var(&s.tp, .Error, lvl)
+		}
+	}
+	if env != nil && env.dyn_binds != nil {
+		_, _ = buf_push(env.dyn_binds, s.scratch_alloc, Ty_Param_Binding{
+			name       = sym,
+			row_id     = row_id,
+			err_row_id = err_id,
+			row_domain = domain,
+			is_row     = true,
+		})
+	}
+	return row_id, err_id
+}
+
+resolve_eff_head_node :: proc(
+	s: ^Sema,
+	h: base.Node_Id,
+) -> (Eff_Def_Id, base.Str_Id, bool) {
+	if ast.ast_get_kind(s.ast_mod, h) == .Path_Expr {
+		hd := ast.ast_get_data(s.ast_mod, h)
+		segs := ast.ast_get_extra_slice(s.ast_mod, hd.a, hd.b)
+		if len(segs) == 2 {
+			m_sym := map_ast_str(s, base.Str_Id(segs[0]))
+			e_sym := map_ast_str(s, base.Str_Id(segs[1]))
+			if imp, found := find_import_by_alias(s, m_sym); found {
+				if eid, ok := find_imported_eff(s, imp.module_id, e_sym); ok {
+					return eid, e_sym, true
+				}
+			}
+			return INVALID_EFF_DEF, e_sym, false
+		}
+	}
+	nsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, h).a))
+	eid, ok := find_eff_def(s, nsym)
+	return eid, nsym, ok
 }
 
 @(private = "file")
@@ -120,8 +198,7 @@ lower_handler_type_arg :: proc(
 		return base.INVALID_TYPE
 	}
 	h := base.Node_Id(nitems[0])
-	nsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, h).a))
-	eff_id, ok := find_eff_def(s, nsym)
+	eff_id, _, ok := resolve_eff_head_node(s, h)
 	if !ok {
 		emit_sema_error(s, .E0031_Unresolved_Effect, span, "unresolved effect in Handler<...>")
 		return base.INVALID_TYPE
@@ -147,12 +224,7 @@ lower_error_union_type_arg :: proc(
 	if len(items) >= 2 && ast.ast_get_kind(s.ast_mod, base.Node_Id(items[1])) == .Ty_Var {
 		vn := base.Node_Id(items[1])
 		sym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, vn).a))
-		if b, ok := find_ty_env_binding(env, sym); ok && b.is_row {
-			err_r = b.row_id
-		} else {
-			lvl := env.level if env != nil else s.current_level
-			err_r, _ = tp_new_row_var(&s.tp, .Error, lvl)
-		}
+		err_r, _ = bind_implicit_row_var(s, env, sym, .Error)
 	} else {
 		lvl := env.level if env != nil else s.current_level
 		err_r, _ = tp_new_row_var(&s.tp, .Error, lvl)
@@ -434,11 +506,7 @@ lower_ty_record :: proc(
 	tail_row := base.INVALID_ROW
 	if tail_node != base.INVALID_NODE {
 		sym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, tail_node).a))
-		if b, ok := find_ty_env_binding(env, sym); ok && b.is_row {
-			tail_row = b.row_id
-		} else {
-			tail_row, _ = tp_new_row_var(&s.tp, .Record, env.level if env != nil else s.current_level)
-		}
+		tail_row, _ = bind_implicit_row_var(s, env, sym, .Record)
 	}
 	entries: Dyn_Buf(Row_Entry)
 	buf_init(&entries, u32(MAX_ROW_LEN))
@@ -487,12 +555,7 @@ lower_fail_entry_member :: proc(
 	}
 	if mk == .Ty_Var {
 		sym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, member).a))
-		if b, ok := find_ty_env_binding(env, sym); ok && b.is_row {
-			tail_err^ = b.row_id
-		} else {
-			lvl := env.level if env != nil else s.current_level
-			tail_err^, _ = tp_new_row_var(&s.tp, .Error, lvl)
-		}
+		tail_err^, _ = bind_implicit_row_var(s, env, sym, .Error)
 		return
 	}
 	if mk == .Ty_Fail_Set {
@@ -538,16 +601,18 @@ lower_effect_row_entry :: proc(
 		return
 	}
 	h := base.Node_Id(nitems[0])
-	nsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, h).a))
-	if nsym == s.prelude.s_fail_eff {
-		for j := 1; j < len(nitems); j += 1 {
-			lower_fail_entry_member(
-				s, base.Node_Id(nitems[j]), env, depth + 1, lin, err_entries, tail_err,
-			)
+	if ast.ast_get_kind(s.ast_mod, h) != .Path_Expr {
+		nsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, h).a))
+		if nsym == s.prelude.s_fail_eff {
+			for j := 1; j < len(nitems); j += 1 {
+				lower_fail_entry_member(
+					s, base.Node_Id(nitems[j]), env, depth + 1, lin, err_entries, tail_err,
+				)
+			}
+			return
 		}
-		return
 	}
-	eff_id, ok := find_eff_def(s, nsym)
+	eff_id, nsym, ok := resolve_eff_head_node(s, h)
 	if !ok {
 		emit_sema_error(
 			s, .E0031_Unresolved_Effect, ast.ast_get_span(s.ast_mod, eff_ty_node),
@@ -592,13 +657,7 @@ lower_effect_row_node :: proc(
 	tail_node := base.Node_Id(items[0])
 	if tail_node != base.INVALID_NODE {
 		sym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, tail_node).a))
-		lvl := env.level if env != nil else s.current_level
-		if b, ok := find_ty_env_binding(env, sym); ok && b.is_row {
-			tail_eff = b.row_id
-		} else {
-			tail_eff, _ = tp_new_row_var(&s.tp, .Effect, lvl)
-		}
-		tail_err, _ = tp_new_row_var(&s.tp, .Error, lvl)
+		tail_eff, tail_err = bind_implicit_row_var(s, env, sym, .Effect)
 	}
 	for i := 1; i < len(items); i += 1 {
 		lower_effect_row_entry(
@@ -622,15 +681,34 @@ lower_ty_fn :: proc(
 	if len(items) < 2 {
 		return base.INVALID_TYPE
 	}
-	ret_ty := lower_type_node(s, base.Node_Id(items[0]), env, depth + 1)
-	eff_r, err_r := lower_effect_row_node(s, base.Node_Id(items[1]), env, depth + 1)
+	local_binds: Dyn_Buf(Ty_Param_Binding)
+	local_env: Ty_Env
+	use_env := env
+	if env == nil || env.dyn_binds == nil {
+		buf_init(&local_binds, 16)
+		if env != nil {
+			local_env = env^
+			for b in env.bindings {
+				_, _ = buf_push(&local_binds, s.scratch_alloc, b)
+			}
+		} else {
+			local_env = Ty_Env{level = s.current_level}
+		}
+		local_env.dyn_binds = &local_binds
+		use_env = &local_env
+	}
+	defer if env == nil || env.dyn_binds == nil {
+		buf_destroy(&local_binds, s.scratch_alloc)
+	}
 	params: Dyn_Buf(base.Type_Id)
 	buf_init(&params, 64)
 	defer buf_destroy(&params, s.scratch_alloc)
 	for i := 2; i < len(items); i += 1 {
-		pt := lower_type_node(s, base.Node_Id(items[i]), env, depth + 1)
+		pt := lower_type_node(s, base.Node_Id(items[i]), use_env, depth + 1)
 		_, _ = buf_push(&params, s.scratch_alloc, pt)
 	}
+	ret_ty := lower_type_node(s, base.Node_Id(items[0]), use_env, depth + 1)
+	eff_r, err_r := lower_effect_row_node(s, base.Node_Id(items[1]), use_env, depth + 1)
 	fn_ty, _ := tp_new_fn(&s.tp, buf_slice(&params), ret_ty, eff_r, err_r)
 	return fn_ty
 }

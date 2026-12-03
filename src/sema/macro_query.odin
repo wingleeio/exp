@@ -325,6 +325,25 @@ mq_wr_attr_range :: proc(s: ^Sema, out: ^base.Byte_Builder, start: u32, count: u
 }
 
 @(private = "file")
+mq_wr_field_slice :: proc(s: ^Sema, out: ^base.Byte_Builder, start: u32, count: u16) {
+	f_len := count
+	if f_len == 0 || start + u32(f_len) > s.field_defs.count {
+		f_len = 0
+	}
+	mq_wr_u32(out, u32(f_len))
+	for i := u32(0); i < u32(f_len); i += 1 {
+		fld := s.field_defs.items[start + i]
+		mq_wr_str(out, get_sym_text(s, fld.name))
+		mq_wr_str(out, mq_type_str(s, resolve_type_root(&s.tp, fld.type_id)))
+		flags: u8 = 0
+		if fld.has_default { flags |= 1 }
+		if fld.is_mut { flags |= 2 }
+		mq_wr_u8(out, flags)
+		mq_wr_attr_range(s, out, fld.attrs_start, fld.attrs_len)
+	}
+}
+
+@(private = "file")
 mq_query_type_info :: proc(s: ^Sema, req: []u8, pos: ^u32, out: ^base.Byte_Builder) -> u8 {
 	name, ok := mq_rd_str(req, pos)
 	if !ok {
@@ -352,19 +371,127 @@ mq_query_type_info :: proc(s: ^Sema, req: []u8, pos: ^u32, out: ^base.Byte_Build
 			f_len = cd.fields_len
 		}
 	}
-	if f_start + u32(f_len) > s.field_defs.count {
-		f_len = 0
+	mq_wr_field_slice(s, out, f_start, f_len)
+	c_len := td.ctors_len
+	if c_len == 0 || td.ctors_start + u32(c_len) > s.ctor_defs.count {
+		c_len = 0
 	}
-	mq_wr_u32(out, u32(f_len))
-	for i := u32(0); i < u32(f_len); i += 1 {
-		fld := s.field_defs.items[f_start + i]
-		mq_wr_str(out, get_sym_text(s, fld.name))
-		mq_wr_str(out, mq_type_str(s, resolve_type_root(&s.tp, fld.type_id)))
-		flags: u8 = 0
-		if fld.has_default { flags |= 1 }
-		if fld.is_mut { flags |= 2 }
-		mq_wr_u8(out, flags)
-		mq_wr_attr_range(s, out, fld.attrs_start, fld.attrs_len)
+	mq_wr_u32(out, u32(c_len))
+	for ci := u32(0); ci < u32(c_len); ci += 1 {
+		cd := s.ctor_defs.items[td.ctors_start + ci]
+		mq_wr_str(out, get_sym_text(s, cd.name))
+		mq_wr_u32(out, u32(cd.tag))
+		cflags: u8 = 1 if cd.has_named_fields else 0
+		mq_wr_u8(out, cflags)
+		mq_wr_attr_range(s, out, cd.attrs_start, cd.attrs_len)
+		mq_wr_field_slice(s, out, cd.fields_start, cd.fields_len)
+	}
+	return 0
+}
+
+@(private = "file")
+mq_resolve_eff_def_by_name :: proc(s: ^Sema, raw_name: string) -> (Eff_Def_Id, bool) {
+	name := raw_name
+	for i := 0; i < len(name); i += 1 {
+		if name[i] == '<' {
+			name = name[:i]
+			break
+		}
+	}
+	if len(name) == 0 {
+		return INVALID_EFF_DEF, false
+	}
+	dot := -1
+	for i := 0; i < len(name); i += 1 {
+		if name[i] == '.' {
+			dot = i
+			break
+		}
+	}
+	if dot > 0 && dot + 1 < len(name) {
+		alias_str := name[:dot]
+		base_str := name[dot + 1:]
+		for imp in buf_slice(&s.imports) {
+			if get_sym_text(s, imp.alias) != alias_str {
+				continue
+			}
+			for i := u32(1); i < s.eff_defs.count; i += 1 {
+				ed := s.eff_defs.items[i]
+				if ed.is_imported && ed.origin_module == imp.module_id &&
+				   get_sym_text(s, ed.name) == base_str {
+					return ed.id, true
+				}
+			}
+		}
+		return INVALID_EFF_DEF, false
+	}
+	for i := u32(1); i < s.eff_defs.count; i += 1 {
+		ed := s.eff_defs.items[i]
+		if !ed.is_imported && !ed.is_builtin && get_sym_text(s, ed.name) == name {
+			return ed.id, true
+		}
+	}
+	for i := u32(1); i < s.eff_defs.count; i += 1 {
+		ed := s.eff_defs.items[i]
+		if ed.is_imported && get_sym_text(s, ed.name) == name {
+			return ed.id, true
+		}
+	}
+	return INVALID_EFF_DEF, false
+}
+
+@(private = "file")
+mq_eff_row_str :: proc(s: ^Sema, eff_r: base.Row_Id, err_r: base.Row_Id) -> string {
+	bb: base.Byte_Builder
+	base.builder_init(&bb, s.scratch_alloc)
+	defer base.builder_destroy(&bb)
+	_ = format_eff_row_canonical(s, eff_r, err_r, &bb)
+	txt := base.get_builder_string(&bb)
+	if len(txt) >= 3 && txt[0] == ' ' && txt[1] == '!' && txt[2] == ' ' {
+		txt = txt[3:]
+	}
+	sym, _ := base.intern_string(s.interner, txt)
+	return get_sym_text(s, sym)
+}
+
+@(private = "file")
+mq_query_effect_info :: proc(s: ^Sema, req: []u8, pos: ^u32, out: ^base.Byte_Builder) -> u8 {
+	name, ok := mq_rd_str(req, pos)
+	if !ok {
+		return 3
+	}
+	eff_id, found := mq_resolve_eff_def_by_name(s, name)
+	if !found {
+		return 1
+	}
+	ed := s.eff_defs.items[u32(eff_id)]
+	mq_wr_str(out, get_sym_text(s, ed.name))
+	mq_wr_attr_range(s, out, ed.attrs_start, ed.attrs_len)
+	op_len := ed.ops_len
+	if op_len == 0 || ed.ops_start + u32(op_len) > s.eff_ops.count {
+		op_len = 0
+	}
+	mq_wr_u32(out, u32(op_len))
+	for oi := u32(0); oi < u32(op_len); oi += 1 {
+		op := s.eff_ops.items[ed.ops_start + oi]
+		mq_wr_str(out, get_sym_text(s, op.name))
+		mq_wr_str(out, mq_type_str(s, resolve_type_root(&s.tp, op.ret_type)))
+		mq_wr_str(out, mq_eff_row_str(s, op.effect_row, op.error_row))
+		mq_wr_attr_range(s, out, op.attrs_start, op.attrs_len)
+		p_len := op.params_len
+		if p_len == 0 || op.params_start + u32(p_len) > s.eff_op_params.count {
+			p_len = 0
+		}
+		mq_wr_u32(out, u32(p_len))
+		for pi := u32(0); pi < u32(p_len); pi += 1 {
+			pname := ""
+			if op.params_start + pi < s.eff_op_param_names.count {
+				pname = get_sym_text(s, s.eff_op_param_names.items[op.params_start + pi])
+			}
+			mq_wr_str(out, pname)
+			pty := resolve_type_root(&s.tp, s.eff_op_params.items[op.params_start + pi])
+			mq_wr_str(out, mq_type_str(s, pty))
+		}
 	}
 	return 0
 }
@@ -387,6 +514,9 @@ handle_macro_sema_query :: proc(
 	}
 	if kind == 3 {
 		return mq_query_type_info(s, req_bytes, &pos, out_buf)
+	}
+	if kind == 4 {
+		return mq_query_effect_info(s, req_bytes, &pos, out_buf)
 	}
 	if kind == 5 {
 		return mq_query_escape_mode(s, req_bytes, &pos, out_buf)

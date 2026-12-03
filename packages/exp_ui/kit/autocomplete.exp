@@ -27,13 +27,14 @@ export type AutocompleteConfig = {
     id: String = ""
     suggestions: List<AutocompleteSuggestion> = []
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
-    onSubmit: Option<(String) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
+    onSubmit: (String) -> Unit = kit.noopStr
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bindOpen: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     inlineComplete: Bool = false
     disabled: Bool = false
     loop: Bool = true
@@ -54,7 +55,7 @@ export struct AutocompleteController
     disabled: ui.Signal<Bool>
     selection: bs.SelectionModel
     presence: bo.PresenceMachine
-    onSubmit: Option<(String) -> Unit>
+    onSubmit: (String) -> Unit
     placeholder: String
     mut preInlineValue: String
     mut label: String
@@ -166,13 +167,13 @@ end
 
 export fn autocompleteController(cfg: AutocompleteConfig) -> AutocompleteController
     aid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("autocomplete") end
-    valSt = kit.controlledString(
+    valSt = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
-    openSt = kit.controlledBool(cfg.defaultOpen, cfg.open, None, cfg.onOpenChange)
+    openSt = kit.resolveState(cfg.defaultOpen, cfg.open, cfg.bindOpen, cfg.onOpenChange)
     fl = filterAcSuggestions(cfg.suggestions, cfg.defaultValue)
     sel = bs.createSelectionModel(bs.SelectionMode.Single, toAcSelItems(fl), [], cfg.loop)
     sel.highlight(None)
@@ -444,13 +445,9 @@ export fn AutocompleteController.handleKeyDown(
                 None then ()
             end
         end
-        match self.onSubmit with
-            Some(cb) then
-                cb(self.valueState.peek())
-                return true
-            None then ()
-        end
-        return false
+        cb = self.onSubmit
+        cb(self.valueState.peek())
+        return true
     end
     false
 end
@@ -465,10 +462,6 @@ end
 
 handler AutocompleteScopeHandler(ctrl: AutocompleteController): AutocompleteScope
     fn controller() => ctrl
-end
-
-export fn scope(ctrl: AutocompleteController) -> Handler<AutocompleteScope>
-    AutocompleteScopeHandler(ctrl)
 end
 
 fn setAcValueWithHosts(ctrl: AutocompleteController, nextVal: String, source: bt.InputSource) -> Bool
@@ -528,60 +521,65 @@ fn performAutocompleteAction(
 end
 
 fn registerAutocompleteAgent(ctrl: AutocompleteController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "autocomplete",
-        label: ctrl.label,
-        role: "combobox",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            inl = match ctrl.inlineCompletion.peek() with
-                Some(s) then s
-                None then ""
-            end
-            [
-                "value": ctrl.valueState.peek(),
-                "open": if ctrl.openState.peek() then "true" else "false" end,
-                "inlineCompletion": inl,
-                "matchCount": "{ctrl.filtered.peek().len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Set free-text autocomplete value", paramNames: ["value"] },
-            kit.ActionSpec { name: "selectSuggestion", description: "Fill value from a suggestion", paramNames: ["value"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performAutocompleteAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "autocomplete",
+            label: ctrl.label,
+            role: "combobox",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                inl = match ctrl.inlineCompletion.peek() with
+                    Some(s) then s
+                    None then ""
+                end
+                [
+                    "value": ctrl.valueState.peek(),
+                    "open": if ctrl.openState.peek() then "true" else "false" end,
+                    "inlineCompletion": inl,
+                    "matchCount": "{ctrl.filtered.peek().len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Set free-text autocomplete value", paramNames: ["value"] },
+                kit.ActionSpec { name: "selectSuggestion", description: "Fill value from a suggestion", paramNames: ["value"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performAutocompleteAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Autocomplete Parts: Root, Input, Content, Item, Empty
 -- ============================================================================
 
-export type AutocompleteRootProps<c> = {
+export type AutocompleteRootProps = {
     id: String = ""
     controller: Option<AutocompleteController> = None
     suggestions: List<AutocompleteSuggestion> = []
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
-    onSubmit: Option<(String) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
+    onSubmit: (String) -> Unit = kit.noopStr
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bindOpen: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     inlineComplete: Bool = false
     disabled: Bool = false
     loop: Bool = true
     placeholder: String = ""
     label: String = ""
-    children: (Handler<AutocompleteScope>) -> c ! e
 }
 
-export fn Root<c>(props: AutocompleteRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: AutocompleteRootProps,
+    children: () -> Unit ! {Ui, AutocompleteScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.suggestions.len() > 0 then
@@ -597,11 +595,12 @@ export fn Root<c>(props: AutocompleteRootProps<c>) -> c ! {Ui | e}
                 suggestions: props.suggestions,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 onSubmit: props.onSubmit,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
+                bindOpen: props.bindOpen,
                 onOpenChange: props.onOpenChange,
                 inlineComplete: props.inlineComplete,
                 disabled: props.disabled,
@@ -610,10 +609,8 @@ export fn Root<c>(props: AutocompleteRootProps<c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = AutocompleteScopeHandler(ctrl)
-    res = props.children(scopeH)
+    handle children() with AutocompleteScopeHandler(ctrl)
     registerAutocompleteAgent(ctrl)
-    res
 end
 
 export type AutocompleteInputProps = {
@@ -622,6 +619,44 @@ export type AutocompleteInputProps = {
     ariaLabel: String = ""
     testId: String = ""
 }
+
+fn buildAutocompleteInputAttrs(
+    ctrl: AutocompleteController,
+    props: AutocompleteInputProps,
+    effId: String,
+) -> kit.PartAttrs
+    isOpen = ctrl.isOpen()
+    isDis = ctrl.disabled.get()
+    acMode = if ctrl.inlineComplete then "both" else "list" end
+    extra: List<(String, String)> = [("aria-autocomplete", acMode)]
+    ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
+    if ph.len() > 0 then
+        extra = extra.push(("placeholder", ph))
+    end
+    if isOpen then
+        match ctrl.highlightedValue() with
+            Some(hl) then
+                extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
+            None then ()
+        end
+    end
+    kit.PartAttrs {
+        tag: "input",
+        slot: "autocomplete-input",
+        id: effId,
+        className: props.class,
+        role: "combobox",
+        ariaLabel: props.ariaLabel,
+        ariaControls: if isOpen then ctrl.contentId else "" end,
+        ariaExpanded: Some(isOpen),
+        ariaDisabled: isDis,
+        tabIndex: if isDis then None else Some(0) end,
+        open: isOpen,
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
 
 export fn Input(props: AutocompleteInputProps) ! {Ui, AutocompleteScope}
     ctrl = AutocompleteScope.controller()
@@ -633,103 +668,112 @@ export fn Input(props: AutocompleteInputProps) ! {Ui, AutocompleteScope}
         Some(fc) then fc.controlId
         None then ctrl.inputId
     end
-    buildAttrs = do
-        isOpen = ctrl.isOpen()
-        isDis = ctrl.disabled.get()
-        acMode = if ctrl.inlineComplete then "both" else "list" end
-        extra: List<(String, String)> = [("aria-autocomplete", acMode)]
-        ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
-        if ph.len() > 0 then
-            extra = extra.push(("placeholder", ph))
-        end
-        if isOpen then
-            match ctrl.highlightedValue() with
-                Some(hl) then
-                    extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
-                None then ()
-            end
-        end
-        kit.PartAttrs {
-            tag: "input",
-            slot: "autocomplete-input",
-            id: effId,
-            className: props.class,
-            role: "combobox",
-            ariaLabel: props.ariaLabel,
-            ariaControls: if isOpen then ctrl.contentId else "" end,
-            ariaExpanded: Some(isOpen),
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            open: isOpen,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleAcKeyWithHosts(ctrl, ev)
-        end),
-        onInput: Some(do |nextText: String|
-            _ = setAcValueWithHosts(ctrl, nextText, bt.InputSource.Keyboard)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAutocompleteInputAttrs(ctrl, props, effId),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleAcKeyWithHosts(ctrl, ev)
+                end),
+                onInput: Some(do |nextText: String|
+                    _ = setAcValueWithHosts(ctrl, nextText, bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(do buildAutocompleteInputAttrs(ctrl, props, effId) end),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end,
+    )
 end
 
-export type AutocompleteContentProps<c> = {
+export type AutocompleteContentProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: AutocompleteContentProps<c>) ! {Ui, AutocompleteScope | e}
+fn buildAutocompleteContentAttrs(
+    ctrl: AutocompleteController,
+    props: AutocompleteContentProps,
+) -> kit.PartAttrs
+    kit.PartAttrs {
+        tag: "div",
+        slot: "autocomplete-content",
+        id: ctrl.contentId,
+        className: props.class,
+        role: "listbox",
+        open: ctrl.isOpen(),
+        startingStyle: ctrl.presence.isStartingStyle(),
+        endingStyle: ctrl.presence.isEndingStyle(),
+        hidden: ctrl.presence.isHidden(),
+        testId: props.testId,
+    }
+end
+
+export fn Content(
+    props: AutocompleteContentProps,
+    children: () -> Unit ! {Ui, AutocompleteScope | e},
+) ! {Ui, AutocompleteScope | e}
     ctrl = AutocompleteScope.controller()
     if not ctrl.isMounted() then
         return ()
     end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "autocomplete-content",
-            id: ctrl.contentId,
-            className: props.class,
-            role: "listbox",
-            open: ctrl.isOpen(),
-            startingStyle: ctrl.presence.isStartingStyle(),
-            endingStyle: ctrl.presence.isEndingStyle(),
-            hidden: ctrl.presence.isHidden(),
-            testId: props.testId,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleAcKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAutocompleteContentAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleAcKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildAutocompleteContentAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle AutocompleteScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type AutocompleteItemProps<c> = {
+export type AutocompleteItemProps = {
     value: String
     label: String = ""
     keywords: List<String> = []
     disabled: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: AutocompleteItemProps<c>) -> c ! {Ui, AutocompleteScope | e}
+fn buildAutocompleteItemAttrs(
+    ctrl: AutocompleteController,
+    props: AutocompleteItemProps,
+    itemId: String,
+) -> kit.PartAttrs
+    hl = ctrl.isHighlighted(props.value)
+    kit.PartAttrs {
+        tag: "div",
+        slot: "autocomplete-item",
+        id: itemId,
+        className: props.class,
+        role: "option",
+        ariaSelected: Some(hl),
+        ariaDisabled: props.disabled,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+end
+
+export fn Item(
+    props: AutocompleteItemProps,
+    children: () -> Unit ! {Ui, AutocompleteScope | e},
+) ! {Ui, AutocompleteScope | e}
     ctrl = AutocompleteScope.controller()
     effLabel = if props.label.len() > 0 then props.label else props.value end
     ctrl.registerSuggestion(AutocompleteSuggestion {
@@ -739,47 +783,40 @@ export fn Item<c>(props: AutocompleteItemProps<c>) -> c ! {Ui, AutocompleteScope
         disabled: props.disabled,
     })
     itemId = "{ctrl.id}-opt-{props.value}"
-    buildAttrs = do
-        hl = ctrl.isHighlighted(props.value)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "autocomplete-item",
-            id: itemId,
-            className: props.class,
-            role: "option",
-            ariaSelected: Some(hl),
-            ariaDisabled: props.disabled,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = selectAcSuggWithHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleAcKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAutocompleteItemAttrs(ctrl, props, itemId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = selectAcSuggWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleAcKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildAutocompleteItemAttrs(ctrl, props, itemId) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle AutocompleteScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type AutocompleteEmptyProps<c> = {
+export type AutocompleteEmptyProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Empty<c>(props: AutocompleteEmptyProps<c>) ! {Ui, AutocompleteScope | e}
+export fn Empty(
+    props: AutocompleteEmptyProps,
+    children: () -> Unit ! {Ui, AutocompleteScope | e},
+) ! {Ui, AutocompleteScope | e}
     ctrl = AutocompleteScope.controller()
     if not ctrl.isOpen() or ctrl.filtered.get().len() > 0 then
         return ()
@@ -792,5 +829,8 @@ export fn Empty<c>(props: AutocompleteEmptyProps<c>) ! {Ui, AutocompleteScope | 
         role: "status",
         testId: props.testId,
     }
-    _ = kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle AutocompleteScopeHandler(ctrl)
+        children()
+    end)
 end

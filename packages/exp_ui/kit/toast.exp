@@ -192,63 +192,86 @@ export type ToastViewportProps = {
 }
 
 export fn Viewport(props: ToastViewportProps) ! {Ui}
-    vpAttrs = kit.PartAttrs {
-        tag: "div",
-        slot: "toast-viewport",
-        id: "exp-toast-viewport",
-        className: props.class,
-        role: "region",
-        ariaLabel: props.ariaLabel,
-        testId: props.testId,
-        extraAttrs: [("aria-live", "polite")],
-    }
-    kit.emitPart(vpAttrs, do
-        for item in props.store.items.get() do
-            lvl = toastLevelName(item.level)
-            isErr = item.level == ToastLevel.Error
-            itemAttrs = kit.PartAttrs {
-                tag: "div",
-                slot: "toast-root",
-                id: item.id,
-                role: if isErr then "alert" else "status" end,
-                extraAttrs: [
-                    ("data-level", lvl),
-                    ("aria-live", if isErr then "assertive" else "polite" end),
-                ],
-            }
-            kit.emitPart(itemAttrs, do
-                kit.emitPartText(
-                    kit.PartAttrs { tag: "div", slot: "toast-title" },
-                    item.title,
-                )
-                if item.description.len() > 0 then
+    items = props.store.items.get()
+    if kit.needsPartTracking() then
+        vpAttrs = kit.PartAttrs {
+            tag: "div",
+            slot: "toast-viewport",
+            id: "exp-toast-viewport",
+            className: props.class,
+            role: "region",
+            ariaLabel: props.ariaLabel,
+            testId: props.testId,
+            extraAttrs: [("aria-live", "polite")],
+        }
+        kit.emitChildren(vpAttrs, do
+            for item in items do
+                lvl = toastLevelName(item.level)
+                isErr = item.level == ToastLevel.Error
+                itemAttrs = kit.PartAttrs {
+                    tag: "div",
+                    slot: "toast-root",
+                    id: item.id,
+                    role: if isErr then "alert" else "status" end,
+                    extraAttrs: [
+                        ("data-level", lvl),
+                        ("aria-live", if isErr then "assertive" else "polite" end),
+                    ],
+                }
+                kit.emitChildren(itemAttrs, do
                     kit.emitPartText(
-                        kit.PartAttrs { tag: "div", slot: "toast-description" },
-                        item.description,
+                        kit.PartAttrs { tag: "div", slot: "toast-title" },
+                        item.title,
                     )
-                end
-                dismissId = item.id
-                closeAttrs = kit.PartAttrs {
-                    tag: "button",
-                    slot: "toast-close",
-                    id: "{item.id}-close",
-                    role: "button",
-                    ariaLabel: "Dismiss {item.title}",
-                    tabIndex: Some(0),
-                    extraAttrs: [("type", "button")],
-                }
-                closeCbs = kit.PartCallbacks {
-                    onClick: Some(do props.store.dismiss(dismissId) end),
-                    onKeyDown: None,
-                    onInput: None,
-                    readAttrs: None,
-                    focusable: true,
-                    scopeId: "",
-                }
-                kit.emitInteractivePart(closeAttrs, closeCbs, do
-                    Ui.emitText("Dismiss")
+                    if item.description.len() > 0 then
+                        kit.emitPartText(
+                            kit.PartAttrs { tag: "div", slot: "toast-description" },
+                            item.description,
+                        )
+                    end
+                    dismissId = item.id
+                    closeAttrs = kit.PartAttrs {
+                        tag: "button",
+                        slot: "toast-close",
+                        id: "{item.id}-close",
+                        role: "button",
+                        ariaLabel: "Dismiss {item.title}",
+                        tabIndex: Some(0),
+                        extraAttrs: [("type", "button")],
+                    }
+                    kit.emitPartLazy(closeAttrs, do
+                        kit.PartCallbacks {
+                            onClick: Some(do props.store.dismiss(dismissId) end),
+                            onKeyDown: None,
+                            onInput: None,
+                            readAttrs: None,
+                            focusable: true,
+                            scopeId: "",
+                        }
+                    end, do
+                        Ui.emitText("Dismiss")
+                    end)
                 end)
-            end)
+            end
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-toast-viewport {props.class}" else "exp-toast-viewport" end
+        Ui.emitOpen("div", cls, "exp-toast-viewport")
+        for item in items do
+            Ui.emitOpen("div", "exp-toast-root", item.id)
+            Ui.emitOpen("div", "exp-toast-title", "")
+            Ui.emitText(item.title)
+            Ui.emitClose("div")
+            if item.description.len() > 0 then
+                Ui.emitOpen("div", "exp-toast-description", "")
+                Ui.emitText(item.description)
+                Ui.emitClose("div")
+            end
+            Ui.emitOpen("button", "exp-toast-close", "{item.id}-close")
+            Ui.emitText("Dismiss")
+            Ui.emitClose("button")
+            Ui.emitClose("div")
         end
-    end)
+        Ui.emitClose("div")
+    end
 end

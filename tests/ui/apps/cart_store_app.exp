@@ -51,35 +51,33 @@ export fn CartHeader()
     ui.div {
         class: "header theme-{ThemeService.mode().get()}",
         testId: "cart-header",
-        children: do
-            ui.text {
-                class: "text-xl font-bold",
-                testId: "cart-title",
-                children: => "Checkout"
-            }
-            ui.text {
-                class: "badge",
-                testId: "cart-count",
-                children: => "{CartStore.items().get().len()} items"
-            }
-            ui.text {
-                testId: "cart-total",
-                children: => "Total: {cartTotalCents()} cents"
-            }
-            ui.button {
-                class: "btn-secondary",
-                testId: "btn-theme",
-                onClick: => ThemeService.toggle(),
-                children: => "Toggle Theme"
-            }
-            ui.button {
-                class: "btn-danger",
-                testId: "btn-clear",
-                onClick: do
-                    CartStore.setItems([])
-                end,
-                children: => "Clear"
-            }
-        end
+        ui.text {
+            class: "text-xl font-bold",
+            testId: "cart-title",
+            "Checkout"
+        }
+        ui.text {
+            class: "badge",
+            testId: "cart-count",
+            "{CartStore.items().get().len()} items"
+        }
+        ui.text {
+            testId: "cart-total",
+            "Total: {cartTotalCents()} cents"
+        }
+        ui.button {
+            class: "btn-secondary",
+            testId: "btn-theme",
+            onClick: => ThemeService.toggle(),
+            "Toggle Theme"
+        }
+        ui.button {
+            class: "btn-danger",
+            testId: "btn-clear",
+            onClick: do
+                CartStore.setItems([])
+            end,
+            "Clear"
+        }
     }
 end

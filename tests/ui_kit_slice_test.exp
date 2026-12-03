@@ -1,6 +1,7 @@
--- Comprehensive T0 test suite for Phase B4:
+-- Comprehensive T0 test suite for Phase B4 (Declarative Composition Redesign):
 -- 10 Core Portable UI Kit Primitives (Button, Toggle/ToggleGroup, Label, Field, Input,
 -- Form, Dialog, Select, OverlayHost, Toast), Semantic AgentBridge, and Headless Test Kit.
+-- Zero `do |s| use handle s`, zero `Ui.emitText`, zero `Some(onClick)`.
 
 import ui = "exp/ui"
 import bt = "exp/ui/behaviors/types"
@@ -34,6 +35,202 @@ fn mockRegisterAccount(vals: Map<String, String>) -> Unit ! {Fail<ServerAuthErro
     ()
 end
 
+-- ============================================================================
+-- Declarative #ui.component Test Views
+-- ============================================================================
+
+#ui.component
+fn ToggleSliceView(
+    uncontrolledCtrl: toggle.ToggleController,
+    guardedCtrl: toggle.ToggleController,
+) ! {Ui}
+    toggle.Root { controller: Some(uncontrolledCtrl), "Mute" }
+    toggle.Root { controller: Some(guardedCtrl), "Pin" }
+end
+
+#ui.component
+fn ToggleGroupSliceView(
+    singleGroup: toggle.ToggleGroupController,
+    multiGroup: toggle.ToggleGroupController,
+) ! {Ui}
+    toggle.ToggleGroup {
+        controller: Some(singleGroup),
+        ariaLabel: "Text alignment",
+        toggle.Root { id: "al-left", value: "left", "Left" },
+        toggle.Root { id: "al-mid", value: "center", disabled: true, "Center" },
+        toggle.Root { id: "al-right", value: "right", "Right" },
+    }
+    toggle.ToggleGroup {
+        controller: Some(multiGroup),
+        ariaLabel: "Formatting",
+        toggle.Root { id: "fmt-b", value: "bold", "Bold" },
+        toggle.Root { id: "fmt-i", value: "italic", "Italic" },
+    }
+end
+
+#ui.component
+fn ConfirmDialogSliceView(dlg: dialog.DialogController<String, Bool>) ! {Ui}
+    dialog.DetachedTrigger {
+        id: "ext-delete-trigger",
+        controller: dlg,
+        payload: Some("project-alpha"),
+        "Delete Project",
+    }
+    dialog.Root {
+        controller: Some(dlg),
+        dialog.Backdrop {},
+        dialog.Content {
+            dialog.Title { "Delete item?" },
+            dialog.Description { "This action cannot be undone." },
+            input.Root { id: "confirm-input", ariaLabel: "Confirmation text" },
+            button.Root { id: "confirm-ok", "Confirm" },
+            dialog.Close { id: "confirm-cancel", "Cancel" },
+        },
+    }
+end
+
+#ui.component
+fn GuardedDialogSliceView(dlg: dialog.DialogController<String, Bool>) ! {Ui}
+    dialog.Root {
+        controller: Some(dlg),
+        dialog.Trigger { id: "g-trig", "Open" },
+        dialog.Backdrop {},
+        dialog.Content {
+            dialog.Title { "Guarded" },
+            input.Root { id: "g-input", ariaLabel: "Code" },
+            dialog.Close { id: "g-close", "Close" },
+        },
+    }
+end
+
+#ui.component
+fn FruitSelectSliceView(
+    singleSel: select.SelectController,
+    fruits: List<select.SelectOption>,
+) ! {Ui}
+    select.Root {
+        controller: Some(singleSel),
+        select.Trigger {
+            ariaLabel: "Favorite fruit",
+            select.Value {},
+        },
+        select.Content {
+            select.Group {
+                select.GroupLabel { "Produce" },
+                for opt in fruits do
+                    select.Item {
+                        value: opt.value,
+                        label: opt.label,
+                        disabled: opt.disabled,
+                        opt.label,
+                        select.ItemIndicator { value: opt.value, "*" },
+                    }
+                end,
+            },
+        },
+    }
+end
+
+#ui.component
+fn MultiSelectSliceView(multiSel: select.SelectController) ! {Ui}
+    select.Root {
+        controller: Some(multiSel),
+        select.Trigger {
+            ariaLabel: "Tags",
+            select.Value {},
+        },
+        select.Content {
+            for opt in multiSel.options.get() do
+                select.Item {
+                    value: opt.value,
+                    label: opt.label,
+                    disabled: opt.disabled,
+                    opt.label,
+                }
+            end,
+        },
+    }
+end
+
+#ui.component
+fn LoginFormSliceView(authForm: form.FormController) ! {Ui}
+    form.RawRoot {
+        controller: Some(authForm),
+        ariaLabel: "Sign in",
+        field.Root {
+            id: "f-email",
+            name: "email",
+            required: true,
+            field.Label { "Email" },
+            input.Root { clearable: true, placeholder: "you@example.com" },
+            field.Description { "Work email address" },
+            field.Error {},
+        },
+        field.Root {
+            id: "f-pass",
+            name: "password",
+            required: true,
+            field.Label { "Password" },
+            input.Root { type: "password", sensitive: true },
+            field.Error {},
+        },
+        form.Submit { id: "btn-signin", "Sign In" },
+    }
+end
+
+#ui.component
+fn OverlayControlsSliceView(
+    roInput: input.InputController,
+    loadingBtn: button.ButtonController,
+    ovMgr: overlays.OverlayManager,
+) ! {Ui}
+    overlays.OverlayHost {
+        manager: Some(ovMgr),
+        label.Root { htmlFor: "readonly-id", "User ID" },
+        input.Root { controller: Some(roInput), ariaLabel: "User ID" },
+        button.Root {
+            controller: Some(loadingBtn),
+            loading: true,
+            focusableWhenDisabled: true,
+            "Syncing",
+        },
+    }
+end
+
+#ui.component
+fn AgentControlsSliceView(
+    saveCount: Ref<Int>,
+    nukeCount: Ref<Int>,
+    togBlock: Ref<Bool>,
+) ! {Ui}
+    button.Root {
+        id: "btn-save",
+        onClick: => saveCount.set(saveCount.get() + 1),
+        "Save Draft",
+    }
+    button.Root {
+        id: "btn-nuke",
+        onClick: => nukeCount.set(nukeCount.get() + 1),
+        "Delete All",
+    }
+    button.Root {
+        id: "btn-off",
+        disabled: true,
+        "Locked",
+    }
+    toggle.Root {
+        id: "tog-guard",
+        onPressedChange: do |_n: Bool, d: bt.ChangeDetails<String>|
+            if togBlock.get() then d.cancel() end
+        end,
+        "Guard",
+    }
+end
+
+-- ============================================================================
+-- Test Cases
+-- ============================================================================
+
 test("1a. Toggle: controlled/uncontrolled, Space/Enter, aria-pressed, and details.cancel()") do
     kit.resetKitIds()
     session = testing.createSession()
@@ -44,16 +241,15 @@ test("1a. Toggle: controlled/uncontrolled, Space/Enter, aria-pressed, and detail
     uncontrolledCtrl = toggle.toggleController { id: "tog-mute", defaultPressed: false }
     guardedCtrl = toggle.toggleController {
         id: "tog-pin",
-        pressed: Some(controlledSig),
-        onPressedChange: Some(do |_next: Bool, details: bt.ChangeDetails<String>|
+        bind: Some(controlledSig),
+        onPressedChange: do |_next: Bool, details: bt.ChangeDetails<String>|
             if cancelToggle.get() then details.cancel() end
-        end),
+        end,
     }
 
     session.mount(do |hUi|
         use handle hUi
-        toggle.Root { controller: Some(uncontrolledCtrl), children: do Ui.emitText("Mute") end }
-        toggle.Root { controller: Some(guardedCtrl), children: do Ui.emitText("Pin") end }
+        ToggleSliceView(uncontrolledCtrl, guardedCtrl)
     end)
 
     session.assertAria("Mute", "aria-pressed", "false")
@@ -103,23 +299,7 @@ test("1b. ToggleGroup: single/multiple selection and RovingFocus disabled skippi
 
     session.mount(do |hUi|
         use handle hUi
-        toggle.ToggleGroup {
-            controller: Some(singleGroup),
-            ariaLabel: "Text alignment",
-            children: do
-                toggle.Root { id: "al-left", value: "left", children: do Ui.emitText("Left") end }
-                toggle.Root { id: "al-mid", value: "center", disabled: true, children: do Ui.emitText("Center") end }
-                toggle.Root { id: "al-right", value: "right", children: do Ui.emitText("Right") end }
-            end,
-        }
-        toggle.ToggleGroup {
-            controller: Some(multiGroup),
-            ariaLabel: "Formatting",
-            children: do
-                toggle.Root { id: "fmt-b", value: "bold", children: do Ui.emitText("Bold") end }
-                toggle.Root { id: "fmt-i", value: "italic", children: do Ui.emitText("Italic") end }
-            end,
-        }
+        ToggleGroupSliceView(singleGroup, multiGroup)
     end)
 
     assertEq(singleGroup.values(), ["left"])
@@ -151,28 +331,7 @@ test("2a. Dialog: FocusScope Tab trap, detached payload, PresenceMachine, and to
 
     session.mount(do |hUi|
         use handle hUi
-        dialog.DetachedTrigger {
-            id: "ext-delete-trigger",
-            controller: dlg,
-            payload: Some("project-alpha"),
-            children: do Ui.emitText("Delete Project") end,
-        }
-        dialog.Root {
-            controller: Some(dlg),
-            children: do |dlgScope|
-                use handle dlgScope
-                dialog.Backdrop {}
-                dialog.Content {
-                    children: do
-                        dialog.Title { children: do Ui.emitText("Delete item?") end }
-                        dialog.Description { children: do Ui.emitText("This action cannot be undone.") end }
-                        input.Root { id: "confirm-input", ariaLabel: "Confirmation text" }
-                        button.Root { id: "confirm-ok", children: do Ui.emitText("Confirm") end }
-                        dialog.Close { id: "confirm-cancel", children: do Ui.emitText("Cancel") end }
-                    end,
-                }
-            end,
-        }
+        ConfirmDialogSliceView(dlg)
     end)
 
     assert(not dlg.isOpen())
@@ -219,31 +378,17 @@ test("2b. Dialog: touch-aware initialFocus, dismissible: false, and onOpenChange
         id: "guard-dlg",
         modal: true,
         dismissible: true,
-        onOpenChange: Some(do |nextOpen: Bool, details: bt.ChangeDetails<String>|
+        onOpenChange: do |nextOpen: Bool, details: bt.ChangeDetails<String>|
             if not nextOpen and blockClose.get() then details.cancel() end
-        end),
-        onDismissAttempt: Some(do |_d: bt.ChangeDetails<bt.DismissReason>|
+        end,
+        onDismissAttempt: do |_d: bt.ChangeDetails<bt.DismissReason>|
             dismissAttempts.set(dismissAttempts.get() + 1)
-        end),
+        end,
     }
 
     session.mount(do |hUi|
         use handle hUi
-        dialog.Root {
-            controller: Some(dlg),
-            children: do |dlgScope|
-                use handle dlgScope
-                dialog.Trigger { id: "g-trig", children: do Ui.emitText("Open") end }
-                dialog.Backdrop {}
-                dialog.Content {
-                    children: do
-                        dialog.Title { children: do Ui.emitText("Guarded") end }
-                        input.Root { id: "g-input", ariaLabel: "Code" }
-                        dialog.Close { id: "g-close", children: do Ui.emitText("Close") end }
-                    end,
-                }
-            end,
-        }
+        GuardedDialogSliceView(dlg)
     end)
 
     -- Touch opening focuses content container (not text input) to avoid virtual keyboard!
@@ -354,44 +499,15 @@ test("4a. Select: Arrow/Home/End/Enter/Escape, typeahead, disabled skip, and det
         options: fruits,
         multiple: false,
         placeholder: "Choose fruit",
-        onValueChange: Some(do |_next: List<String>, details: bt.ChangeDetails<String>|
+        onValueChange: do |_next: List<String>, details: bt.ChangeDetails<String>|
             if cancelSelect.get() then details.cancel() end
-        end),
+        end,
     }
 
     session.setRect("fruit-sel-trigger", bt.Rect { left: 20.0, top: 40.0, width: 220.0, height: 36.0 })
     session.mount(do |hUi|
         use handle hUi
-        select.Root {
-            controller: Some(singleSel),
-            children: do |selScope|
-                use handle selScope
-                select.Trigger { ariaLabel: "Favorite fruit", children: do select.Value {} end }
-                select.Content {
-                    children: do
-                        select.Group {
-                            children: do
-                                select.GroupLabel { children: do Ui.emitText("Produce") end }
-                                for opt in fruits do
-                                    select.Item {
-                                        value: opt.value,
-                                        label: opt.label,
-                                        disabled: opt.disabled,
-                                        children: do
-                                            Ui.emitText(opt.label)
-                                            select.ItemIndicator {
-                                                value: opt.value,
-                                                children: do Ui.emitText("*") end,
-                                            }
-                                        end,
-                                    }
-                                end
-                            end,
-                        }
-                    end,
-                }
-            end,
-        }
+        FruitSelectSliceView(singleSel, fruits)
     end)
 
     assert(session.focusById("fruit-sel-trigger"))
@@ -463,25 +579,7 @@ test("4b. Select: multiple selection and adaptive Presentation Auto -> Sheet") d
     session.setViewport(390.0, 844.0)
     session.mount(do |hUi|
         use handle hUi
-        select.Root {
-            controller: Some(multiSel),
-            children: do |selScope|
-                use handle selScope
-                select.Trigger { ariaLabel: "Tags", children: do select.Value {} end }
-                select.Content {
-                    children: do
-                        for opt in multiSel.options.get() do
-                            select.Item {
-                                value: opt.value,
-                                label: opt.label,
-                                disabled: opt.disabled,
-                                children: do Ui.emitText(opt.label) end,
-                            }
-                        end
-                    end,
-                }
-            end,
-        }
+        MultiSelectSliceView(multiSel)
     end)
 
     assert(session.focusById("tag-sel-trigger"))
@@ -505,7 +603,7 @@ test("5a. Form + Field + Input: ARIA wiring, validation, Fail<E> mapping, and se
     authForm = form.formController {
         id: "login-form",
         label: "Sign in",
-        validate: Some(do |vals: Map<String, String>|
+        validate: do |vals: Map<String, String>|
             errs: Map<String, String> = [:]
             em = match vals.get("email") with
                 Some(v) then v.trim()
@@ -522,8 +620,8 @@ test("5a. Form + Field + Input: ARIA wiring, validation, Fail<E> mapping, and se
                 errs = errs.set("password", "Password must be at least 8 characters")
             end
             errs
-        end),
-        onSubmit: Some(do |vals: Map<String, String>, f: form.FormController|
+        end,
+        onSubmit: do |vals: Map<String, String>, f: form.FormController|
             handle
                 mockRegisterAccount(vals)
                 em = match vals.get("email") with
@@ -534,42 +632,12 @@ test("5a. Form + Field + Input: ARIA wiring, validation, Fail<E> mapping, and se
             with
                 fail(ServerAuthError.EmailTaken(msg)) => f.setFieldError("email", msg)
             end
-        end),
+        end,
     }
 
     session.mount(do |hUi|
         use handle hUi
-        form.Root {
-            controller: Some(authForm),
-            ariaLabel: "Sign in",
-            children: do |fScope|
-                use handle fScope
-                field.Root {
-                    id: "f-email",
-                    name: "email",
-                    required: true,
-                    children: do |fldScope|
-                        use handle fldScope
-                        field.Label { children: do Ui.emitText("Email") end }
-                        input.Root { clearable: true, placeholder: "you@example.com" }
-                        field.Description { children: do Ui.emitText("Work email address") end }
-                        field.Error {}
-                    end,
-                }
-                field.Root {
-                    id: "f-pass",
-                    name: "password",
-                    required: true,
-                    children: do |fldScope|
-                        use handle fldScope
-                        field.Label { children: do Ui.emitText("Password") end }
-                        input.Root { type: "password", sensitive: true }
-                        field.Error {}
-                    end,
-                }
-                form.Submit { id: "btn-signin", children: do Ui.emitText("Sign In") end }
-            end,
-        }
+        LoginFormSliceView(authForm)
     end)
 
     -- FieldScope deterministic ARIA auto-wiring
@@ -638,15 +706,7 @@ test("5b. Button (loading/readOnly) + Label + OverlayHost + Toast/AnnouncerHost 
 
     session.mount(do |hUi|
         use handle hUi
-        label.Root { htmlFor: "readonly-id", children: do Ui.emitText("User ID") end }
-        input.Root { controller: Some(roInput) }
-        button.Root {
-            controller: Some(loadingBtn),
-            loading: true,
-            focusableWhenDisabled: true,
-            children: do Ui.emitText("Syncing") end,
-        }
-        overlays.renderOverlayHost { manager: ovMgr }
+        OverlayControlsSliceView(roInput, loadingBtn, ovMgr)
     end)
 
     -- Loading button with focusableWhenDisabled keeps tabindex=0 but blocks click & agent press
@@ -708,28 +768,7 @@ test("6. AgentBridge: policy allow/deny, disabled guard, details.cancel(), and c
 
     session.mount(do |hUi|
         use handle hUi
-        button.Root {
-            id: "btn-save",
-            onClick: Some(do saveCount.set(saveCount.get() + 1) end),
-            children: do Ui.emitText("Save Draft") end,
-        }
-        button.Root {
-            id: "btn-nuke",
-            onClick: Some(do nukeCount.set(nukeCount.get() + 1) end),
-            children: do Ui.emitText("Delete All") end,
-        }
-        button.Root {
-            id: "btn-off",
-            disabled: true,
-            children: do Ui.emitText("Locked") end,
-        }
-        toggle.Root {
-            id: "tog-guard",
-            onPressedChange: Some(do |_n: Bool, d: bt.ChangeDetails<String>|
-                if togBlock.get() then d.cancel() end
-            end),
-            children: do Ui.emitText("Guard") end,
-        }
+        AgentControlsSliceView(saveCount, nukeCount, togBlock)
     end)
 
     -- Step 0 succeeds (by label), Step 1 denied by policy, Step 2 MUST NOT execute!

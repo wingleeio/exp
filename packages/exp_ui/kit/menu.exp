@@ -29,16 +29,16 @@ export struct MenuItemEntry
     closeOnSelect: Bool
     shortcut: String
     submenuId: String
-    onSelect: Option<() -> Unit>
+    onSelect: () -> Unit
 end
 
 export type MenuConfig = {
     id: String = ""
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
-    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
+    onDismissAttempt: (bt.ChangeDetails<bt.DismissReason>) -> Unit = kit.noopDismiss
     modal: Bool = false
     dismissible: Bool = true
     disabled: Bool = false
@@ -122,10 +122,10 @@ export fn menuController(cfg: MenuConfig) -> MenuController
     mid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("menu") end
     trigId = "{mid}-trigger"
     cid = "{mid}-content"
-    openSt = kit.controlledBool(
+    openSt = kit.resolveState(
         cfg.defaultOpen,
         cfg.open,
-        cfg.controlledOpen,
+        cfg.bind,
         cfg.onOpenChange,
     )
     sel = bs.createSelectionModel(bs.SelectionMode.Single, [], [], cfg.loop)
@@ -134,7 +134,7 @@ export fn menuController(cfg: MenuConfig) -> MenuController
     dctrl = bo.createDismissController(
         cfg.dismissible,
         do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
-        cfg.onDismissAttempt,
+        Some(cfg.onDismissAttempt),
     )
     ctrl = MenuController {
         id: mid,
@@ -423,10 +423,8 @@ export fn MenuController.activateItem(
                     None then return false
                 end
             end
-            match entry.onSelect with
-                Some(cb) then cb()
-                None then ()
-            end
+            cb = entry.onSelect
+            cb()
             kit.notifyAgentEvent(self.id, "activateItem", entry.value)
             if entry.closeOnSelect then
                 closeMenuTreeToRoot(self, bt.DismissReason.ItemSelect, source)
@@ -622,8 +620,12 @@ handler MenuScopeHandler(ctrl: MenuController): MenuScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: MenuController) -> Handler<MenuScope>
-    MenuScopeHandler(ctrl)
+export fn withUiScope(
+    ctrl: MenuController,
+    body: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui | e}
+    use handle MenuScopeHandler(ctrl)
+    body()
 end
 
 export effect MenuSubScope
@@ -788,34 +790,36 @@ fn registerMenuAgent(ctrl: MenuController)
     if ctrl.isSubmenu then
         return ()
     end
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "menu",
-        label: ctrl.label,
-        role: "menu",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            hl = match ctrl.selection.highlighted.peek() with
-                Some(v) then v
-                None then ""
-            end
-            [
-                "open": if ctrl.openState.peek() then "true" else "false" end,
-                "highlighted": hl,
-                "itemCount": "{ctrl.entries.peek().len()}",
-                "presentation": bt.presentationName(ctrl.resolvedPresentation),
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "open", description: "Open menu", paramNames: [] },
-            kit.ActionSpec { name: "close", description: "Close menu", paramNames: [] },
-            kit.ActionSpec { name: "activateItem", description: "Activate a menu item", paramNames: ["value"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performMenuAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "menu",
+            label: ctrl.label,
+            role: "menu",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                hl = match ctrl.selection.highlighted.peek() with
+                    Some(v) then v
+                    None then ""
+                end
+                [
+                    "open": if ctrl.openState.peek() then "true" else "false" end,
+                    "highlighted": hl,
+                    "itemCount": "{ctrl.entries.peek().len()}",
+                    "presentation": bt.presentationName(ctrl.resolvedPresentation),
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "open", description: "Open menu", paramNames: [] },
+                kit.ActionSpec { name: "close", description: "Close menu", paramNames: [] },
+                kit.ActionSpec { name: "activateItem", description: "Activate a menu item", paramNames: ["value"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performMenuAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
@@ -823,14 +827,14 @@ end
 -- Item, CheckboxItem, RadioGroup, RadioItem, Separator, Sub, SubTrigger, SubContent
 -- ============================================================================
 
-export type MenuRootProps<c> = {
+export type MenuRootProps = {
     id: String = ""
     controller: Option<MenuController> = None
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
-    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
+    onDismissAttempt: (bt.ChangeDetails<bt.DismissReason>) -> Unit = kit.noopDismiss
     modal: Bool = false
     dismissible: Bool = true
     disabled: Bool = false
@@ -839,10 +843,12 @@ export type MenuRootProps<c> = {
     presentation: bt.Presentation = bt.Presentation.Auto
     placement: bt.PlacementConfig = bt.defaultPlacementConfig()
     label: String = ""
-    children: (Handler<MenuScope>) -> c ! e
 }
 
-export fn Root<c>(props: MenuRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: MenuRootProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.label.len() > 0 then
@@ -854,7 +860,7 @@ export fn Root<c>(props: MenuRootProps<c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
-                controlledOpen: props.controlledOpen,
+                bind: props.bind,
                 onOpenChange: props.onOpenChange,
                 onDismissAttempt: props.onDismissAttempt,
                 modal: props.modal,
@@ -867,189 +873,220 @@ export fn Root<c>(props: MenuRootProps<c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = MenuScopeHandler(ctrl)
-    res = props.children(scopeH)
+    withUiScope(ctrl, children)
     registerMenuAgent(ctrl)
-    res
 end
 
-export type MenuTriggerProps<c> = {
+export type MenuTriggerProps = {
     class: String = ""
     ariaLabel: String = ""
     disabled: Bool = false
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: MenuTriggerProps<c>) -> c ! {Ui, MenuScope | e}
+fn buildMenuTriggerAttrs(
+    ctrl: MenuController,
+    props: MenuTriggerProps,
+) -> kit.PartAttrs
+    isDis = props.disabled or ctrl.disabled.get()
+    kit.PartAttrs {
+        tag: "button",
+        slot: "menu-trigger",
+        id: ctrl.triggerId,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaControls: ctrl.contentId,
+        ariaExpanded: Some(ctrl.isOpen()),
+        ariaDisabled: isDis,
+        tabIndex: if isDis then None else Some(0) end,
+        open: ctrl.isOpen(),
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button"), ("aria-haspopup", "menu")],
+    }
+end
+
+export fn Trigger(
+    props: MenuTriggerProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
     ctrl = MenuScope.controller()
     if props.ariaLabel.len() > 0 then
         ctrl.label = props.ariaLabel
     end
-    buildAttrs = do
-        isDis = props.disabled or ctrl.disabled.get()
-        kit.PartAttrs {
-            tag: "button",
-            slot: "menu-trigger",
-            id: ctrl.triggerId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaControls: ctrl.contentId,
-            ariaExpanded: Some(ctrl.isOpen()),
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            open: ctrl.isOpen(),
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("aria-haspopup", "menu")],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled and not ctrl.disabled.peek() then
-                if ctrl.openState.peek() then
-                    _ = closeMenuWithHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
-                else
-                    _ = openMenuWithHosts(ctrl, bt.InputSource.Mouse)
-                end
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if props.disabled then
-                false
-            else
-                handleTriggerKeyWithHosts(ctrl, ev)
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled and not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+    kit.emitPartLazy(
+        buildMenuTriggerAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled and not ctrl.disabled.peek() then
+                        if ctrl.openState.peek() then
+                            _ = closeMenuWithHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                        else
+                            _ = openMenuWithHosts(ctrl, bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if props.disabled then
+                        false
+                    else
+                        handleTriggerKeyWithHosts(ctrl, ev)
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuTriggerAttrs(ctrl, props) end),
+                focusable: not props.disabled and not ctrl.disabled.peek(),
+                scopeId: "",
+            }
         end,
-        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
+        do
+            use handle MenuScopeHandler(ctrl)
+            children()
+        end,
     )
-    if ctrl.label.len() == 0 and captured.get().len() > 0 then
-        ctrl.label = captured.get().trim()
-    end
-    res
 end
 
-export type MenuContextTriggerProps<c> = {
+export type MenuContextTriggerProps = {
     x: Float = 0.0
     y: Float = 0.0
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn ContextTrigger<c>(props: MenuContextTriggerProps<c>) -> c ! {Ui, MenuScope | e}
-    ctrl = MenuScope.controller()
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "menu-context-trigger",
-            id: "{ctrl.id}-context-trigger",
-            className: props.class,
-            ariaLabel: props.ariaLabel,
-            open: ctrl.isOpen(),
-            disabled: ctrl.disabled.get(),
-            testId: props.testId,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not ctrl.disabled.peek() then
-                _ = openMenuAtWithHosts(ctrl, props.x, props.y, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if ev.key == "ContextMenu" or (ev.shift and ev.key == "F10") then
-                ev.preventDefault()
-                openMenuAtWithHosts(ctrl, props.x, props.y, bt.InputSource.Keyboard)
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
+fn buildMenuContextTriggerAttrs(
+    ctrl: MenuController,
+    props: MenuContextTriggerProps,
+) -> kit.PartAttrs
+    kit.PartAttrs {
+        tag: "div",
+        slot: "menu-context-trigger",
+        id: "{ctrl.id}-context-trigger",
+        className: props.class,
+        ariaLabel: props.ariaLabel,
+        open: ctrl.isOpen(),
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
     }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
-export type MenuContentProps<c> = {
+export fn ContextTrigger(
+    props: MenuContextTriggerProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
+    ctrl = MenuScope.controller()
+    kit.emitPartLazy(
+        buildMenuContextTriggerAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not ctrl.disabled.peek() then
+                        _ = openMenuAtWithHosts(ctrl, props.x, props.y, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if ev.key == "ContextMenu" or (ev.shift and ev.key == "F10") then
+                        ev.preventDefault()
+                        openMenuAtWithHosts(ctrl, props.x, props.y, bt.InputSource.Keyboard)
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuContextTriggerAttrs(ctrl, props) end),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+        do
+            use handle MenuScopeHandler(ctrl)
+            children()
+        end,
+    )
+end
+
+export type MenuContentProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: MenuContentProps<c>) ! {Ui, MenuScope | e}
+fn buildMenuContentAttrs(
+    ctrl: MenuController,
+    props: MenuContentProps,
+) -> kit.PartAttrs
+    sideStr = match ctrl.lastPlacement.get() with
+        Some(p) then bt.sideName(p.side)
+        None then bt.sideName(ctrl.placementCfg.side)
+    end
+    alignStr = match ctrl.lastPlacement.get() with
+        Some(p) then bt.alignName(p.align)
+        None then bt.alignName(ctrl.placementCfg.align)
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "menu-content",
+        id: ctrl.contentId,
+        className: props.class,
+        role: "menu",
+        ariaLabel: props.ariaLabel,
+        ariaLabelledBy: if props.ariaLabel.len() == 0 then ctrl.triggerId else "" end,
+        orientation: "vertical",
+        tabIndex: Some(-1),
+        open: ctrl.isOpen(),
+        startingStyle: ctrl.presence.isStartingStyle(),
+        endingStyle: ctrl.presence.isEndingStyle(),
+        hidden: ctrl.presence.isHidden(),
+        side: sideStr,
+        align: alignStr,
+        presentation: bt.presentationName(ctrl.resolvedPresentation),
+        testId: props.testId,
+    }
+end
+
+export fn Content(
+    props: MenuContentProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
     ctrl = MenuScope.controller()
     if not ctrl.isMounted() then
         return ()
     end
-    buildAttrs = do
-        sideStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(ctrl.placementCfg.side)
-        end
-        alignStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(ctrl.placementCfg.align)
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "menu-content",
-            id: ctrl.contentId,
-            className: props.class,
-            role: "menu",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: if props.ariaLabel.len() == 0 then ctrl.triggerId else "" end,
-            orientation: "vertical",
-            tabIndex: Some(-1),
-            open: ctrl.isOpen(),
-            startingStyle: ctrl.presence.isStartingStyle(),
-            endingStyle: ctrl.presence.isEndingStyle(),
-            hidden: ctrl.presence.isHidden(),
-            side: sideStr,
-            align: alignStr,
-            presentation: bt.presentationName(ctrl.resolvedPresentation),
-            testId: props.testId,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleMenuKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildMenuContentAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleMenuKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuContentAttrs(ctrl, props) end),
+                focusable: true,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle MenuScopeHandler(ctrl)
+            children()
+        end,
+    )
     flushPendingMenuFocus(ctrl)
 end
 
-export type MenuGroupProps<c> = {
+export type MenuGroupProps = {
     id: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Group<c>(props: MenuGroupProps<c>) -> c ! {Ui, MenuScope | e}
-    _ = MenuScope.controller()
+export fn Group(
+    props: MenuGroupProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
+    ctrl = MenuScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
         slot: "menu-group",
@@ -1058,17 +1095,22 @@ export fn Group<c>(props: MenuGroupProps<c>) -> c ! {Ui, MenuScope | e}
         role: "group",
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle MenuScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type MenuGroupLabelProps<c> = {
+export type MenuGroupLabelProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn GroupLabel<c>(props: MenuGroupLabelProps<c>) -> c ! {Ui, MenuScope | e}
-    _ = MenuScope.controller()
+export fn GroupLabel(
+    props: MenuGroupLabelProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
+    ctrl = MenuScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
         slot: "menu-group-label",
@@ -1076,22 +1118,53 @@ export fn GroupLabel<c>(props: MenuGroupLabelProps<c>) -> c ! {Ui, MenuScope | e
         role: "presentation",
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle MenuScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type MenuItemProps<c> = {
+export type MenuItemProps = {
     value: String
     label: String = ""
     disabled: Bool = false
     closeOnSelect: Bool = true
     shortcut: String = ""
-    onSelect: Option<() -> Unit> = None
+    onSelect: () -> Unit = kit.noop
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: MenuItemProps<c>) -> c ! {Ui, MenuScope | e}
+fn buildMenuItemAttrs(
+    ctrl: MenuController,
+    props: MenuItemProps,
+    itemId: String,
+) -> kit.PartAttrs
+    hl = ctrl.isHighlighted(props.value)
+    extra: List<(String, String)> = [("data-value", props.value)]
+    if props.shortcut.len() > 0 then
+        spec = bi.parseShortcut(props.shortcut)
+        extra = extra.push(("aria-keyshortcuts", bi.formatAriaKeyshortcuts(spec, false)))
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "menu-item",
+        id: itemId,
+        className: props.class,
+        role: "menuitem",
+        ariaDisabled: props.disabled,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Item(
+    props: MenuItemProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
     ctrl = MenuScope.controller()
     itemId = "{ctrl.id}-item-{props.value}"
     effLabel = if props.label.len() > 0 then props.label else props.value end
@@ -1107,74 +1180,88 @@ export fn Item<c>(props: MenuItemProps<c>) -> c ! {Ui, MenuScope | e}
         onSelect: props.onSelect,
     })
 
-    buildAttrs = do
-        hl = ctrl.isHighlighted(props.value)
-        extra: List<(String, String)> = [("data-value", props.value)]
-        if props.shortcut.len() > 0 then
-            spec = bi.parseShortcut(props.shortcut)
-            extra = extra.push(("aria-keyshortcuts", bi.formatAriaKeyshortcuts(spec, false)))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "menu-item",
-            id: itemId,
-            className: props.class,
-            role: "menuitem",
-            ariaDisabled: props.disabled,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = activateItemWithHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleMenuKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildMenuItemAttrs(ctrl, props, itemId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = activateItemWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleMenuKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuItemAttrs(ctrl, props, itemId) end),
+                focusable: true,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle MenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type MenuCheckboxItemProps<c> = {
+export type MenuCheckboxItemProps = {
     value: String
     label: String = ""
     defaultChecked: Bool = false
-    checked: Option<ui.Signal<Bool>> = None
-    controlledChecked: Option<() -> Bool> = None
-    onCheckedChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    checked: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onCheckedChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     disabled: Bool = false
     closeOnSelect: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn CheckboxItem<c>(props: MenuCheckboxItemProps<c>) -> c ! {Ui, MenuScope | e}
+fn buildMenuCheckboxAttrs(
+    ctrl: MenuController,
+    props: MenuCheckboxItemProps,
+    itemId: String,
+    chkState: kit.ControlledBool,
+) -> kit.PartAttrs
+    isChk = chkState.get()
+    hl = ctrl.isHighlighted(props.value)
+    kit.PartAttrs {
+        tag: "div",
+        slot: "menu-checkbox-item",
+        id: itemId,
+        className: props.class,
+        role: "menuitemcheckbox",
+        ariaChecked: if isChk then "true" else "false" end,
+        ariaDisabled: props.disabled,
+        checked: isChk,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+end
+
+export fn CheckboxItem(
+    props: MenuCheckboxItemProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
     ctrl = MenuScope.controller()
     itemId = "{ctrl.id}-chk-{props.value}"
     effLabel = if props.label.len() > 0 then props.label else props.value end
-    chkState = if props.checked.isSome() or props.controlledChecked.isSome() then
-        kit.controlledBool(
+    chkState = if props.checked.isSome() or props.bind.isSome() then
+        kit.resolveState(
             props.defaultChecked,
             props.checked,
-            props.controlledChecked,
+            props.bind,
             props.onCheckedChange,
         )
     else
         match ctrl.checkboxStates.get(props.value) with
             Some(existing) then existing
             None then
-                fresh = kit.controlledBool(
+                fresh = kit.resolveState(
                     props.defaultChecked,
                     None,
                     None,
@@ -1198,64 +1285,55 @@ export fn CheckboxItem<c>(props: MenuCheckboxItemProps<c>) -> c ! {Ui, MenuScope
         closeOnSelect: props.closeOnSelect,
         shortcut: "",
         submenuId: "",
-        onSelect: Some(toggleFn),
+        onSelect: toggleFn,
     })
 
-    buildAttrs = do
-        isChk = chkState.get()
-        hl = ctrl.isHighlighted(props.value)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "menu-checkbox-item",
-            id: itemId,
-            className: props.class,
-            role: "menuitemcheckbox",
-            ariaChecked: if isChk then "true" else "false" end,
-            ariaDisabled: props.disabled,
-            checked: isChk,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = activateItemWithHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleMenuKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildMenuCheckboxAttrs(ctrl, props, itemId, chkState),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = activateItemWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleMenuKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuCheckboxAttrs(ctrl, props, itemId, chkState) end),
+                focusable: true,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle MenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type MenuRadioGroupProps<c> = {
+export type MenuRadioGroupProps = {
     id: String = ""
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn RadioGroup<c>(props: MenuRadioGroupProps<c>) -> c ! {Ui, MenuScope | e}
+export fn RadioGroup(
+    props: MenuRadioGroupProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
     ctrl = MenuScope.controller()
     gid = if props.id.len() > 0 then props.id else "{ctrl.id}-radiogroup" end
-    rc = if props.value.isSome() or props.controlledValue.isSome() then
-        st = kit.controlledString(
+    rc = if props.value.isSome() or props.bind.isSome() then
+        st = kit.resolveState(
             props.defaultValue,
             props.value,
-            props.controlledValue,
+            props.bind,
             props.onValueChange,
         )
         MenuRadioController { id: gid, state: st }
@@ -1263,7 +1341,7 @@ export fn RadioGroup<c>(props: MenuRadioGroupProps<c>) -> c ! {Ui, MenuScope | e
         match ctrl.radioStates.get(gid) with
             Some(existing) then existing
             None then
-                st = kit.controlledString(
+                st = kit.resolveState(
                     props.defaultValue,
                     None,
                     None,
@@ -1286,20 +1364,53 @@ export fn RadioGroup<c>(props: MenuRadioGroupProps<c>) -> c ! {Ui, MenuScope | e
         role: "group",
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle MenuScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type MenuRadioItemProps<c> = {
+export type MenuRadioItemProps = {
     value: String
     label: String = ""
     disabled: Bool = false
     closeOnSelect: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn RadioItem<c>(props: MenuRadioItemProps<c>) -> c ! {Ui, MenuScope | e}
+fn buildMenuRadioItemAttrs(
+    ctrl: MenuController,
+    props: MenuRadioItemProps,
+    itemId: String,
+    radioOpt: Option<MenuRadioController>,
+) -> kit.PartAttrs
+    isChk = match radioOpt with
+        Some(rc) then rc.state.get() == props.value
+        None then false
+    end
+    hl = ctrl.isHighlighted(props.value)
+    kit.PartAttrs {
+        tag: "div",
+        slot: "menu-radio-item",
+        id: itemId,
+        className: props.class,
+        role: "menuitemradio",
+        ariaChecked: if isChk then "true" else "false" end,
+        ariaDisabled: props.disabled,
+        checked: isChk,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+end
+
+export fn RadioItem(
+    props: MenuRadioItemProps,
+    children: () -> Unit ! {Ui, MenuScope | e},
+) ! {Ui, MenuScope | e}
     ctrl = MenuScope.controller()
     radioOpt = currentMenuRadio()
     itemId = "{ctrl.id}-radio-{props.value}"
@@ -1321,46 +1432,32 @@ export fn RadioItem<c>(props: MenuRadioItemProps<c>) -> c ! {Ui, MenuScope | e}
         closeOnSelect: props.closeOnSelect,
         shortcut: "",
         submenuId: "",
-        onSelect: Some(selectFn),
+        onSelect: selectFn,
     })
 
-    buildAttrs = do
-        isChk = match radioOpt with
-            Some(rc) then rc.state.get() == props.value
-            None then false
-        end
-        hl = ctrl.isHighlighted(props.value)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "menu-radio-item",
-            id: itemId,
-            className: props.class,
-            role: "menuitemradio",
-            ariaChecked: if isChk then "true" else "false" end,
-            ariaDisabled: props.disabled,
-            checked: isChk,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = activateItemWithHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleMenuKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildMenuRadioItemAttrs(ctrl, props, itemId, radioOpt),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = activateItemWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleMenuKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuRadioItemAttrs(ctrl, props, itemId, radioOpt) end),
+                focusable: true,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle MenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
 export type MenuSeparatorProps = {
@@ -1381,17 +1478,20 @@ export fn Separator(props: MenuSeparatorProps) ! {Ui, MenuScope}
     kit.emitPartVoid(attrs)
 end
 
-export type MenuSubProps<c> = {
+export type MenuSubProps = {
     id: String = ""
     controller: Option<MenuController> = None
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     disabled: Bool = false
-    children: (Handler<MenuSubScope>) -> c ! e
 }
 
-export fn Sub<c>(props: MenuSubProps<c>) -> c ! {Ui, MenuScope | e}
+export fn Sub(
+    props: MenuSubProps,
+    children: () -> Unit ! {Ui, MenuScope, MenuSubScope | e},
+) ! {Ui, MenuScope | e}
     parent = MenuScope.controller()
     subPlacement = bt.PlacementConfig {
         side: bt.Side.End,
@@ -1413,6 +1513,7 @@ export fn Sub<c>(props: MenuSubProps<c>) -> c ! {Ui, MenuScope | e}
                 id: if props.id.len() > 0 then props.id else "{parent.id}-sub-{kit.nextKitId("m")}" end,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
+                bind: props.bind,
                 onOpenChange: props.onOpenChange,
                 disabled: props.disabled,
                 loop: parent.loop,
@@ -1423,20 +1524,48 @@ export fn Sub<c>(props: MenuSubProps<c>) -> c ! {Ui, MenuScope | e}
             sc.parentId = parent.id
             sc
     end
-    subScopeH = MenuSubScopeHandler(subCtrl, parent)
-    props.children(subScopeH)
+    use handle MenuSubScopeHandler(subCtrl, parent)
+    children()
 end
 
-export type MenuSubTriggerProps<c> = {
+export type MenuSubTriggerProps = {
     value: String
     label: String = ""
     disabled: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn SubTrigger<c>(props: MenuSubTriggerProps<c>) -> c ! {Ui, MenuSubScope | e}
+fn buildMenuSubTriggerAttrs(
+    parent: MenuController,
+    sub: MenuController,
+    props: MenuSubTriggerProps,
+    itemId: String,
+) -> kit.PartAttrs
+    hl = parent.isHighlighted(props.value)
+    isOpen = sub.isOpen()
+    kit.PartAttrs {
+        tag: "div",
+        slot: "menu-sub-trigger",
+        id: itemId,
+        className: props.class,
+        role: "menuitem",
+        ariaControls: sub.contentId,
+        ariaExpanded: Some(isOpen),
+        ariaDisabled: props.disabled,
+        open: isOpen,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: [("aria-haspopup", "menu"), ("data-value", props.value)],
+    }
+end
+
+export fn SubTrigger(
+    props: MenuSubTriggerProps,
+    children: () -> Unit ! {Ui, MenuSubScope | e},
+) ! {Ui, MenuSubScope | e}
     parent = MenuSubScope.parentController()
     sub = MenuSubScope.subController()
     itemId = "{parent.id}-subtrig-{props.value}"
@@ -1451,97 +1580,98 @@ export fn SubTrigger<c>(props: MenuSubTriggerProps<c>) -> c ! {Ui, MenuSubScope 
         closeOnSelect: false,
         shortcut: "",
         submenuId: sub.id,
-        onSelect: None,
+        onSelect: kit.noop,
     })
 
-    buildAttrs = do
-        hl = parent.isHighlighted(props.value)
-        isOpen = sub.isOpen()
-        kit.PartAttrs {
-            tag: "div",
-            slot: "menu-sub-trigger",
-            id: itemId,
-            className: props.class,
-            role: "menuitem",
-            ariaControls: sub.contentId,
-            ariaExpanded: Some(isOpen),
-            ariaDisabled: props.disabled,
-            open: isOpen,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: [("aria-haspopup", "menu"), ("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = openMenuWithHosts(sub, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleMenuKeyWithHosts(parent, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: parent.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildMenuSubTriggerAttrs(parent, sub, props, itemId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = openMenuWithHosts(sub, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleMenuKeyWithHosts(parent, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuSubTriggerAttrs(parent, sub, props, itemId) end),
+                focusable: true,
+                scopeId: parent.id,
+            }
+        end,
+        do
+            use handle MenuSubScopeHandler(sub, parent)
+            children()
+        end,
+    )
 end
 
-export type MenuSubContentProps<c> = {
+export type MenuSubContentProps = {
     class: String = ""
     testId: String = ""
-    children: (Handler<MenuScope>) -> c ! e
 }
 
-export fn SubContent<c>(props: MenuSubContentProps<c>) ! {Ui, MenuSubScope | e}
+fn buildMenuSubContentAttrs(
+    sub: MenuController,
+    props: MenuSubContentProps,
+) -> kit.PartAttrs
+    sideStr = match sub.lastPlacement.get() with
+        Some(p) then bt.sideName(p.side)
+        None then bt.sideName(sub.placementCfg.side)
+    end
+    alignStr = match sub.lastPlacement.get() with
+        Some(p) then bt.alignName(p.align)
+        None then bt.alignName(sub.placementCfg.align)
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "menu-sub-content",
+        id: sub.contentId,
+        className: props.class,
+        role: "menu",
+        ariaLabelledBy: sub.subTriggerId,
+        orientation: "vertical",
+        tabIndex: Some(-1),
+        open: sub.isOpen(),
+        startingStyle: sub.presence.isStartingStyle(),
+        endingStyle: sub.presence.isEndingStyle(),
+        hidden: sub.presence.isHidden(),
+        side: sideStr,
+        align: alignStr,
+        testId: props.testId,
+    }
+end
+
+export fn SubContent(
+    props: MenuSubContentProps,
+    children: () -> Unit ! {Ui, MenuScope, MenuSubScope | e},
+) ! {Ui, MenuSubScope | e}
+    parent = MenuSubScope.parentController()
     sub = MenuSubScope.subController()
     if not sub.isMounted() then
         return ()
     end
-    subScopeH = MenuScopeHandler(sub)
-    buildAttrs = do
-        sideStr = match sub.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(sub.placementCfg.side)
-        end
-        alignStr = match sub.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(sub.placementCfg.align)
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "menu-sub-content",
-            id: sub.contentId,
-            className: props.class,
-            role: "menu",
-            ariaLabelledBy: sub.subTriggerId,
-            orientation: "vertical",
-            tabIndex: Some(-1),
-            open: sub.isOpen(),
-            startingStyle: sub.presence.isStartingStyle(),
-            endingStyle: sub.presence.isEndingStyle(),
-            hidden: sub.presence.isHidden(),
-            side: sideStr,
-            align: alignStr,
-            testId: props.testId,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleMenuKeyWithHosts(sub, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: sub.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(subScopeH)
-    end)
+    kit.emitPartLazy(
+        buildMenuSubContentAttrs(sub, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleMenuKeyWithHosts(sub, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildMenuSubContentAttrs(sub, props) end),
+                focusable: true,
+                scopeId: sub.id,
+            }
+        end,
+        do
+            use handle MenuSubScopeHandler(sub, parent)
+            use handle MenuScopeHandler(sub)
+            children()
+        end,
+    )
     flushPendingMenuFocus(sub)
 end

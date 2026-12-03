@@ -27,6 +27,24 @@ row_find_var_tail :: proc(tp: ^Type_Pool, raw_row: base.Row_Id) -> base.Row_Id {
 	return base.INVALID_ROW
 }
 
+row_find_open_tail :: proc(tp: ^Type_Pool, raw_row: base.Row_Id) -> base.Row_Id {
+	cur := resolve_row_root(tp, raw_row)
+	for step := u32(0); step < u32(MAX_ROW_LEN) * 4; step += 1 {
+		if cur == base.INVALID_ROW {
+			return base.INVALID_ROW
+		}
+		rd := tp.row_descs.items[u32(cur)]
+		if rd.kind == .Var || rd.kind == .Rigid || rd.kind == .Gen {
+			return cur
+		}
+		if rd.kind != .Open || rd.tail == base.INVALID_ROW {
+			return base.INVALID_ROW
+		}
+		cur = resolve_row_root(tp, rd.tail)
+	}
+	return base.INVALID_ROW
+}
+
 @(private = "file")
 row_splice_entry_at_tail :: proc(
 	s: ^Sema,
@@ -171,8 +189,13 @@ merge_eff_row_into :: proc(
 	}
 	if src_tail != base.INVALID_ROW {
 		sk := s.tp.row_descs.items[u32(src_tail)].kind
-		if sk == .Var || sk == .Rigid {
+		if sk == .Var {
 			dst_tail := row_find_var_tail(&s.tp, dst_row)
+			if dst_tail != base.INVALID_ROW && dst_tail != src_tail {
+				emit_unify_diag(s, unify_rows(&s.uc, src_tail, dst_tail), span)
+			}
+		} else if sk == .Rigid || sk == .Gen {
+			dst_tail := row_find_open_tail(&s.tp, dst_row)
 			if dst_tail != base.INVALID_ROW && dst_tail != src_tail {
 				emit_unify_diag(s, unify_rows(&s.uc, src_tail, dst_tail), span)
 			}
@@ -206,8 +229,13 @@ merge_err_row_into :: proc(
 	}
 	if src_tail != base.INVALID_ROW {
 		sk := s.tp.row_descs.items[u32(src_tail)].kind
-		if sk == .Var || sk == .Rigid {
+		if sk == .Var {
 			dst_tail := row_find_var_tail(&s.tp, dst_row)
+			if dst_tail != base.INVALID_ROW && dst_tail != src_tail {
+				emit_unify_diag(s, unify_rows(&s.uc, src_tail, dst_tail), span)
+			}
+		} else if sk == .Rigid || sk == .Gen {
+			dst_tail := row_find_open_tail(&s.tp, dst_row)
 			if dst_tail != base.INVALID_ROW && dst_tail != src_tail {
 				emit_unify_diag(s, unify_rows(&s.uc, src_tail, dst_tail), span)
 			}
@@ -228,10 +256,56 @@ record_row_eff_uses_in_closures :: proc(
 	defer buf_destroy(&entries, s.scratch_alloc)
 	_, _, _ = flatten_row(&s.uc, eff_row, &entries)
 	for e in buf_slice(&entries) {
-		if eid, ok := find_eff_def(s, e.label_sym); ok {
+		if eid, ok := eff_def_from_row_entry(s, e); ok {
 			record_effect_use_in_closures(s, eid, span)
 		}
 	}
+}
+
+record_closure_latent_effs :: proc(
+	s: ^Sema,
+	closure_node: base.Node_Id,
+	eff_row: base.Row_Id,
+) -> (u32, u16) {
+	if closure_node == base.INVALID_NODE || eff_row == base.INVALID_ROW {
+		return 0, 0
+	}
+	effs: Dyn_Buf(Eff_Def_Id)
+	buf_init(&effs, 16)
+	defer buf_destroy(&effs, s.scratch_alloc)
+	collect_sorted_row_cap_effs(s, eff_row, &effs)
+	if effs.count == 0 {
+		return 0, 0
+	}
+	start := s.closure_latent_effs.count
+	for eid in buf_slice(&effs) {
+		if closure_has_latent_eff(s, closure_node, eid) {
+			continue
+		}
+		_, _ = buf_push(&s.closure_latent_effs, s.comp_alloc, Closure_Latent_Eff{
+			closure_node = closure_node,
+			eff_def      = eid,
+		})
+	}
+	return start, u16(s.closure_latent_effs.count - start)
+}
+
+frame_has_latent_eff :: proc(s: ^Sema, f: Scope_Frame, eff_id: Eff_Def_Id) -> bool {
+	for i := u32(0); i < u32(f.latent_effs_len); i += 1 {
+		if s.closure_latent_effs.items[f.latent_effs_start + i].eff_def == eff_id {
+			return true
+		}
+	}
+	return false
+}
+
+closure_has_latent_eff :: proc(s: ^Sema, clos: base.Node_Id, eff_id: Eff_Def_Id) -> bool {
+	for le in buf_slice(&s.closure_latent_effs) {
+		if le.closure_node == clos && le.eff_def == eff_id {
+			return true
+		}
+	}
+	return false
 }
 
 push_unique_closure_eff_use :: proc(
@@ -259,12 +333,15 @@ push_unique_closure_eff_use :: proc(
 }
 
 record_effect_use_in_closures :: proc(s: ^Sema, eff_id: Eff_Def_Id, span: base.Byte_Span) {
-	if eff_id == INVALID_EFF_DEF || eff_id == s.eff_fail_id || eff_id == s.eff_async_id {
+	if !is_cap_passing_eff(s, eff_id) {
 		return
 	}
 	hdl_region := Region_Id(0)
 	for i := int(s.scope_frames.count) - 1; i >= 0; i -= 1 {
 		f := s.scope_frames.items[i]
+		if frame_has_latent_eff(s, f, eff_id) {
+			break
+		}
 		if f.handle_plan_idx != 0 {
 			hp := s.handle_plans.items[f.handle_plan_idx]
 			for b := u32(0); b < u32(hp.binds_len); b += 1 {
@@ -283,7 +360,7 @@ record_effect_use_in_closures :: proc(s: ^Sema, eff_id: Eff_Def_Id, span: base.B
 	}
 	for i := int(s.scope_frames.count) - 1; i >= 0; i -= 1 {
 		f := s.scope_frames.items[i]
-		if f.is_fn_boundary {
+		if f.is_fn_boundary || frame_has_latent_eff(s, f, eff_id) {
 			break
 		}
 		if f.handle_plan_idx != 0 {
@@ -305,6 +382,28 @@ record_effect_use_in_closures :: proc(s: ^Sema, eff_id: Eff_Def_Id, span: base.B
 			push_unique_closure_eff_use(s, f.closure_node, eff_id, hdl_region, span)
 		}
 	}
+}
+
+inst_eff_op_sig :: proc(
+	s: ^Sema,
+	op: Eff_Op_Def,
+	targs: []base.Type_Id,
+	out_params: ^Dyn_Buf(base.Type_Id),
+) -> (base.Type_Id, base.Row_Id, base.Row_Id) {
+	buf_clear(&s.uc.inst_ty_vars)
+	buf_clear(&s.uc.inst_row_vars)
+	for a in targs {
+		_, _ = buf_push(&s.uc.inst_ty_vars, s.uc.state_alloc, a)
+	}
+	buf_clear(out_params)
+	for i := u32(0); i < u32(op.params_len); i += 1 {
+		pt := inst_type_rec(&s.uc, s.eff_op_params.items[op.params_start + i], s.current_level, 0)
+		_, _ = buf_push(out_params, s.scratch_alloc, pt)
+	}
+	ret_ty := inst_type_rec(&s.uc, op.ret_type, s.current_level, 0)
+	eff_r := inst_row_rec(&s.uc, op.effect_row, s.current_level, 0)
+	err_r := inst_row_rec(&s.uc, op.error_row, s.current_level, 0)
+	return ret_ty, eff_r, err_r
 }
 
 infer_effect_op_call :: proc(
@@ -334,26 +433,27 @@ infer_effect_op_call :: proc(
 		return op.ret_type
 	}
 	ta_sl := buf_slice(&targs)
+	op_params: Dyn_Buf(base.Type_Id)
+	buf_init(&op_params, 16)
+	defer buf_destroy(&op_params, s.scratch_alloc)
+	ret_ty, op_eff, op_err := inst_eff_op_sig(s, op, ta_sl, &op_params)
 	for raw, i in args {
-		pt := s.eff_op_params.items[op.params_start + u32(i)]
-		if len(ta_sl) > 0 {
-			pt = subst_gen_args(s, pt, ta_sl)
-		}
+		pt := op_params.items[i]
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, pt)
 		emit_unify_diag(s, unify_types(&s.uc, aty, pt), ast.ast_get_span(s.ast_mod, an))
 		mark_esc_first_class(s, s.node_esc[u32(an)])
 	}
-	ret_ty := subst_gen_args(s, op.ret_type, ta_sl) if len(ta_sl) > 0 else op.ret_type
 	if expected != base.INVALID_TYPE {
 		_ = unify_types(&s.uc, ret_ty, expected)
 	}
 	hty, _ := tp_new_handler(&s.tp, eff_id, ta_sl)
 	lvar, _ := tp_new_lin_var(&s.tp, s.current_level)
 	row_add_effect_entry(s, s.current_eff_row, ed.name, hty, lvar, span)
-	merge_eff_row_into(s, s.current_eff_row, op.effect_row, span)
-	merge_err_row_into(s, s.current_err_row, op.error_row, span)
+	merge_eff_row_into(s, s.current_eff_row, op_eff, span)
+	merge_err_row_into(s, s.current_err_row, op_err, span)
 	record_effect_use_in_closures(s, eff_id, span)
+	record_row_eff_uses_in_closures(s, op_eff, span)
 	s.node_res[u32(call_node)] = Node_Res{kind = .Effect_Op, id = u32(eff_id), aux = u32(op_idx)}
 	return resolve_type_root(&s.tp, ret_ty)
 }
@@ -378,22 +478,23 @@ infer_handler_method_call :: proc(
 		return op.ret_type
 	}
 	ta_sl := get_handler_args(&s.tp, hdl_ty)
+	op_params: Dyn_Buf(base.Type_Id)
+	buf_init(&op_params, 16)
+	defer buf_destroy(&op_params, s.scratch_alloc)
+	ret_ty, op_eff, op_err := inst_eff_op_sig(s, op, ta_sl, &op_params)
 	for raw, i in args {
-		pt := s.eff_op_params.items[op.params_start + u32(i)]
-		if len(ta_sl) > 0 {
-			pt = subst_gen_args(s, pt, ta_sl)
-		}
+		pt := op_params.items[i]
 		an := base.Node_Id(raw)
 		aty := infer_expr(s, an, pt)
 		emit_unify_diag(s, unify_types(&s.uc, aty, pt), ast.ast_get_span(s.ast_mod, an))
 		mark_esc_first_class(s, s.node_esc[u32(an)])
 	}
-	ret_ty := subst_gen_args(s, op.ret_type, ta_sl) if len(ta_sl) > 0 else op.ret_type
 	if expected != base.INVALID_TYPE {
 		_ = unify_types(&s.uc, ret_ty, expected)
 	}
-	merge_eff_row_into(s, s.current_eff_row, op.effect_row, span)
-	merge_err_row_into(s, s.current_err_row, op.error_row, span)
+	merge_eff_row_into(s, s.current_eff_row, op_eff, span)
+	merge_err_row_into(s, s.current_err_row, op_err, span)
+	record_row_eff_uses_in_closures(s, op_eff, span)
 	s.node_res[u32(call_node)] = Node_Res{
 		kind  = .Effect_Op,
 		id    = u32(eff_id),
@@ -714,7 +815,6 @@ setup_all_handler_sigs :: proc(s: ^Sema) {
 	}
 }
 
-@(private = "file")
 subtract_op_bidir_rows :: proc(
 	s: ^Sema,
 	cl_eff: base.Row_Id,
@@ -831,7 +931,11 @@ check_handler_clause_def :: proc(
 	targs := s.hdl_target_args.items[hd.target_args_start:ta_end]
 	cd := ast.ast_get_data(s.ast_mod, cl.ast_node)
 	cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
-	push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = cl.ast_node})
+	le_start, le_len := record_closure_latent_effs(s, cl.ast_node, op.effect_row)
+	push_scope_frame(s, Scope_Frame{
+		is_handler_clause = true, closure_node = cl.ast_node,
+		latent_effs_start = le_start, latent_effs_len = le_len,
+	})
 	ps_start := s.fn_param_locals.count
 	for pi := u32(0); pi < u32(op.params_len) && int(5 + pi) < len(cex); pi += 1 {
 		pat := base.Node_Id(cex[5 + pi])
@@ -985,12 +1089,20 @@ finalize_handler_req_caps :: proc(
 	_, _, _ = flatten_row(&s.uc, req_eff, &es)
 	rc_start := s.hdl_req_caps.count
 	for e in buf_slice(&es) {
-		if eid, ok := find_eff_def(s, e.label_sym); ok {
-			if eid != s.eff_fail_id && eid != s.eff_async_id {
+		if eid, ok := eff_def_from_row_entry(s, e); ok && is_cap_passing_eff(s, eid) {
+			dup := false
+			for prev in s.hdl_req_caps.items[rc_start:s.hdl_req_caps.count] {
+				if prev == eid {
+					dup = true
+					break
+				}
+			}
+			if !dup {
 				_, _ = buf_push(&s.hdl_req_caps, s.comp_alloc, eid)
 			}
 		}
 	}
+	sort_eff_def_ids_canonical(s, s.hdl_req_caps.items[rc_start:s.hdl_req_caps.count])
 	closed_eff := ROW_EMPTY_EFF
 	if es.count > 0 {
 		if nr, ok := tp_new_row(&s.tp, .Effect, buf_slice(&es), base.INVALID_ROW, 0); ok {
@@ -1041,6 +1153,7 @@ infer_handler_ref_expr :: proc(
 	if !in_handle_with {
 		merge_eff_row_into(s, s.current_eff_row, hd.req_eff_row, span)
 		merge_err_row_into(s, s.current_err_row, hd.req_err_row, span)
+		record_row_eff_uses_in_closures(s, hd.req_eff_row, span)
 	}
 	s.node_res[u32(node)] = Node_Res{kind = .Handler_Ctor, id = u32(hdl_id)}
 	return hd.handler_type
@@ -1077,6 +1190,7 @@ infer_handler_ctor_call :: proc(
 	if !in_handle_with {
 		merge_eff_row_into(s, s.current_eff_row, hd.req_eff_row, span)
 		merge_err_row_into(s, s.current_err_row, hd.req_err_row, span)
+		record_row_eff_uses_in_closures(s, hd.req_eff_row, span)
 	}
 	s.node_res[u32(call_node)] = Node_Res{kind = .Handler_Ctor, id = u32(hdl_id)}
 	return hd.handler_type

@@ -1,0 +1,10 @@
+-- feature: p2.eff.lexical_tunneling
+-- expect-error: E0046
+
+effect Ui
+    emit(s: String) -> Unit
+end
+
+export fn badLeak(children: () -> Unit ! {Ui | e}) -> Unit ! {Ui}
+    children()
+end

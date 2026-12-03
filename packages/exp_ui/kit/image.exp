@@ -1,7 +1,9 @@
 -- exp/ui/kit/image: 100% portable Image primitive with load status signal
--- (Idle | Loading | Loaded | Error), aspect ratio metadata, retry/reset, lexical
--- ImageScope, and explicit accessibility enforcement (requires explicit `alt` or
--- `decorative: true` — NEVER fabricates fake alt text!). Zero browser/DOM/CSS imports.
+-- (Idle | Loading | Loaded | Error), aspect ratio metadata, retry/reset, callee-supplied
+-- lexical ImageScope (via image.Container), 1-arg self-rendering image.Root, non-Option
+-- onStatusChange, zero-allocation lazy fast paths, and explicit accessibility enforcement
+-- (requires explicit `alt` or `decorative: true` — NEVER fabricates fake alt text!).
+-- Zero browser, DOM, or CSS imports.
 
 import ui = "exp/ui"
 import kit = "./common"
@@ -22,6 +24,10 @@ export fn imageLoadStatusName(s: ImageLoadStatus) -> String
     end
 end
 
+fn noopImageStatus(_s: ImageLoadStatus)
+    ()
+end
+
 export type ImageConfig = {
     id: String = ""
     src: String = ""
@@ -30,7 +36,7 @@ export type ImageConfig = {
     aspectRatio: Option<Float> = None
     width: Option<Int> = None
     height: Option<Int> = None
-    onStatusChange: Option<(ImageLoadStatus) -> Unit> = None
+    onStatusChange: (ImageLoadStatus) -> Unit = noopImageStatus
 }
 
 export struct ImageController
@@ -43,7 +49,7 @@ export struct ImageController
     height: Option<Int>
     status: ui.Signal<ImageLoadStatus>
     retryCount: ui.Signal<Int>
-    mut onStatusChange: Option<(ImageLoadStatus) -> Unit>
+    mut onStatusChange: (ImageLoadStatus) -> Unit
 end
 
 export fn imageController(cfg: ImageConfig) -> ImageController
@@ -64,10 +70,8 @@ export fn imageController(cfg: ImageConfig) -> ImageController
 end
 
 fn notifyImgStatus(ctrl: ImageController, next: ImageLoadStatus)
-    match ctrl.onStatusChange with
-        Some(cb) then cb(next)
-        None then ()
-    end
+    cb = ctrl.onStatusChange
+    cb(next)
 end
 
 export fn ImageController.loadStatus(self) -> ImageLoadStatus
@@ -149,15 +153,11 @@ handler ImageScopeHandler(ctrl: ImageController): ImageScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: ImageController) -> Handler<ImageScope>
-    ImageScopeHandler(ctrl)
-end
-
 -- ============================================================================
--- Parts: Root, Fallback
+-- Parts: Root (1-arg self-rendering), Container (2-arg with ImageScope), Fallback
 -- ============================================================================
 
-export type ImageRootProps<c> = {
+export type ImageRootProps = {
     id: String = ""
     controller: Option<ImageController> = None
     src: String = ""
@@ -166,17 +166,14 @@ export type ImageRootProps<c> = {
     aspectRatio: Option<Float> = None
     width: Option<Int> = None
     height: Option<Int> = None
-    onStatusChange: Option<(ImageLoadStatus) -> Unit> = None
+    onStatusChange: (ImageLoadStatus) -> Unit = noopImageStatus
     class: String = ""
     testId: String = ""
-    children: Option<(Handler<ImageScope>) -> c ! e> = None
 }
 
-export fn Root<c>(props: ImageRootProps<c>) ! {Ui | e}
-    ctrl = match props.controller with
-        Some(existing) then
-            if props.onStatusChange.isSome() then existing.onStatusChange = props.onStatusChange end
-            existing
+fn resolveImageController(props: ImageRootProps) -> ImageController
+    match props.controller with
+        Some(existing) then existing
         None then
             imageController {
                 id: props.id,
@@ -189,96 +186,137 @@ export fn Root<c>(props: ImageRootProps<c>) ! {Ui | e}
                 onStatusChange: props.onStatusChange,
             }
     end
-
-    buildRootAttrs = do
-        stStr = imageLoadStatusName(ctrl.loadStatus())
-        extra: List<(String, String)> = [("data-loading-status", stStr)]
-        match ctrl.effectiveAspectRatio() with
-            Some(r) then extra = extra.push(("data-aspect-ratio", "{r:.4}"))
-            None then ()
-        end
-        if ctrl.retryCount.get() > 0 then
-            extra = extra.push(("data-retry-count", "{ctrl.retryCount.get()}"))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "image-root",
-            id: ctrl.id,
-            className: props.class,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-
-    buildImgAttrs = do
-        st = ctrl.loadStatus()
-        stStr = imageLoadStatusName(st)
-        curSrc = ctrl.src.get()
-        -- Never fabricates fake alt text: decorative => alt="", non-decorative => caller alt verbatim
-        effAlt = if ctrl.decorative then "" else ctrl.alt end
-        extra: List<(String, String)> = [
-            ("alt", effAlt),
-            ("data-loading-status", stStr),
-        ]
-        if curSrc.len() > 0 then
-            extra = extra.push(("src", curSrc))
-        end
-        match ctrl.width with
-            Some(w) then extra = extra.push(("width", "{w}"))
-            None then ()
-        end
-        match ctrl.height with
-            Some(h) then extra = extra.push(("height", "{h}"))
-            None then ()
-        end
-        match ctrl.effectiveAspectRatio() with
-            Some(r) then extra = extra.push(("data-aspect-ratio", "{r:.4}"))
-            None then ()
-        end
-        kit.PartAttrs {
-            tag: "img",
-            slot: "image",
-            id: "{ctrl.id}-img",
-            role: if ctrl.decorative then "presentation" else "" end,
-            ariaHidden: ctrl.decorative,
-            hidden: st != ImageLoadStatus.Loaded,
-            extraAttrs: extra,
-        }
-    end
-
-    rootCbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildRootAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    imgCbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildImgAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    scopeH = ImageScopeHandler(ctrl)
-    _ = kit.emitInteractivePart(buildRootAttrs(), rootCbs, do
-        kit.emitInteractiveVoid(buildImgAttrs(), imgCbs)
-        match props.children with
-            Some(renderCh) then _ = renderCh(scopeH)
-            None then ()
-        end
-    end)
 end
 
-export type ImageFallbackProps<c> = {
+fn buildImageRootAttrs(ctrl: ImageController, props: ImageRootProps) -> kit.PartAttrs
+    stStr = imageLoadStatusName(ctrl.loadStatus())
+    extra: List<(String, String)> = [("data-loading-status", stStr)]
+    match ctrl.effectiveAspectRatio() with
+        Some(r) then extra = extra.push(("data-aspect-ratio", "{r:.4}"))
+        None then ()
+    end
+    if ctrl.retryCount.get() > 0 then
+        extra = extra.push(("data-retry-count", "{ctrl.retryCount.get()}"))
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "image-root",
+        id: ctrl.id,
+        className: props.class,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+fn buildImgTagAttrs(ctrl: ImageController) -> kit.PartAttrs
+    st = ctrl.loadStatus()
+    stStr = imageLoadStatusName(st)
+    curSrc = ctrl.src.get()
+    -- Never fabricates fake alt text: decorative => alt="", non-decorative => caller alt verbatim
+    effAlt = if ctrl.decorative then "" else ctrl.alt end
+    extra: List<(String, String)> = [
+        ("alt", effAlt),
+        ("data-loading-status", stStr),
+    ]
+    if curSrc.len() > 0 then
+        extra = extra.push(("src", curSrc))
+    end
+    match ctrl.width with
+        Some(w) then extra = extra.push(("width", "{w}"))
+        None then ()
+    end
+    match ctrl.height with
+        Some(h) then extra = extra.push(("height", "{h}"))
+        None then ()
+    end
+    match ctrl.effectiveAspectRatio() with
+        Some(r) then extra = extra.push(("data-aspect-ratio", "{r:.4}"))
+        None then ()
+    end
+    kit.PartAttrs {
+        tag: "img",
+        slot: "image",
+        id: "{ctrl.id}-img",
+        role: if ctrl.decorative then "presentation" else "" end,
+        ariaHidden: ctrl.decorative,
+        hidden: st != ImageLoadStatus.Loaded,
+        extraAttrs: extra,
+    }
+end
+
+fn emitImgVoidPart(ctrl: ImageController) ! {Ui}
+    readImg = do buildImgTagAttrs(ctrl) end
+    kit.emitVoidLazy(
+        readImg(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(readImg),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+    )
+end
+
+export fn Root(props: ImageRootProps) ! {Ui}
+    ctrl = resolveImageController(props)
+    readRoot = do buildImageRootAttrs(ctrl, props) end
+    kit.emitPartLazy(
+        readRoot(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(readRoot),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            emitImgVoidPart(ctrl)
+        end,
+    )
+end
+
+export fn Container(
+    props: ImageRootProps,
+    children: () -> Unit ! {Ui, ImageScope | e},
+) ! {Ui | e}
+    ctrl = resolveImageController(props)
+    readRoot = do buildImageRootAttrs(ctrl, props) end
+    kit.emitPartLazy(
+        readRoot(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(readRoot),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle ImageScopeHandler(ctrl)
+            emitImgVoidPart(ctrl)
+            children()
+        end,
+    )
+end
+
+export type ImageFallbackProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Fallback<c>(props: ImageFallbackProps<c>) ! {Ui, ImageScope | e}
+export fn Fallback(
+    props: ImageFallbackProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, ImageScope | e}
     ctrl = ImageScope.controller()
     buildAttrs = do
         st = ctrl.loadStatus()
@@ -292,13 +330,18 @@ export fn Fallback<c>(props: ImageFallbackProps<c>) ! {Ui, ImageScope | e}
             extraAttrs: [("data-loading-status", imageLoadStatusName(st))],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        children,
+    )
 end

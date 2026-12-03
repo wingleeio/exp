@@ -21,10 +21,10 @@ end
 export type DialogConfig = {
     id: String = ""
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
-    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
+    onDismissAttempt: (bt.ChangeDetails<bt.DismissReason>) -> Unit = kit.noopDismiss
     modal: Bool = true
     dismissible: Bool = true
     keepMounted: Bool = false
@@ -84,10 +84,10 @@ export fn dialogController<p, r>(cfg: DialogConfig) -> DialogController<p, r>
     tid = "{did}-title"
     descId = "{did}-description"
 
-    openSt = kit.controlledBool(
+    openSt = kit.resolveState(
         cfg.defaultOpen,
         cfg.open,
-        cfg.controlledOpen,
+        cfg.bind,
         cfg.onOpenChange,
     )
     pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
@@ -108,7 +108,7 @@ export fn dialogController<p, r>(cfg: DialogConfig) -> DialogController<p, r>
     dctrl = bo.createDismissController(
         cfg.dismissible,
         do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
-        cfg.onDismissAttempt,
+        Some(cfg.onDismissAttempt),
     )
 
     core = DialogCore {
@@ -453,10 +453,6 @@ handler DialogScopeHandler(core: DialogCore): DialogScope
     fn core() => core
 end
 
-export fn scope<p, r>(ctrl: DialogController<p, r>) -> Handler<DialogScope>
-    DialogScopeHandler(ctrl.core)
-end
-
 struct DialogStackState
     mut stack: List<DialogCore>
 end
@@ -504,31 +500,33 @@ fn performDialogAction(core: DialogCore, req: kit.AgentActionReq) -> kit.AgentAc
 end
 
 fn registerDialogAgent(core: DialogCore)
-    lbl = if core.titleText.len() > 0 then core.titleText else core.ariaLabel end
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: core.id,
-        component: "dialog",
-        label: lbl,
-        role: "dialog",
-        sensitive: false,
-        disabled: false,
-        readState: do
-            [
-                "open": if core.peekOpen() then "true" else "false" end,
-                "phase": bt.presencePhaseName(core.presence.phase.peek()),
-                "modal": if core.modal then "true" else "false" end,
-                "dismissible": if core.dismissible then "true" else "false" end,
-                "presentation": bt.presentationName(core.resolvedPresentation),
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "open", description: "Open dialog", paramNames: [] },
-            kit.ActionSpec { name: "close", description: "Close dialog", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performDialogAction(core, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        lbl = if core.titleText.len() > 0 then core.titleText else core.ariaLabel end
+        kit.PrimitiveNodeInfo {
+            id: core.id,
+            component: "dialog",
+            label: lbl,
+            role: "dialog",
+            sensitive: false,
+            disabled: false,
+            readState: do
+                [
+                    "open": if core.peekOpen() then "true" else "false" end,
+                    "phase": bt.presencePhaseName(core.presence.phase.peek()),
+                    "modal": if core.modal then "true" else "false" end,
+                    "dismissible": if core.dismissible then "true" else "false" end,
+                    "presentation": bt.presentationName(core.resolvedPresentation),
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "open", description: "Open dialog", paramNames: [] },
+                kit.ActionSpec { name: "close", description: "Close dialog", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performDialogAction(core, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
@@ -536,14 +534,14 @@ end
 -- Description, Close
 -- ============================================================================
 
-export type DialogRootProps<p, r, c> = {
+export type DialogRootProps<p, r> = {
     id: String = ""
     controller: Option<DialogController<p, r>> = None
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
-    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
+    onDismissAttempt: (bt.ChangeDetails<bt.DismissReason>) -> Unit = kit.noopDismiss
     modal: Bool = true
     dismissible: Bool = true
     keepMounted: Bool = false
@@ -553,10 +551,12 @@ export type DialogRootProps<p, r, c> = {
     autofocusId: Option<String> = None
     parentReturnId: Option<String> = None
     fallbackIds: List<String> = []
-    children: (Handler<DialogScope>) -> c ! e
 }
 
-export fn Root<p, r, c>(props: DialogRootProps<p, r, c>) -> c ! {Ui | e}
+export fn Root<p, r>(
+    props: DialogRootProps<p, r>,
+    children: () -> Unit ! {Ui, DialogScope | e},
+) ! {Ui | e}
     ctrl: DialogController<p, r> = match props.controller with
         Some(existing) then existing
         None then
@@ -564,7 +564,7 @@ export fn Root<p, r, c>(props: DialogRootProps<p, r, c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
-                controlledOpen: props.controlledOpen,
+                bind: props.bind,
                 onOpenChange: props.onOpenChange,
                 onDismissAttempt: props.onDismissAttempt,
                 modal: props.modal,
@@ -583,70 +583,79 @@ export fn Root<p, r, c>(props: DialogRootProps<p, r, c>) -> c ! {Ui | e}
     defer do
         popDialogCore()
     end
-    scopeH = DialogScopeHandler(ctrl.core)
-    res = props.children(scopeH)
+    use handle DialogScopeHandler(ctrl.core)
+    children()
     registerDialogAgent(ctrl.core)
-    res
 end
 
--- Trigger inside dialog.Root (uses DialogScope) OR detached with explicit core/controller!
-export type TriggerProps<c> = {
+-- Trigger inside dialog.Root (uses DialogScope)
+export type TriggerProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, DialogScope | e}
+export fn Trigger(
+    props: TriggerProps,
+    children: () -> Unit ! {Ui, DialogScope | e},
+) ! {Ui, DialogScope | e}
     core = DialogScope.core()
     trigId = if props.id.len() > 0 then props.id else "{core.id}-trigger" end
     core.registerTrigger(trigId)
 
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "button",
-            slot: "dialog-trigger",
-            id: trigId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaControls: core.contentId,
-            ariaExpanded: Some(core.isOpen()),
-            ariaDisabled: props.disabled,
-            tabIndex: if props.disabled then None else Some(0) end,
-            disabled: props.disabled,
-            open: core.isOpen(),
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "button",
+                slot: "dialog-trigger",
+                id: trigId,
+                className: props.class,
+                role: "button",
+                ariaLabel: props.ariaLabel,
+                ariaControls: core.contentId,
+                ariaExpanded: Some(core.isOpen()),
+                ariaDisabled: props.disabled,
+                tabIndex: if props.disabled then None else Some(0) end,
+                disabled: props.disabled,
+                open: core.isOpen(),
+                testId: props.testId,
+                extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = openCoreWithActiveHosts(core, bt.InputSource.Mouse, false)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                        ev.preventDefault()
+                        _ = openCoreWithActiveHosts(core, bt.InputSource.Keyboard, false)
+                        true
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not props.disabled,
+                scopeId: "",
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-dialog-trigger {props.class}" else "exp-dialog-trigger" end
+        Ui.emitOpen("button", cls, trigId)
+        children()
+        Ui.emitClose("button")
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = openCoreWithActiveHosts(core, bt.InputSource.Mouse, false)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
-                ev.preventDefault()
-                _ = openCoreWithActiveHosts(core, bt.InputSource.Keyboard, false)
-                true
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
 -- Detached trigger with explicit typed controller + payload (works ANYWHERE, even outside dialog.Root!)
-export type DetachedTriggerProps<p, r, c> = {
+export type DetachedTriggerProps<p, r> = {
     id: String = ""
     controller: DialogController<p, r>
     payload: Option<p> = None
@@ -654,55 +663,65 @@ export type DetachedTriggerProps<p, r, c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn DetachedTrigger<p, r, c>(props: DetachedTriggerProps<p, r, c>) -> c ! {Ui | e}
+export fn DetachedTrigger<p, r>(
+    props: DetachedTriggerProps<p, r>,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui | e}
     ctrl = props.controller
     core = ctrl.core
     trigId = if props.id.len() > 0 then props.id else kit.nextKitId("{core.id}-trigger") end
 
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "button",
-            slot: "dialog-trigger",
-            id: trigId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaControls: core.contentId,
-            ariaExpanded: Some(core.isOpen()),
-            ariaDisabled: props.disabled,
-            tabIndex: if props.disabled then None else Some(0) end,
-            disabled: props.disabled,
-            open: core.isOpen(),
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "button",
+                slot: "dialog-trigger",
+                id: trigId,
+                className: props.class,
+                role: "button",
+                ariaLabel: props.ariaLabel,
+                ariaControls: core.contentId,
+                ariaExpanded: Some(core.isOpen()),
+                ariaDisabled: props.disabled,
+                tabIndex: if props.disabled then None else Some(0) end,
+                disabled: props.disabled,
+                open: core.isOpen(),
+                testId: props.testId,
+                extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        core.registerTrigger(trigId)
+                        _ = openWithActiveHosts(ctrl, props.payload, bt.InputSource.Mouse, false)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                        ev.preventDefault()
+                        core.registerTrigger(trigId)
+                        _ = openWithActiveHosts(ctrl, props.payload, bt.InputSource.Keyboard, false)
+                        true
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not props.disabled,
+                scopeId: "",
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-dialog-trigger {props.class}" else "exp-dialog-trigger" end
+        Ui.emitOpen("button", cls, trigId)
+        children()
+        Ui.emitClose("button")
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                core.registerTrigger(trigId)
-                _ = openWithActiveHosts(ctrl, props.payload, bt.InputSource.Mouse, false)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
-                ev.preventDefault()
-                core.registerTrigger(trigId)
-                _ = openWithActiveHosts(ctrl, props.payload, bt.InputSource.Keyboard, false)
-                true
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
 export type BackdropProps = {
@@ -715,41 +734,50 @@ export fn Backdrop(props: BackdropProps) ! {Ui, DialogScope}
     if not core.isMounted() then
         return ()
     end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "dialog-backdrop",
-            id: "{core.id}-backdrop",
-            className: props.class,
-            ariaHidden: true,
-            open: core.isOpen(),
-            startingStyle: core.presence.isStartingStyle(),
-            endingStyle: core.presence.isEndingStyle(),
-            hidden: core.presence.isHidden(),
-            testId: props.testId,
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "div",
+                slot: "dialog-backdrop",
+                id: "{core.id}-backdrop",
+                className: props.class,
+                ariaHidden: true,
+                open: core.isOpen(),
+                startingStyle: core.presence.isStartingStyle(),
+                endingStyle: core.presence.isEndingStyle(),
+                hidden: core.presence.isHidden(),
+                testId: props.testId,
+            }
+        end
+        kit.emitVoidLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = handleOutsideWithActiveHosts(core, bt.InputSource.Mouse)
+                end),
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-dialog-backdrop {props.class}" else "exp-dialog-backdrop" end
+        Ui.emitOpen("div", cls, "{core.id}-backdrop")
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = handleOutsideWithActiveHosts(core, bt.InputSource.Mouse)
-        end),
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end
 
-export type ContentProps<c> = {
+export type ContentProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: ContentProps<c>) ! {Ui, DialogScope | e}
+export fn Content(
+    props: ContentProps,
+    children: () -> Unit ! {Ui, DialogScope | e},
+) ! {Ui, DialogScope | e}
     core = DialogScope.core()
     if props.ariaLabel.len() > 0 then
         core.ariaLabel = props.ariaLabel
@@ -757,46 +785,54 @@ export fn Content<c>(props: ContentProps<c>) ! {Ui, DialogScope | e}
     if not core.isMounted() then
         return ()
     end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "dialog-content",
-            id: core.contentId,
-            className: props.class,
-            role: "dialog",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
-            ariaDescribedBy: if core.hasDescription then core.descriptionId else "" end,
-            ariaModal: core.modal,
-            tabIndex: Some(-1),
-            open: core.isOpen(),
-            startingStyle: core.presence.isStartingStyle(),
-            endingStyle: core.presence.isEndingStyle(),
-            hidden: core.presence.isHidden(),
-            presentation: bt.presentationName(core.resolvedPresentation),
-            testId: props.testId,
-        }
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "div",
+                slot: "dialog-content",
+                id: core.contentId,
+                className: props.class,
+                role: "dialog",
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
+                ariaDescribedBy: if core.hasDescription then core.descriptionId else "" end,
+                ariaModal: core.modal,
+                tabIndex: Some(-1),
+                open: core.isOpen(),
+                startingStyle: core.presence.isStartingStyle(),
+                endingStyle: core.presence.isEndingStyle(),
+                hidden: core.presence.isHidden(),
+                presentation: bt.presentationName(core.resolvedPresentation),
+                testId: props.testId,
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleKeyDownWithActiveHosts(core, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: true,
+                scopeId: core.id,
+            }
+        end, do
+            kit.withFocusableSink(
+                do |fid: String|
+                    if fid != core.contentId then
+                        core.registerFocusable(fid)
+                    end
+                end,
+                do children() end,
+            )
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-dialog-content {props.class}" else "exp-dialog-content" end
+        Ui.emitOpen("div", cls, core.contentId)
+        children()
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleKeyDownWithActiveHosts(core, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: core.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
-        kit.withFocusableSink(
-            do |fid: String|
-                if fid != core.contentId then
-                    core.registerFocusable(fid)
-                end
-            end,
-            props.children,
-        )
-    end)
     match core.pendingFocusSource with
         Some(src) then
             core.pendingFocusSource = None
@@ -806,108 +842,133 @@ export fn Content<c>(props: ContentProps<c>) ! {Ui, DialogScope | e}
     registerDialogAgent(core)
 end
 
-fn captureDialogText(captured: Ref<String>, txt: String) ! {Ui}
-    cur = captured.get()
-    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-    Ui.emitText(txt)
-end
-
-export type TitleProps<c> = {
+export type TitleProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Title<c>(props: TitleProps<c>) -> c ! {Ui, DialogScope | e}
+export fn Title(
+    props: TitleProps,
+    children: () -> Unit ! {Ui, DialogScope | e},
+) ! {Ui, DialogScope | e}
     core = DialogScope.core()
     core.hasTitle = true
-    attrs = kit.PartAttrs {
-        tag: "h2",
-        slot: "dialog-title",
-        id: core.titleId,
-        className: props.class,
-        testId: props.testId,
-    }
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitPart(attrs, props.children) end,
-    )
-    if captured.get().len() > 0 then
-        core.titleText = captured.get().trim()
+    if kit.hasPartObserver() or kit.hasAgentHook() then
+        attrs = kit.PartAttrs {
+            tag: "h2",
+            slot: "dialog-title",
+            id: core.titleId,
+            className: props.class,
+            testId: props.testId,
+        }
+        if kit.hasAgentHook() then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do kit.emitChildren(attrs, do children() end) end,
+            )
+            if captured.get().len() > 0 then
+                core.titleText = captured.get().trim()
+            end
+        else
+            kit.emitChildren(attrs, do children() end)
+        end
+    else
+        cls = if props.class.len() > 0 then "exp-dialog-title {props.class}" else "exp-dialog-title" end
+        Ui.emitOpen("h2", cls, core.titleId)
+        children()
+        Ui.emitClose("h2")
     end
-    res
 end
 
-export type DescriptionProps<c> = {
+export type DescriptionProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Description<c>(props: DescriptionProps<c>) -> c ! {Ui, DialogScope | e}
+export fn Description(
+    props: DescriptionProps,
+    children: () -> Unit ! {Ui, DialogScope | e},
+) ! {Ui, DialogScope | e}
     core = DialogScope.core()
     core.hasDescription = true
-    attrs = kit.PartAttrs {
-        tag: "p",
-        slot: "dialog-description",
-        id: core.descriptionId,
-        className: props.class,
-        testId: props.testId,
-    }
-    kit.emitPart(attrs, props.children)
+    if kit.hasPartObserver() then
+        attrs = kit.PartAttrs {
+            tag: "p",
+            slot: "dialog-description",
+            id: core.descriptionId,
+            className: props.class,
+            testId: props.testId,
+        }
+        kit.emitChildren(attrs, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-dialog-description {props.class}" else "exp-dialog-description" end
+        Ui.emitOpen("p", cls, core.descriptionId)
+        children()
+        Ui.emitClose("p")
+    end
 end
 
-export type CloseProps<c> = {
+export type CloseProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Close<c>(props: CloseProps<c>) -> c ! {Ui, DialogScope | e}
+export fn Close(
+    props: CloseProps,
+    children: () -> Unit ! {Ui, DialogScope | e},
+) ! {Ui, DialogScope | e}
     core = DialogScope.core()
     cid = if props.id.len() > 0 then props.id else "{core.id}-close" end
     if not props.disabled then
         core.registerFocusable(cid)
     end
-    attrs = kit.PartAttrs {
-        tag: "button",
-        slot: "dialog-close",
-        id: cid,
-        className: props.class,
-        role: "button",
-        ariaLabel: props.ariaLabel,
-        ariaDisabled: props.disabled,
-        tabIndex: if props.disabled then None else Some(0) end,
-        disabled: props.disabled,
-        testId: props.testId,
-        extraAttrs: [("type", "button")],
-    }
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = closeCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
-                ev.preventDefault()
-                _ = closeCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Keyboard)
-                true
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: None,
-        focusable: not props.disabled,
-        scopeId: core.id,
-    }
-    kit.emitInteractivePart(attrs, cbs, props.children)
+    if kit.needsPartTracking() then
+        attrs = kit.PartAttrs {
+            tag: "button",
+            slot: "dialog-close",
+            id: cid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+        kit.emitPartLazy(attrs, do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = closeCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                        ev.preventDefault()
+                        _ = closeCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Keyboard)
+                        true
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: None,
+                focusable: not props.disabled,
+                scopeId: core.id,
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-dialog-close {props.class}" else "exp-dialog-close" end
+        Ui.emitOpen("button", cls, cid)
+        children()
+        Ui.emitClose("button")
+    end
 end

@@ -131,10 +131,10 @@ end
 export fn bindBranch(
     parent: dom.Node,
     anchor: dom.Node,
-    cond: () -> Bool ! e1,
-    renderThen: () -> dom.Node ! e2,
-    renderElse: () -> Option<dom.Node> ! e3,
-) ! { | e1 }
+    cond: () -> Bool ! e,
+    renderThen: () -> dom.Node ! e,
+    renderElse: () -> Option<dom.Node> ! e,
+) ! e
     cFn = boxServiceThunk(cond)
     tFn = boxServiceThunk(renderThen)
     eFn = boxServiceThunk(renderElse)
@@ -478,10 +478,10 @@ end
 
 export fn reconcileKeyed<t, k>(
     parent: dom.Node,
-    items: () -> List<t> ! e1,
+    items: () -> List<t> ! e,
     keyOf: (t) -> k,
-    renderItem: (t) -> dom.Node ! e2,
-) ! e1 where k: Eq
+    renderItem: (t) -> dom.Node ! e,
+) ! e where k: Eq
     rdItems = boxServiceThunk(items)
     rdItem = boxServiceFn1(renderItem)
     prevRef: Ref<col.MutArray<KeyedEntry<k>>> = Ref.new(col.newMutArray())

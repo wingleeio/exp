@@ -183,6 +183,24 @@ push_raw_hdl_def_item :: proc(
 }
 
 @(private = "file")
+resolve_qualified_hdl_def :: proc(s: ^Sema, node: base.Node_Id) -> (Hdl_Def_Id, bool) {
+	if ast.ast_get_kind(s.ast_mod, node) != .Field_Access {
+		return INVALID_HDL_DEF, false
+	}
+	fd := ast.ast_get_data(s.ast_mod, node)
+	recv := base.Node_Id(fd.a)
+	if ast.ast_get_kind(s.ast_mod, recv) != .Ident_Lower {
+		return INVALID_HDL_DEF, false
+	}
+	msym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, recv).a))
+	hsym := map_ast_str(s, base.Str_Id(fd.b))
+	if imp, ok := find_import_by_alias(s, msym); ok {
+		return find_imported_hdl(s, imp.module_id, hsym)
+	}
+	return INVALID_HDL_DEF, false
+}
+
+@(private = "file")
 collect_handle_expr_item :: proc(
 	s: ^Sema,
 	item: base.Node_Id,
@@ -198,11 +216,26 @@ collect_handle_expr_item :: proc(
 			return
 		}
 	}
+	if ik == .Field_Access {
+		if hdl_id, ok := resolve_qualified_hdl_def(s, item); ok {
+			hty := infer_handler_ref_expr(s, item, hdl_id, true)
+			push_raw_hdl_def_item(s, .Hdl_Ref, hdl_id, item, hty, raw_items)
+			return
+		}
+	}
 	if ik == .Call {
 		citems := ast.ast_get_extra_slice(s.ast_mod, id.a, id.b)
-		if len(citems) > 0 && ast.ast_get_kind(s.ast_mod, base.Node_Id(citems[0])) == .Ident_Upper {
-			cname := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(citems[0])).a))
-			if hdl_id, ok := find_hdl_def(s, cname); ok {
+		if len(citems) > 0 {
+			callee := base.Node_Id(citems[0])
+			if ast.ast_get_kind(s.ast_mod, callee) == .Ident_Upper {
+				cname := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, callee).a))
+				if hdl_id, ok := find_hdl_def(s, cname); ok {
+					hty := infer_handler_ctor_call(s, item, hdl_id, citems[1:], true)
+					push_raw_hdl_def_item(s, .Hdl_Call, hdl_id, item, hty, raw_items)
+					return
+				}
+			}
+			if hdl_id, ok := resolve_qualified_hdl_def(s, callee); ok {
 				hty := infer_handler_ctor_call(s, item, hdl_id, citems[1:], true)
 				push_raw_hdl_def_item(s, .Hdl_Call, hdl_id, item, hty, raw_items)
 				return
@@ -349,7 +382,13 @@ infer_inline_eff_bind_clauses :: proc(
 		cd := ast.ast_get_data(s.ast_mod, ic.ast_node)
 		cex := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
 		op := s.eff_ops.items[ed.ops_start + u32(ic.op_index)]
-		push_scope_frame(s, Scope_Frame{is_handler_clause = true, closure_node = ic.ast_node})
+		le_start, le_len := record_closure_latent_effs(s, ic.ast_node, op.effect_row)
+		push_scope_frame(s, Scope_Frame{
+			is_handler_clause = true,
+			closure_node      = ic.ast_node,
+			latent_effs_start = le_start,
+			latent_effs_len   = le_len,
+		})
 		for pi := u32(0); pi < u32(op.params_len) && int(5 + pi) < len(cex); pi += 1 {
 			pt := s.eff_op_params.items[op.params_start + pi]
 			if len(targs) > 0 {
@@ -386,10 +425,12 @@ infer_inline_eff_bind_clauses :: proc(
 		emit_unify_diag(s, unify_types(&s.uc, bty, want_ret), sp)
 		s.current_eff_row, s.current_err_row = saved_eff, saved_err
 		pop_scope_frame(s, false)
+		ctor_set_solve_all(&s.tp)
 		ic.body_eff_row = cl_eff
 		ic.body_err_row = cl_err
-		merge_eff_row_into(s, item.req_eff_row, cl_eff, sp)
-		merge_err_row_into(s, item.req_err_row, cl_err, sp)
+		subtract_op_bidir_rows(
+			s, cl_eff, cl_err, op.effect_row, op.error_row, item.req_eff_row, item.req_err_row, sp,
+		)
 	}
 }
 
@@ -557,7 +598,7 @@ populate_handle_dep_edges :: proc(
 			_, _, _ = flatten_row(&s.uc, items[i].req_eff_row, &es)
 		}
 		for e in buf_slice(&es) {
-			eid, ok := find_eff_def(s, e.label_sym)
+			eid, ok := eff_def_from_row_entry(s, e)
 			if !ok || eid == s.eff_fail_id || eid == s.eff_async_id {
 				continue
 			}
@@ -642,7 +683,7 @@ record_bind_wires :: proc(
 		_, _, _ = flatten_row(&s.uc, it.req_eff_row, &es)
 	}
 	for e in buf_slice(&es) {
-		eid, ok := find_eff_def(s, e.label_sym)
+		eid, ok := eff_def_from_row_entry(s, e)
 		if !ok {
 			continue
 		}
@@ -656,6 +697,7 @@ record_bind_wires :: proc(
 				eff_def = eid, provider_bind_idx = -1,
 			})
 			row_add_effect_entry(s, s.current_eff_row, e.label_sym, e.payload, e.lin, span)
+			record_effect_use_in_closures(s, eid, span)
 		}
 	}
 	if it.req_err_row != base.INVALID_ROW {
@@ -806,6 +848,39 @@ row_var_referenced_in_params :: proc(s: ^Sema, target: base.Row_Id) -> bool {
 }
 
 @(private = "file")
+propagate_handle_row_tail :: proc(
+	s: ^Sema,
+	tail: base.Row_Id,
+	dst_row: base.Row_Id,
+	empty_row: base.Row_Id,
+	span: base.Byte_Span,
+) -> bool {
+	if tail == base.INVALID_ROW {
+		return false
+	}
+	tk := s.tp.row_descs.items[u32(tail)].kind
+	if tk == .Var {
+		if row_var_referenced_in_params(s, tail) {
+			dst_tail := row_find_var_tail(&s.tp, dst_row)
+			if dst_tail != base.INVALID_ROW && dst_tail != tail {
+				emit_unify_diag(s, unify_rows(&s.uc, tail, dst_tail), span)
+			}
+			return true
+		}
+		_ = unify_rows(&s.uc, tail, empty_row)
+		return false
+	}
+	if tk == .Rigid || tk == .Gen {
+		dst_tail := row_find_open_tail(&s.tp, dst_row)
+		if dst_tail != base.INVALID_ROW && dst_tail != tail {
+			emit_unify_diag(s, unify_rows(&s.uc, tail, dst_tail), span)
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file")
 propagate_handle_err_residuals :: proc(
 	s: ^Sema,
 	body_err: base.Row_Id,
@@ -858,16 +933,8 @@ propagate_handle_err_residuals :: proc(
 			rem_has_fail = true
 		}
 	}
-	if err_tail != base.INVALID_ROW && s.tp.row_descs.items[u32(err_tail)].kind == .Var {
-		if row_var_referenced_in_params(s, err_tail) {
-			dst_tail := row_find_var_tail(&s.tp, s.current_err_row)
-			if dst_tail != base.INVALID_ROW && dst_tail != err_tail {
-				emit_unify_diag(s, unify_rows(&s.uc, err_tail, dst_tail), span)
-			}
-			rem_has_fail = true
-		} else {
-			_ = unify_rows(&s.uc, err_tail, ROW_EMPTY_ERR)
-		}
+	if propagate_handle_row_tail(s, err_tail, s.current_err_row, ROW_EMPTY_ERR, span) {
+		rem_has_fail = true
 	}
 	return rem_has_fail
 }
@@ -908,16 +975,7 @@ propagate_handle_residuals :: proc(
 			row_add_effect_entry(s, s.current_eff_row, e.label_sym, e.payload, e.lin, span)
 		}
 	}
-	if eff_tail != base.INVALID_ROW && s.tp.row_descs.items[u32(eff_tail)].kind == .Var {
-		if row_var_referenced_in_params(s, eff_tail) {
-			dst_tail := row_find_var_tail(&s.tp, s.current_eff_row)
-			if dst_tail != base.INVALID_ROW && dst_tail != eff_tail {
-				emit_unify_diag(s, unify_rows(&s.uc, eff_tail, dst_tail), span)
-			}
-		} else {
-			_ = unify_rows(&s.uc, eff_tail, ROW_EMPTY_EFF)
-		}
-	}
+	_ = propagate_handle_row_tail(s, eff_tail, s.current_eff_row, ROW_EMPTY_EFF, span)
 	if has_catch_all {
 		return false
 	}

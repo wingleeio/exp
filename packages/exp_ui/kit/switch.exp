@@ -30,9 +30,9 @@ export type SwitchConfig = {
     name: String = ""
     value: String = "on"
     defaultChecked: Bool = false
-    checked: Option<ui.Signal<Bool>> = None
-    controlledChecked: Option<() -> Bool> = None
-    onCheckedChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    checked: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onCheckedChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     disabled: Bool = false
     readOnly: Bool = false
     required: Bool = false
@@ -52,10 +52,10 @@ end
 
 export fn switchController(cfg: SwitchConfig) -> SwitchController
     sid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("switch") end
-    st = kit.controlledBool(
+    st = kit.resolveState(
         cfg.defaultChecked,
         cfg.checked,
-        cfg.controlledChecked,
+        cfg.bind,
         cfg.onCheckedChange,
     )
     SwitchController {
@@ -186,38 +186,40 @@ fn performSwitchAction(ctrl: SwitchController, req: kit.AgentActionReq) -> kit.A
 end
 
 fn registerSwitchAgent(ctrl: SwitchController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "switch",
-        label: ctrl.label,
-        role: "switch",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            [
-                "checked": if ctrl.peekChecked() then "true" else "false" end,
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "toggle", description: "Toggle switch", paramNames: [] },
-            kit.ActionSpec { name: "setChecked", description: "Set switch checked state", paramNames: ["checked"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performSwitchAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "switch",
+            label: ctrl.label,
+            role: "switch",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                [
+                    "checked": if ctrl.peekChecked() then "true" else "false" end,
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "toggle", description: "Toggle switch", paramNames: [] },
+                kit.ActionSpec { name: "setChecked", description: "Set switch checked state", paramNames: ["checked"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performSwitchAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
-export type SwitchProps<c> = {
+export type SwitchProps = {
     id: String = ""
     name: String = ""
     value: String = "on"
     defaultChecked: Bool = false
-    checked: Option<ui.Signal<Bool>> = None
-    controlledChecked: Option<() -> Bool> = None
-    onCheckedChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    checked: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onCheckedChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     disabled: Bool = false
     readOnly: Bool = false
     required: Bool = false
@@ -225,10 +227,9 @@ export type SwitchProps<c> = {
     ariaLabel: String = ""
     testId: String = ""
     controller: Option<SwitchController> = None
-    children: () -> c ! e
 }
 
-export fn Root<c>(props: SwitchProps<c>) -> c ! {Ui | e}
+export fn Root(props: SwitchProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
     fieldOpt = field.currentField()
     effId = if props.id.len() > 0 then
         props.id
@@ -259,6 +260,9 @@ export fn Root<c>(props: SwitchProps<c>) -> c ! {Ui | e}
             if props.readOnly then
                 existing.readOnly.set(true)
             end
+            if props.required then
+                existing.required.set(true)
+            end
             if existing.label.len() == 0 and effLabel.len() > 0 then
                 existing.label = effLabel
             end
@@ -270,7 +274,7 @@ export fn Root<c>(props: SwitchProps<c>) -> c ! {Ui | e}
                 value: props.value,
                 defaultChecked: props.defaultChecked,
                 checked: props.checked,
-                controlledChecked: props.controlledChecked,
+                bind: props.bind,
                 onCheckedChange: props.onCheckedChange,
                 disabled: effDis,
                 readOnly: props.readOnly,
@@ -279,93 +283,118 @@ export fn Root<c>(props: SwitchProps<c>) -> c ! {Ui | e}
             }
     end
 
-    buildAttrs = do
-        ch = ctrl.isChecked()
-        isDis = ctrl.disabled.get() or match fieldOpt with
-            Some(fc) then fc.disabled.get()
-            None then false
-        end
-        isRo = ctrl.readOnly.get()
-        lblBy = match fieldOpt with
-            Some(fc) then if fc.hasLabel then fc.labelId else "" end
-            None then ""
-        end
-        descBy = match fieldOpt with
-            Some(fc) then fc.describedBy()
-            None then ""
-        end
-        extra: List<(String, String)> = [("type", "button")]
-        if not ch then
-            extra = extra.push(("data-unchecked", ""))
-        end
-        if isRo then
-            extra = extra.push(("aria-readonly", "true"))
-            extra = extra.push(("data-readonly", ""))
-        end
-        isReq = ctrl.required.get() or match fieldOpt with
-            Some(fc) then fc.required.get()
-            None then false
-        end
-        if isReq then
-            extra = extra.push(("aria-required", "true"))
-        end
-        match fieldOpt with
-            Some(fc) then
-                if fc.isInvalid() then
-                    extra = extra.push(("aria-invalid", "true"))
-                end
-            None then ()
-        end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "switch",
-            id: ctrl.id,
-            className: props.class,
-            role: "switch",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: lblBy,
-            ariaDescribedBy: descBy,
-            ariaChecked: if ch then "true" else "false" end,
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            disabled: isDis,
-            checked: ch,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.toggle(SwitchReason.Click, bt.InputSource.Mouse)
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-
     pushSwitch(ctrl)
     defer do
         popSwitch()
     end
 
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
-    )
-    if ctrl.label.len() == 0 and captured.get().len() > 0 then
-        ctrl.label = captured.get().trim()
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            ch = ctrl.isChecked()
+            isDis = ctrl.disabled.get() or match fieldOpt with
+                Some(fc) then fc.disabled.get()
+                None then false
+            end
+            isRo = ctrl.readOnly.get()
+            lblBy = match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end
+            descBy = match fieldOpt with
+                Some(fc) then fc.describedBy()
+                None then ""
+            end
+            extra: List<(String, String)> = [("type", "button")]
+            if not ch then
+                extra = extra.push(("data-unchecked", ""))
+            end
+            if isRo then
+                extra = extra.push(("aria-readonly", "true"))
+                extra = extra.push(("data-readonly", ""))
+            end
+            isReq = ctrl.required.get() or match fieldOpt with
+                Some(fc) then fc.required.get()
+                None then false
+            end
+            if isReq then
+                extra = extra.push(("aria-required", "true"))
+            end
+            match fieldOpt with
+                Some(fc) then
+                    if fc.isInvalid() then
+                        extra = extra.push(("aria-invalid", "true"))
+                    end
+                None then ()
+            end
+            kit.PartAttrs {
+                tag: "button",
+                slot: "switch",
+                id: ctrl.id,
+                className: props.class,
+                role: "switch",
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: lblBy,
+                ariaDescribedBy: descBy,
+                ariaChecked: if ch then "true" else "false" end,
+                ariaDisabled: isDis,
+                tabIndex: if isDis then None else Some(0) end,
+                disabled: isDis,
+                checked: ch,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
+        end
+
+        if kit.hasAgentHook() and ctrl.label.len() == 0 then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do
+                    kit.emitPartLazy(buildAttrs(), do
+                        kit.PartCallbacks {
+                            onClick: Some(do
+                                _ = ctrl.toggle(SwitchReason.Click, bt.InputSource.Mouse)
+                            end),
+                            onKeyDown: Some(do |ev: bt.KeyEvent|
+                                ctrl.handleKeyDown(ev)
+                            end),
+                            onInput: None,
+                            readAttrs: Some(buildAttrs),
+                            focusable: not ctrl.disabled.peek(),
+                            scopeId: "",
+                        }
+                    end, children)
+                end,
+            )
+            if captured.get().len() > 0 then
+                ctrl.label = captured.get().trim()
+            end
+        else
+            kit.emitPartLazy(buildAttrs(), do
+                kit.PartCallbacks {
+                    onClick: Some(do
+                        _ = ctrl.toggle(SwitchReason.Click, bt.InputSource.Mouse)
+                    end),
+                    onKeyDown: Some(do |ev: bt.KeyEvent|
+                        ctrl.handleKeyDown(ev)
+                    end),
+                    onInput: None,
+                    readAttrs: Some(buildAttrs),
+                    focusable: not ctrl.disabled.peek(),
+                    scopeId: "",
+                }
+            end, children)
+        end
+        registerSwitchAgent(ctrl)
+    else
+        cls = if props.class.len() > 0 then "exp-switch {props.class}" else "exp-switch" end
+        Ui.emitOpen("button", cls, ctrl.id)
+        children()
+        Ui.emitClose("button")
     end
-    registerSwitchAgent(ctrl)
-    res
 end
 
 export type SwitchThumbProps = {
@@ -374,38 +403,45 @@ export type SwitchThumbProps = {
 }
 
 export fn Thumb(props: SwitchThumbProps) ! {Ui}
-    ctrlOpt = currentSwitch()
-    buildAttrs = do
-        ch = match ctrlOpt with
-            Some(c) then c.isChecked()
-            None then false
+    if kit.needsPartTracking() then
+        ctrlOpt = currentSwitch()
+        buildAttrs = do
+            ch = match ctrlOpt with
+                Some(c) then c.isChecked()
+                None then false
+            end
+            isDis = match ctrlOpt with
+                Some(c) then c.isDisabled()
+                None then false
+            end
+            extra: List<(String, String)> = []
+            if not ch then
+                extra = extra.push(("data-unchecked", ""))
+            end
+            kit.PartAttrs {
+                tag: "span",
+                slot: "switch-thumb",
+                className: props.class,
+                ariaHidden: true,
+                checked: ch,
+                disabled: isDis,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        isDis = match ctrlOpt with
-            Some(c) then c.isDisabled()
-            None then false
-        end
-        extra: List<(String, String)> = []
-        if not ch then
-            extra = extra.push(("data-unchecked", ""))
-        end
-        kit.PartAttrs {
-            tag: "span",
-            slot: "switch-thumb",
-            className: props.class,
-            ariaHidden: true,
-            checked: ch,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
+        kit.emitVoidLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-switch-thumb {props.class}" else "exp-switch-thumb" end
+        Ui.emitOpen("span", cls, "")
+        Ui.emitClose("span")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end

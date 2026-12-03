@@ -5,21 +5,15 @@ import ui = "exp/ui"
 export fn BadCard(avatarUrl: String, items: ui.Signal<List<String>>)
     ui.div {
         class: "card",
-        children: do
-            ui.image { src: avatarUrl }
-            ui.button {
-                onClick: => (),
-                children: do
-                    ui.icon { name: "trash" }
-                end
-            }
-            ui.ul {
-                children: do
-                    for item in items.get() do
-                        ui.li { children: => item }
-                    end
-                end
-            }
-        end
+        ui.image { src: avatarUrl }
+        ui.button {
+            onClick: => (),
+            ui.icon { name: "trash" }
+        }
+        ui.ul {
+            for item in items.get() do
+                ui.li { item }
+            end
+        }
     }
 end

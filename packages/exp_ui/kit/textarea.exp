@@ -1,6 +1,7 @@
 -- exp/ui/kit/textarea: 100% portable multiline Textarea primitive with auto-grow row
--- calculation (minRows/maxRows), FieldScope/FormScope wiring, optional submitShortcut,
--- sensitive privacy redaction, and AgentBridge actions ("setValue", "clear").
+-- calculation (minRows/maxRows), unified state (defaultValue + value + bind + onValueChange),
+-- FieldScope/FormScope wiring, optional submitShortcut, sensitive privacy redaction,
+-- zero-allocation lazy fast paths, and AgentBridge actions ("setValue", "clear").
 -- Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
@@ -26,13 +27,23 @@ export fn computeRows(text: String, minRows: Int, maxRows: Int) -> Int
     end
 end
 
+struct TextareaSubmitProbe
+    mut wasDefault: Bool
+end
+
+textareaSubmitProbe = TextareaSubmitProbe { wasDefault: false }
+
+fn defaultTextareaSubmit(_v: String)
+    textareaSubmitProbe.wasDefault = true
+end
+
 export type TextareaConfig = {
     id: String = ""
     name: String = ""
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     minRows: Int = 3
     maxRows: Int = 0
     autoResize: Bool = true
@@ -41,7 +52,7 @@ export type TextareaConfig = {
     readOnly: Bool = false
     sensitive: Bool = false
     submitShortcut: TextareaSubmitShortcut = TextareaSubmitShortcut.None
-    onSubmit: Option<(String) -> Unit> = None
+    onSubmit: (String) -> Unit = defaultTextareaSubmit
     label: String = ""
 }
 
@@ -58,7 +69,7 @@ export struct TextareaController
     sensitive: Bool
     placeholder: String
     submitShortcut: TextareaSubmitShortcut
-    mut onSubmit: Option<(String) -> Unit>
+    mut onSubmit: (String) -> Unit
     mut label: String
     mut form: Option<form.FormController>
 end
@@ -66,10 +77,10 @@ end
 export fn textareaController(cfg: TextareaConfig) -> TextareaController
     tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("textarea") end
     lo = if cfg.minRows > 0 then cfg.minRows else 1 end
-    st = kit.controlledString(
+    st = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     initRows = if cfg.autoResize then computeRows(st.peek(), lo, cfg.maxRows) else lo end
@@ -151,11 +162,16 @@ export fn TextareaController.setValue(
     match self.form with
         Some(f) then
             if self.name.len() > 0 then
+                if self.sensitive then
+                    f.markSensitiveField(self.name)
+                end
                 f.setField(self.name, next)
             end
         None then ()
     end
-    kit.notifyAgentEvent(self.id, "valueChange", kit.redactValue(self.sensitive, next))
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "valueChange", kit.redactValue(self.sensitive, next))
+    end
     true
 end
 
@@ -180,11 +196,11 @@ export fn TextareaController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
     end
     ev.preventDefault()
     val = self.peekValue()
-    match self.onSubmit with
-        Some(cb) then
-            cb(val)
-            return true
-        None then ()
+    textareaSubmitProbe.wasDefault = false
+    cb = self.onSubmit
+    cb(val)
+    if not textareaSubmitProbe.wasDefault then
+        return true
     end
     match self.form with
         Some(f) then
@@ -221,40 +237,42 @@ fn performTextareaAction(ctrl: TextareaController, req: kit.AgentActionReq) -> k
 end
 
 fn registerTextareaAgent(ctrl: TextareaController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "textarea",
-        label: ctrl.label,
-        role: "textbox",
-        sensitive: ctrl.sensitive,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            rawVal = ctrl.peekValue()
-            r = if ctrl.autoResize then computeRows(rawVal, ctrl.minRows, ctrl.maxRows) else ctrl.minRows end
-            [
-                "value": kit.redactValue(ctrl.sensitive, rawVal),
-                "rows": "{r}",
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Set textarea value", paramNames: ["value"] },
-            kit.ActionSpec { name: "clear", description: "Clear textarea value", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performTextareaAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "textarea",
+            label: ctrl.label,
+            role: "textbox",
+            sensitive: ctrl.sensitive,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                rawVal = ctrl.peekValue()
+                r = if ctrl.autoResize then computeRows(rawVal, ctrl.minRows, ctrl.maxRows) else ctrl.minRows end
+                [
+                    "value": kit.redactValue(ctrl.sensitive, rawVal),
+                    "rows": "{r}",
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Set textarea value", paramNames: ["value"] },
+                kit.ActionSpec { name: "clear", description: "Clear textarea value", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performTextareaAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 export type TextareaProps = {
     id: String = ""
     name: String = ""
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     minRows: Int = 3
     maxRows: Int = 0
     autoResize: Bool = true
@@ -263,7 +281,7 @@ export type TextareaProps = {
     readOnly: Bool = false
     sensitive: Bool = false
     submitShortcut: TextareaSubmitShortcut = TextareaSubmitShortcut.None
-    onSubmit: Option<(String) -> Unit> = None
+    onSubmit: (String) -> Unit = defaultTextareaSubmit
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
@@ -321,7 +339,6 @@ export fn Root(props: TextareaProps) ! {Ui}
         Some(existing) then
             if effDis then existing.disabled.set(true) end
             if props.readOnly then existing.readOnly.set(true) end
-            if props.onSubmit.isSome() then existing.onSubmit = props.onSubmit end
             if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
             if linkedForm.isSome() then existing.form = linkedForm end
             existing
@@ -331,7 +348,7 @@ export fn Root(props: TextareaProps) ! {Ui}
                 name: effName,
                 defaultValue: initVal,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 minRows: props.minRows,
                 maxRows: props.maxRows,
@@ -422,19 +439,22 @@ export fn Root(props: TextareaProps) ! {Ui}
         }
     end
 
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: Some(do |nextVal: String|
-            _ = ctrl.setValue(nextVal, "input-change", bt.InputSource.Keyboard)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: not effDis,
-        scopeId: "",
-    }
-
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: Some(do |nextVal: String|
+                    _ = ctrl.setValue(nextVal, "input-change", bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(buildAttrs),
+                focusable: not effDis,
+                scopeId: "",
+            }
+        end,
+    )
     registerTextareaAgent(ctrl)
 end

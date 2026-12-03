@@ -13,7 +13,7 @@ export struct OverlayItem
     label: String
     title: String
     description: String
-    onDismiss: Option<() -> Unit>
+    onDismiss: () -> Unit = kit.noop
 end
 
 export fn overlayItem(
@@ -31,7 +31,7 @@ export fn overlayItem(
         label: label,
         title: title,
         description: description,
-        onDismiss: None,
+        onDismiss: kit.noop,
     }
 end
 
@@ -109,70 +109,87 @@ export effect OverlayStackScope
     manager() -> OverlayManager
 end
 
-export handler OverlayStackHandler(mgr: OverlayManager): OverlayStackScope
+handler OverlayStackHandler(mgr: OverlayManager): OverlayStackScope
     fn manager() => mgr
 end
 
-export fn overlayStackHandler(mgr: OverlayManager) -> Handler<OverlayStackScope>
-    OverlayStackHandler(mgr)
-end
-
-export type OverlayHostProps<c> = {
+export type OverlayHostProps = {
     manager: Option<OverlayManager> = None
     class: String = ""
     testId: String = ""
-    children: Option<(Handler<OverlayStackScope>) -> c ! e> = None
 }
 
-fn emitOverlayItem(mgr: OverlayManager, item: OverlayItem) ! {Ui}
-    itemAttrs = kit.PartAttrs {
-        tag: "div",
-        slot: "overlay-item",
-        id: item.id,
-        role: if item.modal then "dialog" else "region" end,
-        ariaLabel: item.label,
-        ariaModal: item.modal,
-        open: true,
-        extraAttrs: [("data-overlay-kind", item.kind)],
-    }
-    kit.emitPart(itemAttrs, do
+fn emitOverlayItem(item: OverlayItem) ! {Ui}
+    if kit.hasPartObserver() then
+        itemAttrs = kit.PartAttrs {
+            tag: "div",
+            slot: "overlay-item",
+            id: item.id,
+            role: if item.modal then "dialog" else "region" end,
+            ariaLabel: item.label,
+            ariaModal: item.modal,
+            open: true,
+            extraAttrs: [("data-overlay-kind", item.kind)],
+        }
+        kit.emitChildren(itemAttrs, do
+            if item.title.len() > 0 then
+                kit.emitPartText(kit.PartAttrs { tag: "div", slot: "overlay-title" }, item.title)
+            end
+            if item.description.len() > 0 then
+                kit.emitPartText(kit.PartAttrs { tag: "div", slot: "overlay-description" }, item.description)
+            end
+        end)
+    else
+        Ui.emitOpen("div", "exp-overlay-item", item.id)
         if item.title.len() > 0 then
-            kit.emitPartText(kit.PartAttrs { tag: "div", slot: "overlay-title" }, item.title)
+            Ui.emitOpen("div", "exp-overlay-title", "")
+            Ui.emitText(item.title)
+            Ui.emitClose("div")
         end
         if item.description.len() > 0 then
-            kit.emitPartText(kit.PartAttrs { tag: "div", slot: "overlay-description" }, item.description)
+            Ui.emitOpen("div", "exp-overlay-description", "")
+            Ui.emitText(item.description)
+            Ui.emitClose("div")
         end
-    end)
+        Ui.emitClose("div")
+    end
 end
 
-export fn OverlayHost<c>(props: OverlayHostProps<c>) ! {Ui | e}
+export fn OverlayHost(
+    props: OverlayHostProps,
+    children: () -> Unit ! {Ui, OverlayStackScope | e},
+) ! {Ui | e}
     mgr = match props.manager with
         Some(m) then m
         None then createOverlayManager()
     end
-    scopeH = OverlayStackHandler(mgr)
 
-    match props.children with
-        Some(renderChildren) then
-            _ = renderChildren(scopeH)
-        None then ()
-    end
+    use handle OverlayStackHandler(mgr)
+    children()
 
-    hostAttrs = kit.PartAttrs {
-        tag: "div",
-        slot: "overlay-host",
-        id: "exp-overlay-host",
-        className: props.class,
-        testId: props.testId,
-    }
-    kit.emitPart(hostAttrs, do
-        -- Render imperative overlays using ordinary EXP `for` loop (no ui.For!)
+    if kit.hasPartObserver() then
+        hostAttrs = kit.PartAttrs {
+            tag: "div",
+            slot: "overlay-host",
+            id: "exp-overlay-host",
+            className: props.class,
+            testId: props.testId,
+        }
+        kit.emitChildren(hostAttrs, do
+            for item in mgr.items.get() do
+                emitOverlayItem(item)
+            end
+            toast.Viewport { store: mgr.toasts }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-overlay-host {props.class}" else "exp-overlay-host" end
+        Ui.emitOpen("div", cls, "exp-overlay-host")
         for item in mgr.items.get() do
-            emitOverlayItem(mgr, item)
+            emitOverlayItem(item)
         end
-        -- Render active toasts using ordinary EXP `for` loop
         toast.Viewport { store: mgr.toasts }
-    end)
+        Ui.emitClose("div")
+    end
 end
 
 export type OverlayHostSimpleProps = {
@@ -182,17 +199,27 @@ export type OverlayHostSimpleProps = {
 }
 
 export fn renderOverlayHost(props: OverlayHostSimpleProps) ! {Ui}
-    hostAttrs = kit.PartAttrs {
-        tag: "div",
-        slot: "overlay-host",
-        id: "exp-overlay-host",
-        className: props.class,
-        testId: props.testId,
-    }
-    kit.emitPart(hostAttrs, do
+    if kit.hasPartObserver() then
+        hostAttrs = kit.PartAttrs {
+            tag: "div",
+            slot: "overlay-host",
+            id: "exp-overlay-host",
+            className: props.class,
+            testId: props.testId,
+        }
+        kit.emitChildren(hostAttrs, do
+            for item in props.manager.items.get() do
+                emitOverlayItem(item)
+            end
+            toast.Viewport { store: props.manager.toasts }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-overlay-host {props.class}" else "exp-overlay-host" end
+        Ui.emitOpen("div", cls, "exp-overlay-host")
         for item in props.manager.items.get() do
-            emitOverlayItem(props.manager, item)
+            emitOverlayItem(item)
         end
         toast.Viewport { store: props.manager.toasts }
-    end)
+        Ui.emitClose("div")
+    end
 end

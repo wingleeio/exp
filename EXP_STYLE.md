@@ -262,7 +262,7 @@ The compiler is built for both human engineers and AI agents as first-class auth
 1. Every diagnostic has a stable, never-reused code (`E0001`, ...), exact byte and UTF-16 spans, a concise message and, wherever semantically sound, structured machine-applicable text edits.
 2. Every machine-applicable fix preserves program semantics; the test suite verifies that `exp fix` never changes the output of a passing program.
 3. CLI commands (`exp check`, `exp build`, `exp sig`, `exp diff`, `exp fmt`, `exp fix`, `exp test`, `exp explain`), `exp lsp` and `exp mcp` all run on the same compiler session and Core IR. There is never a second parser or a second typechecker.
-4. `exp fmt` has one canonical layout and zero style options. Formatting is idempotent and never rewrites syntactically invalid source.
+4. `exp fmt` has one canonical layout and zero style options. Formatting is idempotent and never rewrites syntactically invalid source. For brace calls (`callee { ... }`), named fields always emit explicit `key: value` form (never collapsing to bare `key`, which denotes an unnamed body expression); mixed-entry brace calls stay single-line when short and expression-only (`dialog.Trigger { "Open" }`, `ui.text { class: "lead", user.name }`), and otherwise format multi-line with comma-terminated named entries followed by indented body statements.
 5. `exp diff` reports signature and effect/authority changes between revisions so reviewers can audit new capabilities without reading every body.
 
 ## 14. Measurement

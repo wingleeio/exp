@@ -70,9 +70,11 @@ Pending_Closure :: struct {
 	caps_len:       u16,
 	dicts_start:    u32,
 	dicts_len:      u16,
-	eff_caps_start: u32,
-	eff_caps_len:   u16,
-	aux_id:         u32,
+	eff_caps_start:    u32,
+	eff_caps_len:      u16,
+	latent_effs_start: u32,
+	latent_effs_len:   u16,
+	aux_id:            u32,
 	aux_sym:        base.Str_Id,
 	stmts_idx:      u32,
 	stmts_end:      u32,
@@ -126,8 +128,9 @@ Lower_Ctx :: struct {
 	pending:           Dyn_Buf(Pending_Closure),
 	pending_caps:      Dyn_Buf(Local_Sym),
 	pending_dicts:     Dyn_Buf(Fn_Abil_Req),
-	pending_eff_caps:  Dyn_Buf(Eff_Def_Id),
-	cur_dict_params:   Dyn_Buf(Active_Dict_Param),
+	pending_eff_caps:    Dyn_Buf(Eff_Def_Id),
+	pending_latent_effs: Dyn_Buf(Eff_Def_Id),
+	cur_dict_params:     Dyn_Buf(Active_Dict_Param),
 	active_caps:       Dyn_Buf(Active_Eff_Cap),
 	escape_routes:     Dyn_Buf(Active_Escape_Route),
 	agg_drop_fns:      Dyn_Buf(Agg_Drop_Entry),
@@ -1093,8 +1096,14 @@ lower_all_local_fns :: proc(lc: ^Lower_Ctx) {
 	s := lc.s
 	for i := u32(1); i < s.fn_defs.count; i += 1 {
 		fd := s.fn_defs.items[i]
-		if fd.is_imported || (.Extern in fd.attrs) || (.Macro in fd.attrs) ||
-			fd.ast_node == base.INVALID_NODE {
+		if fd.is_imported || (.Extern in fd.attrs) || (.Macro in fd.attrs) {
+			continue
+		}
+		if fd.is_synth_hdl_ctor {
+			lower_synth_hdl_ctor_fn(lc, fd, lc.fn_def_to_core[i])
+			continue
+		}
+		if fd.ast_node == base.INVALID_NODE {
 			continue
 		}
 		if fd.is_synth_default {
@@ -1261,6 +1270,7 @@ init_lower_ctx_bufs :: proc(lc: ^Lower_Ctx, s: ^Sema, scratch_alloc: mem.Allocat
 	buf_init(&lc.pending_caps)
 	buf_init(&lc.pending_dicts)
 	buf_init(&lc.pending_eff_caps)
+	buf_init(&lc.pending_latent_effs)
 	buf_init(&lc.cur_dict_params)
 	buf_init(&lc.active_caps)
 	buf_init(&lc.escape_routes)
@@ -1326,6 +1336,7 @@ destroy_lower_ctx_bufs :: proc(lc: ^Lower_Ctx, scratch_alloc: mem.Allocator) {
 	buf_destroy(&lc.pending_caps, scratch_alloc)
 	buf_destroy(&lc.pending_dicts, scratch_alloc)
 	buf_destroy(&lc.pending_eff_caps, scratch_alloc)
+	buf_destroy(&lc.pending_latent_effs, scratch_alloc)
 	buf_destroy(&lc.cur_dict_params, scratch_alloc)
 	buf_destroy(&lc.active_caps, scratch_alloc)
 	buf_destroy(&lc.escape_routes, scratch_alloc)

@@ -37,22 +37,24 @@ import webAgent = "exp/ui/targets/web_agent" -- 0 bytes when unimported
 
 -- Authorize non-destructive actions with an explicit AgentPolicy gate
 policy = ag.customPolicy(do |req|
-    req.action != "submit" or req.ref == "create-project-form"
+    req.action != "submit" or req.nodeId == "create-project-form"
 end)
 bridge = ag.createAgentBridge(policy)
 
 -- password_input, otp_input, and sensitive: true are ALWAYS masked as "[REDACTED]"
 snapJson = bridge.snapshotJson()
+assert(not snapJson.contains("whsec_live"))
 
 -- Ordered semantic dispatch honoring policy, disabled guards, and details.cancel()
 res = bridge.act([
     { ref: "share-dialog", action: "open" },
     { ref: "member-role", action: "setValue", args: ["admin"] },
 ])
+assert(res.ok)
 
 -- Browser opt-in: attaches window.__EXP_UI__ and registers WebMCP tools
-handle = webAgent.installWebAgent(bridge)
-defer do handle.uninstall() end`;
+webHandle = webAgent.installWebAgent(bridge)
+defer do webHandle.uninstall() end`;
 
 const headlessTestingSnippet = String.raw`import testing = "exp/ui/testing"
 
@@ -143,23 +145,25 @@ end`;
   <div class="not-prose my-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
     <div class="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
       <div class="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--accent-effect)]">
-        Compile-Time Scopes
+        Callee-Supplied Scopes
       </div>
       <p class="m-0 mt-1.5 text-[12.5px] leading-[1.55] text-[var(--ink-secondary)]">
-        Compound roots bind lexical effects (<code>DialogScope</code>, <code>SelectScope</code>,{" "}
-        <code>FieldScope</code>) via <code>use handle</code>. Orphaned sub-parts fail at compile
-        time with <code>E0046</code>.
+        Compound roots supply lexical effects (<code>DialogScope</code>, <code>SelectScope</code>,{" "}
+        <code>FieldScope</code>) automatically via callee-supplied latent effects &mdash; zero{" "}
+        <code>use handle</code> boilerplate. Orphaned sub-parts still fail at compile time with{" "}
+        <code>E0046</code>.
       </p>
     </div>
 
     <div class="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
       <div class="font-mono text-[11px] font-semibold uppercase tracking-wider text-[var(--accent-pure)]">
-        Ordinary EXP Syntax
+        Declarative EXP Syntax
       </div>
       <p class="m-0 mt-1.5 text-[12.5px] leading-[1.55] text-[var(--ink-secondary)]">
-        Zero JSX dialect and zero <code>&lt;For&gt;</code> / <code>&lt;Show&gt;</code> wrappers.
-        Render lists and branches with standard <code>for</code>, <code>if</code>,{" "}
-        <code>match</code>, and record calls.
+        Zero JSX, zero <code>children: do</code>, and zero <code>&lt;For&gt;</code> /{" "}
+        <code>&lt;Show&gt;</code> wrappers. Compose props, children, bare text literals,{" "}
+        <code>for</code>, <code>if</code>, and <code>match</code> directly inside mixed-entry{" "}
+        <code>&#123; ... &#125;</code> blocks.
       </p>
     </div>
 

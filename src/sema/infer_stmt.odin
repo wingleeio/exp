@@ -274,6 +274,7 @@ infer_use_body_as_cb :: proc(
 	rest: []u32,
 	known_params: []base.Type_Id,
 	exp_body_ret: base.Type_Id,
+	exp_eff: base.Row_Id = base.INVALID_ROW,
 ) -> (base.Type_Id, base.Type_Id, Esc_Node_Id, base.Row_Id, base.Row_Id) {
 	param_tys: Dyn_Buf(base.Type_Id)
 	buf_init(&param_tys, 32)
@@ -284,7 +285,14 @@ infer_use_body_as_cb :: proc(
 	cb_err, _ := tp_new_row_var(&s.tp, .Error, s.current_level)
 	saved_eff, saved_err := s.current_eff_row, s.current_err_row
 	s.current_eff_row, s.current_err_row = cb_eff, cb_err
-	push_scope_frame(s, Scope_Frame{is_do_block = true, closure_node = use_node, esc_node = esc})
+	le_start, le_len := record_closure_latent_effs(s, use_node, exp_eff)
+	push_scope_frame(s, Scope_Frame{
+		is_do_block       = true,
+		closure_node      = use_node,
+		esc_node          = esc,
+		latent_effs_start = le_start,
+		latent_effs_len   = le_len,
+	})
 	for raw_p, idx in pat_slice {
 		pt := base.INVALID_TYPE
 		if idx < len(known_params) && known_params[idx] != base.INVALID_TYPE {

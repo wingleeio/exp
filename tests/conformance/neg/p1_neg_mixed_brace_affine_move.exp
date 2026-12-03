@@ -1,0 +1,28 @@
+-- feature: p2.lin.affine_resources
+-- expect-error: E0050
+
+struct Token
+    id: String
+end
+
+fn Token.close(self)
+    _ = self.id
+end
+
+fn consumeToken(tok: Token) -> String
+    id = tok.id
+    Token.close(tok)
+    id
+end
+
+fn runBody(_cfg: { label: String = "" }, body: () -> String) -> String
+    body()
+end
+
+export fn badMoveOuterAffineIntoBraceCall() -> String
+    tok = Token { id: "outer" }
+    runBody {
+        label: "bad",
+        consumeToken(tok)
+    }
+end

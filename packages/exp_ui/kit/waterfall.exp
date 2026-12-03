@@ -1,7 +1,10 @@
 -- exp/ui/kit/waterfall: 100% portable Waterfall request/trace timeline primitive with
--- lexical WaterfallScope, shared [minStartMs, maxEndMs] axis bar layout, expandable
--- nested child spans, keyboard tree navigation (ArrowUp/Down/Left/Right/Home/End/Enter),
--- time-range zoom, and AgentBridge actions ("expand", "collapse", "selectSpan").
+-- callee-supplied lexical WaterfallScope (with controller() and rows()), unified state
+-- (defaultExpanded + expanded + bindExpanded + onExpandedChange, defaultSelected +
+-- selected + bindSelected + onSelectedChange), shared [minStartMs, maxEndMs] axis bar
+-- layout, expandable nested child spans, keyboard tree navigation
+-- (ArrowUp/Down/Left/Right/Home/End/Enter), time-range zoom, zero-allocation lazy fast
+-- paths, and AgentBridge actions ("expand", "collapse", "selectSpan").
 -- Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
@@ -193,13 +196,13 @@ export type WaterfallConfig = {
     id: String = ""
     spans: List<WaterfallSpan> = []
     defaultExpanded: List<String> = []
-    expanded: Option<ui.Signal<List<String>>> = None
-    controlledExpanded: Option<() -> List<String>> = None
-    onExpandedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    expanded: Option<() -> List<String>> = None
+    bindExpanded: Option<ui.Signal<List<String>>> = None
+    onExpandedChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     defaultSelected: Option<String> = None
-    selected: Option<ui.Signal<Option<String>>> = None
-    controlledSelected: Option<() -> Option<String>> = None
-    onSelectedChange: Option<(Option<String>, bt.ChangeDetails<String>) -> Unit> = None
+    selected: Option<() -> Option<String>> = None
+    bindSelected: Option<ui.Signal<Option<String>>> = None
+    onSelectedChange: (Option<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeOptStr
     label: String = ""
 }
 
@@ -216,16 +219,16 @@ end
 
 export fn waterfallController(cfg: WaterfallConfig) -> WaterfallController
     wid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("waterfall") end
-    expSt = kit.controlledList(
+    expSt = kit.resolveState(
         cfg.defaultExpanded,
         cfg.expanded,
-        cfg.controlledExpanded,
+        cfg.bindExpanded,
         cfg.onExpandedChange,
     )
-    selSt = kit.controlledOption(
+    selSt = kit.resolveState(
         cfg.defaultSelected,
         cfg.selected,
-        cfg.controlledSelected,
+        cfg.bindSelected,
         cfg.onSelectedChange,
     )
     initFocus = match selSt.peek() with
@@ -304,13 +307,17 @@ export fn WaterfallController.setZoomWindow(self, startMs: Float, endMs: Float)
     end
     self.zoomStartMs.set(Some(startMs))
     self.zoomEndMs.set(Some(endMs))
-    kit.notifyAgentEvent(self.id, "zoom", "{startMs:.1}..{endMs:.1}")
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "zoom", "{startMs:.1}..{endMs:.1}")
+    end
 end
 
 export fn WaterfallController.resetZoom(self)
     self.zoomStartMs.set(None)
     self.zoomEndMs.set(None)
-    kit.notifyAgentEvent(self.id, "zoomReset", "")
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "zoomReset", "")
+    end
 end
 
 export fn WaterfallController.expand(self, spanId: String, source: bt.InputSource) -> Bool
@@ -328,7 +335,9 @@ export fn WaterfallController.expand(self, spanId: String, source: bt.InputSourc
     if not self.expandedState.request(strListAdd(cur, spanId), "expand", source) then
         return false
     end
-    kit.notifyAgentEvent(self.id, "expand", spanId)
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "expand", spanId)
+    end
     true
 end
 
@@ -340,7 +349,9 @@ export fn WaterfallController.collapse(self, spanId: String, source: bt.InputSou
     if not self.expandedState.request(strListRemove(cur, spanId), "collapse", source) then
         return false
     end
-    kit.notifyAgentEvent(self.id, "collapse", spanId)
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "collapse", spanId)
+    end
     true
 end
 
@@ -369,7 +380,9 @@ export fn WaterfallController.selectSpan(self, spanId: String, source: bt.InputS
     if not self.selectedState.request(Some(spanId), "select-span", source) then
         return false
     end
-    kit.notifyAgentEvent(self.id, "selectSpan", spanId)
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "selectSpan", spanId)
+    end
     true
 end
 
@@ -482,14 +495,12 @@ end
 
 export effect WaterfallScope
     controller() -> WaterfallController
+    rows() -> List<WaterfallRow>
 end
 
 handler WaterfallScopeHandler(ctrl: WaterfallController): WaterfallScope
     fn controller() => ctrl
-end
-
-export fn scope(ctrl: WaterfallController) -> Handler<WaterfallScope>
-    WaterfallScopeHandler(ctrl)
+    fn rows() => ctrl.rows()
 end
 
 fn focusWaterfallRowWithActiveHost(ctrl: WaterfallController)
@@ -528,61 +539,65 @@ fn performWaterfallAction(ctrl: WaterfallController, req: kit.AgentActionReq) ->
 end
 
 fn registerWaterfallAgent(ctrl: WaterfallController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "waterfall",
-        label: ctrl.label,
-        role: "treegrid",
-        sensitive: false,
-        disabled: false,
-        readState: do
-            sel = match ctrl.selectedState.peek() with
-                Some(s) then s
-                None then ""
-            end
-            (bStart, bEnd) = computeTraceBounds(ctrl.spans.peek())
-            [
-                "selected": sel,
-                "expanded": ctrl.expandedState.peek().join(","),
-                "visibleRows": "{ctrl.peekRows().len()}",
-                "minStartMs": "{bStart:.1}",
-                "maxEndMs": "{bEnd:.1}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "expand", description: "Expand nested child spans", paramNames: ["spanId"] },
-            kit.ActionSpec { name: "collapse", description: "Collapse nested child spans", paramNames: ["spanId"] },
-            kit.ActionSpec { name: "selectSpan", description: "Select a span for inspection", paramNames: ["spanId"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performWaterfallAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "waterfall",
+            label: ctrl.label,
+            role: "treegrid",
+            sensitive: false,
+            disabled: false,
+            readState: do
+                sel = match ctrl.selectedState.peek() with
+                    Some(s) then s
+                    None then ""
+                end
+                (bStart, bEnd) = computeTraceBounds(ctrl.spans.peek())
+                [
+                    "selected": sel,
+                    "expanded": ctrl.expandedState.peek().join(","),
+                    "visibleRows": "{ctrl.peekRows().len()}",
+                    "minStartMs": "{bStart:.1}",
+                    "maxEndMs": "{bEnd:.1}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "expand", description: "Expand nested child spans", paramNames: ["spanId"] },
+                kit.ActionSpec { name: "collapse", description: "Collapse nested child spans", paramNames: ["spanId"] },
+                kit.ActionSpec { name: "selectSpan", description: "Select a span for inspection", paramNames: ["spanId"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performWaterfallAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
--- Parts: Root, Axis, Row, Bar, Detail
+-- Parts: Root, Axis, Row, Span, Bar, Detail, CustomDetail
 -- ============================================================================
 
-export type WaterfallRootProps<c> = {
+export type WaterfallRootProps = {
     id: String = ""
     controller: Option<WaterfallController> = None
     spans: List<WaterfallSpan> = []
     defaultExpanded: List<String> = []
-    expanded: Option<ui.Signal<List<String>>> = None
-    controlledExpanded: Option<() -> List<String>> = None
-    onExpandedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    expanded: Option<() -> List<String>> = None
+    bindExpanded: Option<ui.Signal<List<String>>> = None
+    onExpandedChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     defaultSelected: Option<String> = None
-    selected: Option<ui.Signal<Option<String>>> = None
-    controlledSelected: Option<() -> Option<String>> = None
-    onSelectedChange: Option<(Option<String>, bt.ChangeDetails<String>) -> Unit> = None
+    selected: Option<() -> Option<String>> = None
+    bindSelected: Option<ui.Signal<Option<String>>> = None
+    onSelectedChange: (Option<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeOptStr
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<WaterfallScope>) -> c ! e
 }
 
-export fn Root<c>(props: WaterfallRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: WaterfallRootProps,
+    children: () -> Unit ! {Ui, WaterfallScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.spans.len() > 0 then existing.spans.setForce(props.spans) end
@@ -596,11 +611,11 @@ export fn Root<c>(props: WaterfallRootProps<c>) -> c ! {Ui | e}
                 spans: props.spans,
                 defaultExpanded: props.defaultExpanded,
                 expanded: props.expanded,
-                controlledExpanded: props.controlledExpanded,
+                bindExpanded: props.bindExpanded,
                 onExpandedChange: props.onExpandedChange,
                 defaultSelected: props.defaultSelected,
                 selected: props.selected,
-                controlledSelected: props.controlledSelected,
+                bindSelected: props.bindSelected,
                 onSelectedChange: props.onSelectedChange,
                 label: props.ariaLabel,
             }
@@ -618,20 +633,24 @@ export fn Root<c>(props: WaterfallRootProps<c>) -> c ! {Ui | e}
             extraAttrs: [("aria-rowcount", "{rowCount}")],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    scopeH = WaterfallScopeHandler(ctrl)
-    res = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle WaterfallScopeHandler(ctrl)
+            children()
+        end,
+    )
     registerWaterfallAgent(ctrl)
-    res
 end
 
 export type WaterfallAxisProps = {
@@ -658,7 +677,7 @@ export fn Axis(props: WaterfallAxisProps) ! {Ui, WaterfallScope}
             ("data-end-ms", "{vEnd:.1}"),
         ],
     }
-    kit.emitPart(attrs, do
+    kit.emitChildren(attrs, do
         span = vEnd - vStart
         for i in 0..tickCount do
             frac = i.toFloat() / (tickCount - 1).toFloat()
@@ -671,14 +690,16 @@ export fn Axis(props: WaterfallAxisProps) ! {Ui, WaterfallScope}
     end)
 end
 
-export type WaterfallRowProps<c> = {
+export type WaterfallRowProps = {
     row: WaterfallRow
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Row<c>(props: WaterfallRowProps<c>) -> c ! {Ui, WaterfallScope | e}
+export fn Row(
+    props: WaterfallRowProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, WaterfallScope | e}
     ctrl = WaterfallScope.controller()
     r = props.row
     domId = ctrl.rowDomId(r.span.id)
@@ -711,24 +732,37 @@ export fn Row<c>(props: WaterfallRowProps<c>) -> c ! {Ui, WaterfallScope | e}
             ],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.selectSpan(r.span.id, bt.InputSource.Mouse)
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.focusedId.set(Some(r.span.id))
-            handled = ctrl.handleKeyDown(ev)
-            if handled then
-                focusWaterfallRowWithActiveHost(ctrl)
-            end
-            handled
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = ctrl.selectSpan(r.span.id, bt.InputSource.Mouse)
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.focusedId.set(Some(r.span.id))
+                    handled = ctrl.handleKeyDown(ev)
+                    if handled then
+                        focusWaterfallRowWithActiveHost(ctrl)
+                    end
+                    handled
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: true,
+                scopeId: ctrl.id,
+            }
+        end,
+        children,
+    )
+end
+
+-- Alias for Row so callers can compose `waterfall.Span { row: r, ... }` idiomatically.
+export fn Span(
+    props: WaterfallRowProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, WaterfallScope | e}
+    Row(props, children)
 end
 
 export type WaterfallBarProps = {
@@ -759,14 +793,13 @@ export fn Bar(props: WaterfallBarProps) ! {Ui, WaterfallScope}
     kit.emitPartText(attrs, "{r.span.durationMs:.1}ms")
 end
 
-export type WaterfallDetailProps<c> = {
+export type WaterfallDetailProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: Option<(Option<WaterfallSpan>) -> c ! e> = None
 }
 
-export fn Detail<c>(props: WaterfallDetailProps<c>) ! {Ui, WaterfallScope | e}
+export fn Detail(props: WaterfallDetailProps) ! {Ui, WaterfallScope}
     ctrl = WaterfallScope.controller()
     sel = ctrl.selectedSpan()
     attrs = kit.PartAttrs {
@@ -778,15 +811,27 @@ export fn Detail<c>(props: WaterfallDetailProps<c>) ! {Ui, WaterfallScope | e}
         ariaLabel: props.ariaLabel,
         testId: props.testId,
     }
-    match props.children with
-        Some(renderCh) then
-            _ = kit.emitPart(attrs, do renderCh(sel) end)
+    match sel with
+        Some(sp) then
+            kit.emitPartText(attrs, "{sp.label} ({sp.durationMs:.1}ms, {sp.status})")
         None then
-            match sel with
-                Some(sp) then
-                    kit.emitPartText(attrs, "{sp.label} ({sp.durationMs:.1}ms, {sp.status})")
-                None then
-                    kit.emitPartVoid(attrs)
-            end
+            kit.emitPartVoid(attrs)
     end
+end
+
+export fn CustomDetail(
+    props: WaterfallDetailProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, WaterfallScope | e}
+    ctrl = WaterfallScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "aside",
+        slot: "waterfall-detail",
+        id: "{ctrl.id}-detail",
+        className: props.class,
+        role: "region",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+    }
+    kit.emitChildren(attrs, children)
 end

@@ -1,6 +1,9 @@
--- Comprehensive headless test suite for Phase D1 (Batch 1: 12 UI Kit Primitives):
--- Toolbar, Checkbox/CheckboxGroup, Switch, Radio, Slider, Rating,
--- AlertDialog, Confirm, Drawer, Popover, HoverCard, Tooltip/TooltipGroup.
+-- Comprehensive headless test suite for UI Kit Batch 1 (19 Controls & Overlays Primitives):
+-- Button, Toggle/ToggleGroup, Checkbox/CheckboxGroup, Switch, Radio, Slider, Rating,
+-- Label, Toolbar, Overlays, Dialog, AlertDialog, Confirm, Drawer, Popover, Tooltip/TooltipGroup,
+-- HoverCard, Toast, Select.
+-- Declarative mixed-entry API with callee-supplied latent scopes, #ui.component text literals,
+-- simplified controlled/uncontrolled state, non-Option callbacks, and zero-alloc fast paths.
 -- 100% pure portable EXP (ZERO web_dom / web/* imports).
 
 import ui = "exp/ui"
@@ -8,21 +11,501 @@ import bt = "exp/ui/behaviors/types"
 import "exp/ui/behaviors/hosts"
 import kit = "exp/ui/kit/common"
 import field = "exp/ui/kit/field"
+import label = "exp/ui/kit/label"
 import button = "exp/ui/kit/button"
+import toggle = "exp/ui/kit/toggle"
 import overlays = "exp/ui/kit/overlays"
+import toast = "exp/ui/kit/toast"
 import toolbar = "exp/ui/kit/toolbar"
 import checkbox = "exp/ui/kit/checkbox"
 import sw = "exp/ui/kit/switch"
 import radio = "exp/ui/kit/radio"
 import slider = "exp/ui/kit/slider"
 import rating = "exp/ui/kit/rating"
+import dialog = "exp/ui/kit/dialog"
 import alertDialog = "exp/ui/kit/alert_dialog"
 import confirm = "exp/ui/kit/confirm"
 import drawer = "exp/ui/kit/drawer"
 import popover = "exp/ui/kit/popover"
 import hoverCard = "exp/ui/kit/hover_card"
 import tooltip = "exp/ui/kit/tooltip"
+import select = "exp/ui/kit/select"
 import testing = "exp/ui/testing"
+
+-- ============================================================================
+-- #ui.component Test Views (declarative mixed-entry + direct text literals)
+-- ============================================================================
+
+#ui.component
+fn ToolbarView(
+    tb: toolbar.ToolbarController,
+    rtlTb: toolbar.ToolbarController,
+    vertTb: toolbar.ToolbarController,
+    boldClicks: Ref<Int>,
+    linkClicks: Ref<Int>,
+) ! {Ui}
+    toolbar.Root {
+        controller: Some(tb),
+        ariaLabel: "Formatting",
+        toolbar.Button {
+            id: "tb-bold",
+            onClick: => boldClicks.set(boldClicks.get() + 1),
+            "Bold",
+        },
+        toolbar.Button { id: "tb-italic", disabled: true, "Italic" },
+        toolbar.Separator { testId: "tb-sep" },
+        toolbar.Group {
+            disabled: true,
+            ariaLabel: "History",
+            toolbar.Button { id: "tb-undo", "Undo" },
+        },
+        toolbar.Link {
+            id: "tb-docs",
+            href: "https://example.com/docs",
+            onClick: => linkClicks.set(linkClicks.get() + 1),
+            "Docs",
+        },
+    }
+    toolbar.Root {
+        controller: Some(rtlTb),
+        ariaLabel: "RTL Actions",
+        toolbar.Button { id: "rtl-1", "First" },
+        toolbar.Button { id: "rtl-2", "Second" },
+        toolbar.Button { id: "rtl-3", "Third" },
+    }
+    toolbar.Root {
+        controller: Some(vertTb),
+        ariaLabel: "Tools",
+        toolbar.Button { id: "v-pen", "Pen" },
+        toolbar.Separator { testId: "v-sep" },
+        toolbar.Button { id: "v-erase", "Eraser" },
+    }
+end
+
+#ui.component
+fn CheckboxView(
+    singleCb: checkbox.CheckboxController,
+    roCb: checkbox.CheckboxController,
+    grpCtrl: checkbox.CheckboxGroupController,
+) ! {Ui}
+    field.Root {
+        id: "f-terms",
+        field.Label { "Accept terms" },
+        checkbox.Root {
+            controller: Some(singleCb),
+            checkbox.Indicator { testId: "cb-ind" },
+        },
+        field.Description { "Required to continue" },
+    }
+    checkbox.Root {
+        controller: Some(roCb),
+        "Two-factor",
+    }
+    checkbox.Group {
+        controller: Some(grpCtrl),
+        ariaLabel: "Sync folders",
+        checkbox.Root {
+            id: "cb-all",
+            parent: true,
+            ariaLabel: "Select all folders",
+            "Select all",
+        },
+        checkbox.Root { id: "cb-desk", value: "desktop", disabled: true, "Desktop" },
+        checkbox.Root { id: "cb-proj", value: "projects", "Projects" },
+        checkbox.Root { id: "cb-dl", value: "downloads", "Downloads" },
+    }
+end
+
+#ui.component
+fn SwitchView(swCtrl: sw.SwitchController) ! {Ui}
+    field.Root {
+        id: "f-air",
+        required: true,
+        field.Label { "Airplane mode" },
+        sw.Root {
+            controller: Some(swCtrl),
+            sw.Thumb { testId: "sw-thumb" },
+        },
+        field.Description { "Disable all wireless radios" },
+    }
+end
+
+#ui.component
+fn RadioView(rgCtrl: radio.RadioGroupController) ! {Ui}
+    radio.Root {
+        controller: Some(rgCtrl),
+        ariaLabel: "Plan",
+        radio.Item {
+            id: "rad-hobby",
+            value: "hobby",
+            "Hobby",
+            radio.Indicator { testId: "ind-hobby" },
+        },
+        radio.Item {
+            id: "rad-pro",
+            value: "pro",
+            disabled: true,
+            "Pro",
+        },
+        radio.Item {
+            id: "rad-ent",
+            value: "enterprise",
+            "Enterprise",
+            radio.Indicator { testId: "ind-ent" },
+        },
+    }
+end
+
+#ui.component
+fn SliderView(rangeCtrl: slider.SliderController) ! {Ui}
+    slider.Root {
+        controller: Some(rangeCtrl),
+        ariaLabel: "Price range",
+        slider.Track {
+            slider.Range { testId: "price-range" },
+            slider.Thumb { id: "thumb-min", index: 0, ariaLabel: "Minimum price" },
+            slider.Thumb { id: "thumb-max", index: 1, ariaLabel: "Maximum price" },
+        },
+    }
+end
+
+#ui.component
+fn RatingView(ratCtrl: rating.RatingController, steps: List<Float>) ! {Ui}
+    rating.Root {
+        controller: Some(ratCtrl),
+        ariaLabel: "Stay rating",
+        for v in steps do
+            rating.Item {
+                value: v,
+                ariaLabel: "{rating.formatRatingValue(v)} stars",
+                "*",
+            }
+        end,
+    }
+end
+
+#ui.component
+fn AlertDialogView(
+    ad: alertDialog.AlertDialogController<String, Bool>,
+    confirmHits: Ref<Int>,
+) ! {Ui}
+    alertDialog.Root {
+        controller: Some(ad),
+        alertDialog.Trigger { id: "ad-trig", "Delete Project" },
+        alertDialog.Backdrop {},
+        alertDialog.Content {
+            alertDialog.Title { "Delete project?" },
+            alertDialog.Description { "Cannot be undone." },
+            alertDialog.Action {
+                id: "ad-confirm",
+                destructive: true,
+                onConfirm: => confirmHits.set(confirmHits.get() + 1),
+                "Delete",
+            },
+            alertDialog.Cancel {
+                id: "ad-cancel",
+                "Cancel",
+            },
+        },
+    }
+end
+
+#ui.component
+fn DrawerView(dr: drawer.DrawerController<String, String>) ! {Ui}
+    drawer.Root {
+        controller: Some(dr),
+        drawer.Trigger { id: "dr-trig", "Find Places" },
+        drawer.Backdrop {},
+        drawer.Content {
+            drawer.Handle { id: "dr-handle", ariaLabel: "Resize drawer" },
+            drawer.Title { "Nearby" },
+            drawer.Description { "Drag or press handle." },
+            drawer.Close { id: "dr-close", "Done" },
+        },
+    }
+end
+
+#ui.component
+fn PopoverView(pop: popover.PopoverController<String, Bool>) ! {Ui}
+    popover.DetachedTrigger {
+        id: "trig-a",
+        controller: pop,
+        payload: Some("row-alpha"),
+        "Edit Alpha",
+    }
+    popover.DetachedTrigger {
+        id: "trig-b",
+        controller: pop,
+        payload: Some("row-beta"),
+        "Edit Beta",
+    }
+    popover.Root {
+        controller: Some(pop),
+        popover.Content {
+            popover.Arrow { testId: "pop-arrow" },
+            popover.Title { "Row Editor" },
+            popover.Description { "Update fields." },
+            popover.Close { id: "pop-close", "Done" },
+        },
+    }
+end
+
+#ui.component
+fn HoverCardView(
+    hc: hoverCard.HoverCardController<String>,
+    linkNavs: Ref<Int>,
+) ! {Ui}
+    button.Root { id: "outside-btn", "Outside" }
+    hoverCard.Root {
+        controller: Some(hc),
+        hoverCard.Trigger {
+            id: "hc-link",
+            href: "https://example.com/hollis",
+            onClick: => linkNavs.set(linkNavs.get() + 1),
+            "@hollis",
+        },
+        hoverCard.Content {
+            hoverCard.Arrow { testId: "hc-arrow" },
+            "Hollis Grant",
+        },
+    }
+end
+
+#ui.component
+fn TooltipGroupView(
+    ttGrp: tooltip.TooltipGroupController,
+    ttA: tooltip.TooltipController,
+    ttB: tooltip.TooltipController,
+) ! {Ui}
+    tooltip.Group {
+        controller: Some(ttGrp),
+        tooltip.Root {
+            controller: Some(ttA),
+            tooltip.Trigger { id: "btn-a", "B" },
+            tooltip.Content {
+                tooltip.Arrow { testId: "arr-a" },
+                "Bold",
+            },
+        },
+        tooltip.Root {
+            controller: Some(ttB),
+            tooltip.Trigger { id: "btn-b", "I" },
+            tooltip.Content {
+                tooltip.Arrow { testId: "arr-b" },
+                "Italic",
+            },
+        },
+    }
+end
+
+#ui.component
+fn ExtendedParityAView(
+    vSlider: slider.SliderController,
+    rtlSlider: slider.SliderController,
+    roRating: rating.RatingController,
+    guardRating: rating.RatingController,
+    popAsync: popover.PopoverController<String, String>,
+) ! {Ui}
+    field.Root {
+        id: "f-bass",
+        field.Label { "Bass" },
+        slider.Root {
+            controller: Some(vSlider),
+            slider.Track {
+                slider.Range {},
+                slider.Thumb { index: 0 },
+            },
+        },
+    }
+    slider.Root {
+        controller: Some(rtlSlider),
+        slider.Track {
+            slider.Range {},
+            slider.Thumb { id: "rtl-thumb", index: 0, ariaLabel: "RTL level" },
+        },
+    }
+    rating.Root {
+        controller: Some(roRating),
+        ariaLabel: "Rated 4.2 out of 5",
+        for star in [1.0, 2.0, 3.0, 4.0, 5.0] do
+            rating.Item { value: star, "*" }
+        end,
+    }
+    rating.Root {
+        controller: Some(guardRating),
+        ariaLabel: "Guarded rating",
+        for star in [1.0, 2.0, 3.0, 4.0, 5.0] do
+            rating.Item { value: star, "*" }
+        end,
+    }
+    popover.Root {
+        controller: Some(popAsync),
+        popover.Anchor { id: "custom-anchor", "Anchor box" },
+        popover.Trigger { id: "ap-trig", "Open Anchored" },
+        popover.Content {
+            popover.Title { "Anchored" },
+            popover.Close { id: "ap-close", "Close" },
+        },
+    }
+end
+
+#ui.component
+fn ExtendedParityBView(
+    svc: confirm.ConfirmService,
+    lockedDrawer: drawer.DrawerController<String, Bool>,
+    topTip: tooltip.TooltipController,
+) ! {Ui}
+    confirm.Host { service: svc }
+    drawer.Root {
+        controller: Some(lockedDrawer),
+        drawer.Trigger { id: "ld-trig", "Open Locked" },
+        drawer.Backdrop {},
+        drawer.Content {
+            drawer.Title { "Locked Sheet" },
+            drawer.Close { id: "ld-close", "Dismiss" },
+        },
+    }
+    tooltip.Root {
+        controller: Some(topTip),
+        tooltip.Trigger { id: "edge-tip-btn", "Info" },
+        tooltip.Content {
+            tooltip.Arrow { testId: "edge-tip-arr" },
+            "Flipped hint",
+        },
+    }
+end
+
+struct DemoProject
+    id: String
+    name: String
+end
+
+#ui.component
+fn CanonicalDeleteDialog(project: DemoProject, onDelete: (String) -> Unit) ! {Ui}
+    dialog.Root {
+        dialog.Trigger { class: "btn-destructive", "Delete project" },
+        dialog.Content {
+            class: "rounded-xl bg-surface p-6",
+            dialog.Title { "Delete {project.name}?" },
+            dialog.Description { "This action cannot be undone." },
+            ui.div {
+                class: "flex justify-end gap-2",
+                dialog.Close { class: "btn-secondary", "Cancel" },
+                ui.button { class: "btn-destructive", onClick: => onDelete(project.id), "Delete" },
+            },
+        },
+    }
+end
+
+#ui.component
+fn CoreControlsAndSelectView(
+    ovMgr: overlays.OverlayManager,
+    btnHits: Ref<Int>,
+    togGrp: toggle.ToggleGroupController,
+    selCtrl: select.SelectController,
+    regions: List<select.SelectOption>,
+) ! {Ui}
+    overlays.OverlayHost {
+        manager: Some(ovMgr),
+        label.Root { htmlFor: "save-btn", "Save action" },
+        button.Root {
+            id: "save-btn",
+            onClick: => btnHits.set(btnHits.get() + 1),
+            "Save Changes",
+        },
+        toggle.Group {
+            controller: Some(togGrp),
+            ariaLabel: "Text styles",
+            toggle.Root { id: "tog-b", value: "bold", "B" },
+            toggle.Root { id: "tog-i", value: "italic", "I" },
+        },
+        select.Root {
+            controller: Some(selCtrl),
+            select.Trigger {
+                ariaLabel: "Region",
+                select.Value { placeholder: "Choose region" },
+            },
+            select.Content {
+                select.Group {
+                    select.GroupLabel { "Cloud Regions" },
+                    for opt in regions do
+                        select.Item {
+                            value: opt.value,
+                            label: opt.label,
+                            disabled: opt.disabled,
+                            opt.label,
+                            select.ItemIndicator { value: opt.value, "*" },
+                        }
+                    end,
+                },
+            },
+        },
+    }
+end
+
+#ui.component
+fn NestedDialogView(
+    outerDlg: dialog.DialogController<String, Bool>,
+    innerDlg: dialog.DialogController<String, Bool>,
+) ! {Ui}
+    dialog.Root {
+        controller: Some(outerDlg),
+        dialog.Trigger { id: "outer-trig", "Open Outer" },
+        dialog.Backdrop {},
+        dialog.Content {
+            dialog.Title { "Outer Dialog" },
+            dialog.Close { id: "outer-close", "Close Outer" },
+            dialog.Root {
+                controller: Some(innerDlg),
+                dialog.Trigger { id: "inner-trig", "Open Inner" },
+                dialog.Backdrop {},
+                dialog.Content {
+                    dialog.Title { "Inner Dialog" },
+                    dialog.Close { id: "inner-close", "Close Inner" },
+                },
+            },
+        },
+    }
+end
+
+#ui.component
+fn StateModesView(
+    extToggle: ui.Signal<Bool>,
+    boundSwitch: ui.Signal<Bool>,
+    controlledChanges: Ref<Int>,
+    extOpen: ui.Signal<Bool>,
+) ! {Ui}
+    -- Controlled (read-only getter + onPressedChange)
+    toggle.Root {
+        id: "ctrl-tog",
+        pressed: Some(=> extToggle.get()),
+        onPressedChange: do |next: Bool, _d: bt.ChangeDetails<String>|
+            controlledChanges.set(controlledChanges.get() + 1)
+            extToggle.set(next)
+        end,
+        "Controlled Toggle",
+    }
+    -- Two-way signal bind
+    sw.Root {
+        id: "bind-sw",
+        bind: Some(boundSwitch),
+        ariaLabel: "Bound Switch",
+        sw.Thumb {},
+    }
+    -- Controlled dialog open state via getter + onOpenChange
+    dialog.Root {
+        id: "ctrl-dlg",
+        open: Some(=> extOpen.get()),
+        onOpenChange: do |next: Bool, _d: bt.ChangeDetails<String>|
+            extOpen.set(next)
+        end,
+        dialog.Trigger { id: "ctrl-dlg-trig", "Open Controlled" },
+        dialog.Content {
+            dialog.Title { "Controlled Modal" },
+            dialog.Close { id: "ctrl-dlg-close", "Done" },
+        },
+    }
+end
 
 -- ============================================================================
 -- 1. Toolbar
@@ -55,53 +538,7 @@ test("1a. Toolbar: single tab stop, Horizontal LTR/RTL arrows, Home/End, disable
 
     session.mount(do |hUi|
         use handle hUi
-        toolbar.Root {
-            controller: Some(tb),
-            ariaLabel: "Formatting",
-            children: do |tbScope|
-                use handle tbScope
-                toolbar.Button {
-                    id: "tb-bold",
-                    onClick: Some(do boldClicks.set(boldClicks.get() + 1) end),
-                    children: do Ui.emitText("Bold") end,
-                }
-                toolbar.Button { id: "tb-italic", disabled: true, children: do Ui.emitText("Italic") end }
-                toolbar.Separator { testId: "tb-sep" }
-                toolbar.Group {
-                    disabled: true,
-                    ariaLabel: "History",
-                    children: do
-                        toolbar.Button { id: "tb-undo", children: do Ui.emitText("Undo") end }
-                    end,
-                }
-                toolbar.Link {
-                    id: "tb-docs",
-                    href: "https://example.com/docs",
-                    onClick: Some(do linkClicks.set(linkClicks.get() + 1) end),
-                    children: do Ui.emitText("Docs") end,
-                }
-            end,
-        }
-        toolbar.Root {
-            controller: Some(rtlTb),
-            ariaLabel: "RTL Actions",
-            children: do |tbScope|
-                use handle tbScope
-                toolbar.Button { id: "rtl-1", children: do Ui.emitText("First") end }
-                toolbar.Button { id: "rtl-2", children: do Ui.emitText("Second") end }
-                toolbar.Button { id: "rtl-3", children: do Ui.emitText("Third") end }
-            end,
-        }
-        toolbar.Root {
-            controller: Some(vertTb),
-            ariaLabel: "Tools",
-            children: do |tbScope|
-                use handle tbScope
-                toolbar.Button { id: "v-pen", children: do Ui.emitText("Pen") end }
-                toolbar.Separator { testId: "v-sep" }
-                toolbar.Button { id: "v-erase", children: do Ui.emitText("Eraser") end }
-            end,
-        }
+        ToolbarView(tb, rtlTb, vertTb, boldClicks, linkClicks)
     end)
 
     -- Single tab stop & ARIA attributes
@@ -161,9 +598,9 @@ test("2. Checkbox: tri-state Indeterminate, Space toggle, FieldScope, CheckboxGr
     singleCb = checkbox.checkboxController {
         id: "cb-mixed",
         defaultChecked: checkbox.CheckState.Indeterminate,
-        onCheckedChange: Some(do |_n: checkbox.CheckState, d: bt.ChangeDetails<String>|
+        onCheckedChange: do |_n: checkbox.CheckState, d: bt.ChangeDetails<String>|
             if blockSingle.get() then d.cancel() end
-        end),
+        end,
     }
     roCb = checkbox.checkboxController {
         id: "cb-ro",
@@ -180,43 +617,7 @@ test("2. Checkbox: tri-state Indeterminate, Space toggle, FieldScope, CheckboxGr
 
     session.mount(do |hUi|
         use handle hUi
-        field.Root {
-            id: "f-terms",
-            children: do |fScope|
-                use handle fScope
-                field.Label { children: do Ui.emitText("Accept terms") end }
-                checkbox.Root {
-                    controller: Some(singleCb),
-                    children: do
-                        checkbox.Indicator {
-                            testId: "cb-ind",
-                            children: do Ui.emitText("*") end,
-                        }
-                    end,
-                }
-                field.Description { children: do Ui.emitText("Required to continue") end }
-            end,
-        }
-        checkbox.Root {
-            controller: Some(roCb),
-            children: do Ui.emitText("Two-factor") end,
-        }
-        checkbox.CheckboxGroup {
-            controller: Some(grpCtrl),
-            ariaLabel: "Sync folders",
-            children: do |cgScope|
-                use handle cgScope
-                checkbox.Root {
-                    id: "cb-all",
-                    parent: true,
-                    ariaLabel: "Select all folders",
-                    children: do Ui.emitText("Select all") end,
-                }
-                checkbox.Root { id: "cb-desk", value: "desktop", disabled: true, children: do Ui.emitText("Desktop") end }
-                checkbox.Root { id: "cb-proj", value: "projects", children: do Ui.emitText("Projects") end }
-                checkbox.Root { id: "cb-dl", value: "downloads", children: do Ui.emitText("Downloads") end }
-            end,
-        }
+        CheckboxView(singleCb, roCb, grpCtrl)
     end)
 
     -- Indeterminate -> Checked -> Unchecked via Space
@@ -285,26 +686,14 @@ test("3. Switch: role=switch, Space/Enter, FieldScope, Thumb, details.cancel(), 
     swCtrl = sw.switchController {
         id: "sw-air",
         defaultChecked: false,
-        onCheckedChange: Some(do |_n: Bool, d: bt.ChangeDetails<String>|
+        onCheckedChange: do |_n: Bool, d: bt.ChangeDetails<String>|
             if blockSw.get() then d.cancel() end
-        end),
+        end,
     }
 
     session.mount(do |hUi|
         use handle hUi
-        field.Root {
-            id: "f-air",
-            required: true,
-            children: do |fScope|
-                use handle fScope
-                field.Label { children: do Ui.emitText("Airplane mode") end }
-                sw.Root {
-                    controller: Some(swCtrl),
-                    children: do sw.Thumb { testId: "sw-thumb" } end,
-                }
-                field.Description { children: do Ui.emitText("Disable all wireless radios") end }
-            end,
-        }
+        SwitchView(swCtrl)
     end)
 
     session.assertAria("sw-air", "role", "switch")
@@ -351,43 +740,15 @@ test("4. Radio: single tab stop, arrow keys move selection skipping disabled, In
     rgCtrl = radio.radioGroupController {
         id: "plan-rg",
         defaultValue: Some("hobby"),
-        onValueChange: Some(do |_n: Option<String>, d: bt.ChangeDetails<String>|
+        onValueChange: do |_n: Option<String>, d: bt.ChangeDetails<String>|
             if blockRadio.get() then d.cancel() end
-        end),
+        end,
         label: "Plan",
     }
 
     session.mount(do |hUi|
         use handle hUi
-        radio.Group {
-            controller: Some(rgCtrl),
-            ariaLabel: "Plan",
-            children: do |rgScope|
-                use handle rgScope
-                radio.Item {
-                    id: "rad-hobby",
-                    value: "hobby",
-                    children: do
-                        Ui.emitText("Hobby")
-                        radio.Indicator { testId: "ind-hobby" }
-                    end,
-                }
-                radio.Item {
-                    id: "rad-pro",
-                    value: "pro",
-                    disabled: true,
-                    children: do Ui.emitText("Pro") end,
-                }
-                radio.Item {
-                    id: "rad-ent",
-                    value: "enterprise",
-                    children: do
-                        Ui.emitText("Enterprise")
-                        radio.Indicator { testId: "ind-ent" }
-                    end,
-                }
-            end,
-        }
+        RadioView(rgCtrl)
     end)
 
     session.assertAria("plan-rg", "role", "radiogroup")
@@ -444,31 +805,18 @@ test("5. Slider: single & multi-thumb range, keyboard steps, DragState dragging,
         largeStep: 20.0,
         minStepsBetweenThumbs: 2,
         defaultValue: [25.0, 75.0],
-        onValueChange: Some(do |_v: List<Float>, d: bt.ChangeDetails<String>|
+        onValueChange: do |_v: List<Float>, d: bt.ChangeDetails<String>|
             if blockSlider.get() then d.cancel() end
-        end),
-        onValueCommit: Some(do |vals: List<Float>, _d: bt.ChangeDetails<String>|
+        end,
+        onValueCommit: do |vals: List<Float>, _d: bt.ChangeDetails<String>|
             committed.set(vals)
-        end),
+        end,
         label: "Price range",
     }
 
     session.mount(do |hUi|
         use handle hUi
-        slider.Root {
-            controller: Some(rangeCtrl),
-            ariaLabel: "Price range",
-            children: do |sScope|
-                use handle sScope
-                slider.Track {
-                    children: do
-                        slider.Range { testId: "price-range" }
-                        slider.Thumb { id: "thumb-min", index: 0, ariaLabel: "Minimum price" }
-                        slider.Thumb { id: "thumb-max", index: 1, ariaLabel: "Maximum price" }
-                    end,
-                }
-            end,
-        }
+        SliderView(rangeCtrl)
     end)
 
     session.assertAria("thumb-min", "role", "slider")
@@ -536,20 +884,7 @@ test("6. Rating: half-star, hover preview, Arrow/Home/End/clear keyboard nav, ra
     steps = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
     session.mount(do |hUi|
         use handle hUi
-        rating.Root {
-            controller: Some(ratCtrl),
-            ariaLabel: "Stay rating",
-            children: do |rScope|
-                use handle rScope
-                for v in steps do
-                    rating.Item {
-                        value: v,
-                        ariaLabel: "{rating.formatRatingValue(v)} stars",
-                        children: do Ui.emitText("*") end,
-                    }
-                end
-            end,
-        }
+        RatingView(ratCtrl, steps)
     end)
 
     session.assertAria("stay-rating", "role", "radiogroup")
@@ -600,38 +935,14 @@ test("7. AlertDialog: role=alertdialog, dismissible=false default, Cancel initia
     confirmHits = Ref.new(0)
     ad: alertDialog.AlertDialogController<String, Bool> = alertDialog.alertDialogController {
         id: "del-alert",
-        onDismissAttempt: Some(do |_d: bt.ChangeDetails<bt.DismissReason>|
+        onDismissAttempt: do |_d: bt.ChangeDetails<bt.DismissReason>|
             outsideAttempts.set(outsideAttempts.get() + 1)
-        end),
+        end,
     }
 
     session.mount(do |hUi|
         use handle hUi
-        alertDialog.Root {
-            controller: Some(ad),
-            children: do |adScope|
-                use handle adScope
-                alertDialog.Trigger { id: "ad-trig", children: do Ui.emitText("Delete Project") end }
-                alertDialog.Backdrop {}
-                alertDialog.Content {
-                    children: do
-                        alertDialog.Title { children: do Ui.emitText("Delete project?") end }
-                        alertDialog.Description { children: do Ui.emitText("Cannot be undone.") end }
-                        -- Put Action BEFORE Cancel to prove initial focus explicitly prioritizes Cancel!
-                        alertDialog.Action {
-                            id: "ad-confirm",
-                            destructive: true,
-                            onConfirm: Some(do confirmHits.set(confirmHits.get() + 1) end),
-                            children: do Ui.emitText("Delete") end,
-                        }
-                        alertDialog.Cancel {
-                            id: "ad-cancel",
-                            children: do Ui.emitText("Cancel") end,
-                        }
-                    end,
-                }
-            end,
-        }
+        AlertDialogView(ad, confirmHits)
     end)
 
     assert(not ad.core.dismissible)
@@ -797,22 +1108,7 @@ test("9. Drawer: edges, snap points, Handle stepping, DragState swipe velocity d
 
     session.mount(do |hUi|
         use handle hUi
-        drawer.Root {
-            controller: Some(dr),
-            children: do |drScope|
-                use handle drScope
-                drawer.Trigger { id: "dr-trig", children: do Ui.emitText("Find Places") end }
-                drawer.Backdrop {}
-                drawer.Content {
-                    children: do
-                        drawer.Handle { id: "dr-handle", ariaLabel: "Resize drawer" }
-                        drawer.Title { children: do Ui.emitText("Nearby") end }
-                        drawer.Description { children: do Ui.emitText("Drag or press handle.") end }
-                        drawer.Close { id: "dr-close", children: do Ui.emitText("Done") end }
-                    end,
-                }
-            end,
-        }
+        DrawerView(dr)
     end)
 
     assert(session.clickByLabel("Find Places"))
@@ -898,32 +1194,7 @@ test("10. Popover: non-modal, DetachedTrigger payload, PositionSolver flip, Auto
 
     session.mount(do |hUi|
         use handle hUi
-        popover.DetachedTrigger {
-            id: "trig-a",
-            controller: pop,
-            payload: Some("row-alpha"),
-            children: do Ui.emitText("Edit Alpha") end,
-        }
-        popover.DetachedTrigger {
-            id: "trig-b",
-            controller: pop,
-            payload: Some("row-beta"),
-            children: do Ui.emitText("Edit Beta") end,
-        }
-        popover.Root {
-            controller: Some(pop),
-            children: do |pScope|
-                use handle pScope
-                popover.Content {
-                    children: do
-                        popover.Arrow { testId: "pop-arrow" }
-                        popover.Title { children: do Ui.emitText("Row Editor") end }
-                        popover.Description { children: do Ui.emitText("Update fields.") end }
-                        popover.Close { id: "pop-close", children: do Ui.emitText("Done") end }
-                    end,
-                }
-            end,
-        }
+        PopoverView(pop)
     end)
 
     -- Click DetachedTrigger A -> opens non-modally on Bottom with payload "row-alpha"
@@ -977,25 +1248,7 @@ test("11. HoverCard: TimerHost openDelayMs/closeDelayMs, re-enter timer cancel, 
 
     session.mount(do |hUi|
         use handle hUi
-        button.Root { id: "outside-btn", children: do Ui.emitText("Outside") end }
-        hoverCard.Root {
-            controller: Some(hc),
-            children: do |hcScope|
-                use handle hcScope
-                hoverCard.Trigger {
-                    id: "hc-link",
-                    href: "https://example.com/hollis",
-                    onClick: Some(do linkNavs.set(linkNavs.get() + 1) end),
-                    children: do Ui.emitText("@hollis") end,
-                }
-                hoverCard.Content {
-                    children: do
-                        hoverCard.Arrow { testId: "hc-arrow" }
-                        Ui.emitText("Hollis Grant")
-                    end,
-                }
-            end,
-        }
+        HoverCardView(hc, linkNavs)
     end)
 
     -- Focus starts on outside button; hovering link must NEVER move focus!
@@ -1073,38 +1326,7 @@ test("12. Tooltip: role=tooltip, aria-describedby, TooltipGroup warmup/cooldown 
 
     session.mount(do |hUi|
         use handle hUi
-        tooltip.Group {
-            controller: Some(ttGrp),
-            children: do |gScope|
-                use handle gScope
-                tooltip.Root {
-                    controller: Some(ttA),
-                    children: do |tScope|
-                        use handle tScope
-                        tooltip.Trigger { id: "btn-a", children: do Ui.emitText("B") end }
-                        tooltip.Content {
-                            children: do
-                                tooltip.Arrow { testId: "arr-a" }
-                                Ui.emitText("Bold")
-                            end,
-                        }
-                    end,
-                }
-                tooltip.Root {
-                    controller: Some(ttB),
-                    children: do |tScope|
-                        use handle tScope
-                        tooltip.Trigger { id: "btn-b", children: do Ui.emitText("I") end }
-                        tooltip.Content {
-                            children: do
-                                tooltip.Arrow { testId: "arr-b" }
-                                Ui.emitText("Italic")
-                            end,
-                        }
-                    end,
-                }
-            end,
-        }
+        TooltipGroupView(ttGrp, ttA, ttB)
     end)
 
     -- aria-describedby wired on triggers
@@ -1219,9 +1441,9 @@ test("13a. Slider vertical & RTL + Rating readOnly/deselectable/cancel + Popover
         max: 5,
         deselectable: true,
         defaultValue: Some(3.0),
-        onValueChange: Some(do |_n: Option<Float>, d: bt.ChangeDetails<String>|
+        onValueChange: do |_n: Option<Float>, d: bt.ChangeDetails<String>|
             if blockRat.get() then d.cancel() end
-        end),
+        end,
     }
 
     -- Popover with explicit Anchor & openAsync
@@ -1234,71 +1456,7 @@ test("13a. Slider vertical & RTL + Rating readOnly/deselectable/cancel + Popover
 
     session.mount(do |hUi|
         use handle hUi
-        field.Root {
-            id: "f-bass",
-            children: do |fScope|
-                use handle fScope
-                field.Label { children: do Ui.emitText("Bass") end }
-                slider.Root {
-                    controller: Some(vSlider),
-                    children: do |sScope|
-                        use handle sScope
-                        slider.Track {
-                            children: do
-                                slider.Range {}
-                                slider.Thumb { index: 0 }
-                            end,
-                        }
-                    end,
-                }
-            end,
-        }
-        slider.Root {
-            controller: Some(rtlSlider),
-            children: do |sScope|
-                use handle sScope
-                slider.Track {
-                    children: do
-                        slider.Range {}
-                        slider.Thumb { id: "rtl-thumb", index: 0, ariaLabel: "RTL level" }
-                    end,
-                }
-            end,
-        }
-        rating.Root {
-            controller: Some(roRating),
-            ariaLabel: "Rated 4.2 out of 5",
-            children: do |rScope|
-                use handle rScope
-                for star in [1.0, 2.0, 3.0, 4.0, 5.0] do
-                    rating.Item { value: star, children: do Ui.emitText("*") end }
-                end
-            end,
-        }
-        rating.Root {
-            controller: Some(guardRating),
-            ariaLabel: "Guarded rating",
-            children: do |rScope|
-                use handle rScope
-                for star in [1.0, 2.0, 3.0, 4.0, 5.0] do
-                    rating.Item { value: star, children: do Ui.emitText("*") end }
-                end
-            end,
-        }
-        popover.Root {
-            controller: Some(popAsync),
-            children: do |pScope|
-                use handle pScope
-                popover.Anchor { id: "custom-anchor", children: do Ui.emitText("Anchor box") end }
-                popover.Trigger { id: "ap-trig", children: do Ui.emitText("Open Anchored") end }
-                popover.Content {
-                    children: do
-                        popover.Title { children: do Ui.emitText("Anchored") end }
-                        popover.Close { id: "ap-close", children: do Ui.emitText("Close") end }
-                    end,
-                }
-            end,
-        }
+        ExtendedParityAView(vSlider, rtlSlider, roRating, guardRating, popAsync)
     end)
 
     -- Vertical slider FieldScope auto-wiring & drag (bottom=min, top=max)
@@ -1372,34 +1530,7 @@ test("13b. Confirm Host UI + Drawer non-dismissible + AlertDialog agent cancel +
 
     session.mount(do |hUi|
         use handle hUi
-        confirm.Host { service: svc }
-        drawer.Root {
-            controller: Some(lockedDrawer),
-            children: do |dScope|
-                use handle dScope
-                drawer.Trigger { id: "ld-trig", children: do Ui.emitText("Open Locked") end }
-                drawer.Backdrop {}
-                drawer.Content {
-                    children: do
-                        drawer.Title { children: do Ui.emitText("Locked Sheet") end }
-                        drawer.Close { id: "ld-close", children: do Ui.emitText("Dismiss") end }
-                    end,
-                }
-            end,
-        }
-        tooltip.Root {
-            controller: Some(topTip),
-            children: do |tScope|
-                use handle tScope
-                tooltip.Trigger { id: "edge-tip-btn", children: do Ui.emitText("Info") end }
-                tooltip.Content {
-                    children: do
-                        tooltip.Arrow { testId: "edge-tip-arr" }
-                        Ui.emitText("Flipped hint")
-                    end,
-                }
-            end,
-        }
+        ExtendedParityBView(svc, lockedDrawer, topTip)
     end)
 
     -- Confirm.Host renders AlertDialog parts with data-destructive and resolves on click!
@@ -1456,4 +1587,169 @@ test("13b. Confirm Host UI + Drawer non-dismissible + AlertDialog agent cancel +
     session.rerender()
     session.assertAria("edge-tip-content", "data-side", "bottom")
     session.assertAria("edge-tip-arr", "data-side", "bottom")
+end
+
+-- ============================================================================
+-- 14. Canonical Section 10 Dialog + Button, Label, Toggle, Select, Overlays & Toast
+-- ============================================================================
+
+test("14. Canonical Section 10 Dialog + Button, Label, Toggle, Select, Overlays & Toast") do
+    kit.resetKitIds()
+    ovMgr = overlays.createOverlayManager()
+    session = testing.createSessionWithToasts(ovMgr.toasts)
+    defer do session.dispose() end
+
+    deletedId = Ref.new("")
+    proj = DemoProject { id: "proj-42", name: "Apollo" }
+
+    btnHits = Ref.new(0)
+    togGrp = toggle.toggleGroupController {
+        id: "fmt-toggles",
+        mode: toggle.ToggleGroupMode.Multiple,
+        defaultValue: ["bold"],
+    }
+    regions = [
+        select.option("iad", "US East", false),
+        select.option("fra", "EU Central", false),
+        select.option("nrt", "Tokyo", true),
+    ]
+    selCtrl = select.selectController {
+        id: "region-sel",
+        options: regions,
+        defaultValue: ["iad"],
+        label: "Region",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        CanonicalDeleteDialog(proj, do |pid: String| deletedId.set(pid) end)
+        CoreControlsAndSelectView(ovMgr, btnHits, togGrp, selCtrl, regions)
+    end)
+
+    -- Canonical Section 10 Dialog opens uncontrolled on trigger click
+    assert(session.clickByLabel("Delete project"))
+    assert(session.isModalPresented("dialog-1-content"))
+
+    -- Button, Label (htmlFor wires accessible label!), ToggleGroup, Select, OverlayHost & Toast
+    assert(session.clickByLabel("Save action"))
+    assertEq(btnHits.get(), 1)
+    assert(session.act([{ ref: "save-btn", action: "press" }]).ok)
+    assertEq(btnHits.get(), 2)
+
+    assert(session.act([{ ref: "tog-i", action: "toggle" }]).ok)
+    assertEq(togGrp.values(), ["bold", "italic"])
+
+    assert(session.act([{ ref: "region-sel", action: "setValue", args: ["fra"] }]).ok)
+    assertEq(selCtrl.values(), ["fra"])
+    assert(not session.act([{ ref: "region-sel", action: "setValue", args: ["nrt"] }]).ok)
+
+    _ = session.withHosts(do |h|
+        use handle h.announcer, h.timer
+        toast.info(ovMgr.toasts, "Saved", "Region updated")
+    end)
+    session.rerender()
+    assertEq(session.toasts().len(), 1)
+    session.assertAnnounced("Saved: Region updated")
+end
+
+-- ============================================================================
+-- 15. Nested Roots Lexical Scope Isolation
+-- ============================================================================
+
+test("15. Nested dialog.Root isolates outer vs inner DialogScope cleanly") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    outerDlg: dialog.DialogController<String, Bool> = dialog.dialogController { id: "outer-dlg" }
+    innerDlg: dialog.DialogController<String, Bool> = dialog.dialogController { id: "inner-dlg" }
+
+    session.mount(do |hUi|
+        use handle hUi
+        NestedDialogView(outerDlg, innerDlg)
+    end)
+
+    assert(session.clickByLabel("Open Outer"))
+    assert(outerDlg.isOpen())
+    assert(not innerDlg.isOpen())
+
+    session.rerender()
+    assert(session.clickByLabel("Open Inner"))
+    assert(outerDlg.isOpen())
+    assert(innerDlg.isOpen())
+
+    -- Close Inner closes ONLY innerDlg, leaving outerDlg open!
+    assert(session.clickByLabel("Close Inner"))
+    assert(not innerDlg.isOpen())
+    assert(outerDlg.isOpen())
+
+    assert(session.clickByLabel("Close Outer"))
+    assert(not outerDlg.isOpen())
+end
+
+-- ============================================================================
+-- 16. Simplified Controlled, Bound Signal & Uncontrolled State Modes
+-- ============================================================================
+
+test("16. Controlled getter, two-way Signal bind, and uncontrolled state modes") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    extToggle = ui.signal(false)
+    boundSwitch = ui.signal(false)
+    controlledChanges = Ref.new(0)
+    extOpen = ui.signal(false)
+
+    session.mount(do |hUi|
+        use handle hUi
+        StateModesView(extToggle, boundSwitch, controlledChanges, extOpen)
+    end)
+
+    assert(session.act([{ ref: "ctrl-tog", action: "toggle" }]).ok)
+    assert(extToggle.get())
+    assertEq(controlledChanges.get(), 1)
+
+    assert(session.act([{ ref: "bind-sw", action: "toggle" }]).ok)
+    assert(boundSwitch.get())
+
+    assert(session.clickByLabel("Open Controlled"))
+    assert(extOpen.get())
+    session.rerender()
+    assert(session.clickByLabel("Done"))
+    assert(not extOpen.get())
+end
+
+-- ============================================================================
+-- 17. Zero-Allocation Fast Path (No PartObserver / No AgentHook)
+-- ============================================================================
+
+handler CountingUiHandler(opens: Ref<Int>, texts: Ref<Int>, closes: Ref<Int>): Ui
+    fn emitOpen(_tag, _cls, _id)
+        opens.set(opens.get() + 1)
+    end
+    fn emitText(_txt)
+        texts.set(texts.get() + 1)
+    end
+    fn emitClose(_tag)
+        closes.set(closes.get() + 1)
+    end
+end
+
+test("17. Zero-allocation fast path renders cleanly with no PartObserver or AgentHook") do
+    kit.resetKitIds()
+    assert(not kit.needsPartTracking())
+    assert(not kit.hasAgentHook())
+
+    opens = Ref.new(0)
+    texts = Ref.new(0)
+    closes = Ref.new(0)
+    proj = DemoProject { id: "fast-1", name: "Hyperion" }
+
+    use handle CountingUiHandler(opens, texts, closes)
+    CanonicalDeleteDialog(proj, do |_id: String| () end)
+
+    assert(opens.get() > 0)
+    assertEq(opens.get(), closes.get())
+    assert(texts.get() > 0)
 end

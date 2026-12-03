@@ -145,11 +145,15 @@ end
 | Multi-line trailing block | `xs.each do \|x\| ... end` |
 | Standalone anonymous block | `do ... end`, `do \|x\| ... end` |
 | Record-based function call | `Button { label: "Save", disabled: false }` |
+| Mixed-entry brace call | `timed { label: "load", x = fetch(), enrich(x) }` |
 | Function reference | `xs.map(show)` |
 
 - A `do ... end` block after a call expression is passed as that call's final argument.
 - A standalone `do ... end` (or `do |params| ... end`) is a first-class multi-line anonymous function expression valid anywhere an expression is expected, including inside record literals (`onClick: do ... end`, `children: do ... end`). There is no implicit closure conversion; callback boundaries remain explicit.
-- `callee { field: value, ... }` on the same line is first-class syntactic sugar for `callee({ field: value, ... })` (and `callee {}` for `callee({})`). It works with ordinary functions, methods, constructors, generic functions, and qualified names under normal type checking, without requiring macros or special types. A trailing `do` block cannot follow a record call directly; pass callback fields explicitly inside the record.
+- `callee { field: value, ... }` on the same line is first-class syntactic sugar for `callee({ field: value, ... })` (and `callee {}` for `callee({})`). It works with ordinary functions, methods, constructors, generic functions, and qualified names under normal type checking, without requiring macros or special types. A trailing `do` block cannot follow a record call directly; pass callback fields explicitly or use mixed-entry brace call syntax.
+- **Mixed-entry brace calls:** A brace call `callee { ... }` may contain zero or more leading named/spread entries (`key: expr`, `...base`) followed by one or more unnamed body statements/expressions (separated by commas and/or newlines). Any bare lowercase identifier inside a brace call expression is an unnamed body expression (not record field shorthand; plain record literals `{ x, y }` and destructuring patterns `Point { x, y } = p` retain field shorthand). Named/spread entries must precede body statements (`E0011` otherwise); typed local bindings (`x: Type = rhs`) remain valid body statements. Desugaring is general-purpose:
+  - `callee { a: 1, expr1, expr2 }` desugars to `callee({ a: 1 }, do expr1; expr2 end)`
+  - `callee { expr1, expr2 }` desugars to `callee({}, do expr1; expr2 end)`
 
 ### Flattening callbacks with `use`
 

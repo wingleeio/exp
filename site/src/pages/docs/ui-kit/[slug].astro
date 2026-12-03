@@ -60,6 +60,36 @@ assert(res.ok)${privacyLine}`;
 }
 
 const agentSnippet = buildAgentSnippet(prim);
+
+function describePartScope(p: UiKitPrimitive, part: string, idx: number): { label: string; kind: "provides" | "requires" | "none" } {
+  if (!p.scope) return { label: "None", kind: "none" };
+  if (part === "DetachedTrigger") return { label: "None (takes controller)", kind: "none" };
+  if (p.slug === "tooltip") {
+    if (part === "Group") return { label: "Provides TooltipGroupScope", kind: "provides" };
+    if (part === "Root") return { label: "Provides TooltipScope", kind: "provides" };
+    return { label: "Requires TooltipScope", kind: "requires" };
+  }
+  if (p.slug === "image") {
+    if (part === "Container") return { label: "Provides ImageScope", kind: "provides" };
+    if (part === "Root") return { label: "None (standalone void)", kind: "none" };
+    return { label: "Requires ImageScope", kind: "requires" };
+  }
+  if (p.slug === "toggle" || p.slug === "checkbox") {
+    if (part === "Group") return { label: `Provides ${p.scope}`, kind: "provides" };
+    return { label: `Optional ${p.scope}`, kind: "none" };
+  }
+  if (p.slug === "form" && (part === "Root" || part === "RawRoot")) {
+    return { label: `Provides ${p.scope}`, kind: "provides" };
+  }
+  if ((p.slug === "radio" || p.slug === "resizable") && (part === "Root" || part === "Group")) {
+    return { label: `Provides ${p.scope}`, kind: "provides" };
+  }
+  if (p.slug === "overlays" && part === "renderOverlayHost") {
+    return { label: "None (takes manager)", kind: "none" };
+  }
+  if (idx === 0) return { label: `Provides ${p.scope}`, kind: "provides" };
+  return { label: `Requires ${p.scope}`, kind: "requires" };
+}
 ---
 
 <DocsLayout
@@ -138,15 +168,17 @@ const agentSnippet = buildAgentSnippet(prim);
     {prim.scope ? (
       <>
         <code>{prim.name}</code> coordinates its sub-parts through the lexical algebraic effect{" "}
-        <code>{prim.scope}</code> bound with <code>use handle</code> inside <code>Root</code>.
-        Rendering a sub-part outside its enclosing root is caught at compile time as an unhandled
-        effect error (<code>E0046</code>) rather than failing at runtime.
+        <code>effect {prim.scope}</code>, supplied automatically by{" "}
+        <code>{prim.id}.{prim.parts[0]}</code> via callee-supplied latent effects &mdash; no manual{" "}
+        <code>use handle</code> required. Calling any sub-part outside its enclosing root is still
+        caught at compile time as an unhandled effect error (<code>E0046</code>) rather than
+        failing at runtime.
       </>
     ) : (
       <>
         <code>{prim.name}</code> is a direct, self-contained primitive that composes cleanly inside
         ordinary EXP functions, <code>for</code> loops, and enclosing <code>FieldScope</code> /{" "}
-        <code>FormScope</code> handlers with zero wrapper components.
+        <code>FormScope</code> roots with zero wrapper components.
       </>
     )}
   </p>
@@ -173,9 +205,11 @@ const agentSnippet = buildAgentSnippet(prim);
   {/* Usage & Patterns */}
   <h2 id="usage">Usage &amp; patterns</h2>
   <p>
-    Import <code>{prim.importPath}</code> and compose parts with ordinary EXP record calls and{" "}
-    <code>do ... end</code> blocks. Hover any keyword, effect, or function below to inspect its
-    type signature.
+    Import <code>{prim.importPath}</code> and compose parts inside a <code>#ui.component</code>{" "}
+    using declarative mixed-entry <code>&#123; prop: val, Child &#123; ... &#125;, "Text" &#125;</code>{" "}
+    blocks &mdash; zero <code>use handle</code>, zero <code>children: do</code>, and zero{" "}
+    <code>Ui.emitText</code>. Hover any keyword, effect, or part below to inspect its type
+    signature.
   </p>
 
   <CodeBlock code={prim.basicCode} lang="exp" title={`${prim.slug}_basic.exp`} />
@@ -197,23 +231,24 @@ const agentSnippet = buildAgentSnippet(prim);
         </tr>
       </thead>
       <tbody>
-        {prim.parts.map((part, idx) => (
-          <tr>
-            <td><code>{part}</code></td>
-            <td><code>{prim.id}.{part} &#123; ... &#125;</code></td>
-            <td class="font-mono text-[12px]">
-              {prim.scope ? (
-                idx === 0 ? (
-                  <span class="text-[var(--accent-pure)]">Provides {prim.scope}</span>
+        {prim.parts.map((part, idx) => {
+          const scopeInfo = describePartScope(prim, part, idx);
+          return (
+            <tr>
+              <td><code>{part}</code></td>
+              <td><code>{prim.id}.{part} &#123; ... &#125;</code></td>
+              <td class="font-mono text-[12px]">
+                {scopeInfo.kind === "provides" ? (
+                  <span class="text-[var(--accent-pure)]">{scopeInfo.label}</span>
+                ) : scopeInfo.kind === "requires" ? (
+                  <span class="text-[var(--accent-effect)]">{scopeInfo.label}</span>
                 ) : (
-                  <span class="text-[var(--accent-effect)]">Requires {prim.scope}</span>
-                )
-              ) : (
-                <span class="text-[var(--ink-muted)]">None</span>
-              )}
-            </td>
-          </tr>
-        ))}
+                  <span class="text-[var(--ink-muted)]">{scopeInfo.label}</span>
+                )}
+              </td>
+            </tr>
+          );
+        })}
       </tbody>
     </table>
   </div>

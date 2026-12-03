@@ -1,0 +1,10 @@
+-- feature: p2.eff.lexical_tunneling
+-- expect-error: E0046
+
+import ui = "exp/ui"
+import dialog = "exp/ui/kit/dialog"
+
+#ui.component
+export fn OrphanDialogTitle() ! {Ui}
+    dialog.Title { "Orphan" }
+end

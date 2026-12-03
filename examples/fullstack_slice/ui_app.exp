@@ -1,5 +1,6 @@
 -- ui_app.exp: Portable Full-Stack EXP UI Application (Form + Field + Label + Input +
 -- Dialog + Select + Button + Toggle + Overlays + Toast + Agent Bridge).
+-- Declarative mixed-entry API: ZERO `do |s| use handle s`, ZERO `Ui.emitText`, ZERO `Some(onClick)`.
 -- ZERO `web_dom` or browser imports; ordinary `for`/`if`/`match` control flow.
 -- Compiles cleanly to BOTH Web JS (`--target=js`) AND Native C99 Aether (`--target=c --cfg ui=aether`).
 
@@ -147,14 +148,14 @@ export fn createProjectConsole(
             "webhookSecret": "",
         ],
         -- Bind form validation directly to shared.ProjectCreate.decodeJson + SchemaError.fieldErrors()!
-        validate: Some(do |vals: Map<String, String>|
+        validate: do |vals: Map<String, String>|
             raw = buildCreatePayloadJson(vals, currentRegion(), autoCtrl.isPressed())
             match schema.tryDecode(=> shared.ProjectCreate.decodeJson(raw)) with
                 schema.DecodeStep.OkVal(_) then [:]
                 schema.DecodeStep.ErrVal(err) then err.fieldErrors()
             end
-        end),
-        onSubmit: Some(do |vals: Map<String, String>, f: form.FormController|
+        end,
+        onSubmit: do |vals: Map<String, String>, f: form.FormController|
             raw = buildCreatePayloadJson(vals, currentRegion(), autoCtrl.isPressed())
             decoded = match schema.tryDecode(=> shared.ProjectCreate.decodeJson(raw)) with
                 schema.DecodeStep.OkVal(v) then Some(v)
@@ -193,7 +194,7 @@ export fn createProjectConsole(
                             _ = announceToastError(overlayMgr.toasts, "Quota exceeded", msg)
                     end
             end
-        end),
+        end,
     }
 
     ProjectConsoleState {
@@ -215,179 +216,118 @@ export fn ProjectConsoleState.refreshProjects(self)
 end
 
 -- ============================================================================
--- 3. CreateProjectDialog & Full Workspace View (Ordinary for/if/match, Zero web_dom)
+-- 3. CreateProjectDialog & Full Workspace View (Declarative Mixed-Entry, Zero web_dom)
 -- ============================================================================
 
+#ui.component
 export fn CreateProjectDialog(state: ProjectConsoleState) ! {Ui}
     dialog.Root {
         controller: Some(state.dialogCtrl),
-        children: do |dlgScope|
-            use handle dlgScope
-            dialog.Trigger {
-                id: "btn-open-create-project",
-                children: do Ui.emitText("New Project") end,
-            }
-            dialog.Backdrop {}
-            dialog.Content {
-                children: do
-                    dialog.Title {
-                        children: do Ui.emitText("Create Project") end,
-                    }
-                    dialog.Description {
-                        children: do Ui.emitText("Configure project metadata, region, and webhook secret.") end,
-                    }
-                    form.Root {
-                        controller: Some(state.formCtrl),
-                        ariaLabel: "Create Project Form",
-                        children: do |fScope|
-                            use handle fScope
-                            field.Root {
-                                id: "fld-name",
-                                name: "name",
-                                required: true,
-                                children: do |fldScope|
-                                    use handle fldScope
-                                    field.Label { children: do Ui.emitText("Project Name") end }
-                                    input.Root {
-                                        clearable: true,
-                                        placeholder: "My Edge Service",
-                                    }
-                                    field.Description { children: do Ui.emitText("1 to 40 characters") end }
-                                    field.Error {}
-                                end,
-                            }
-                            field.Root {
-                                id: "fld-slug",
-                                name: "slug",
-                                required: true,
-                                children: do |fldScope|
-                                    use handle fldScope
-                                    field.Label { children: do Ui.emitText("Project Slug") end }
-                                    input.Root {
-                                        clearable: true,
-                                        placeholder: "edge-service",
-                                    }
-                                    field.Description { children: do Ui.emitText("Lowercase letters, numbers, and hyphens") end }
-                                    field.Error {}
-                                end,
-                            }
-                            field.Root {
-                                id: "fld-secret",
-                                name: "webhookSecret",
-                                required: true,
-                                children: do |fldScope|
-                                    use handle fldScope
-                                    field.Label { children: do Ui.emitText("Webhook Secret") end }
-                                    input.Root {
-                                        type: "password",
-                                        sensitive: true,
-                                        placeholder: "whsec_...",
-                                    }
-                                    field.Description { children: do Ui.emitText("At least 8 characters; never exposed in snapshots") end }
-                                    field.Error {}
-                                end,
-                            }
-                            label.Root {
-                                htmlFor: "project-region-trigger",
-                                children: do Ui.emitText("Deployment Region") end,
-                            }
-                            select.Root {
-                                controller: Some(state.regionCtrl),
-                                children: do |selScope|
-                                    use handle selScope
-                                    select.Trigger {
-                                        ariaLabel: "Deployment Region",
-                                        children: do select.Value {} end,
-                                    }
-                                    select.Content {
-                                        children: do
-                                            select.Group {
-                                                children: do
-                                                    select.GroupLabel { children: do Ui.emitText("Cloud Regions") end }
-                                                    for opt in state.regionCtrl.options.get() do
-                                                        select.Item {
-                                                            value: opt.value,
-                                                            label: opt.label,
-                                                            disabled: opt.disabled,
-                                                            children: do
-                                                                Ui.emitText(opt.label)
-                                                                select.ItemIndicator {
-                                                                    value: opt.value,
-                                                                    children: do Ui.emitText("*") end,
-                                                                }
-                                                            end,
-                                                        }
-                                                    end
-                                                end,
-                                            }
-                                        end,
-                                    }
-                                end,
-                            }
-                            toggle.Root {
-                                controller: Some(state.autoDeployCtrl),
-                                children: do Ui.emitText("Auto-deploy on push") end,
-                            }
-                            form.Submit {
-                                id: "btn-submit-project",
-                                children: do Ui.emitText("Submit Project") end,
-                            }
-                            dialog.Close {
-                                id: "btn-cancel-project",
-                                children: do Ui.emitText("Cancel") end,
-                            }
-                        end,
-                    }
-                end,
-            }
-        end,
+        dialog.Trigger { id: "btn-open-create-project", "New Project" },
+        dialog.Backdrop {},
+        dialog.Content {
+            dialog.Title { "Create Project" },
+            dialog.Description { "Configure project metadata, region, and webhook secret." },
+            form.RawRoot {
+                controller: Some(state.formCtrl),
+                ariaLabel: "Create Project Form",
+                field.Root {
+                    id: "fld-name",
+                    name: "name",
+                    required: true,
+                    field.Label { "Project Name" },
+                    input.Root { clearable: true, placeholder: "My Edge Service" },
+                    field.Description { "1 to 40 characters" },
+                    field.Error {},
+                },
+                field.Root {
+                    id: "fld-slug",
+                    name: "slug",
+                    required: true,
+                    field.Label { "Project Slug" },
+                    input.Root { clearable: true, placeholder: "edge-service" },
+                    field.Description { "Lowercase letters, numbers, and hyphens" },
+                    field.Error {},
+                },
+                field.Root {
+                    id: "fld-secret",
+                    name: "webhookSecret",
+                    required: true,
+                    field.Label { "Webhook Secret" },
+                    input.Root {
+                        type: "password",
+                        sensitive: true,
+                        placeholder: "whsec_...",
+                    },
+                    field.Description { "At least 8 characters; never exposed in snapshots" },
+                    field.Error {},
+                },
+                label.Root { htmlFor: "project-region-trigger", "Deployment Region" },
+                select.Root {
+                    controller: Some(state.regionCtrl),
+                    select.Trigger {
+                        ariaLabel: "Deployment Region",
+                        select.Value {},
+                    },
+                    select.Content {
+                        select.Group {
+                            select.GroupLabel { "Cloud Regions" },
+                            for opt in state.regionCtrl.options.get() do
+                                select.Item {
+                                    value: opt.value,
+                                    label: opt.label,
+                                    disabled: opt.disabled,
+                                    opt.label,
+                                    select.ItemIndicator { value: opt.value, "*" },
+                                }
+                            end,
+                        },
+                    },
+                },
+                toggle.Root {
+                    controller: Some(state.autoDeployCtrl),
+                    "Auto-deploy on push",
+                },
+                form.Submit { id: "btn-submit-project", "Submit Project" },
+                dialog.Close { id: "btn-cancel-project", "Cancel" },
+            },
+        },
     }
 end
 
+#ui.component
 export fn ProjectWorkspaceApp(state: ProjectConsoleState) ! {Ui}
-    kit.emitPart(
-        kit.PartAttrs {
-            tag: "main",
-            slot: "workspace-app",
+    overlays.OverlayHost {
+        manager: Some(state.overlayMgr),
+        ui.mainEl {
             id: "project-workspace",
+            class: "workspace-app",
             role: "main",
             ariaLabel: "Projects Workspace",
-        },
-        do
             button.Root {
                 id: "btn-refresh-projects",
-                onClick: Some(do state.refreshProjects() end),
-                children: do Ui.emitText("Refresh Projects") end,
-            }
-            CreateProjectDialog(state)
-
+                onClick: => state.refreshProjects(),
+                "Refresh Projects",
+            },
+            CreateProjectDialog(state),
             curProjects = state.projects.get()
             if curProjects.len() == 0 then
-                kit.emitPartText(
-                    kit.PartAttrs { tag: "p", slot: "empty-state", id: "projects-empty" },
-                    "No projects yet.",
-                )
+                ui.p { id: "projects-empty", class: "empty-state", "No projects yet." }
             else
-                kit.emitPart(
-                    kit.PartAttrs { tag: "ul", slot: "project-list", id: "projects-list" },
-                    do
-                        for proj in curProjects do
-                            kit.emitPartText(
-                                kit.PartAttrs {
-                                    tag: "li",
-                                    slot: "project-row",
-                                    id: "proj-" ++ proj.slug.value(),
-                                },
-                                proj.name ++ " (" ++ proj.slug.value() ++ ") [" ++ proj.region ++ "]",
-                            )
-                        end
+                ui.ul {
+                    id: "projects-list",
+                    class: "project-list",
+                    for proj in curProjects do
+                        ui.li {
+                            id: "proj-{proj.slug.value()}",
+                            class: "project-row",
+                            "{proj.name} ({proj.slug.value()}) [{proj.region}]",
+                        }
                     end,
-                )
-            end
-
-            overlays.renderOverlayHost { manager: state.overlayMgr }
-        end,
-    )
+                }
+            end,
+        },
+    }
 end
 
 -- Agent Bridge helper for semantic inspection & scripted automation

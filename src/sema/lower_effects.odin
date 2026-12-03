@@ -324,6 +324,61 @@ bind_hdl_state_cap_params :: proc(lc: ^Lower_Ctx, cfn: base.Func_Id, hd: Hdl_Def
 	}
 }
 
+push_active_caps :: proc(lc: ^Lower_Ctx, caps: []Active_Eff_Cap) {
+	for ac in caps {
+		_, _ = buf_push(&lc.active_caps, lc.scratch, ac)
+	}
+}
+
+bind_op_bidir_cap_params :: proc(
+	lc: ^Lower_Ctx,
+	cfn: base.Func_Id,
+	op: Eff_Op_Def,
+	out_caps: ^Dyn_Buf(Active_Eff_Cap),
+) {
+	s := lc.s
+	effs: Dyn_Buf(Eff_Def_Id)
+	buf_init(&effs, 8)
+	defer buf_destroy(&effs, lc.scratch)
+	collect_sorted_row_cap_effs(s, op.effect_row, &effs)
+	for eid in buf_slice(&effs) {
+		hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+			kind = .Handler, handler_effect_id = lc.eff_def_to_core[u32(eid)],
+		})
+		cloc, _ := core_ir.add_func_param(lc.b, cfn, core_ir.Core_Local{
+			name = make_synth_sym(lc, "__bcap_"), type_id = hty, ownership = .Lent, is_cap = true,
+		})
+		sh: core_ir.Handler_Shape = .Multi_Shot_Control if lc.eff_is_multi[u32(eid)] else (
+			.One_Shot_Control if lc.eff_is_control[u32(eid)] else .Service
+		)
+		_, _ = buf_push(out_caps, lc.scratch, Active_Eff_Cap{
+			eff_def = eid, cap_loc = cloc, shape = sh,
+		})
+	}
+}
+
+@(private = "file")
+append_op_bidir_cap_args :: proc(
+	lc: ^Lower_Ctx,
+	op: Eff_Op_Def,
+	cargs: ^Dyn_Buf(base.Core_Id),
+	sp: base.Byte_Span,
+) {
+	effs: Dyn_Buf(Eff_Def_Id)
+	buf_init(&effs, 8)
+	defer buf_destroy(&effs, lc.scratch)
+	collect_sorted_row_cap_effs(lc.s, op.effect_row, &effs)
+	for eid in buf_slice(&effs) {
+		if cloc, _, ok := find_active_cap(lc, eid); ok {
+			ty := lc.b.locals.items[u32(cloc)].type_id
+			g, _ := core_ir.emit_local_get(lc.b, cloc, ty, sp)
+			_, _ = buf_push(cargs, lc.scratch, g)
+		} else {
+			_, _ = buf_push(cargs, lc.scratch, emit_unit(lc, sp))
+		}
+	}
+}
+
 lower_pending_hdl_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	s := lc.s
 	hd := s.hdl_defs.items[u32(pc.hdl_id)]
@@ -335,11 +390,14 @@ lower_pending_hdl_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	targs := s.hdl_target_args.items[hd.target_args_start:ta_end]
 	stmts: Dyn_Buf(base.Core_Id)
 	p_locs: Dyn_Buf(core_ir.Local_Id)
+	bidir_caps: Dyn_Buf(Active_Eff_Cap)
 	buf_init(&stmts)
 	buf_init(&p_locs)
+	buf_init(&bidir_caps, 8)
 	defer {
 		buf_destroy(&stmts, lc.scratch)
 		buf_destroy(&p_locs, lc.scratch)
+		buf_destroy(&bidir_caps, lc.scratch)
 	}
 	for pi := u32(0); pi < u32(op.params_len) && int(5 + pi) < len(cex); pi += 1 {
 		pt := s.eff_op_params.items[op.params_start + pi]
@@ -351,6 +409,7 @@ lower_pending_hdl_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		})
 		_, _ = buf_push(&p_locs, lc.scratch, pl)
 	}
+	bind_op_bidir_cap_params(lc, pc.core_fn, op, &bidir_caps)
 	if cl.has_resume {
 		rloc, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
 			name = make_synth_sym(lc, "__res"), type_id = lc.cty_poly, ownership = .Lent,
@@ -360,6 +419,7 @@ lower_pending_hdl_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		}
 	}
 	bind_hdl_state_cap_params(lc, pc.core_fn, hd)
+	push_active_caps(lc, buf_slice(&bidir_caps))
 	sp := ast.ast_get_span(s.ast_mod, cl.ast_node)
 	for pi := u32(0); pi < p_locs.count; pi += 1 {
 		pl := p_locs.items[pi]
@@ -397,6 +457,128 @@ lower_pending_hdl_value_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	core_ir.set_func_body(lc.b, pc.core_fn, body)
 }
 
+@(private = "file")
+resolve_hdl_req_cap_expr :: proc(
+	lc: ^Lower_Ctx,
+	eid: Eff_Def_Id,
+	wires: []Handle_Wire_Dep,
+	layer_caps: []core_ir.Local_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	cap_loc := core_ir.INVALID_LOCAL
+	for w in wires {
+		if w.eff_def == eid && w.provider_bind_idx >= 0 && int(w.provider_bind_idx) < len(layer_caps) {
+			cap_loc = layer_caps[w.provider_bind_idx]
+			break
+		}
+	}
+	if cap_loc == core_ir.INVALID_LOCAL {
+		cap_loc, _, _ = find_active_cap(lc, eid)
+	}
+	if cap_loc != core_ir.INVALID_LOCAL {
+		g, _ := core_ir.emit_local_get(lc.b, cap_loc, lc.b.locals.items[u32(cap_loc)].type_id, sp)
+		return g
+	}
+	return emit_unit(lc, sp)
+}
+
+@(private = "file")
+lower_imported_handler_new :: proc(
+	lc: ^Lower_Ctx,
+	hd: Hdl_Def,
+	arg_nodes: []u32,
+	wires: []Handle_Wire_Dep,
+	layer_caps: []core_ir.Local_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
+	cargs, caps: Dyn_Buf(base.Core_Id)
+	buf_init(&cargs, u32(hd.params_len))
+	buf_init(&caps, 8)
+	defer {
+		buf_destroy(&cargs, lc.scratch)
+		buf_destroy(&caps, lc.scratch)
+	}
+	for pi := u32(0); pi < u32(hd.params_len); pi += 1 {
+		av := emit_unit(lc, sp)
+		if int(pi) < len(arg_nodes) {
+			av = lower_expr(lc, base.Node_Id(arg_nodes[pi]))
+		}
+		_, _ = buf_push(&cargs, lc.scratch, av)
+	}
+	cfd := s.fn_defs.items[u32(hd.ctor_fn)]
+	for ci := u32(0); ci < u32(cfd.eff_caps_len); ci += 1 {
+		eid := s.fn_eff_caps.items[cfd.eff_caps_start + ci].eff_def
+		_, _ = buf_push(&caps, lc.scratch, resolve_hdl_req_cap_expr(lc, eid, wires, layer_caps, sp))
+	}
+	hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+		kind = .Handler, handler_effect_id = lc.eff_def_to_core[u32(hd.target_eff)],
+	})
+	return emit_call_sema_fn_at(
+		lc, base.INVALID_NODE, hd.ctor_fn, buf_slice(&cargs), hty, {}, sp, buf_slice(&caps),
+	)
+}
+
+lower_synth_hdl_ctor_fn :: proc(lc: ^Lower_Ctx, fd: Fn_Def, cfn: base.Func_Id) {
+	s := lc.s
+	hd := s.hdl_defs.items[u32(fd.synth_hdl_id)]
+	lc.cur_core_fn = cfn
+	lc.cur_fn_is_cps = fd.is_cps
+	lc.cur_fn_eff_flags = fd.effect_flags
+	lc.cur_spec_async = false
+	lc.cur_spec_fail = false
+	lc.tail_barrier = 0
+	buf_clear(&lc.cur_dict_params)
+	buf_clear(&lc.active_caps)
+	buf_clear(&lc.escape_routes)
+	lc_reset_locals(lc)
+	core_ir.begin_func_locals(lc.b, cfn)
+	stmts, inits: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts)
+	buf_init(&inits)
+	defer {
+		buf_destroy(&stmts, lc.scratch)
+		buf_destroy(&inits, lc.scratch)
+	}
+	for pi := u32(0); pi < u32(hd.params_len); pi += 1 {
+		lsym := s.fn_param_locals.items[hd.params_start + pi]
+		loc := s.locals.items[u32(lsym)]
+		pty := lower_type(lc, loc.type_id)
+		ploc, _ := core_ir.add_func_param(lc.b, cfn, core_ir.Core_Local{
+			name = loc.name, type_id = pty, ownership = .Lent,
+		})
+		lc_set_local(lc, u32(lsym), ploc)
+		g, _ := core_ir.emit_local_get(lc.b, ploc, pty, hd.span)
+		_, _ = buf_push(&inits, lc.scratch, g)
+	}
+	add_fn_eff_cap_params(lc, cfn, fd)
+	init_stmts := ast.ast_get_extra_slice(s.ast_mod, hd.init_start, hd.init_start + u32(hd.init_len))
+	for raw in init_stmts {
+		_, _ = buf_push(&stmts, lc.scratch, lower_stmt(lc, base.Node_Id(raw)))
+	}
+	for ii := u32(0); ii < u32(hd.init_locals_len); ii += 1 {
+		lsym := s.fn_param_locals.items[hd.init_locals_start + ii]
+		iloc := ensure_local_slot(lc, lsym)
+		g, _ := core_ir.emit_local_get(lc.b, iloc, lc.b.locals.items[u32(iloc)].type_id, hd.span)
+		_, _ = buf_push(&inits, lc.scratch, g)
+	}
+	for ri := u32(0); ri < u32(hd.req_caps_len); ri += 1 {
+		eid := s.hdl_req_caps.items[hd.req_caps_start + ri]
+		_, _ = buf_push(&inits, lc.scratch, resolve_hdl_req_cap_expr(lc, eid, nil, nil, hd.span))
+	}
+	hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+		kind = .Handler, handler_effect_id = lc.eff_def_to_core[u32(hd.target_eff)],
+	})
+	hid := lc.hdl_def_to_core[u32(hd.id)]
+	hnew, _ := core_ir.emit_handler_new(lc.b, hid, buf_slice(&inits), hty, hd.span)
+	body := hnew
+	if stmts.count > 0 {
+		_, _ = buf_push(&stmts, lc.scratch, hnew)
+		body, _ = core_ir.emit_seq(lc.b, buf_slice(&stmts), hty, hd.span)
+	}
+	core_ir.set_func_body(lc.b, cfn, body)
+}
+
 lower_handler_new_from_def :: proc(
 	lc: ^Lower_Ctx,
 	hdl_id: Hdl_Def_Id,
@@ -407,6 +589,9 @@ lower_handler_new_from_def :: proc(
 ) -> base.Core_Id {
 	s := lc.s
 	hd := s.hdl_defs.items[u32(hdl_id)]
+	if hd.is_imported && hd.ctor_fn != INVALID_FN_DEF {
+		return lower_imported_handler_new(lc, hd, arg_nodes, wires, layer_caps, sp)
+	}
 	stmts: Dyn_Buf(base.Core_Id)
 	inits: Dyn_Buf(base.Core_Id)
 	buf_init(&stmts)
@@ -438,22 +623,7 @@ lower_handler_new_from_def :: proc(
 	}
 	for ri := u32(0); ri < u32(hd.req_caps_len); ri += 1 {
 		eid := s.hdl_req_caps.items[hd.req_caps_start + ri]
-		cap_loc := core_ir.INVALID_LOCAL
-		for w in wires {
-			if w.eff_def == eid && w.provider_bind_idx >= 0 && int(w.provider_bind_idx) < len(layer_caps) {
-				cap_loc = layer_caps[w.provider_bind_idx]
-				break
-			}
-		}
-		if cap_loc == core_ir.INVALID_LOCAL {
-			cap_loc, _, _ = find_active_cap(lc, eid)
-		}
-		if cap_loc != core_ir.INVALID_LOCAL {
-			g, _ := core_ir.emit_local_get(lc.b, cap_loc, lc.b.locals.items[u32(cap_loc)].type_id, sp)
-			_, _ = buf_push(&inits, lc.scratch, g)
-		} else {
-			_, _ = buf_push(&inits, lc.scratch, emit_unit(lc, sp))
-		}
+		_, _ = buf_push(&inits, lc.scratch, resolve_hdl_req_cap_expr(lc, eid, wires, layer_caps, sp))
 	}
 	hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
 		kind = .Handler, handler_effect_id = lc.eff_def_to_core[u32(hd.target_eff)],
@@ -468,27 +638,22 @@ lower_handler_new_from_def :: proc(
 	return seq
 }
 
-lower_effect_op_call :: proc(
+emit_effect_op_perform :: proc(
 	lc: ^Lower_Ctx,
 	eff_id: Eff_Def_Id,
 	op_idx: u16,
-	args: []u32,
+	cargs: ^Dyn_Buf(base.Core_Id),
 	res_ty: base.Type_Id,
 	sp: base.Byte_Span,
 ) -> base.Core_Id {
 	s := lc.s
-	cargs: Dyn_Buf(base.Core_Id)
-	buf_init(&cargs, u32(len(args)))
-	defer buf_destroy(&cargs, lc.scratch)
-	for raw in args {
-		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
-	}
 	cap_loc, sh, ok := find_active_cap(lc, eff_id)
 	if !ok {
 		return emit_unit(lc, sp)
 	}
 	ed := s.eff_defs.items[u32(eff_id)]
 	op := s.eff_ops.items[ed.ops_start + u32(op_idx)]
+	append_op_bidir_cap_args(lc, op, cargs, sp)
 	op_can_fail := row_has_fail_flag(s, op.error_row)
 	op_is_async := row_has_effect_sym(s, op.effect_row, s.prelude.s_async_eff)
 	if sh == .One_Shot_Control || sh == .Multi_Shot_Control {
@@ -502,11 +667,11 @@ lower_effect_op_call :: proc(
 		}
 		abi := core_ir.compute_abi_mode(fl)
 		id, _ := core_ir.emit_perform_control(
-			lc.b, cap_loc, u32(op_idx), buf_slice(&cargs), res_ty, fl, abi, sp,
+			lc.b, cap_loc, u32(op_idx), buf_slice(cargs), res_ty, fl, abi, sp,
 		)
 		return id
 	}
-	id, _ := core_ir.emit_perform_service(lc.b, cap_loc, u32(op_idx), buf_slice(&cargs), res_ty, sp)
+	id, _ := core_ir.emit_perform_service(lc.b, cap_loc, u32(op_idx), buf_slice(cargs), res_ty, sp)
 	sfl: core_ir.Effect_Flags = {}
 	if op_is_async {
 		sfl += {.Async}
@@ -525,33 +690,37 @@ lower_effect_op_call :: proc(
 	return id
 }
 
-lower_handler_method_call :: proc(
+lower_effect_op_call :: proc(
 	lc: ^Lower_Ctx,
-	callee: base.Node_Id,
 	eff_id: Eff_Def_Id,
 	op_idx: u16,
 	args: []u32,
 	res_ty: base.Type_Id,
 	sp: base.Byte_Span,
 ) -> base.Core_Id {
-	s := lc.s
-	obj_node := base.Node_Id(ast.ast_get_data(s.ast_mod, callee).a)
-	obj_core := lower_expr(lc, obj_node)
-	stmts: Dyn_Buf(base.Core_Id)
 	cargs: Dyn_Buf(base.Core_Id)
-	buf_init(&stmts, 4)
-	buf_init(&cargs, u32(len(args)))
-	defer {
-		buf_destroy(&stmts, lc.scratch)
-		buf_destroy(&cargs, lc.scratch)
-	}
-	hloc := make_temp_local(lc, lc.b.types[u32(obj_core)], obj_core, sp, &stmts)
+	buf_init(&cargs, u32(len(args)) + 4)
+	defer buf_destroy(&cargs, lc.scratch)
 	for raw in args {
 		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
 	}
+	return emit_effect_op_perform(lc, eff_id, op_idx, &cargs, res_ty, sp)
+}
+
+emit_handler_method_perform :: proc(
+	lc: ^Lower_Ctx,
+	hloc: core_ir.Local_Id,
+	eff_id: Eff_Def_Id,
+	op_idx: u16,
+	cargs: ^Dyn_Buf(base.Core_Id),
+	res_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
 	ed := s.eff_defs.items[u32(eff_id)]
 	op := s.eff_ops.items[ed.ops_start + u32(op_idx)]
-	perf, _ := core_ir.emit_perform_service(lc.b, hloc, u32(op_idx), buf_slice(&cargs), res_ty, sp)
+	append_op_bidir_cap_args(lc, op, cargs, sp)
+	perf, _ := core_ir.emit_perform_service(lc.b, hloc, u32(op_idx), buf_slice(cargs), res_ty, sp)
 	sfl: core_ir.Effect_Flags = {}
 	if row_has_effect_sym(s, op.effect_row, s.prelude.s_async_eff) {
 		sfl += {.Async}
@@ -567,6 +736,34 @@ lower_handler_method_call :: proc(
 			lc.b.abi_modes[u32(perf)] = core_ir.compute_abi_mode(sfl)
 		}
 	}
+	return perf
+}
+
+lower_handler_method_call :: proc(
+	lc: ^Lower_Ctx,
+	callee: base.Node_Id,
+	eff_id: Eff_Def_Id,
+	op_idx: u16,
+	args: []u32,
+	res_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	s := lc.s
+	obj_node := base.Node_Id(ast.ast_get_data(s.ast_mod, callee).a)
+	obj_core := lower_expr(lc, obj_node)
+	stmts: Dyn_Buf(base.Core_Id)
+	cargs: Dyn_Buf(base.Core_Id)
+	buf_init(&stmts, 4)
+	buf_init(&cargs, u32(len(args)) + 4)
+	defer {
+		buf_destroy(&stmts, lc.scratch)
+		buf_destroy(&cargs, lc.scratch)
+	}
+	hloc := make_temp_local(lc, lc.b.types[u32(obj_core)], obj_core, sp, &stmts)
+	for raw in args {
+		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
+	}
+	perf := emit_handler_method_perform(lc, hloc, eff_id, op_idx, &cargs, res_ty, sp)
 	_, _ = buf_push(&stmts, lc.scratch, perf)
 	seq, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), res_ty, sp)
 	return seq

@@ -126,9 +126,9 @@ export fn ConfirmService.ask(self, opts: ConfirmOptions) -> kit.ConfirmResult ! 
         label: opts.title,
         title: opts.title,
         description: opts.description,
-        onDismiss: Some(do
+        onDismiss: do
             _ = cancelActiveWithHosts(ac)
-        end),
+        end,
     }
     _ = self.manager.push(item)
     self.active.setForce(Some(ac))
@@ -187,29 +187,20 @@ export fn Host(props: ConfirmHostProps) ! {Ui}
             opts = ac.options
             alertDialog.Root {
                 controller: Some(ac.dialog),
-                children: do |adScope|
-                    use handle adScope
-                    alertDialog.Backdrop {}
-                    alertDialog.Content {
-                        class: props.class,
-                        testId: props.testId,
-                        children: do
-                            alertDialog.Title { children: do Ui.emitText(opts.title) end }
-                            if opts.description.len() > 0 then
-                                alertDialog.Description {
-                                    children: do Ui.emitText(opts.description) end,
-                                }
-                            end
-                            alertDialog.Cancel {
-                                children: do Ui.emitText(opts.cancelLabel) end,
-                            }
-                            alertDialog.Action {
-                                destructive: opts.destructive,
-                                children: do Ui.emitText(opts.confirmLabel) end,
-                            }
-                        end,
-                    }
-                end,
+                alertDialog.Backdrop {},
+                alertDialog.Content {
+                    class: props.class,
+                    testId: props.testId,
+                    alertDialog.Title { Ui.emitText(opts.title) },
+                    if opts.description.len() > 0 then
+                        alertDialog.Description { Ui.emitText(opts.description) }
+                    end,
+                    alertDialog.Cancel { Ui.emitText(opts.cancelLabel) },
+                    alertDialog.Action {
+                        destructive: opts.destructive,
+                        Ui.emitText(opts.confirmLabel),
+                    },
+                },
             }
     end
 end

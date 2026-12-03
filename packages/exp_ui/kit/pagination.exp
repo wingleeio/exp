@@ -86,9 +86,9 @@ export type PaginationConfig = {
     id: String = ""
     totalPages: Int = 1
     defaultPage: Int = 1
-    page: Option<ui.Signal<Int>> = None
-    controlledPage: Option<() -> Int> = None
-    onPageChange: Option<(Int, bt.ChangeDetails<String>) -> Unit> = None
+    page: Option<() -> Int> = None
+    bind: Option<ui.Signal<Int>> = None
+    onPageChange: (Int, bt.ChangeDetails<String>) -> Unit = kit.noopChangeInt
     siblingCount: Int = 1
     boundaryCount: Int = 1
     disabled: Bool = false
@@ -109,10 +109,10 @@ export fn paginationController(cfg: PaginationConfig) -> PaginationController
     pid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("pagination") end
     tot = if cfg.totalPages > 0 then cfg.totalPages else 1 end
     initP = minI(maxI(cfg.defaultPage, 1), tot)
-    st = kit.controlledInt(
+    st = kit.resolveState(
         initP,
         cfg.page,
-        cfg.controlledPage,
+        cfg.bind,
         cfg.onPageChange,
     )
     PaginationController {
@@ -207,10 +207,6 @@ handler PaginationScopeHandler(ctrl: PaginationController): PaginationScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: PaginationController) -> Handler<PaginationScope>
-    PaginationScopeHandler(ctrl)
-end
-
 fn performPaginationAction(ctrl: PaginationController, req: kit.AgentActionReq) -> kit.AgentActionRes
     if ctrl.disabled.peek() then
         return kit.agentError("pagination is disabled")
@@ -257,53 +253,57 @@ fn performPaginationAction(ctrl: PaginationController, req: kit.AgentActionReq) 
 end
 
 fn registerPaginationAgent(ctrl: PaginationController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "pagination",
-        label: ctrl.label,
-        role: "navigation",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            [
-                "page": "{ctrl.peekPage()}",
-                "totalPages": "{ctrl.totalPages.peek()}",
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "goToPage", description: "Navigate to specific page number", paramNames: ["page"] },
-            kit.ActionSpec { name: "next", description: "Go to next page", paramNames: [] },
-            kit.ActionSpec { name: "prev", description: "Go to previous page", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performPaginationAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "pagination",
+            label: ctrl.label,
+            role: "navigation",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                [
+                    "page": "{ctrl.peekPage()}",
+                    "totalPages": "{ctrl.totalPages.peek()}",
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "goToPage", description: "Navigate to specific page number", paramNames: ["page"] },
+                kit.ActionSpec { name: "next", description: "Go to next page", paramNames: [] },
+                kit.ActionSpec { name: "prev", description: "Go to previous page", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performPaginationAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
--- Parts: Root, Prev, Next, Item, Ellipsis
+-- Parts: Root, List, Prev, Next, Item, Ellipsis
 -- ============================================================================
 
-export type PaginationRootProps<c> = {
+export type PaginationRootProps = {
     id: String = ""
     controller: Option<PaginationController> = None
     totalPages: Int = 1
     defaultPage: Int = 1
-    page: Option<ui.Signal<Int>> = None
-    controlledPage: Option<() -> Int> = None
-    onPageChange: Option<(Int, bt.ChangeDetails<String>) -> Unit> = None
+    page: Option<() -> Int> = None
+    bind: Option<ui.Signal<Int>> = None
+    onPageChange: (Int, bt.ChangeDetails<String>) -> Unit = kit.noopChangeInt
     siblingCount: Int = 1
     boundaryCount: Int = 1
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<PaginationScope>) -> c ! e
 }
 
-export fn Root<c>(props: PaginationRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: PaginationRootProps,
+    children: () -> Unit ! {Ui, PaginationScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.disabled then existing.disabled.set(true) end
@@ -317,7 +317,7 @@ export fn Root<c>(props: PaginationRootProps<c>) -> c ! {Ui | e}
                 totalPages: props.totalPages,
                 defaultPage: props.defaultPage,
                 page: props.page,
-                controlledPage: props.controlledPage,
+                bind: props.bind,
                 onPageChange: props.onPageChange,
                 siblingCount: props.siblingCount,
                 boundaryCount: props.boundaryCount,
@@ -335,159 +335,199 @@ export fn Root<c>(props: PaginationRootProps<c>) -> c ! {Ui | e}
         disabled: ctrl.disabled.get(),
         testId: props.testId,
     }
-    scopeH = PaginationScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle PaginationScopeHandler(ctrl)
+        children()
     end)
     registerPaginationAgent(ctrl)
-    res
 end
 
-export type PaginationStepProps<c> = {
+export type PaginationListProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn List(
+    props: PaginationListProps,
+    children: () -> Unit ! {Ui, PaginationScope | e},
+) ! {Ui, PaginationScope | e}
+    ctrl = PaginationScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "ul",
+        slot: "pagination-list",
+        id: "{ctrl.id}-list",
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitChildren(attrs, do
+        use handle PaginationScopeHandler(ctrl)
+        children()
+    end)
+end
+
+export type PaginationStepProps = {
     id: String = ""
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Prev<c>(props: PaginationStepProps<c>) -> c ! {Ui, PaginationScope | e}
+fn buildPaginationStepAttrs(
+    props: PaginationStepProps,
+    slot: String,
+    bid: String,
+    isDis: Bool,
+) -> kit.PartAttrs
+    kit.PartAttrs {
+        tag: "button",
+        slot: slot,
+        id: bid,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: isDis,
+        tabIndex: Some(0),
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button")],
+    }
+end
+
+export fn Prev(
+    props: PaginationStepProps,
+    children: () -> Unit ! {Ui, PaginationScope | e},
+) ! {Ui, PaginationScope | e}
     ctrl = PaginationScope.controller()
     bid = if props.id.len() > 0 then props.id else "{ctrl.id}-prev" end
-    buildAttrs = do
-        isDis = not ctrl.canPrev()
-        kit.PartAttrs {
-            tag: "button",
-            slot: "pagination-prev",
-            id: bid,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaDisabled: isDis,
-            tabIndex: Some(0),
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button")],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.prev(bt.InputSource.Mouse)
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if ev.key == "Enter" or ev.key == " " then
-                ev.preventDefault()
-                ctrl.prev(bt.InputSource.Keyboard)
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildPaginationStepAttrs(props, "pagination-prev", bid, not ctrl.canPrev()),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = ctrl.prev(bt.InputSource.Mouse)
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if ev.key == "Enter" or ev.key == " " then
+                        ev.preventDefault()
+                        ctrl.prev(bt.InputSource.Keyboard)
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildPaginationStepAttrs(props, "pagination-prev", bid, not ctrl.canPrev()) end),
+                focusable: true,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle PaginationScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export fn Next<c>(props: PaginationStepProps<c>) -> c ! {Ui, PaginationScope | e}
+export fn Next(
+    props: PaginationStepProps,
+    children: () -> Unit ! {Ui, PaginationScope | e},
+) ! {Ui, PaginationScope | e}
     ctrl = PaginationScope.controller()
     bid = if props.id.len() > 0 then props.id else "{ctrl.id}-next" end
-    buildAttrs = do
-        isDis = not ctrl.canNext()
-        kit.PartAttrs {
-            tag: "button",
-            slot: "pagination-next",
-            id: bid,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaDisabled: isDis,
-            tabIndex: Some(0),
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button")],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.next(bt.InputSource.Mouse)
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if ev.key == "Enter" or ev.key == " " then
-                ev.preventDefault()
-                ctrl.next(bt.InputSource.Keyboard)
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildPaginationStepAttrs(props, "pagination-next", bid, not ctrl.canNext()),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = ctrl.next(bt.InputSource.Mouse)
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if ev.key == "Enter" or ev.key == " " then
+                        ev.preventDefault()
+                        ctrl.next(bt.InputSource.Keyboard)
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildPaginationStepAttrs(props, "pagination-next", bid, not ctrl.canNext()) end),
+                focusable: true,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle PaginationScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type PaginationItemProps<c> = {
+export type PaginationItemProps = {
     page: Int
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: Option<() -> c ! e> = None
 }
 
-export fn Item<c>(props: PaginationItemProps<c>) ! {Ui, PaginationScope | e}
+fn buildPaginationItemAttrs(
+    ctrl: PaginationController,
+    props: PaginationItemProps,
+    iid: String,
+) -> kit.PartAttrs
+    isCur = ctrl.page() == props.page
+    isDis = ctrl.disabled.get()
+    extra: List<(String, String)> = [("type", "button"), ("data-page", "{props.page}")]
+    if isCur then
+        extra = extra.push(("aria-current", "page"))
+        extra = extra.push(("data-current", ""))
+    end
+    kit.PartAttrs {
+        tag: "button",
+        slot: "pagination-item",
+        id: iid,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: isDis,
+        tabIndex: if isDis then None else Some(0) end,
+        disabled: isDis,
+        selected: isCur,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Item(
+    props: PaginationItemProps,
+    children: () -> Unit ! {Ui, PaginationScope | e},
+) ! {Ui, PaginationScope | e}
     ctrl = PaginationScope.controller()
     iid = "{ctrl.id}-page-{props.page}"
-    buildAttrs = do
-        isCur = ctrl.page() == props.page
-        isDis = ctrl.disabled.get()
-        extra: List<(String, String)> = [("type", "button"), ("data-page", "{props.page}")]
-        if isCur then
-            extra = extra.push(("aria-current", "page"))
-            extra = extra.push(("data-current", ""))
-        end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "pagination-item",
-            id: iid,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            disabled: isDis,
-            selected: isCur,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = ctrl.goToPage(props.page, "page-click", bt.InputSource.Mouse)
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if ev.key == "Enter" or ev.key == " " then
-                ev.preventDefault()
-                ctrl.goToPage(props.page, "page-key", bt.InputSource.Keyboard)
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    match props.children with
-        Some(ch) then
-            _ = kit.emitInteractivePart(buildAttrs(), cbs, ch)
-        None then
-            kit.emitInteractivePart(buildAttrs(), cbs, do
-                Ui.emitText("{props.page}")
-            end)
-    end
+    kit.emitPartLazy(
+        buildPaginationItemAttrs(ctrl, props, iid),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = ctrl.goToPage(props.page, "page-click", bt.InputSource.Mouse)
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if ev.key == "Enter" or ev.key == " " then
+                        ev.preventDefault()
+                        ctrl.goToPage(props.page, "page-key", bt.InputSource.Keyboard)
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildPaginationItemAttrs(ctrl, props, iid) end),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+        do
+            use handle PaginationScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
 export type PaginationEllipsisProps = {

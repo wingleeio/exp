@@ -21,10 +21,10 @@ end
 export type AlertDialogConfig = {
     id: String = ""
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
-    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
+    onDismissAttempt: (bt.ChangeDetails<bt.DismissReason>) -> Unit = kit.noopDismiss
     dismissible: Bool = false
     closeOnEscape: Bool = true
     keepMounted: Bool = false
@@ -59,8 +59,8 @@ export struct AlertDialogCore
     mut pendingFocusSource: Option<bt.InputSource>
     mut pendingOpenedByController: Bool
     mut lastConfirmed: Bool
-    mut actionCallback: Option<() -> Unit>
-    mut cancelCallback: Option<() -> Unit>
+    mut actionCallback: () -> Unit
+    mut cancelCallback: () -> Unit
     mut onConfirmHook: Option<() -> Unit>
     mut onCloseHook: Option<(bt.DismissReason) -> Unit>
 end
@@ -88,10 +88,10 @@ export fn alertDialogController<p, r>(cfg: AlertDialogConfig) -> AlertDialogCont
     tid = "{aid}-title"
     descId = "{aid}-description"
 
-    openSt = kit.controlledBool(
+    openSt = kit.resolveState(
         cfg.defaultOpen,
         cfg.open,
-        cfg.controlledOpen,
+        cfg.bind,
         cfg.onOpenChange,
     )
     pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
@@ -112,7 +112,7 @@ export fn alertDialogController<p, r>(cfg: AlertDialogConfig) -> AlertDialogCont
     dctrl = bo.createDismissController(
         true,
         do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
-        cfg.onDismissAttempt,
+        Some(cfg.onDismissAttempt),
     )
     dctrl.setCloseOnOutsidePress(cfg.dismissible)
     dctrl.setCloseOnEscape(cfg.closeOnEscape)
@@ -140,8 +140,8 @@ export fn alertDialogController<p, r>(cfg: AlertDialogConfig) -> AlertDialogCont
         pendingFocusSource: None,
         pendingOpenedByController: false,
         lastConfirmed: false,
-        actionCallback: None,
-        cancelCallback: None,
+        actionCallback: kit.noop,
+        cancelCallback: kit.noop,
         onConfirmHook: None,
         onCloseHook: None,
     }
@@ -306,10 +306,8 @@ export fn AlertDialogCore.confirmCore(
         Some(cb) then cb()
         None then ()
     end
-    match self.actionCallback with
-        Some(cb) then cb()
-        None then ()
-    end
+    actCb = self.actionCallback
+    actCb()
     closed = self.closeCore(bt.DismissReason.ClosePress, source)
     if closed then
         kit.notifyAgentEvent(self.id, "confirm", bt.inputSourceName(source))
@@ -325,10 +323,8 @@ export fn AlertDialogCore.cancelCore(
         return false
     end
     self.lastConfirmed = false
-    match self.cancelCallback with
-        Some(cb) then cb()
-        None then ()
-    end
+    canCb = self.cancelCallback
+    canCb()
     closed = self.closeCore(bt.DismissReason.ClosePress, source)
     if closed then
         kit.notifyAgentEvent(self.id, "cancel", bt.inputSourceName(source))
@@ -618,10 +614,6 @@ handler AlertDialogScopeHandler(core: AlertDialogCore): AlertDialogScope
     fn core() => core
 end
 
-export fn scope<p, r>(ctrl: AlertDialogController<p, r>) -> Handler<AlertDialogScope>
-    AlertDialogScopeHandler(ctrl.core)
-end
-
 fn performAlertDialogAction(core: AlertDialogCore, req: kit.AgentActionReq) -> kit.AgentActionRes
     if req.action == "open" then
         ok = openAlertCoreWithActiveHosts(core, req.source, false)
@@ -654,31 +646,33 @@ fn performAlertDialogAction(core: AlertDialogCore, req: kit.AgentActionReq) -> k
 end
 
 export fn registerAlertDialogAgent(core: AlertDialogCore)
-    lbl = if core.titleText.len() > 0 then core.titleText else core.ariaLabel end
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: core.id,
-        component: "alert-dialog",
-        label: lbl,
-        role: "alertdialog",
-        sensitive: false,
-        disabled: false,
-        readState: do
-            [
-                "open": if core.peekOpen() then "true" else "false" end,
-                "phase": bt.presencePhaseName(core.presence.phase.peek()),
-                "dismissible": if core.dismissible then "true" else "false" end,
-                "confirmed": if core.lastConfirmed then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "open", description: "Open alert dialog", paramNames: [] },
-            kit.ActionSpec { name: "cancel", description: "Cancel and close alert dialog", paramNames: [] },
-            kit.ActionSpec { name: "confirm", description: "Confirm and close alert dialog", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performAlertDialogAction(core, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        lbl = if core.titleText.len() > 0 then core.titleText else core.ariaLabel end
+        kit.PrimitiveNodeInfo {
+            id: core.id,
+            component: "alert-dialog",
+            label: lbl,
+            role: "alertdialog",
+            sensitive: false,
+            disabled: false,
+            readState: do
+                [
+                    "open": if core.peekOpen() then "true" else "false" end,
+                    "phase": bt.presencePhaseName(core.presence.phase.peek()),
+                    "dismissible": if core.dismissible then "true" else "false" end,
+                    "confirmed": if core.lastConfirmed then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "open", description: "Open alert dialog", paramNames: [] },
+                kit.ActionSpec { name: "cancel", description: "Cancel and close alert dialog", paramNames: [] },
+                kit.ActionSpec { name: "confirm", description: "Confirm and close alert dialog", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performAlertDialogAction(core, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
@@ -686,14 +680,14 @@ end
 -- Action, Cancel
 -- ============================================================================
 
-export type AlertDialogRootProps<p, r, c> = {
+export type AlertDialogRootProps<p, r> = {
     id: String = ""
     controller: Option<AlertDialogController<p, r>> = None
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
-    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
+    onDismissAttempt: (bt.ChangeDetails<bt.DismissReason>) -> Unit = kit.noopDismiss
     dismissible: Bool = false
     closeOnEscape: Bool = true
     keepMounted: Bool = false
@@ -703,10 +697,12 @@ export type AlertDialogRootProps<p, r, c> = {
     parentReturnId: Option<String> = None
     fallbackIds: List<String> = []
     label: String = ""
-    children: (Handler<AlertDialogScope>) -> c ! e
 }
 
-export fn Root<p, r, c>(props: AlertDialogRootProps<p, r, c>) -> c ! {Ui | e}
+export fn Root<p, r>(
+    props: AlertDialogRootProps<p, r>,
+    children: () -> Unit ! {Ui, AlertDialogScope | e},
+) ! {Ui | e}
     ctrl: AlertDialogController<p, r> = match props.controller with
         Some(existing) then existing
         None then
@@ -714,7 +710,7 @@ export fn Root<p, r, c>(props: AlertDialogRootProps<p, r, c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
-                controlledOpen: props.controlledOpen,
+                bind: props.bind,
                 onOpenChange: props.onOpenChange,
                 onDismissAttempt: props.onDismissAttempt,
                 dismissible: props.dismissible,
@@ -728,65 +724,74 @@ export fn Root<p, r, c>(props: AlertDialogRootProps<p, r, c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = AlertDialogScopeHandler(ctrl.core)
-    res = props.children(scopeH)
+    use handle AlertDialogScopeHandler(ctrl.core)
+    children()
     registerAlertDialogAgent(ctrl.core)
-    res
 end
 
-export type TriggerProps<c> = {
+export type TriggerProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, AlertDialogScope | e}
+export fn Trigger(
+    props: TriggerProps,
+    children: () -> Unit ! {Ui, AlertDialogScope | e},
+) ! {Ui, AlertDialogScope | e}
     core = AlertDialogScope.core()
     trigId = if props.id.len() > 0 then props.id else "{core.id}-trigger" end
     core.registerTrigger(trigId)
 
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "button",
-            slot: "alert-dialog-trigger",
-            id: trigId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaControls: core.contentId,
-            ariaExpanded: Some(core.isOpen()),
-            ariaDisabled: props.disabled,
-            tabIndex: if props.disabled then None else Some(0) end,
-            disabled: props.disabled,
-            open: core.isOpen(),
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "button",
+                slot: "alert-dialog-trigger",
+                id: trigId,
+                className: props.class,
+                role: "button",
+                ariaLabel: props.ariaLabel,
+                ariaControls: core.contentId,
+                ariaExpanded: Some(core.isOpen()),
+                ariaDisabled: props.disabled,
+                tabIndex: if props.disabled then None else Some(0) end,
+                disabled: props.disabled,
+                open: core.isOpen(),
+                testId: props.testId,
+                extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = openAlertCoreWithActiveHosts(core, bt.InputSource.Mouse, false)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                        ev.preventDefault()
+                        _ = openAlertCoreWithActiveHosts(core, bt.InputSource.Keyboard, false)
+                        true
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not props.disabled,
+                scopeId: "",
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-alert-dialog-trigger {props.class}" else "exp-alert-dialog-trigger" end
+        Ui.emitOpen("button", cls, trigId)
+        children()
+        Ui.emitClose("button")
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = openAlertCoreWithActiveHosts(core, bt.InputSource.Mouse, false)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
-                ev.preventDefault()
-                _ = openAlertCoreWithActiveHosts(core, bt.InputSource.Keyboard, false)
-                true
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
 export type BackdropProps = {
@@ -799,41 +804,50 @@ export fn Backdrop(props: BackdropProps) ! {Ui, AlertDialogScope}
     if not core.isMounted() then
         return ()
     end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "alert-dialog-backdrop",
-            id: "{core.id}-backdrop",
-            className: props.class,
-            ariaHidden: true,
-            open: core.isOpen(),
-            startingStyle: core.presence.isStartingStyle(),
-            endingStyle: core.presence.isEndingStyle(),
-            hidden: core.presence.isHidden(),
-            testId: props.testId,
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "div",
+                slot: "alert-dialog-backdrop",
+                id: "{core.id}-backdrop",
+                className: props.class,
+                ariaHidden: true,
+                open: core.isOpen(),
+                startingStyle: core.presence.isStartingStyle(),
+                endingStyle: core.presence.isEndingStyle(),
+                hidden: core.presence.isHidden(),
+                testId: props.testId,
+            }
+        end
+        kit.emitVoidLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    _ = handleAlertOutsideWithActiveHosts(core, bt.InputSource.Mouse)
+                end),
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-alert-dialog-backdrop {props.class}" else "exp-alert-dialog-backdrop" end
+        Ui.emitOpen("div", cls, "{core.id}-backdrop")
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = handleAlertOutsideWithActiveHosts(core, bt.InputSource.Mouse)
-        end),
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end
 
-export type ContentProps<c> = {
+export type ContentProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: ContentProps<c>) ! {Ui, AlertDialogScope | e}
+export fn Content(
+    props: ContentProps,
+    children: () -> Unit ! {Ui, AlertDialogScope | e},
+) ! {Ui, AlertDialogScope | e}
     core = AlertDialogScope.core()
     if props.ariaLabel.len() > 0 then
         core.ariaLabel = props.ariaLabel
@@ -841,45 +855,53 @@ export fn Content<c>(props: ContentProps<c>) ! {Ui, AlertDialogScope | e}
     if not core.isMounted() then
         return ()
     end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "alert-dialog-content",
-            id: core.contentId,
-            className: props.class,
-            role: "alertdialog",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
-            ariaDescribedBy: if core.hasDescription then core.descriptionId else "" end,
-            ariaModal: true,
-            tabIndex: Some(-1),
-            open: core.isOpen(),
-            startingStyle: core.presence.isStartingStyle(),
-            endingStyle: core.presence.isEndingStyle(),
-            hidden: core.presence.isHidden(),
-            testId: props.testId,
-        }
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "div",
+                slot: "alert-dialog-content",
+                id: core.contentId,
+                className: props.class,
+                role: "alertdialog",
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
+                ariaDescribedBy: if core.hasDescription then core.descriptionId else "" end,
+                ariaModal: true,
+                tabIndex: Some(-1),
+                open: core.isOpen(),
+                startingStyle: core.presence.isStartingStyle(),
+                endingStyle: core.presence.isEndingStyle(),
+                hidden: core.presence.isHidden(),
+                testId: props.testId,
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleAlertKeyWithActiveHosts(core, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: true,
+                scopeId: "",
+            }
+        end, do
+            kit.withFocusableSink(
+                do |fid: String|
+                    if fid != core.contentId then
+                        core.registerFocusable(fid)
+                    end
+                end,
+                do children() end,
+            )
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-alert-dialog-content {props.class}" else "exp-alert-dialog-content" end
+        Ui.emitOpen("div", cls, core.contentId)
+        children()
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleAlertKeyWithActiveHosts(core, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: "",
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
-        kit.withFocusableSink(
-            do |fid: String|
-                if fid != core.contentId then
-                    core.registerFocusable(fid)
-                end
-            end,
-            props.children,
-        )
-    end)
     match core.pendingFocusSource with
         Some(src) then
             core.pendingFocusSource = None
@@ -889,166 +911,203 @@ export fn Content<c>(props: ContentProps<c>) ! {Ui, AlertDialogScope | e}
     registerAlertDialogAgent(core)
 end
 
-export type TitleProps<c> = {
+export type TitleProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Title<c>(props: TitleProps<c>) -> c ! {Ui, AlertDialogScope | e}
+export fn Title(
+    props: TitleProps,
+    children: () -> Unit ! {Ui, AlertDialogScope | e},
+) ! {Ui, AlertDialogScope | e}
     core = AlertDialogScope.core()
     core.hasTitle = true
-    attrs = kit.PartAttrs {
-        tag: "h2",
-        slot: "alert-dialog-title",
-        id: core.titleId,
-        className: props.class,
-        testId: props.testId,
-    }
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitPart(attrs, props.children) end,
-    )
-    if captured.get().len() > 0 then
-        core.titleText = captured.get().trim()
+    if kit.hasPartObserver() or kit.hasAgentHook() then
+        attrs = kit.PartAttrs {
+            tag: "h2",
+            slot: "alert-dialog-title",
+            id: core.titleId,
+            className: props.class,
+            testId: props.testId,
+        }
+        if kit.hasAgentHook() then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do kit.emitChildren(attrs, do children() end) end,
+            )
+            if captured.get().len() > 0 then
+                core.titleText = captured.get().trim()
+            end
+        else
+            kit.emitChildren(attrs, do children() end)
+        end
+    else
+        cls = if props.class.len() > 0 then "exp-alert-dialog-title {props.class}" else "exp-alert-dialog-title" end
+        Ui.emitOpen("h2", cls, core.titleId)
+        children()
+        Ui.emitClose("h2")
     end
-    res
 end
 
-export type DescriptionProps<c> = {
+export type DescriptionProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Description<c>(props: DescriptionProps<c>) -> c ! {Ui, AlertDialogScope | e}
+export fn Description(
+    props: DescriptionProps,
+    children: () -> Unit ! {Ui, AlertDialogScope | e},
+) ! {Ui, AlertDialogScope | e}
     core = AlertDialogScope.core()
     core.hasDescription = true
-    attrs = kit.PartAttrs {
-        tag: "p",
-        slot: "alert-dialog-description",
-        id: core.descriptionId,
-        className: props.class,
-        testId: props.testId,
-    }
-    kit.emitPart(attrs, props.children)
+    if kit.hasPartObserver() then
+        attrs = kit.PartAttrs {
+            tag: "p",
+            slot: "alert-dialog-description",
+            id: core.descriptionId,
+            className: props.class,
+            testId: props.testId,
+        }
+        kit.emitChildren(attrs, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-alert-dialog-description {props.class}" else "exp-alert-dialog-description" end
+        Ui.emitOpen("p", cls, core.descriptionId)
+        children()
+        Ui.emitClose("p")
+    end
 end
 
-export type ActionProps<c> = {
+export type ActionProps = {
     id: String = ""
     disabled: Bool = false
     destructive: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    onConfirm: Option<() -> Unit> = None
-    children: () -> c ! e
+    onConfirm: () -> Unit = kit.noop
 }
 
-export fn Action<c>(props: ActionProps<c>) -> c ! {Ui, AlertDialogScope | e}
+export fn Action(
+    props: ActionProps,
+    children: () -> Unit ! {Ui, AlertDialogScope | e},
+) ! {Ui, AlertDialogScope | e}
     core = AlertDialogScope.core()
     aid = if props.id.len() > 0 then props.id else "{core.id}-action" end
-    if props.onConfirm.isSome() then
-        core.actionCallback = props.onConfirm
-    end
+    core.actionCallback = props.onConfirm
     if not props.disabled then
         core.registerAction(aid)
     end
-    extra: List<(String, String)> = [("type", "button"), ("data-value", "confirm")]
-    if props.destructive then
-        extra = extra.push(("data-destructive", ""))
+    if kit.needsPartTracking() then
+        extra: List<(String, String)> = [("type", "button"), ("data-value", "confirm")]
+        if props.destructive then
+            extra = extra.push(("data-destructive", ""))
+        end
+        attrs = kit.PartAttrs {
+            tag: "button",
+            slot: "alert-dialog-action",
+            id: aid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+        kit.emitPartLazy(attrs, do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = confirmAlertCoreWithActiveHosts(core, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                        ev.preventDefault()
+                        _ = confirmAlertCoreWithActiveHosts(core, bt.InputSource.Keyboard)
+                        true
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: None,
+                focusable: not props.disabled,
+                scopeId: core.id,
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-alert-dialog-action {props.class}" else "exp-alert-dialog-action" end
+        Ui.emitOpen("button", cls, aid)
+        children()
+        Ui.emitClose("button")
     end
-    attrs = kit.PartAttrs {
-        tag: "button",
-        slot: "alert-dialog-action",
-        id: aid,
-        className: props.class,
-        role: "button",
-        ariaLabel: props.ariaLabel,
-        ariaDisabled: props.disabled,
-        tabIndex: if props.disabled then None else Some(0) end,
-        disabled: props.disabled,
-        testId: props.testId,
-        extraAttrs: extra,
-    }
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = confirmAlertCoreWithActiveHosts(core, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
-                ev.preventDefault()
-                _ = confirmAlertCoreWithActiveHosts(core, bt.InputSource.Keyboard)
-                true
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: None,
-        focusable: not props.disabled,
-        scopeId: core.id,
-    }
-    kit.emitInteractivePart(attrs, cbs, props.children)
 end
 
-export type CancelProps<c> = {
+export type CancelProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    onCancel: Option<() -> Unit> = None
-    children: () -> c ! e
+    onCancel: () -> Unit = kit.noop
 }
 
-export fn Cancel<c>(props: CancelProps<c>) -> c ! {Ui, AlertDialogScope | e}
+export fn Cancel(
+    props: CancelProps,
+    children: () -> Unit ! {Ui, AlertDialogScope | e},
+) ! {Ui, AlertDialogScope | e}
     core = AlertDialogScope.core()
     cid = if props.id.len() > 0 then props.id else "{core.id}-cancel" end
-    if props.onCancel.isSome() then
-        core.cancelCallback = props.onCancel
-    end
+    core.cancelCallback = props.onCancel
     if not props.disabled then
         core.registerCancel(cid)
     end
-    attrs = kit.PartAttrs {
-        tag: "button",
-        slot: "alert-dialog-cancel",
-        id: cid,
-        className: props.class,
-        role: "button",
-        ariaLabel: props.ariaLabel,
-        ariaDisabled: props.disabled,
-        tabIndex: if props.disabled then None else Some(0) end,
-        disabled: props.disabled,
-        testId: props.testId,
-        extraAttrs: [("type", "button"), ("data-value", "cancel")],
-    }
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = cancelAlertCoreWithActiveHosts(core, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
-                ev.preventDefault()
-                _ = cancelAlertCoreWithActiveHosts(core, bt.InputSource.Keyboard)
-                true
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: None,
-        focusable: not props.disabled,
-        scopeId: core.id,
-    }
-    kit.emitInteractivePart(attrs, cbs, props.children)
+    if kit.needsPartTracking() then
+        attrs = kit.PartAttrs {
+            tag: "button",
+            slot: "alert-dialog-cancel",
+            id: cid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("data-value", "cancel")],
+        }
+        kit.emitPartLazy(attrs, do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = cancelAlertCoreWithActiveHosts(core, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                        ev.preventDefault()
+                        _ = cancelAlertCoreWithActiveHosts(core, bt.InputSource.Keyboard)
+                        true
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: None,
+                focusable: not props.disabled,
+                scopeId: core.id,
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-alert-dialog-cancel {props.class}" else "exp-alert-dialog-cancel" end
+        Ui.emitOpen("button", cls, cid)
+        children()
+        Ui.emitClose("button")
+    end
 end

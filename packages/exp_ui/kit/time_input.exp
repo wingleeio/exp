@@ -1,7 +1,9 @@
 -- exp/ui/kit/time_input: 100% portable TimeInput primitive with ClockTime formatting
--- & parsing, lexical TimeInputScope, 12h/24h locale mode (hour12), AM/PM toggle,
+-- & parsing, callee-supplied lexical TimeInputScope, unified state (defaultValue +
+-- value + bind + onValueChange), 12h/24h locale mode (hour12), AM/PM toggle,
 -- ArrowUp/Down wrap/step, ArrowLeft/Right segment navigation, FieldScope/FormScope
--- wiring, and AgentBridge action ("setTime"). Zero browser, DOM, or CSS assumptions.
+-- wiring, zero-allocation lazy fast paths, and AgentBridge action ("setTime").
+-- Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
 import bt = "../behaviors/types"
@@ -21,6 +23,10 @@ export fn clockTime(hour: Int, minute: Int, second: Int) -> ClockTime
     m = if minute < 0 then 0 else if minute > 59 then 59 else minute end
     s = if second < 0 then 0 else if second > 59 then 59 else second end
     ClockTime { hour: h, minute: m, second: s }
+end
+
+fn noopTimeChange(_v: Option<ClockTime>, _d: bt.ChangeDetails<String>)
+    ()
 end
 
 export fn isValidTime(hour: Int, minute: Int, second: Int) -> Bool
@@ -136,9 +142,9 @@ export type TimeInputConfig = {
     id: String = ""
     name: String = ""
     defaultValue: Option<ClockTime> = None
-    value: Option<ui.Signal<Option<ClockTime>>> = None
-    controlledValue: Option<() -> Option<ClockTime>> = None
-    onValueChange: Option<(Option<ClockTime>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<ClockTime>> = None
+    bind: Option<ui.Signal<Option<ClockTime>>> = None
+    onValueChange: (Option<ClockTime>, bt.ChangeDetails<String>) -> Unit = noopTimeChange
     hour12: Bool = false
     showSeconds: Bool = false
     minuteStep: Int = 1
@@ -167,10 +173,10 @@ end
 
 export fn timeInputController(cfg: TimeInputConfig) -> TimeInputController
     tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("time-input") end
-    st = kit.controlledOption(
+    st = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     mStep = if cfg.minuteStep > 0 and cfg.minuteStep <= 60 then cfg.minuteStep else 1 end
@@ -278,7 +284,9 @@ export fn TimeInputController.setTime(
             end
         None then ()
     end
-    kit.notifyAgentEvent(self.id, "timeChange", formatted)
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "timeChange", formatted)
+    end
     true
 end
 
@@ -441,10 +449,6 @@ handler TimeInputScopeHandler(ctrl: TimeInputController): TimeInputScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: TimeInputController) -> Handler<TimeInputScope>
-    TimeInputScopeHandler(ctrl)
-end
-
 fn focusActiveTimeSegment(ctrl: TimeInputController)
     use handle kit.activeFocusHost()
     _ = FocusHost.focusById(ctrl.segmentId(ctrl.activeSegment.peek()))
@@ -481,46 +485,48 @@ fn performTimeInputAction(ctrl: TimeInputController, req: kit.AgentActionReq) ->
 end
 
 fn registerTimeInputAgent(ctrl: TimeInputController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "time-input",
-        label: ctrl.label,
-        role: "group",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            valStr = match ctrl.peekTime() with
-                Some(t) then formatTime(t, ctrl.hour12, ctrl.showSeconds)
-                None then ""
-            end
-            [
-                "value": valStr,
-                "hour12": if ctrl.hour12 then "true" else "false" end,
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setTime", description: "Set time (HH:MM, HH:MM:SS, or H:MM AM/PM)", paramNames: ["time"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performTimeInputAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "time-input",
+            label: ctrl.label,
+            role: "group",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                valStr = match ctrl.peekTime() with
+                    Some(t) then formatTime(t, ctrl.hour12, ctrl.showSeconds)
+                    None then ""
+                end
+                [
+                    "value": valStr,
+                    "hour12": if ctrl.hour12 then "true" else "false" end,
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setTime", description: "Set time (HH:MM, HH:MM:SS, or H:MM AM/PM)", paramNames: ["time"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performTimeInputAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Parts: Root, Segment
 -- ============================================================================
 
-export type TimeInputRootProps<c> = {
+export type TimeInputRootProps = {
     id: String = ""
     name: String = ""
     controller: Option<TimeInputController> = None
     defaultValue: Option<ClockTime> = None
-    value: Option<ui.Signal<Option<ClockTime>>> = None
-    controlledValue: Option<() -> Option<ClockTime>> = None
-    onValueChange: Option<(Option<ClockTime>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<ClockTime>> = None
+    bind: Option<ui.Signal<Option<ClockTime>>> = None
+    onValueChange: (Option<ClockTime>, bt.ChangeDetails<String>) -> Unit = noopTimeChange
     hour12: Bool = false
     showSeconds: Bool = false
     minuteStep: Int = 1
@@ -531,10 +537,12 @@ export type TimeInputRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<TimeInputScope>) -> c ! e
 }
 
-export fn Root<c>(props: TimeInputRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: TimeInputRootProps,
+    children: () -> Unit ! {Ui, TimeInputScope | e},
+) ! {Ui | e}
     fieldOpt = field.currentField()
     effName = if props.name.len() > 0 then
         props.name
@@ -578,7 +586,7 @@ export fn Root<c>(props: TimeInputRootProps<c>) -> c ! {Ui | e}
                 name: effName,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 hour12: props.hour12,
                 showSeconds: props.showSeconds,
@@ -626,20 +634,24 @@ export fn Root<c>(props: TimeInputRootProps<c>) -> c ! {Ui | e}
             extraAttrs: extra,
         }
     end
-    scopeH = TimeInputScopeHandler(ctrl)
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    res = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle TimeInputScopeHandler(ctrl)
+            children()
+        end,
+    )
     registerTimeInputAgent(ctrl)
-    res
 end
 
 export type TimeSegmentProps = {
@@ -706,29 +718,34 @@ export fn Segment(props: TimeSegmentProps) ! {Ui, TimeInputScope}
             extraAttrs: extra,
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not ctrl.disabled.peek() then
-                ctrl.activeSegment.set(props.segment)
-                if props.segment == TimeSegment.DayPeriod then
-                    _ = ctrl.toggleDayPeriod(bt.InputSource.Mouse)
-                end
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handled = ctrl.handleKeyDown(props.segment, ev)
-            if handled then
-                focusActiveTimeSegment(ctrl)
-            end
-            handled
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
-    }
     txt = ctrl.segmentText(props.segment)
-    kit.emitInteractivePart(buildAttrs(), cbs, do
-        Ui.emitText(txt)
-    end)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not ctrl.disabled.peek() then
+                        ctrl.activeSegment.set(props.segment)
+                        if props.segment == TimeSegment.DayPeriod then
+                            _ = ctrl.toggleDayPeriod(bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handled = ctrl.handleKeyDown(props.segment, ev)
+                    if handled then
+                        focusActiveTimeSegment(ctrl)
+                    end
+                    handled
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            Ui.emitText(txt)
+        end,
+    )
 end

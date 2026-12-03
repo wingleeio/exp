@@ -1,0 +1,14 @@
+-- feature: p1.fn.lambdas_do_blocks
+-- expect-error: E0011
+
+type Cfg = {
+    a: Int = 0
+}
+
+fn take(_cfg: Cfg, body: () -> String) -> String
+    body()
+end
+
+export fn main() -> String
+    take { "hello", a: 1 }
+end

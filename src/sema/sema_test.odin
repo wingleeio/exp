@@ -339,7 +339,8 @@ end
 	testing.expect_value(t, e1.sema_ctx.module_sig_hash, e2.sema_ctx.module_sig_hash)
 	testing.expect(t, e1.sema_ctx.module_sig_hash != e3.sema_ctx.module_sig_hash)
 	for i := u32(1); i < e1.sema_ctx.fn_defs.count; i += 1 {
-		if !e1.sema_ctx.fn_defs.items[i].is_synth_default {
+		fd := e1.sema_ctx.fn_defs.items[i]
+		if !fd.is_synth_default && !fd.is_synth_hdl_ctor {
 			verify_sig_roundtrip(t, &e1.sema_ctx, Fn_Def_Id(i))
 		}
 	}
@@ -462,7 +463,7 @@ check_conformance_positive_list :: proc(
 		} else {
 			for i := u32(1); i < e.sema_ctx.fn_defs.count; i += 1 {
 				fd := e.sema_ctx.fn_defs.items[i]
-				if !fd.is_imported && fd.is_exported && !fd.is_synth_default {
+				if !fd.is_imported && fd.is_exported && !fd.is_synth_default && !fd.is_synth_hdl_ctor {
 					verify_sig_roundtrip(t, &e.sema_ctx, fd.id)
 				}
 			}
@@ -1039,4 +1040,586 @@ test_qualified_lookup_deduplicated_opaque_extern :: proc(t: ^testing.T) {
 	td_a, ok_a := find_imported_type(&eapp.sema_ctx, base.Module_Id(2), sym)
 	td_b, ok_b := find_imported_type(&eapp.sema_ctx, base.Module_Id(3), sym)
 	testing.expect(t, ok_a && ok_b && td_a == td_b)
+}
+
+@(test)
+test_fix1_implicit_row_sharing :: proc(t: ^testing.T) {
+	good := `
+effect Ui
+    emit(s: String) -> ()
+end
+effect Scope
+    current() -> String
+end
+type ServeOpts = {
+    handler: (Int) -> Int ! {Async | e}
+}
+export fn root(label: String, children: () -> () ! {Ui, Scope | e}) -> () ! {Ui | e}
+    handle
+        children()
+    with
+        Scope.current() => label
+    end
+end
+export fn serve(opts: { handler: (Int) -> Int ! {Async | e} }) -> Int ! {Async | e}
+    opts.handler(1)
+end
+export fn explicitRow<e>(f: () -> Int ! {Ui | e}) -> Int ! {Ui | e}
+    f()
+end
+export fn explicitErr<e>(f: () -> Int ! {Fail<e>}) -> Int ! {Fail<e>}
+    f()
+end
+export fn run() -> () ! {Ui}
+    root("a", do
+        Ui.emit(Scope.current())
+    end)
+end
+`
+	e: Sema_Test_Env
+	testing.expect(t, env_init(&e, good))
+	defer env_destroy(t, &e)
+	p_ok, c_ok, _, vres := run_check_and_lower(&e, good, base.Module_Id(1), "fix1_ok")
+	testing.expect(t, p_ok && c_ok && vres.ok)
+}
+
+@(test)
+test_fix1_open_row_soundness_negatives :: proc(t: ^testing.T) {
+	bad_leak := `
+effect Ui
+    emit(s: String) -> ()
+end
+export fn bad(children: () -> () ! {Ui | e}) -> () ! {Ui}
+    children()
+end
+`
+	expect_error_code(t, bad_leak, .E0046_Unhandled_Effect, "fix1_bad_leak")
+
+	bad_extra := `
+effect Ui
+    emit(s: String) -> ()
+end
+effect Secret
+    boom() -> ()
+end
+export fn bad(children: () -> () ! {Ui | e}) -> () ! {Ui | e}
+    children()
+    Secret.boom()
+end
+`
+	expect_error_code(t, bad_extra, .E0046_Unhandled_Effect, "fix1_bad_extra")
+
+	bad_mismatch := `
+effect Ui
+    emit(s: String) -> ()
+end
+export fn bad(a: () -> () ! {Ui | e1}, b: () -> () ! {Ui | e2}) -> () ! {Ui | e1}
+    b()
+end
+`
+	expect_error_code(t, bad_mismatch, .E0046_Unhandled_Effect, "fix1_bad_mismatch")
+
+	bad_err_leak := `
+export fn bad(f: () -> Int ! {Fail<e>}) -> Int
+    f()
+end
+`
+	expect_error_code(t, bad_err_leak, .E0046_Unhandled_Effect, "fix1_bad_err_leak")
+}
+
+@(test)
+test_fix2_closure_residual_handler_capture :: proc(t: ^testing.T) {
+	src := `
+effect Sessions
+    who(tok: String) -> String
+end
+effect ProjectRepo
+    count() -> Int
+end
+effect Auth
+    user() -> String
+end
+effect Projects
+    total() -> Int
+end
+handler SessionAuth(tok: String): Auth
+    fn user()
+        Sessions.who(tok)
+    end
+end
+handler LiveProjects: Projects
+    fn total()
+        ProjectRepo.count()
+    end
+end
+fn runCb(f: () -> Int ! e) -> Int ! e
+    f()
+end
+export fn handleReq(tok: String) -> Int ! {Sessions, ProjectRepo}
+    runCb(do
+        use handle SessionAuth(tok), LiveProjects
+        _ = Auth.user()
+        Projects.total()
+    end)
+end
+`
+	e: Sema_Test_Env
+	testing.expect(t, env_init(&e, src))
+	defer env_destroy(t, &e)
+	p_ok, c_ok, mod, vres := run_check_and_lower(&e, src, base.Module_Id(1), "fix2_cap")
+	testing.expect(t, p_ok && c_ok && vres.ok)
+	sess_sym, _ := base.intern_string(&e.interner, "Sessions")
+	repo_sym, _ := base.intern_string(&e.interner, "ProjectRepo")
+	sess_id, _ := find_eff_def(&e.sema_ctx, sess_sym)
+	repo_id, _ := find_eff_def(&e.sema_ctx, repo_sym)
+	saw_sess, saw_repo := false, false
+	for u in buf_slice(&e.sema_ctx.closure_eff_uses) {
+		if u.eff_def == sess_id {
+			saw_sess = true
+		}
+		if u.eff_def == repo_id {
+			saw_repo = true
+		}
+	}
+	testing.expect(t, saw_sess && saw_repo)
+	found_clos_with_caps := false
+	for i := 1; i < len(mod.ops); i += 1 {
+		if mod.ops[i] == .Closure_New {
+			ex := mod.data[i].a
+			cnt := mod.extra[ex + 1]
+			if cnt >= 3 {
+				found_clos_with_caps = true
+			}
+		}
+	}
+	testing.expect(t, found_clos_with_caps)
+}
+
+@(test)
+test_fix3_canonical_cross_module_eff_order :: proc(t: ^testing.T) {
+	io_alloc := runtime.default_allocator()
+	intr: base.String_Interner
+	base.interner_init(&intr, io_alloc)
+	defer base.interner_destroy(&intr)
+
+	m_a_src := "export effect Zeta\n    z() -> Int\nend\n"
+	m_b_src := "export effect Alpha\n    a() -> Int\nend\n"
+	m_c_src := "import b = \"./b\"\nimport a = \"./a\"\n" +
+		"export fn both() -> Int ! {Zeta, Alpha}\n    Zeta.z() + Alpha.a()\nend\n"
+	m_d_src := "import a = \"./a\"\nimport b = \"./b\"\n" +
+		"export fn both() -> Int ! {Alpha, Zeta}\n    Alpha.a() + Zeta.z()\nend\n"
+
+	ea, eb, ec, ed: Sema_Test_Env
+	testing.expect(t, env_init(&ea, m_a_src, &intr))
+	defer env_destroy(t, &ea, true, false)
+	pa, ca, _, va := run_check_and_lower(&ea, m_a_src, base.Module_Id(2), "mod_z", nil, &intr, true)
+	testing.expect(t, pa && ca && va.ok)
+	testing.expect(t, env_init(&eb, m_b_src, &intr))
+	defer env_destroy(t, &eb, true, false)
+	pb, cb, _, vb := run_check_and_lower(&eb, m_b_src, base.Module_Id(3), "mod_a", nil, &intr, true)
+	testing.expect(t, pb && cb && vb.ok)
+
+	imps := [?]Imported_Module{
+		{path = "./a", module_id = base.Module_Id(2), sema_ctx = &ea.sema_ctx},
+		{path = "./b", module_id = base.Module_Id(3), sema_ctx = &eb.sema_ctx},
+	}
+	testing.expect(t, env_init(&ec, m_c_src, &intr))
+	defer env_destroy(t, &ec, true, false)
+	pc, cc, _, vc := run_check_and_lower(&ec, m_c_src, base.Module_Id(4), "c", imps[:], &intr, true)
+	testing.expect(t, pc && cc && vc.ok)
+	testing.expect(t, env_init(&ed, m_d_src, &intr))
+	defer env_destroy(t, &ed, true, false)
+	pd, cd, _, vd := run_check_and_lower(&ed, m_d_src, base.Module_Id(5), "d", imps[:], &intr, true)
+	testing.expect(t, pd && cd && vd.ok)
+
+	both_sym, _ := base.intern_string(&intr, "both")
+	fc, ok_fc := find_local_fn_def(&ec.sema_ctx, both_sym)
+	fd, ok_fd := find_local_fn_def(&ed.sema_ctx, both_sym)
+	testing.expect(t, ok_fc && ok_fd)
+	fdc := ec.sema_ctx.fn_defs.items[u32(fc)]
+	fdd := ed.sema_ctx.fn_defs.items[u32(fd)]
+	testing.expect_value(t, fdc.eff_caps_len, u16(2))
+	testing.expect_value(t, fdd.eff_caps_len, u16(2))
+	c_e0 := ec.sema_ctx.fn_eff_caps.items[fdc.eff_caps_start].eff_def
+	d_e0 := ed.sema_ctx.fn_eff_caps.items[fdd.eff_caps_start].eff_def
+	c0 := ec.sema_ctx.eff_defs.items[u32(c_e0)].name
+	d0 := ed.sema_ctx.eff_defs.items[u32(d_e0)].name
+	testing.expect_value(t, get_sym_text(&ec.sema_ctx, c0), "Alpha")
+	testing.expect_value(t, get_sym_text(&ed.sema_ctx, d0), "Alpha")
+}
+
+@(test)
+test_fix3_latent_caps_nested_isolation_and_diag :: proc(t: ^testing.T) {
+	nested := `
+effect Ui
+    emit(s: String) -> ()
+end
+effect Scope
+    tag() -> String
+end
+export fn root(label: String, children: () -> () ! {Ui, Scope | e}) -> () ! {Ui | e}
+    handle
+        children()
+    with
+        Scope.tag() => label
+    end
+end
+export fn app() -> () ! {Ui}
+    root("outer", do
+        Ui.emit(Scope.tag())
+        root("inner", do
+            Ui.emit(Scope.tag())
+        end)
+    end)
+    use root("use_outer")
+    use root("use_inner")
+    Ui.emit(Scope.tag())
+end
+`
+	en: Sema_Test_Env
+	testing.expect(t, env_init(&en, nested))
+	defer env_destroy(t, &en)
+	pn, cn, mod, vn := run_check_and_lower(&en, nested, base.Module_Id(1), "fix3_nested")
+	testing.expect(t, pn && cn && vn.ok)
+	saw_indirect_with_2_caps := false
+	saw_zero_env_latent_clos := false
+	for i := 1; i < len(mod.ops); i += 1 {
+		if mod.ops[i] == .Call_Indirect && mod.extra[mod.data[i].a + 1] == 2 {
+			saw_indirect_with_2_caps = true
+		}
+		if mod.ops[i] == .Closure_New {
+			envc := mod.extra[mod.data[i].a + 1]
+			cfn := mod.funcs[mod.data[i].b]
+			if envc == 0 && cfn.cap_params_len == 2 {
+				saw_zero_env_latent_clos = true
+			}
+		}
+	}
+	testing.expect(t, saw_indirect_with_2_caps && saw_zero_env_latent_clos)
+}
+
+@(test)
+test_fix3_effect_mismatch_diag :: proc(t: ^testing.T) {
+	bad_diag := `
+effect Ui
+    emit(s: String) -> ()
+end
+effect Secret
+    boom() -> ()
+end
+fn takeUi(f: () -> () ! {Ui}) -> () ! {Ui}
+    f()
+end
+export fn bad() -> () ! {Ui}
+    takeUi(do Secret.boom() end)
+end
+`
+	ebad: Sema_Test_Env
+	testing.expect(t, env_init(&ebad, bad_diag))
+	defer env_destroy(t, &ebad)
+	_, cbad, _, _ := run_check_and_lower(
+		&ebad, bad_diag, base.Module_Id(1), "fix3_diag", nil, nil, false,
+	)
+	testing.expect(t, !cbad)
+	saw_eff_msg := false
+	for dg in base.get_diagnostics(&ebad.diags) {
+		if dg.code == .E0046_Unhandled_Effect && strings.contains(dg.message, "effect") {
+			saw_eff_msg = true
+		}
+	}
+	testing.expect(t, saw_eff_msg)
+}
+
+@(test)
+test_fix4_bidirectional_op_effects_lowering :: proc(t: ^testing.T) {
+	src := `
+enum AppErr
+    Denied
+end
+effect Auth
+    user() -> String
+end
+effect Projects
+    create(name: String) -> String ! {Auth, Async, Fail<AppErr>}
+end
+handler LiveProjects: Projects
+    fn create(name)
+        u = Auth.user()
+        "{u}:{name}"
+    end
+end
+export fn runNamed() -> String ! {Auth, Async, Fail<AppErr>}
+    use handle LiveProjects
+    Projects.create("demo")
+end
+export fn runInline() -> String ! {Auth, Async, Fail<AppErr>}
+    handle
+        Projects.create("inline")
+    with
+        Projects.create(name) => "{Auth.user()}:{name}"
+    end
+end
+`
+	e: Sema_Test_Env
+	testing.expect(t, env_init(&e, src))
+	defer env_destroy(t, &e)
+	p_ok, c_ok, mod, vres := run_check_and_lower(&e, src, base.Module_Id(1), "fix4_bidir")
+	testing.expect(t, p_ok && c_ok && vres.ok)
+	perf_2_args := 0
+	for i := 1; i < len(mod.ops); i += 1 {
+		if mod.ops[i] == .Perform_Service {
+			ex := mod.data[i].a
+			argc := mod.extra[ex + 1]
+			if argc == 2 {
+				perf_2_args += 1
+			}
+		}
+	}
+	testing.expect(t, perf_2_args >= 2)
+	clause_2_params := 0
+	for h in mod.handlers {
+		for ci := u32(0); ci < u32(h.clauses_len); ci += 1 {
+			cl := mod.handler_clauses[h.clauses_start + ci]
+			fn_d := mod.funcs[u32(cl.clause_fn)]
+			if fn_d.params_len == 2 {
+				clause_2_params += 1
+			}
+		}
+	}
+	testing.expect(t, clause_2_params >= 2)
+}
+
+@(private = "file")
+verify_fix5_ir :: proc(
+	t: ^testing.T,
+	s_api: ^Sema,
+	mod_api: ^core_ir.Core_Module,
+	mod_app: ^core_ir.Core_Module,
+) {
+	found_hdl_export := false
+	for ex in mod_api.exports {
+		if ex.kind == .Func && get_sym_text(s_api, ex.name) == "$hdl_LiveAuth" {
+			f := mod_api.funcs[u32(ex.func_id)]
+			testing.expect_value(t, f.params_len, u16(1))
+			testing.expect_value(t, f.cap_params_len, u16(1))
+			found_hdl_export = true
+		}
+	}
+	testing.expect(t, found_hdl_export)
+	found_ext_hdl_call, found_use_perf := false, false
+	for i := 1; i < len(mod_app.ops); i += 1 {
+		if mod_app.ops[i] == .Call_Extern && mod_app.extra[mod_app.data[i].a] == 2 {
+			found_ext_hdl_call = true
+		}
+		if mod_app.ops[i] == .Perform_Service && mod_app.extra[mod_app.data[i].a + 1] == 2 {
+			found_use_perf = true
+		}
+	}
+	testing.expect(t, found_ext_hdl_call && found_use_perf)
+}
+
+@(test)
+test_fix5_use_effect_op_and_cross_module_handler :: proc(t: ^testing.T) {
+	io_alloc := runtime.default_allocator()
+	intr: base.String_Interner
+	base.interner_init(&intr, io_alloc)
+	defer base.interner_destroy(&intr)
+
+	api_src := `
+export effect Store
+    get() -> Int
+end
+export effect Auth
+    who() -> Int
+end
+export effect Runner
+    logs(id: String, cb: (String) -> () ! {Async | e}) -> () ! {Async | e}
+end
+export handler LiveAuth(prefix: Int): Auth
+    fn who()
+        prefix + Store.get()
+    end
+end
+`
+	app_src := `
+import api = "./api"
+export fn runUseOp() -> () ! {Runner, Async}
+    use line = Runner.logs("job1")
+    _ = line
+    ()
+end
+export fn runQualUseOp() -> () ! {Runner, Async}
+    use line = api.Runner.logs("job2")
+    _ = line
+    ()
+end
+export fn runCrossModHandler() -> Int ! {Store}
+    use handle api.LiveAuth(10)
+    Auth.who()
+end
+export fn runFirstClassHandler() -> Handler<Auth> ! {Store}
+    api.LiveAuth(5)
+end
+`
+	e_api, e_app: Sema_Test_Env
+	testing.expect(t, env_init(&e_api, api_src, &intr))
+	defer env_destroy(t, &e_api, true, false)
+	p1, c1, mod_api, v1 := run_check_and_lower(
+		&e_api, api_src, base.Module_Id(2), "api", nil, &intr, true,
+	)
+	testing.expect(t, p1 && c1 && v1.ok)
+
+	imps := [?]Imported_Module{
+		{path = "./api", module_id = base.Module_Id(2), sema_ctx = &e_api.sema_ctx},
+	}
+	testing.expect(t, env_init(&e_app, app_src, &intr))
+	defer env_destroy(t, &e_app, true, false)
+	p2, c2, mod_app, v2 := run_check_and_lower(
+		&e_app, app_src, base.Module_Id(3), "app", imps[:], &intr, true,
+	)
+	testing.expect(t, p2 && c2 && v2.ok)
+	verify_fix5_ir(t, &e_api.sema_ctx, &mod_api, &mod_app)
+}
+
+@(private = "file")
+test_mq_wr_str :: proc(b: ^base.Byte_Builder, s: string) {
+	v := u32(len(s))
+	hdr := [4]u8{u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24)}
+	_ = base.push_bytes(b, hdr[:])
+	if len(s) > 0 {
+		_ = base.push_string(b, s)
+	}
+}
+
+@(private = "file")
+test_mq_rd_u32 :: proc(buf: []u8, pos: ^u32) -> u32 {
+	v := u32(buf[pos^]) | (u32(buf[pos^ + 1]) << 8) |
+		(u32(buf[pos^ + 2]) << 16) | (u32(buf[pos^ + 3]) << 24)
+	pos^ += 4
+	return v
+}
+
+@(private = "file")
+test_mq_rd_str :: proc(buf: []u8, pos: ^u32) -> string {
+	n := test_mq_rd_u32(buf, pos)
+	s := string(buf[pos^ : pos^ + n])
+	pos^ += n
+	return s
+}
+
+@(private = "file")
+verify_fix6_queries :: proc(t: ^testing.T, s_app: ^Sema, io_alloc: mem.Allocator) {
+	req, out, req2, out2: base.Byte_Builder
+	base.builder_init(&req, io_alloc)
+	base.builder_init(&out, io_alloc)
+	base.builder_init(&req2, io_alloc)
+	base.builder_init(&out2, io_alloc)
+	defer {
+		base.builder_destroy(&req)
+		base.builder_destroy(&out)
+		base.builder_destroy(&req2)
+		base.builder_destroy(&out2)
+	}
+	_ = base.push_byte(&req, 3)
+	test_mq_wr_str(&req, "defs.ApiErr")
+	q1 := transmute([]u8)base.get_builder_string(&req)
+	testing.expect_value(t, handle_macro_sema_query(s_app, q1, &out), u8(0))
+	b := transmute([]u8)base.get_builder_string(&out)
+	pos: u32 = 0
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "ApiErr")
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "enum")
+	_ = test_mq_rd_str(b, &pos)
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(0))
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(0))
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(2))
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "NotFound")
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(0))
+	pos += 1
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(1))
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "httpStatus")
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "404")
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(1))
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "id")
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "String")
+	pos += 1
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(0))
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "Forbidden")
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(1))
+	pos += 1
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(1))
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "httpStatus")
+	testing.expect_value(t, test_mq_rd_str(b, &pos), "403")
+	testing.expect_value(t, test_mq_rd_u32(b, &pos), u32(0))
+
+	_ = base.push_byte(&req2, 4)
+	test_mq_wr_str(&req2, "defs.Users")
+	q2 := transmute([]u8)base.get_builder_string(&req2)
+	testing.expect_value(t, handle_macro_sema_query(s_app, q2, &out2), u8(0))
+	eb := transmute([]u8)base.get_builder_string(&out2)
+	epos: u32 = 0
+	testing.expect_value(t, test_mq_rd_str(eb, &epos), "Users")
+	testing.expect_value(t, test_mq_rd_u32(eb, &epos), u32(1))
+	testing.expect_value(t, test_mq_rd_str(eb, &epos), "api")
+	testing.expect(t, strings.contains(test_mq_rd_str(eb, &epos), "/v1"))
+	testing.expect_value(t, test_mq_rd_u32(eb, &epos), u32(1))
+	testing.expect_value(t, test_mq_rd_str(eb, &epos), "get")
+	testing.expect_value(t, test_mq_rd_str(eb, &epos), "Int")
+	erow := test_mq_rd_str(eb, &epos)
+	testing.expect(t, strings.contains(erow, "Async") && strings.contains(erow, "ApiErr"))
+	testing.expect_value(t, test_mq_rd_u32(eb, &epos), u32(1))
+	testing.expect_value(t, test_mq_rd_str(eb, &epos), "route")
+	testing.expect(t, strings.contains(test_mq_rd_str(eb, &epos), "GET"))
+	testing.expect_value(t, test_mq_rd_u32(eb, &epos), u32(1))
+	testing.expect_value(t, test_mq_rd_str(eb, &epos), "id")
+	testing.expect_value(t, test_mq_rd_str(eb, &epos), "String")
+}
+
+@(test)
+test_fix6_macro_sema_queries_ctors_and_effect_info :: proc(t: ^testing.T) {
+	io_alloc := runtime.default_allocator()
+	intr: base.String_Interner
+	base.interner_init(&intr, io_alloc)
+	defer base.interner_destroy(&intr)
+
+	defs_src := `
+#macro(kind: "inert", targets: ["ctor"])
+export fn httpStatus(code: Int)
+end
+#macro(kind: "inert", targets: ["effect"])
+export fn api(prefix: String)
+end
+#macro(kind: "inert", targets: ["effect_op"])
+export fn route(method: String, path: String)
+end
+export enum ApiErr
+    #httpStatus(404)
+    NotFound(id: String)
+    #httpStatus(403)
+    Forbidden
+end
+#api(prefix: "/v1")
+export effect Users
+    #route(method: "GET", path: "/{id}")
+    get(id: String) -> Int ! {Async, Fail<ApiErr>}
+end
+`
+	app_src := "import defs = \"./defs\"\nexport fn ok() -> Int\n    1\nend\n"
+	e_defs, e_app: Sema_Test_Env
+	testing.expect(t, env_init(&e_defs, defs_src, &intr))
+	defer env_destroy(t, &e_defs, true, false)
+	p1, c1, _, v1 := run_check_and_lower(
+		&e_defs, defs_src, base.Module_Id(2), "defs", nil, &intr, true,
+	)
+	testing.expect(t, p1 && c1 && v1.ok)
+
+	imps := [?]Imported_Module{
+		{path = "./defs", module_id = base.Module_Id(2), sema_ctx = &e_defs.sema_ctx},
+	}
+	testing.expect(t, env_init(&e_app, app_src, &intr))
+	defer env_destroy(t, &e_app, true, false)
+	p2, c2, _, v2 := run_check_and_lower(
+		&e_app, app_src, base.Module_Id(3), "app", imps[:], &intr, true,
+	)
+	testing.expect(t, p2 && c2 && v2.ok)
+	verify_fix6_queries(t, &e_app.sema_ctx, io_alloc)
 }

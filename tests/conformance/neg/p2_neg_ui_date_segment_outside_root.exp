@@ -1,0 +1,10 @@
+-- feature: p2.eff.lexical_tunneling
+-- expect-error: E0046
+
+import ui = "exp/ui"
+import date_input = "exp/ui/kit/date_input"
+
+#ui.component
+export fn OrphanDateSegment() ! {Ui}
+    date_input.Segment { segment: date_input.DateSegment.Year }
+end

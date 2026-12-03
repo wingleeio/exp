@@ -42,6 +42,8 @@ Ctor_Def :: struct {
 	fields_len:       u16,
 	has_named_fields: bool,
 	span:             base.Byte_Span,
+	attrs_start:      u32,
+	attrs_len:        u16,
 }
 
 Type_Def :: struct {
@@ -114,22 +116,27 @@ Eff_Op_Def :: struct {
 	ret_type:     base.Type_Id,
 	effect_row:   base.Row_Id,
 	error_row:    base.Row_Id,
+	attrs_start:  u32,
+	attrs_len:    u16,
 }
 
 Eff_Def :: struct {
-	id:            Eff_Def_Id,
-	name:          base.Str_Id,
-	ast_node:      base.Node_Id,
-	span:          base.Byte_Span,
-	origin_module: base.Module_Id,
-	is_exported:   bool,
-	is_imported:   bool,
-	is_builtin:    bool,
-	tparams_start: u32,
-	tparams_len:   u16,
-	ops_start:     u32,
-	ops_len:       u16,
-	core_eff_id:   base.Effect_Id,
+	id:              Eff_Def_Id,
+	name:            base.Str_Id,
+	ast_node:        base.Node_Id,
+	span:            base.Byte_Span,
+	origin_module:   base.Module_Id,
+	origin_mod_name: base.Str_Id,
+	is_exported:     bool,
+	is_imported:     bool,
+	is_builtin:      bool,
+	tparams_start:   u32,
+	tparams_len:     u16,
+	ops_start:       u32,
+	ops_len:         u16,
+	core_eff_id:     base.Effect_Id,
+	attrs_start:     u32,
+	attrs_len:       u16,
 }
 
 Hdl_Clause_Def :: struct {
@@ -185,6 +192,7 @@ Hdl_Def :: struct {
 	is_exported:       bool,
 	is_imported:       bool,
 	is_checked:        bool,
+	ctor_fn:           Fn_Def_Id,
 	core_hdl_id:       base.Handler_Id,
 	core_ret_fn:       base.Func_Id,
 }
@@ -269,6 +277,11 @@ Closure_Eff_Use :: struct {
 	span:         base.Byte_Span,
 }
 
+Closure_Latent_Eff :: struct {
+	closure_node: base.Node_Id,
+	eff_def:      Eff_Def_Id,
+}
+
 Fn_Eff_Cap :: struct {
 	eff_def:       Eff_Def_Id,
 	eff_type:      base.Type_Id,
@@ -309,6 +322,8 @@ Fn_Def :: struct {
 	is_method:          bool,
 	is_static_fn:       bool,
 	is_synth_default:   bool,
+	is_synth_hdl_ctor:  bool,
+	synth_hdl_id:       Hdl_Def_Id,
 	has_recursive_call: bool,
 	has_type_annots:    bool,
 	has_eff_annot:      bool,
@@ -546,6 +561,8 @@ Scope_Frame :: struct {
 	async_scope_err:    base.Row_Id,
 	handle_plan_idx:    u32,
 	scrutinee_local:    Local_Sym,
+	latent_effs_start:  u32,
+	latent_effs_len:    u16,
 }
 
 Root_Spawn_Check :: struct {
@@ -706,19 +723,21 @@ Sema :: struct {
 	abil_methods:     Dyn_Buf(Abil_Method_Def),
 	abil_method_ps:   Dyn_Buf(base.Type_Id),
 	abil_impls:       Dyn_Buf(Abil_Impl_Def),
-	eff_defs:         Dyn_Buf(Eff_Def),
-	eff_ops:          Dyn_Buf(Eff_Op_Def),
-	eff_op_params:    Dyn_Buf(base.Type_Id),
-	hdl_defs:         Dyn_Buf(Hdl_Def),
-	hdl_clauses:      Dyn_Buf(Hdl_Clause_Def),
-	hdl_target_args:  Dyn_Buf(base.Type_Id),
-	hdl_req_caps:     Dyn_Buf(Eff_Def_Id),
-	handle_plans:     Dyn_Buf(Handle_Plan),
-	handle_binds:     Dyn_Buf(Handle_Bind_Plan),
-	handle_wires:     Dyn_Buf(Handle_Wire_Dep),
-	inline_clauses:   Dyn_Buf(Inline_Clause_Plan),
-	escape_sites:     Dyn_Buf(Escape_Site),
-	closure_eff_uses: Dyn_Buf(Closure_Eff_Use),
+	eff_defs:            Dyn_Buf(Eff_Def),
+	eff_ops:             Dyn_Buf(Eff_Op_Def),
+	eff_op_params:       Dyn_Buf(base.Type_Id),
+	eff_op_param_names:  Dyn_Buf(base.Str_Id),
+	hdl_defs:            Dyn_Buf(Hdl_Def),
+	hdl_clauses:         Dyn_Buf(Hdl_Clause_Def),
+	hdl_target_args:     Dyn_Buf(base.Type_Id),
+	hdl_req_caps:        Dyn_Buf(Eff_Def_Id),
+	handle_plans:        Dyn_Buf(Handle_Plan),
+	handle_binds:        Dyn_Buf(Handle_Bind_Plan),
+	handle_wires:        Dyn_Buf(Handle_Wire_Dep),
+	inline_clauses:      Dyn_Buf(Inline_Clause_Plan),
+	escape_sites:        Dyn_Buf(Escape_Site),
+	closure_eff_uses:    Dyn_Buf(Closure_Eff_Use),
+	closure_latent_effs: Dyn_Buf(Closure_Latent_Eff),
 	fn_eff_caps:         Dyn_Buf(Fn_Eff_Cap),
 	affine_moves:        Dyn_Buf(Affine_Move_Site),
 	root_spawn_checks:   Dyn_Buf(Root_Spawn_Check),
@@ -817,6 +836,7 @@ build_local_str_map :: proc(s: ^Sema) -> bool {
 init_phase2_tables :: proc(s: ^Sema) -> bool {
 	buf_init(&s.attr_metas)
 	buf_init(&s.eff_op_params)
+	buf_init(&s.eff_op_param_names)
 	buf_init(&s.hdl_clauses)
 	buf_init(&s.hdl_target_args)
 	buf_init(&s.hdl_req_caps)
@@ -826,6 +846,7 @@ init_phase2_tables :: proc(s: ^Sema) -> bool {
 	buf_init(&s.inline_clauses)
 	buf_init(&s.escape_sites)
 	buf_init(&s.closure_eff_uses)
+	buf_init(&s.closure_latent_effs)
 	buf_init(&s.fn_eff_caps)
 	buf_init(&s.affine_moves)
 	buf_init(&s.root_spawn_checks)
@@ -840,6 +861,7 @@ init_phase2_tables :: proc(s: ^Sema) -> bool {
 destroy_phase2_tables :: proc(s: ^Sema, c: mem.Allocator) {
 	buf_destroy(&s.attr_metas, c)
 	buf_destroy(&s.eff_op_params, c)
+	buf_destroy(&s.eff_op_param_names, c)
 	buf_destroy(&s.hdl_clauses, c)
 	buf_destroy(&s.hdl_target_args, c)
 	buf_destroy(&s.hdl_req_caps, c)
@@ -849,6 +871,7 @@ destroy_phase2_tables :: proc(s: ^Sema, c: mem.Allocator) {
 	buf_destroy(&s.inline_clauses, c)
 	buf_destroy(&s.escape_sites, c)
 	buf_destroy(&s.closure_eff_uses, c)
+	buf_destroy(&s.closure_latent_effs, c)
 	buf_destroy(&s.fn_eff_caps, c)
 	buf_destroy(&s.affine_moves, c)
 	buf_destroy(&s.root_spawn_checks, c)
@@ -1306,6 +1329,8 @@ emit_unify_diag :: proc(s: ^Sema, res: Unify_Result, span: base.Byte_Span) {
 		emit_sema_error(s, .E0040_Arity_Mismatch, span, "arity mismatch")
 	case .Linearity_Conflict:
 		emit_sema_error(s, .E0049_Multi_Shot_Affine_Violation, span, "multi-shot linearity conflict")
+	case .Effect_Mismatch:
+		emit_sema_error(s, .E0046_Unhandled_Effect, span, "effect row mismatch")
 	case .Ctor_Set_Conflict:
 		emit_sema_error(s, .E0046_Unhandled_Effect, span, "error constructor set conflict")
 	case .Unify_Steps_Exceeded:

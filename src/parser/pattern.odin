@@ -432,7 +432,7 @@ convert_record_lhs_to_pattern :: proc(p: ^Parser, expr: base.Node_Id) -> (base.N
 @(private = "file")
 convert_call_lhs_to_pattern :: proc(p: ^Parser, expr: base.Node_Id) -> (base.Node_Id, bool) {
 	data := ast.ast_get_data(p.ast_mod, expr)
-	if data.b <= data.a {
+	if data.b <= data.a || .Is_Trailing_Do in ast.ast_get_flags(p.ast_mod, expr) {
 		emit_error(p, .E0018_Invalid_Assignment_Target, node_span(p, expr), "invalid assignment target")
 		return emit_error_node(p, node_span(p, expr)), false
 	}

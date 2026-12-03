@@ -1,0 +1,11 @@
+-- feature: p1.fn.lambdas_do_blocks
+-- expect-error: E0078
+-- expect-error: only 'Unit' (components) and 'String' (text) are valid UI children
+
+import ui = "exp/ui"
+import button = "exp/ui/kit/button"
+
+#ui.component
+export fn BadIntChild() ! {Ui}
+    button.Root { 42 }
+end

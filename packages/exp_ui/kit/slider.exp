@@ -116,6 +116,10 @@ fn normalizeValues(raw: List<Float>, minV: Float, maxV: Float, stepV: Float) -> 
     out
 end
 
+fn noopChangeListFloat(_v: List<Float>, _d: bt.ChangeDetails<String>)
+    ()
+end
+
 export type SliderConfig = {
     id: String = ""
     name: String = ""
@@ -125,10 +129,10 @@ export type SliderConfig = {
     largeStep: Float = 10.0
     minStepsBetweenThumbs: Int = 0
     defaultValue: List<Float> = [0.0]
-    value: Option<ui.Signal<List<Float>>> = None
-    controlledValue: Option<() -> List<Float>> = None
-    onValueChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
-    onValueCommit: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<Float>> = None
+    bind: Option<ui.Signal<List<Float>>> = None
+    onValueChange: (List<Float>, bt.ChangeDetails<String>) -> Unit = noopChangeListFloat
+    onValueCommit: (List<Float>, bt.ChangeDetails<String>) -> Unit = noopChangeListFloat
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     disabled: Bool = false
@@ -147,7 +151,7 @@ export struct SliderController
     orientation: bt.Orientation
     dir: bt.Direction
     state: kit.ControlledList<Float>
-    onValueCommit: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit>
+    onValueCommit: (List<Float>, bt.ChangeDetails<String>) -> Unit
     disabled: ui.Signal<Bool>
     readOnly: ui.Signal<Bool>
     dragging: ui.Signal<Bool>
@@ -163,10 +167,10 @@ export fn sliderController(cfg: SliderConfig) -> SliderController
     effStep = if cfg.step > 0.0 then cfg.step else 1.0 end
     effLarge = if cfg.largeStep > 0.0 then cfg.largeStep else effStep * 10.0 end
     initVals = normalizeValues(cfg.defaultValue, effMin, effMax, effStep)
-    st = kit.controlledList(
+    st = kit.resolveState(
         initVals,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     dragAxis = match cfg.orientation with
@@ -460,11 +464,8 @@ export fn SliderController.endDrag(
     ok = self.setThumbValue(idx, val, SliderReason.Drag, bt.InputSource.Mouse)
     self.dragging.set(false)
     self.activeThumb.set(None)
-    match self.onValueCommit with
-        Some(cb) then
-            cb(self.state.peek(), bt.changeDetails("drag", bt.InputSource.Mouse))
-        None then ()
-    end
+    cb = self.onValueCommit
+    cb(self.state.peek(), bt.changeDetails("drag", bt.InputSource.Mouse))
     ok
 end
 
@@ -526,10 +527,6 @@ handler SliderScopeHandler(ctrl: SliderController): SliderScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: SliderController) -> Handler<SliderScope>
-    SliderScopeHandler(ctrl)
-end
-
 fn parseFloatArgs(args: List<String>) -> Option<List<Float>>
     out: List<Float> = []
     for raw in args do
@@ -578,33 +575,35 @@ fn performSliderAction(ctrl: SliderController, req: kit.AgentActionReq) -> kit.A
 end
 
 fn registerSliderAgent(ctrl: SliderController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "slider",
-        label: ctrl.label,
-        role: "slider",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            [
-                "value": formatSliderValues(ctrl.peekValues()),
-                "min": formatSliderNumber(ctrl.min),
-                "max": formatSliderNumber(ctrl.max),
-                "step": formatSliderNumber(ctrl.step),
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Set slider value or range values", paramNames: ["value"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performSliderAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "slider",
+            label: ctrl.label,
+            role: "slider",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                [
+                    "value": formatSliderValues(ctrl.peekValues()),
+                    "min": formatSliderNumber(ctrl.min),
+                    "max": formatSliderNumber(ctrl.max),
+                    "step": formatSliderNumber(ctrl.step),
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Set slider value or range values", paramNames: ["value"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performSliderAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
-export type SliderRootProps<c> = {
+export type SliderRootProps = {
     id: String = ""
     name: String = ""
     min: Float = 0.0
@@ -613,10 +612,10 @@ export type SliderRootProps<c> = {
     largeStep: Float = 10.0
     minStepsBetweenThumbs: Int = 0
     defaultValue: List<Float> = [0.0]
-    value: Option<ui.Signal<List<Float>>> = None
-    controlledValue: Option<() -> List<Float>> = None
-    onValueChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
-    onValueCommit: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<Float>> = None
+    bind: Option<ui.Signal<List<Float>>> = None
+    onValueChange: (List<Float>, bt.ChangeDetails<String>) -> Unit = noopChangeListFloat
+    onValueCommit: (List<Float>, bt.ChangeDetails<String>) -> Unit = noopChangeListFloat
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     disabled: Bool = false
@@ -626,10 +625,12 @@ export type SliderRootProps<c> = {
     ariaLabelledBy: String = ""
     testId: String = ""
     controller: Option<SliderController> = None
-    children: (Handler<SliderScope>) -> c ! e
 }
 
-export fn Root<c>(props: SliderRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: SliderRootProps,
+    children: () -> Unit ! {Ui, SliderScope | e},
+) ! {Ui | e}
     fieldOpt = field.currentField()
     effLabel = if props.ariaLabel.len() > 0 then
         props.ariaLabel
@@ -663,7 +664,7 @@ export fn Root<c>(props: SliderRootProps<c>) -> c ! {Ui | e}
                 minStepsBetweenThumbs: props.minStepsBetweenThumbs,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 onValueCommit: props.onValueCommit,
                 orientation: props.orientation,
@@ -673,93 +674,111 @@ export fn Root<c>(props: SliderRootProps<c>) -> c ! {Ui | e}
                 label: effLabel,
             }
     end
-    buildAttrs = do
-        isDis = ctrl.disabled.get() or match fieldOpt with
-            Some(fc) then fc.disabled.get()
-            None then false
-        end
-        lblBy = if props.ariaLabelledBy.len() > 0 then
-            props.ariaLabelledBy
-        else
-            match fieldOpt with
-                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            isDis = ctrl.disabled.get() or match fieldOpt with
+                Some(fc) then fc.disabled.get()
+                None then false
+            end
+            lblBy = if props.ariaLabelledBy.len() > 0 then
+                props.ariaLabelledBy
+            else
+                match fieldOpt with
+                    Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                    None then ""
+                end
+            end
+            descBy = match fieldOpt with
+                Some(fc) then fc.describedBy()
                 None then ""
             end
+            extra: List<(String, String)> = [("dir", bt.directionName(ctrl.dir))]
+            if ctrl.dragging.get() then
+                extra = extra.push(("data-dragging", ""))
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "slider",
+                id: ctrl.id,
+                className: props.class,
+                role: "group",
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: lblBy,
+                ariaDescribedBy: descBy,
+                ariaDisabled: isDis,
+                disabled: isDis,
+                orientation: bt.orientationName(ctrl.orientation),
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        descBy = match fieldOpt with
-            Some(fc) then fc.describedBy()
-            None then ""
-        end
-        extra: List<(String, String)> = [("dir", bt.directionName(ctrl.dir))]
-        if ctrl.dragging.get() then
-            extra = extra.push(("data-dragging", ""))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "slider",
-            id: ctrl.id,
-            className: props.class,
-            role: "group",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: lblBy,
-            ariaDescribedBy: descBy,
-            ariaDisabled: isDis,
-            disabled: isDis,
-            orientation: bt.orientationName(ctrl.orientation),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end, do
+            use handle SliderScopeHandler(ctrl)
+            children()
+        end)
+        registerSliderAgent(ctrl)
+    else
+        cls = if props.class.len() > 0 then "exp-slider {props.class}" else "exp-slider" end
+        Ui.emitOpen("div", cls, ctrl.id)
+        use handle SliderScopeHandler(ctrl)
+        children()
+        Ui.emitClose("div")
     end
-    scopeH = SliderScopeHandler(ctrl)
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    res = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
-    registerSliderAgent(ctrl)
-    res
 end
 
-export type SliderTrackProps<c> = {
+export type SliderTrackProps = {
     id: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Track<c>(props: SliderTrackProps<c>) -> c ! {Ui, SliderScope | e}
+export fn Track(
+    props: SliderTrackProps,
+    children: () -> Unit ! {Ui, SliderScope | e},
+) ! {Ui, SliderScope | e}
     ctrl = SliderScope.controller()
     tid = if props.id.len() > 0 then props.id else "{ctrl.id}-track" end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "slider-track",
-            id: tid,
-            className: props.class,
-            disabled: ctrl.disabled.get(),
-            orientation: bt.orientationName(ctrl.orientation),
-            testId: props.testId,
-            extraAttrs: [
-                ("data-min", formatSliderNumber(ctrl.min)),
-                ("data-max", formatSliderNumber(ctrl.max)),
-            ],
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            kit.PartAttrs {
+                tag: "div",
+                slot: "slider-track",
+                id: tid,
+                className: props.class,
+                disabled: ctrl.disabled.get(),
+                orientation: bt.orientationName(ctrl.orientation),
+                testId: props.testId,
+                extraAttrs: [
+                    ("data-min", formatSliderNumber(ctrl.min)),
+                    ("data-max", formatSliderNumber(ctrl.max)),
+                ],
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-slider-track {props.class}" else "exp-slider-track" end
+        Ui.emitOpen("div", cls, tid)
+        children()
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
 export type SliderRangeProps = {
@@ -769,30 +788,37 @@ export type SliderRangeProps = {
 
 export fn Range(props: SliderRangeProps) ! {Ui, SliderScope}
     ctrl = SliderScope.controller()
-    buildAttrs = do
-        (startPct, endPct) = ctrl.rangePercents()
-        kit.PartAttrs {
-            tag: "div",
-            slot: "slider-range",
-            className: props.class,
-            disabled: ctrl.disabled.get(),
-            orientation: bt.orientationName(ctrl.orientation),
-            testId: props.testId,
-            extraAttrs: [
-                ("data-start-percent", formatSliderNumber(startPct)),
-                ("data-end-percent", formatSliderNumber(endPct)),
-            ],
-        }
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            (startPct, endPct) = ctrl.rangePercents()
+            kit.PartAttrs {
+                tag: "div",
+                slot: "slider-range",
+                className: props.class,
+                disabled: ctrl.disabled.get(),
+                orientation: bt.orientationName(ctrl.orientation),
+                testId: props.testId,
+                extraAttrs: [
+                    ("data-start-percent", formatSliderNumber(startPct)),
+                    ("data-end-percent", formatSliderNumber(endPct)),
+                ],
+            }
+        end
+        kit.emitVoidLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-slider-range {props.class}" else "exp-slider-range" end
+        Ui.emitOpen("div", cls, "")
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end
 
 export type SliderThumbProps = {
@@ -818,70 +844,77 @@ export fn Thumb(props: SliderThumbProps) ! {Ui, SliderScope}
     else
         "{ctrl.id}-thumb-{idx}"
     end
-    buildAttrs = do
-        val = ctrl.valueAt(idx)
-        pct = ctrl.percentOf(val)
-        isDis = ctrl.disabled.get() or match fieldOpt with
-            Some(fc) then fc.disabled.get()
-            None then false
-        end
-        isDrag = ctrl.dragging.get() and ctrl.activeThumb.get() == Some(idx)
-        oriStr = bt.orientationName(ctrl.orientation)
-        lblBy = if props.ariaLabel.len() == 0 and ctrl.values().len() == 1 then
-            match fieldOpt with
-                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            val = ctrl.valueAt(idx)
+            pct = ctrl.percentOf(val)
+            isDis = ctrl.disabled.get() or match fieldOpt with
+                Some(fc) then fc.disabled.get()
+                None then false
+            end
+            isDrag = ctrl.dragging.get() and ctrl.activeThumb.get() == Some(idx)
+            oriStr = bt.orientationName(ctrl.orientation)
+            lblBy = if props.ariaLabel.len() == 0 and ctrl.values().len() == 1 then
+                match fieldOpt with
+                    Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                    None then ""
+                end
+            else
+                ""
+            end
+            descBy = match fieldOpt with
+                Some(fc) then fc.describedBy()
                 None then ""
             end
-        else
-            ""
+            extra: List<(String, String)> = [
+                ("aria-valuemin", formatSliderNumber(ctrl.min)),
+                ("aria-valuemax", formatSliderNumber(ctrl.max)),
+                ("aria-valuenow", formatSliderNumber(val)),
+                ("aria-orientation", oriStr),
+                ("data-index", "{idx}"),
+                ("data-percent", formatSliderNumber(pct)),
+            ]
+            if props.ariaValueText.len() > 0 then
+                extra = extra.push(("aria-valuetext", props.ariaValueText))
+            end
+            if ctrl.readOnly.get() then
+                extra = extra.push(("aria-readonly", "true"))
+            end
+            if isDrag then
+                extra = extra.push(("data-dragging", ""))
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "slider-thumb",
+                id: thumbId,
+                className: props.class,
+                role: "slider",
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: lblBy,
+                ariaDescribedBy: descBy,
+                ariaDisabled: isDis,
+                tabIndex: if isDis then None else Some(0) end,
+                disabled: isDis,
+                orientation: oriStr,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        descBy = match fieldOpt with
-            Some(fc) then fc.describedBy()
-            None then ""
-        end
-        extra: List<(String, String)> = [
-            ("aria-valuemin", formatSliderNumber(ctrl.min)),
-            ("aria-valuemax", formatSliderNumber(ctrl.max)),
-            ("aria-valuenow", formatSliderNumber(val)),
-            ("aria-orientation", oriStr),
-            ("data-index", "{idx}"),
-            ("data-percent", formatSliderNumber(pct)),
-        ]
-        if props.ariaValueText.len() > 0 then
-            extra = extra.push(("aria-valuetext", props.ariaValueText))
-        end
-        if ctrl.readOnly.get() then
-            extra = extra.push(("aria-readonly", "true"))
-        end
-        if isDrag then
-            extra = extra.push(("data-dragging", ""))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "slider-thumb",
-            id: thumbId,
-            className: props.class,
-            role: "slider",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: lblBy,
-            ariaDescribedBy: descBy,
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            disabled: isDis,
-            orientation: oriStr,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
+        kit.emitVoidLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleThumbKeyDown(idx, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-slider-thumb {props.class}" else "exp-slider-thumb" end
+        Ui.emitOpen("div", cls, thumbId)
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleThumbKeyDown(idx, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end

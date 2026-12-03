@@ -906,6 +906,9 @@ try_infer_imported_member :: proc(
 		s.node_res[u32(node)] = Node_Res{kind = .Fn, id = u32(fn_id)}
 		return instantiate_type(&s.uc, s.fn_defs.items[u32(fn_id)].fn_type, s.current_level), true
 	}
+	if hdl_id, hok := find_imported_hdl(s, imp.module_id, fsym); hok {
+		return infer_handler_ref_expr(s, node, hdl_id, false), true
+	}
 	if td_id, tok := find_imported_type(s, imp.module_id, fsym); tok {
 		s.node_res[u32(node)] = Node_Res{kind = .Type_Ref, id = u32(td_id)}
 		return base.INVALID_TYPE, true
@@ -1183,21 +1186,26 @@ infer_lambda_or_do :: proc(
 	param_nodes := items[1:]
 	exp_params: []base.Type_Id = nil
 	exp_ret := base.INVALID_TYPE
+	exp_eff := base.INVALID_ROW
 	if expected != base.INVALID_TYPE {
 		re := resolve_type_root(&s.tp, expected)
 		if re != base.INVALID_TYPE && s.tp.kinds.items[u32(re)] == .Fn {
 			fd := get_fn_desc(&s.tp, re)
 			exp_params = get_fn_params(&s.tp, fd)
 			exp_ret = fd.ret_type
+			exp_eff = fd.effect_row
 		}
 	}
 	esc := new_esc_node(s, .Second_Class)
 	s.node_esc[u32(node)] = esc
+	le_start, le_len := record_closure_latent_effs(s, node, exp_eff)
 	push_scope_frame(s, Scope_Frame{
-		is_lambda    = !is_do,
-		is_do_block  = is_do,
-		closure_node = node,
-		esc_node     = esc,
+		is_lambda         = !is_do,
+		is_do_block       = is_do,
+		closure_node      = node,
+		esc_node          = esc,
+		latent_effs_start = le_start,
+		latent_effs_len   = le_len,
 	})
 	ptys: Dyn_Buf(base.Type_Id)
 	buf_init(&ptys, 32)

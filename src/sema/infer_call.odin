@@ -1239,13 +1239,13 @@ check_instantiated_fn_abilities :: proc(
 extract_fn_cb_hint :: proc(
 	s: ^Sema,
 	raw_fn: base.Type_Id,
-) -> ([]base.Type_Id, base.Type_Id) {
+) -> ([]base.Type_Id, base.Type_Id, base.Row_Id) {
 	rf := resolve_type_root(&s.tp, raw_fn)
 	if rf == base.INVALID_TYPE || s.tp.kinds.items[u32(rf)] != .Fn {
-		return nil, base.INVALID_TYPE
+		return nil, base.INVALID_TYPE, base.INVALID_ROW
 	}
 	fd := get_fn_desc(&s.tp, rf)
-	return get_fn_params(&s.tp, fd), fd.ret_type
+	return get_fn_params(&s.tp, fd), fd.ret_type, fd.effect_row
 }
 
 @(private = "file")
@@ -1424,8 +1424,8 @@ infer_use_fn_def_call :: proc(
 		}
 		p_idx += 1
 	}
-	kp, exp_ret := extract_fn_cb_hint(s, fparams[p_idx])
-	cb_ty, _, esc, _, _ := infer_use_body_as_cb(s, use_node, pat_slice, rest, kp, exp_ret)
+	kp, exp_ret, exp_eff := extract_fn_cb_hint(s, fparams[p_idx])
+	cb_ty, _, esc, _, _ := infer_use_body_as_cb(s, use_node, pat_slice, rest, kp, exp_ret, exp_eff)
 	emit_unify_diag(s, unify_types(&s.uc, cb_ty, fparams[p_idx]), span)
 	if .Extern in fd.attrs {
 		mark_esc_first_class(s, esc)
@@ -1465,8 +1465,10 @@ infer_use_prelude_method :: proc(
 		emit_unify_diag(s, unify_assignable(s, aty, params[idx]), ast.ast_get_span(s.ast_mod, an))
 	}
 	cb_param := params[len(params) - 1]
-	kp, exp_ret := extract_fn_cb_hint(s, cb_param)
-	cb_ty, _, _, cb_eff, cb_err := infer_use_body_as_cb(s, use_node, pat_slice, rest, kp, exp_ret)
+	kp, exp_ret, exp_eff := extract_fn_cb_hint(s, cb_param)
+	cb_ty, _, _, cb_eff, cb_err := infer_use_body_as_cb(
+		s, use_node, pat_slice, rest, kp, exp_ret, exp_eff,
+	)
 	emit_unify_diag(s, unify_types(&s.uc, cb_ty, cb_param), span)
 	merge_eff_row_into(s, s.current_eff_row, cb_eff, span)
 	merge_err_row_into(s, s.current_err_row, cb_err, span)
@@ -1504,6 +1506,93 @@ find_callable_struct_field :: proc(
 }
 
 @(private = "file")
+collect_eff_call_targs :: proc(
+	s: ^Sema,
+	ed: Eff_Def,
+	hdl_ty: base.Type_Id,
+	out: ^Dyn_Buf(base.Type_Id),
+) {
+	if hdl_ty != base.INVALID_TYPE {
+		for a in get_handler_args(&s.tp, hdl_ty) {
+			_, _ = buf_push(out, s.scratch_alloc, a)
+		}
+		return
+	}
+	for _ in 0 ..< ed.tparams_len {
+		tv, _ := tp_new_var(&s.tp, s.current_level)
+		_, _ = buf_push(out, s.scratch_alloc, tv)
+	}
+}
+
+@(private = "file")
+infer_use_effect_op_call :: proc(
+	s: ^Sema,
+	use_node: base.Node_Id,
+	rhs_node: base.Node_Id,
+	eff_id: Eff_Def_Id,
+	op_name: base.Str_Id,
+	args: []u32,
+	pat_slice: []u32,
+	rest: []u32,
+	expected: base.Type_Id,
+	span: base.Byte_Span,
+	hdl_ty: base.Type_Id = base.INVALID_TYPE,
+) -> base.Type_Id {
+	op, op_idx, found := find_eff_op(s, eff_id, op_name)
+	if !found {
+		emit_sema_error(s, .E0029_Unresolved_Name, span, "unknown operation on effect")
+		_, _, _, _, _ = infer_use_body_as_cb(s, use_node, pat_slice, rest, nil, base.INVALID_TYPE)
+		return base.INVALID_TYPE
+	}
+	ed := s.eff_defs.items[u32(eff_id)]
+	targs, op_params: Dyn_Buf(base.Type_Id)
+	buf_init(&targs, 8)
+	buf_init(&op_params, 16)
+	defer {
+		buf_destroy(&targs, s.scratch_alloc)
+		buf_destroy(&op_params, s.scratch_alloc)
+	}
+	collect_eff_call_targs(s, ed, hdl_ty, &targs)
+	if len(args) + 1 != int(op.params_len) {
+		emit_sema_error(s, .E0040_Arity_Mismatch, span, "effect operation argument count mismatch")
+		_, _, _, _, _ = infer_use_body_as_cb(s, use_node, pat_slice, rest, nil, base.INVALID_TYPE)
+		return op.ret_type
+	}
+	ta_sl := buf_slice(&targs)
+	ret_ty, op_eff, op_err := inst_eff_op_sig(s, op, ta_sl, &op_params)
+	for raw, i in args {
+		pt := op_params.items[i]
+		an := base.Node_Id(raw)
+		emit_unify_diag(
+			s, unify_assignable(s, infer_expr(s, an, pt), pt), ast.ast_get_span(s.ast_mod, an),
+		)
+		mark_esc_first_class(s, s.node_esc[u32(an)])
+	}
+	cb_param := op_params.items[len(args)]
+	kp, exp_ret, exp_eff := extract_fn_cb_hint(s, cb_param)
+	cb_ty, _, esc, _, _ := infer_use_body_as_cb(s, use_node, pat_slice, rest, kp, exp_ret, exp_eff)
+	emit_unify_diag(s, unify_types(&s.uc, cb_ty, cb_param), span)
+	mark_esc_first_class(s, esc)
+	if expected != base.INVALID_TYPE {
+		_ = unify_types(&s.uc, ret_ty, expected)
+	}
+	if hdl_ty == base.INVALID_TYPE {
+		hty, _ := tp_new_handler(&s.tp, eff_id, ta_sl)
+		lvar, _ := tp_new_lin_var(&s.tp, s.current_level)
+		row_add_effect_entry(s, s.current_eff_row, ed.name, hty, lvar, span)
+		record_effect_use_in_closures(s, eff_id, span)
+	}
+	merge_eff_row_into(s, s.current_eff_row, op_eff, span)
+	merge_err_row_into(s, s.current_err_row, op_err, span)
+	record_row_eff_uses_in_closures(s, op_eff, span)
+	fl := u16(NODE_FLAG_HANDLER_METHOD) if hdl_ty != base.INVALID_TYPE else u16(0)
+	s.node_res[u32(rhs_node)] = Node_Res{
+		kind = .Effect_Op, id = u32(eff_id), aux = u32(op_idx), flags = fl,
+	}
+	return resolve_type_root(&s.tp, ret_ty)
+}
+
+@(private = "file")
 try_infer_use_mod_type_static :: proc(
 	s: ^Sema,
 	use_node: base.Node_Id,
@@ -1513,6 +1602,7 @@ try_infer_use_mod_type_static :: proc(
 	args: []u32,
 	pat_slice: []u32,
 	rest: []u32,
+	expected: base.Type_Id,
 	span: base.Byte_Span,
 ) -> (base.Type_Id, bool) {
 	sub_d := ast.ast_get_data(s.ast_mod, obj_node)
@@ -1526,6 +1616,12 @@ try_infer_use_mod_type_static :: proc(
 		return base.INVALID_TYPE, false
 	}
 	tsym := map_ast_str(s, base.Str_Id(sub_d.b))
+	if eff_id, eok := find_imported_eff(s, imp.module_id, tsym); eok {
+		s.node_res[u32(sub_obj)] = Node_Res{kind = .Import_Module, id = u32(imp.module_id)}
+		return infer_use_effect_op_call(
+			s, use_node, rhs_node, eff_id, m_sym, args, pat_slice, rest, expected, span,
+		), true
+	}
 	td_id, tok := find_imported_type(s, imp.module_id, tsym)
 	if !tok {
 		return base.INVALID_TYPE, false
@@ -1581,10 +1677,15 @@ infer_use_field_target :: proc(
 				), true
 			}
 		}
+		if eff_id, eok := find_eff_def(s, tsym); eok {
+			return infer_use_effect_op_call(
+				s, use_node, rhs_node, eff_id, m_sym, args, pat_slice, rest, expected, span,
+			), true
+		}
 	}
 	if ok_k == .Field_Access {
 		if ty, handled := try_infer_use_mod_type_static(
-			s, use_node, rhs_node, obj_node, m_sym, args, pat_slice, rest, span,
+			s, use_node, rhs_node, obj_node, m_sym, args, pat_slice, rest, expected, span,
 		); handled {
 			return ty, true
 		}
@@ -1602,7 +1703,7 @@ infer_use_field_target :: proc(
 		}
 	}
 	return infer_use_instance_method(
-		s, use_node, rhs_node, fa_node, obj_node, m_sym, args, pat_slice, rest, span,
+		s, use_node, rhs_node, fa_node, obj_node, m_sym, args, pat_slice, rest, expected, span,
 	)
 }
 
@@ -1653,6 +1754,7 @@ infer_use_instance_method :: proc(
 	args: []u32,
 	pat_slice: []u32,
 	rest: []u32,
+	expected: base.Type_Id,
 	span: base.Byte_Span,
 ) -> (base.Type_Id, bool) {
 	obj_ty := resolve_type_root(&s.tp, infer_expr(s, obj_node, base.INVALID_TYPE))
@@ -1661,6 +1763,12 @@ infer_use_instance_method :: proc(
 		return base.INVALID_TYPE, true
 	}
 	ok := s.tp.kinds.items[u32(obj_ty)]
+	if ok == .Handler {
+		eff_id := Eff_Def_Id(s.tp.a.items[u32(obj_ty)])
+		return infer_use_effect_op_call(
+			s, use_node, rhs_node, eff_id, m_sym, args, pat_slice, rest, expected, span, obj_ty,
+		), true
+	}
 	if fres, fty, fok := resolve_callable_field(s, obj_ty, m_sym); fok {
 		s.node_res[u32(fa_node)] = fres
 		s.node_types[u32(fa_node)] = fty
@@ -1720,6 +1828,7 @@ infer_use_indirect_ty :: proc(
 	rc := resolve_type_root(&s.tp, callee_ty)
 	kp: []base.Type_Id = nil
 	exp_ret := base.INVALID_TYPE
+	exp_eff := base.INVALID_ROW
 	if rc != base.INVALID_TYPE && s.tp.kinds.items[u32(rc)] == .Fn {
 		fparams := get_fn_params(&s.tp, get_fn_desc(&s.tp, rc))
 		for raw, i in args {
@@ -1727,14 +1836,16 @@ infer_use_indirect_ty :: proc(
 			_, _ = buf_push(&ps, s.scratch_alloc, infer_expr(s, base.Node_Id(raw), exp_p))
 		}
 		if len(args) < len(fparams) {
-			kp, exp_ret = extract_fn_cb_hint(s, fparams[len(args)])
+			kp, exp_ret, exp_eff = extract_fn_cb_hint(s, fparams[len(args)])
 		}
 	} else {
 		for raw in args {
 			_, _ = buf_push(&ps, s.scratch_alloc, infer_expr(s, base.Node_Id(raw), base.INVALID_TYPE))
 		}
 	}
-	cb_ty, _, _, cb_eff, cb_err := infer_use_body_as_cb(s, use_node, pat_slice, rest, kp, exp_ret)
+	cb_ty, _, _, cb_eff, cb_err := infer_use_body_as_cb(
+		s, use_node, pat_slice, rest, kp, exp_ret, exp_eff,
+	)
 	_, _ = buf_push(&ps, s.scratch_alloc, cb_ty)
 	ret, _ := tp_new_var(&s.tp, s.current_level)
 	ce, _ := tp_new_row_var(&s.tp, .Effect, s.current_level)
@@ -1940,6 +2051,9 @@ try_infer_import_member_call :: proc(
 			base.INVALID_TYPE, INVALID_ESC_NODE, false,
 		)
 	}
+	if hdl_id, hok := find_imported_hdl(s, imp.module_id, m_sym); hok {
+		return infer_handler_ctor_call(s, call_node, hdl_id, args, false)
+	}
 	if td_id, tok := find_imported_type(s, imp.module_id, m_sym); tok {
 		td := s.type_defs.items[u32(td_id)]
 		if td.kind == .Distinct {
@@ -2005,6 +2119,10 @@ try_infer_qualified_or_static_call :: proc(
 			asym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, sub_obj).a))
 			if imp, found := find_import_by_alias(s, asym); found {
 				tsym := map_ast_str(s, base.Str_Id(sub_d.b))
+				if eff_id, eok := find_imported_eff(s, imp.module_id, tsym); eok {
+					s.node_res[u32(sub_obj)] = Node_Res{kind = .Import_Module, id = u32(imp.module_id)}
+					return infer_effect_op_call(s, call_node, eff_id, m_sym, args, expected), true
+				}
 				if td_id, tok := find_imported_type(s, imp.module_id, tsym); tok {
 					s.node_res[u32(sub_obj)] = Node_Res{kind = .Import_Module, id = u32(imp.module_id)}
 					s.node_res[u32(obj_node)] = Node_Res{kind = .Type_Ref, id = u32(td_id)}

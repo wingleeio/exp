@@ -24,9 +24,9 @@ export type ListboxConfig = {
     deselectable: Bool = false
     manualActivation: Bool = false
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     orientation: bt.Orientation = bt.Orientation.Vertical
     dir: bt.Direction = bt.Direction.Ltr
     loop: Bool = true
@@ -85,10 +85,10 @@ end
 
 export fn listboxController(cfg: ListboxConfig) -> ListboxController
     lid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("listbox") end
-    valSt = kit.controlledList(
+    valSt = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     mode = if cfg.multiple then bs.SelectionMode.Multiple else bs.SelectionMode.Single end
@@ -333,10 +333,6 @@ handler ListboxScopeHandler(ctrl: ListboxController): ListboxScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: ListboxController) -> Handler<ListboxScope>
-    ListboxScopeHandler(ctrl)
-end
-
 fn handleLbKeyWithHosts(ctrl: ListboxController, focusedVal: String, ev: bt.KeyEvent) -> Bool
     use handle
         kit.activeFocusHost()
@@ -379,45 +375,47 @@ fn performListboxAction(ctrl: ListboxController, req: kit.AgentActionReq) -> kit
 end
 
 fn registerListboxAgent(ctrl: ListboxController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "listbox",
-        label: ctrl.label,
-        role: "listbox",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            [
-                "value": ctrl.valueState.peek().join(","),
-                "multiple": if ctrl.multiple then "true" else "false" end,
-                "optionCount": "{ctrl.options.len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "select", description: "Select an option value", paramNames: ["value"] },
-            kit.ActionSpec { name: "toggle", description: "Toggle an option value", paramNames: ["value"] },
-            kit.ActionSpec { name: "clear", description: "Clear selection", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performListboxAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "listbox",
+            label: ctrl.label,
+            role: "listbox",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                [
+                    "value": ctrl.valueState.peek().join(","),
+                    "multiple": if ctrl.multiple then "true" else "false" end,
+                    "optionCount": "{ctrl.options.len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "select", description: "Select an option value", paramNames: ["value"] },
+                kit.ActionSpec { name: "toggle", description: "Toggle an option value", paramNames: ["value"] },
+                kit.ActionSpec { name: "clear", description: "Clear selection", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performListboxAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
--- Listbox Parts: Root, Group, GroupLabel, Option
+-- Listbox Parts: Root, Group, GroupLabel, Option (+ Item alias)
 -- ============================================================================
 
-export type ListboxRootProps<c> = {
+export type ListboxRootProps = {
     id: String = ""
     controller: Option<ListboxController> = None
     multiple: Bool = false
     deselectable: Bool = false
     manualActivation: Bool = false
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     orientation: bt.Orientation = bt.Orientation.Vertical
     dir: bt.Direction = bt.Direction.Ltr
     loop: Bool = true
@@ -425,10 +423,12 @@ export type ListboxRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<ListboxScope>) -> c ! e
 }
 
-export fn Root<c>(props: ListboxRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: ListboxRootProps,
+    children: () -> Unit ! {Ui, ListboxScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -443,7 +443,7 @@ export fn Root<c>(props: ListboxRootProps<c>) -> c ! {Ui | e}
                 manualActivation: props.manualActivation,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 orientation: props.orientation,
                 dir: props.dir,
@@ -469,23 +469,24 @@ export fn Root<c>(props: ListboxRootProps<c>) -> c ! {Ui | e}
         testId: props.testId,
         extraAttrs: extra,
     }
-    scopeH = ListboxScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle ListboxScopeHandler(ctrl)
+        children()
     end)
     registerListboxAgent(ctrl)
-    res
 end
 
-export type ListboxGroupProps<c> = {
+export type ListboxGroupProps = {
     id: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Group<c>(props: ListboxGroupProps<c>) -> c ! {Ui, ListboxScope | e}
-    _ = ListboxScope.controller()
+export fn Group(
+    props: ListboxGroupProps,
+    children: () -> Unit ! {Ui, ListboxScope | e},
+) ! {Ui, ListboxScope | e}
+    ctrl = ListboxScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
         slot: "listbox-group",
@@ -494,17 +495,22 @@ export fn Group<c>(props: ListboxGroupProps<c>) -> c ! {Ui, ListboxScope | e}
         role: "group",
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle ListboxScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type ListboxGroupLabelProps<c> = {
+export type ListboxGroupLabelProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn GroupLabel<c>(props: ListboxGroupLabelProps<c>) -> c ! {Ui, ListboxScope | e}
-    _ = ListboxScope.controller()
+export fn GroupLabel(
+    props: ListboxGroupLabelProps,
+    children: () -> Unit ! {Ui, ListboxScope | e},
+) ! {Ui, ListboxScope | e}
+    ctrl = ListboxScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
         slot: "listbox-group-label",
@@ -512,19 +518,51 @@ export fn GroupLabel<c>(props: ListboxGroupLabelProps<c>) -> c ! {Ui, ListboxSco
         role: "presentation",
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle ListboxScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type ListboxOptionProps<c> = {
+export type ListboxOptionProps = {
     value: String
     label: String = ""
     disabled: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Option<c>(props: ListboxOptionProps<c>) -> c ! {Ui, ListboxScope | e}
+export type ListboxItemProps = ListboxOptionProps
+
+fn buildListboxOptionAttrs(
+    ctrl: ListboxController,
+    props: ListboxOptionProps,
+    optId: String,
+) -> kit.PartAttrs
+    isDis = props.disabled or ctrl.disabled.get()
+    sel = ctrl.isSelected(props.value)
+    ti = if isDis then Some(-1) else Some(ctrl.roving.tabIndexFor(optId)) end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "listbox-option",
+        id: optId,
+        className: props.class,
+        role: "option",
+        ariaSelected: Some(sel),
+        ariaDisabled: isDis,
+        selected: sel,
+        highlighted: ctrl.roving.isActive(optId),
+        disabled: isDis,
+        tabIndex: ti,
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+end
+
+export fn Option(
+    props: ListboxOptionProps,
+    children: () -> Unit ! {Ui, ListboxScope | e},
+) ! {Ui, ListboxScope | e}
     ctrl = ListboxScope.controller()
     optId = "{ctrl.id}-opt-{props.value}"
     effLabel = if props.label.len() > 0 then props.label else props.value end
@@ -536,43 +574,38 @@ export fn Option<c>(props: ListboxOptionProps<c>) -> c ! {Ui, ListboxScope | e}
         disabled: effDis,
     })
 
-    buildAttrs = do
-        isDis = props.disabled or ctrl.disabled.get()
-        sel = ctrl.isSelected(props.value)
-        ti = if isDis then Some(-1) else Some(ctrl.roving.tabIndexFor(optId)) end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "listbox-option",
-            id: optId,
-            className: props.class,
-            role: "option",
-            ariaSelected: Some(sel),
-            ariaDisabled: isDis,
-            selected: sel,
-            highlighted: ctrl.roving.isActive(optId),
-            disabled: isDis,
-            tabIndex: ti,
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not effDis then
-                if ctrl.multiple or ctrl.deselectable then
-                    _ = ctrl.toggle(props.value, bt.InputSource.Mouse)
-                else
-                    _ = ctrl.select(props.value, bt.InputSource.Mouse)
-                end
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleLbKeyWithHosts(ctrl, props.value, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not effDis,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildListboxOptionAttrs(ctrl, props, optId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not effDis then
+                        if ctrl.multiple or ctrl.deselectable then
+                            _ = ctrl.toggle(props.value, bt.InputSource.Mouse)
+                        else
+                            _ = ctrl.select(props.value, bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleLbKeyWithHosts(ctrl, props.value, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildListboxOptionAttrs(ctrl, props, optId) end),
+                focusable: not effDis,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle ListboxScopeHandler(ctrl)
+            children()
+        end,
+    )
+end
+
+export fn Item(
+    props: ListboxItemProps,
+    children: () -> Unit ! {Ui, ListboxScope | e},
+) ! {Ui, ListboxScope | e}
+    Option(props, children)
 end

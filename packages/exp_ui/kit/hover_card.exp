@@ -14,9 +14,9 @@ import kit = "./common"
 export type HoverCardConfig = {
     id: String = ""
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     openDelayMs: Int = 400
     closeDelayMs: Int = 200
     disabled: Bool = false
@@ -60,10 +60,10 @@ end
 export fn hoverCardController<p>(cfg: HoverCardConfig) -> HoverCardController<p>
     hid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("hover-card") end
     cid = "{hid}-content"
-    openSt = kit.controlledBool(
+    openSt = kit.resolveState(
         cfg.defaultOpen,
         cfg.open,
-        cfg.controlledOpen,
+        cfg.bind,
         cfg.onOpenChange,
     )
     pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
@@ -379,10 +379,6 @@ handler HoverCardScopeHandler(core: HoverCardCore): HoverCardScope
     fn core() => core
 end
 
-export fn scope<p>(ctrl: HoverCardController<p>) -> Handler<HoverCardScope>
-    HoverCardScopeHandler(ctrl.core)
-end
-
 fn handleHoverKeyWithActiveHosts(core: HoverCardCore, ev: bt.KeyEvent) -> Bool
     use handle
         kit.activeOverlayHost()
@@ -416,53 +412,55 @@ fn performHoverCardAction(core: HoverCardCore, req: kit.AgentActionReq) -> kit.A
 end
 
 fn registerHoverCardAgent(core: HoverCardCore)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: core.id,
-        component: "hover-card",
-        label: core.label,
-        role: "region",
-        sensitive: false,
-        disabled: core.disabled.peek(),
-        readState: do
-            sideStr = match core.lastPlacement.peek() with
-                Some(p) then bt.sideName(p.side)
-                None then bt.sideName(core.placementCfg.side)
-            end
-            alignStr = match core.lastPlacement.peek() with
-                Some(p) then bt.alignName(p.align)
-                None then bt.alignName(core.placementCfg.align)
-            end
-            [
-                "open": if core.peekOpen() then "true" else "false" end,
-                "phase": bt.presencePhaseName(core.presence.phase.peek()),
-                "openDelayMs": "{core.openDelayMs}",
-                "closeDelayMs": "{core.closeDelayMs}",
-                "side": sideStr,
-                "align": alignStr,
-                "disabled": if core.disabled.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "open", description: "Open hover card preview", paramNames: [] },
-            kit.ActionSpec { name: "close", description: "Close hover card preview", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performHoverCardAction(core, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: core.id,
+            component: "hover-card",
+            label: core.label,
+            role: "region",
+            sensitive: false,
+            disabled: core.disabled.peek(),
+            readState: do
+                sideStr = match core.lastPlacement.peek() with
+                    Some(p) then bt.sideName(p.side)
+                    None then bt.sideName(core.placementCfg.side)
+                end
+                alignStr = match core.lastPlacement.peek() with
+                    Some(p) then bt.alignName(p.align)
+                    None then bt.alignName(core.placementCfg.align)
+                end
+                [
+                    "open": if core.peekOpen() then "true" else "false" end,
+                    "phase": bt.presencePhaseName(core.presence.phase.peek()),
+                    "openDelayMs": "{core.openDelayMs}",
+                    "closeDelayMs": "{core.closeDelayMs}",
+                    "side": sideStr,
+                    "align": alignStr,
+                    "disabled": if core.disabled.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "open", description: "Open hover card preview", paramNames: [] },
+                kit.ActionSpec { name: "close", description: "Close hover card preview", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performHoverCardAction(core, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- HoverCard Parts: Root, Trigger, Content, Arrow
 -- ============================================================================
 
-export type HoverCardRootProps<p, c> = {
+export type HoverCardRootProps<p> = {
     id: String = ""
     controller: Option<HoverCardController<p>> = None
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     openDelayMs: Int = 400
     closeDelayMs: Int = 200
     disabled: Bool = false
@@ -477,10 +475,12 @@ export type HoverCardRootProps<p, c> = {
     flip: Bool = true
     shift: Bool = true
     label: String = ""
-    children: (Handler<HoverCardScope>) -> c ! e
 }
 
-export fn Root<p, c>(props: HoverCardRootProps<p, c>) -> c ! {Ui | e}
+export fn Root<p>(
+    props: HoverCardRootProps<p>,
+    children: () -> Unit ! {Ui, HoverCardScope | e},
+) ! {Ui | e}
     ctrl: HoverCardController<p> = match props.controller with
         Some(existing) then existing
         None then
@@ -488,7 +488,7 @@ export fn Root<p, c>(props: HoverCardRootProps<p, c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
-                controlledOpen: props.controlledOpen,
+                bind: props.bind,
                 onOpenChange: props.onOpenChange,
                 openDelayMs: props.openDelayMs,
                 closeDelayMs: props.closeDelayMs,
@@ -506,81 +506,106 @@ export fn Root<p, c>(props: HoverCardRootProps<p, c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = HoverCardScopeHandler(ctrl.core)
-    res = props.children(scopeH)
+    use handle HoverCardScopeHandler(ctrl.core)
+    children()
     registerHoverCardAgent(ctrl.core)
-    res
 end
 
-export type TriggerProps<c> = {
+export type TriggerProps = {
     id: String = ""
     href: String = ""
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    onClick: Option<() -> Unit> = None
-    children: () -> c ! e
+    onClick: () -> Unit = kit.noop
 }
 
-export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, HoverCardScope | e}
+export fn Trigger(
+    props: TriggerProps,
+    children: () -> Unit ! {Ui, HoverCardScope | e},
+) ! {Ui, HoverCardScope | e}
     core = HoverCardScope.core()
     trigId = if props.id.len() > 0 then props.id else "{core.id}-trigger" end
     core.registerTrigger(trigId)
 
-    buildAttrs = do
-        isOpen = core.isOpen()
-        extra: List<(String, String)> = []
-        if props.href.len() > 0 then
-            extra = extra.push(("href", props.href))
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            isOpen = core.isOpen()
+            extra: List<(String, String)> = []
+            if props.href.len() > 0 then
+                extra = extra.push(("href", props.href))
+            end
+            if not isOpen then
+                extra = extra.push(("data-closed", ""))
+            end
+            kit.PartAttrs {
+                tag: "a",
+                slot: "hover-card-trigger",
+                id: trigId,
+                className: props.class,
+                role: "link",
+                ariaLabel: props.ariaLabel,
+                tabIndex: Some(0),
+                open: isOpen,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        if not isOpen then
-            extra = extra.push(("data-closed", ""))
-        end
-        kit.PartAttrs {
-            tag: "a",
-            slot: "hover-card-trigger",
-            id: trigId,
-            className: props.class,
-            role: "link",
-            ariaLabel: props.ariaLabel,
-            tabIndex: Some(0),
-            open: isOpen,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        -- Clicking follows the link normally without trapping focus!
-        onClick: props.onClick,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleHoverKeyWithActiveHosts(core, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: "",
-    }
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
-    )
-    if core.label.len() == 0 then
-        if props.ariaLabel.len() > 0 then
-            core.label = props.ariaLabel
-        else if captured.get().len() > 0 then
-            core.label = captured.get().trim()
+        if kit.hasAgentHook() and core.label.len() == 0 then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do
+                    kit.emitPartLazy(buildAttrs(), do
+                        kit.PartCallbacks {
+                            onClick: Some(props.onClick),
+                            onKeyDown: Some(do |ev: bt.KeyEvent|
+                                handleHoverKeyWithActiveHosts(core, ev)
+                            end),
+                            onInput: None,
+                            readAttrs: Some(buildAttrs),
+                            focusable: true,
+                            scopeId: "",
+                        }
+                    end, do children() end)
+                end,
+            )
+            if props.ariaLabel.len() > 0 then
+                core.label = props.ariaLabel
+            else if captured.get().len() > 0 then
+                core.label = captured.get().trim()
+            else
+                ()
+            end
         else
-            ()
+            kit.emitPartLazy(buildAttrs(), do
+                kit.PartCallbacks {
+                    onClick: Some(props.onClick),
+                    onKeyDown: Some(do |ev: bt.KeyEvent|
+                        handleHoverKeyWithActiveHosts(core, ev)
+                    end),
+                    onInput: None,
+                    readAttrs: Some(buildAttrs),
+                    focusable: true,
+                    scopeId: "",
+                }
+            end, do children() end)
+            if core.label.len() == 0 and props.ariaLabel.len() > 0 then
+                core.label = props.ariaLabel
+            end
         end
+    else
+        cls = if props.class.len() > 0 then "exp-hover-card-trigger {props.class}" else "exp-hover-card-trigger" end
+        Ui.emitOpen("a", cls, trigId)
+        children()
+        Ui.emitClose("a")
     end
-    res
 end
 
-export type ContentProps<c> = {
+export type ContentProps = {
     class: String = ""
     side: Option<bt.Side> = None
     align: Option<bt.Align> = None
@@ -588,10 +613,12 @@ export type ContentProps<c> = {
     alignOffset: Option<Float> = None
     collisionPadding: Option<Float> = None
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: ContentProps<c>) ! {Ui, HoverCardScope | e}
+export fn Content(
+    props: ContentProps,
+    children: () -> Unit ! {Ui, HoverCardScope | e},
+) ! {Ui, HoverCardScope | e}
     core = HoverCardScope.core()
     effSide = match props.side with
         Some(s) then s
@@ -629,46 +656,54 @@ export fn Content<c>(props: ContentProps<c>) ! {Ui, HoverCardScope | e}
         return ()
     end
 
-    buildAttrs = do
-        isOpen = core.isOpen()
-        sideStr = match core.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(core.placementCfg.side)
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            isOpen = core.isOpen()
+            sideStr = match core.lastPlacement.get() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(core.placementCfg.side)
+            end
+            alignStr = match core.lastPlacement.get() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(core.placementCfg.align)
+            end
+            extra: List<(String, String)> = []
+            if not isOpen then
+                extra = extra.push(("data-closed", ""))
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "hover-card-content",
+                id: core.contentId,
+                className: props.class,
+                open: isOpen,
+                startingStyle: core.presence.isStartingStyle(),
+                endingStyle: core.presence.isEndingStyle(),
+                hidden: core.presence.isHidden(),
+                side: sideStr,
+                align: alignStr,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        alignStr = match core.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(core.placementCfg.align)
-        end
-        extra: List<(String, String)> = []
-        if not isOpen then
-            extra = extra.push(("data-closed", ""))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "hover-card-content",
-            id: core.contentId,
-            className: props.class,
-            open: isOpen,
-            startingStyle: core.presence.isStartingStyle(),
-            endingStyle: core.presence.isEndingStyle(),
-            hidden: core.presence.isHidden(),
-            side: sideStr,
-            align: alignStr,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleHoverKeyWithActiveHosts(core, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-hover-card-content {props.class}" else "exp-hover-card-content" end
+        Ui.emitOpen("div", cls, core.contentId)
+        children()
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleHoverKeyWithActiveHosts(core, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
 export type ArrowProps = {
@@ -678,33 +713,40 @@ export type ArrowProps = {
 
 export fn Arrow(props: ArrowProps) ! {Ui, HoverCardScope}
     core = HoverCardScope.core()
-    buildAttrs = do
-        sideStr = match core.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(core.placementCfg.side)
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            sideStr = match core.lastPlacement.get() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(core.placementCfg.side)
+            end
+            alignStr = match core.lastPlacement.get() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(core.placementCfg.align)
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "hover-card-arrow",
+                className: props.class,
+                ariaHidden: true,
+                open: core.isOpen(),
+                side: sideStr,
+                align: alignStr,
+                testId: props.testId,
+            }
         end
-        alignStr = match core.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(core.placementCfg.align)
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "hover-card-arrow",
-            className: props.class,
-            ariaHidden: true,
-            open: core.isOpen(),
-            side: sideStr,
-            align: alignStr,
-            testId: props.testId,
-        }
+        kit.emitVoidLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-hover-card-arrow {props.class}" else "exp-hover-card-arrow" end
+        Ui.emitOpen("div", cls, "")
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end

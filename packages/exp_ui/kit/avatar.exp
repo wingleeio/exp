@@ -1,6 +1,7 @@
--- exp/ui/kit/avatar: 100% portable Avatar primitive with lexical AvatarScope,
--- ImageLoadStatus (Idle | Loading | Loaded | Error), Fallback display while loading or
--- on error, and optional delayMs via TimerHost to prevent fallback flash on fast loads.
+-- exp/ui/kit/avatar: 100% portable Avatar primitive with callee-supplied lexical
+-- AvatarScope, ImageLoadStatus (Idle | Loading | Loaded | Error), Fallback display
+-- while loading or on error, optional delayMs via TimerHost to prevent fallback flash
+-- on fast loads, non-Option onStatusChange, and zero-allocation lazy fast paths.
 -- Never fabricates fake alt text! Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
@@ -23,11 +24,15 @@ export fn imageLoadStatusName(s: ImageLoadStatus) -> String
     end
 end
 
+fn noopAvatarStatus(_s: ImageLoadStatus)
+    ()
+end
+
 export type AvatarConfig = {
     id: String = ""
     src: String = ""
     delayMs: Int = 0
-    onStatusChange: Option<(ImageLoadStatus) -> Unit> = None
+    onStatusChange: (ImageLoadStatus) -> Unit = noopAvatarStatus
     label: String = ""
 }
 
@@ -39,7 +44,7 @@ export struct AvatarController
     delayMs: Int
     mut generation: Int
     mut cancelDelay: Option<() -> Unit>
-    mut onStatusChange: Option<(ImageLoadStatus) -> Unit>
+    mut onStatusChange: (ImageLoadStatus) -> Unit
     mut label: String
 end
 
@@ -70,10 +75,8 @@ fn cancelPendingAvatarTimer(ctrl: AvatarController)
 end
 
 fn notifyAvatarStatus(ctrl: AvatarController, next: ImageLoadStatus)
-    match ctrl.onStatusChange with
-        Some(cb) then cb(next)
-        None then ()
-    end
+    cb = ctrl.onStatusChange
+    cb(next)
 end
 
 export fn AvatarController.loadStatus(self) -> ImageLoadStatus
@@ -156,10 +159,6 @@ handler AvatarScopeHandler(ctrl: AvatarController): AvatarScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: AvatarController) -> Handler<AvatarScope>
-    AvatarScopeHandler(ctrl)
-end
-
 fn scheduleFallbackDelayWithActiveHost(ctrl: AvatarController, delayMs: Int)
     if delayMs <= 0 then
         ctrl.fallbackReady.set(true)
@@ -186,22 +185,23 @@ end
 -- Parts: Root, Image, Fallback
 -- ============================================================================
 
-export type AvatarRootProps<c> = {
+export type AvatarRootProps = {
     id: String = ""
     controller: Option<AvatarController> = None
     src: String = ""
     delayMs: Int = 0
-    onStatusChange: Option<(ImageLoadStatus) -> Unit> = None
+    onStatusChange: (ImageLoadStatus) -> Unit = noopAvatarStatus
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<AvatarScope>) -> c ! e
 }
 
-export fn Root<c>(props: AvatarRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: AvatarRootProps,
+    children: () -> Unit ! {Ui, AvatarScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
-            if props.onStatusChange.isSome() then existing.onStatusChange = props.onStatusChange end
             if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
                 existing.label = props.ariaLabel
             end
@@ -228,18 +228,23 @@ export fn Root<c>(props: AvatarRootProps<c>) -> c ! {Ui | e}
             extraAttrs: [("data-loading-status", stStr)],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    scopeH = AvatarScopeHandler(ctrl)
-    kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle AvatarScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
 export type AvatarImageProps = {
@@ -280,26 +285,32 @@ export fn Image(props: AvatarImageProps) ! {Ui, AvatarScope}
             extraAttrs: extra,
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+    )
 end
 
-export type AvatarFallbackProps<c> = {
+export type AvatarFallbackProps = {
     delayMs: Int = -1
     class: String = ""
     ariaHidden: Bool = false
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Fallback<c>(props: AvatarFallbackProps<c>) ! {Ui, AvatarScope | e}
+export fn Fallback(
+    props: AvatarFallbackProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, AvatarScope | e}
     ctrl = AvatarScope.controller()
     effDelay = if props.delayMs >= 0 then props.delayMs else ctrl.delayMs end
     if effDelay > 0 and ctrl.cancelDelay.isNone() and not ctrl.fallbackReady.peek() and ctrl.status.peek() != ImageLoadStatus.Loaded then
@@ -318,13 +329,18 @@ export fn Fallback<c>(props: AvatarFallbackProps<c>) ! {Ui, AvatarScope | e}
             extraAttrs: [("data-loading-status", stStr)],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        children,
+    )
 end

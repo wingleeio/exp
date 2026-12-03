@@ -1020,3 +1020,153 @@ test_format_record_calls_and_standalone_do_blocks :: proc(t: ^testing.T) {
 		"end\n"
 	expect_format_eq(t, canon, canon)
 }
+
+@(private = "file")
+expect_format_ast_eq :: proc(t: ^testing.T, input: string, expected: string) {
+	h: Fmt_Test_Harness
+	harness_init(&h)
+	defer harness_destroy(t, &h)
+
+	orig: Parsed_Ast
+	parsed_ast_init(&orig, input, h.scratch_alloc)
+	defer parsed_ast_destroy(&orig)
+	testing.expect(t, orig.ok)
+
+	out1, ok1 := format_source(input, h.out_alloc, h.scratch_alloc)
+	defer if len(out1) > 0 {
+		delete(out1, h.out_alloc)
+	}
+	testing.expect(t, ok1)
+	testing.expect_value(t, out1, expected)
+
+	re: Parsed_Ast
+	parsed_ast_init(&re, out1, h.scratch_alloc)
+	defer parsed_ast_destroy(&re)
+	testing.expect(t, re.ok)
+	testing.expect(t, ast_nodes_equal(&orig, orig.mod.root, &re, re.mod.root, 0))
+	testing.expect_value(t, count_non_blank_trivia(&re.mod), count_non_blank_trivia(&orig.mod))
+
+	out2, ok2 := format_source(out1, h.out_alloc, h.scratch_alloc)
+	defer if len(out2) > 0 {
+		delete(out2, h.out_alloc)
+	}
+	testing.expect(t, ok2)
+	testing.expect_value(t, out2, out1)
+}
+
+@(test)
+test_format_mixed_entry_brace_calls_single_line_and_explicit_fields :: proc(t: ^testing.T) {
+	raw := "fn demo(p: Point, x: Int, y: Int, open: Bool, user, name, loading, u)\n" +
+		"    Point { x: x, y: y } = p\n" +
+		"    q = Point { x: x, y: y }\n" +
+		"    r = { x: x, y: y }\n" +
+		"    dialog.Trigger {   \"Open dialog\"   }\n" +
+		"    ui.text { class: \"font-semibold\",   user.name }\n" +
+		"    ui.text { name }\n" +
+		"    dialog.Root { open: open, dialog.Trigger { \"Open\" } }\n" +
+		"    ui.button { class: \"btn\", onClick: => save(), ui.icon { name: \"check\" }, \"Save\" }\n" +
+		"    ui.div { if loading.get() then ui.spinner {} else ProfileCard(u) end }\n" +
+		"end\n"
+	expected := "fn demo(p: Point, x: Int, y: Int, open: Bool, user, name, loading, u)\n" +
+		"    Point { x, y } = p\n" +
+		"    q = Point { x: x, y: y }\n" +
+		"    r = { x, y }\n" +
+		"    dialog.Trigger { \"Open dialog\" }\n" +
+		"    ui.text { class: \"font-semibold\", user.name }\n" +
+		"    ui.text { name }\n" +
+		"    dialog.Root { open: open, dialog.Trigger { \"Open\" } }\n" +
+		"    ui.button { class: \"btn\", onClick: => save(), ui.icon { name: \"check\" }, \"Save\" }\n" +
+		"    ui.div { if loading.get() then ui.spinner {} else ProfileCard(u) end }\n" +
+		"end\n"
+	expect_format_ast_eq(t, raw, expected)
+}
+
+@(test)
+test_format_mixed_entry_brace_calls_multiline_http_and_timed :: proc(t: ^testing.T) {
+	raw := "fn page(userId: Int, users)\n" +
+		"    timed { label: \"load-profile\", profile = Users.find(userId), enrich(profile) }\n" +
+		"    ui.div { for u in users do ProfileCard(u) end }\n" +
+		"    http.serve {\n" +
+		"        -- listen port\n" +
+		"        port: 3000, -- default\n\n" +
+		"        -- routes\n" +
+		"        http.get(\"/health\") do |_req|\n" +
+		"            http.json({ healthy: true })\n" +
+		"        end, -- health\n" +
+		"        http.get(\"/users\") do |req|\n" +
+		"            list = Users.all(req)\n" +
+		"            http.json(list)\n" +
+		"        end,\n" +
+		"        http.mount(projects.httpHandler { default: publicRequest, member: memberRequest })\n" +
+		"        -- end routes\n" +
+		"    }\n" +
+		"end\n"
+	expected := "fn page(userId: Int, users)\n" +
+		"    timed {\n" +
+		"        label: \"load-profile\",\n" +
+		"        profile = Users.find(userId)\n" +
+		"        enrich(profile)\n" +
+		"    }\n" +
+		"    ui.div {\n" +
+		"        for u in users do\n" +
+		"            ProfileCard(u)\n" +
+		"        end\n" +
+		"    }\n" +
+		"    http.serve {\n" +
+		"        -- listen port\n" +
+		"        port: 3000, -- default\n\n" +
+		"        -- routes\n" +
+		"        http.get(\"/health\") do |_req| http.json({ healthy: true }) end -- health\n" +
+		"        http.get(\"/users\") do |req|\n" +
+		"            list = Users.all(req)\n" +
+		"            http.json(list)\n" +
+		"        end\n" +
+		"        http.mount(projects.httpHandler { default: publicRequest, member: memberRequest })\n" +
+		"        -- end routes\n" +
+		"    }\n" +
+		"end\n"
+	expect_format_ast_eq(t, raw, expected)
+}
+
+@(test)
+test_format_mixed_entry_brace_calls_nested_ui_and_edge_cases :: proc(t: ^testing.T) {
+	raw := "fn modal(open: Bool, title: String)\n" +
+		"    f {\n" +
+		"        -- keep dot stmt separate\n" +
+		"        \"a\",\n" +
+		"        .name,\n" +
+		"    }\n" +
+		"    dialog.Root {\n" +
+		"        open: open,\n" +
+		"        onClick: =>\n" +
+		"            save()\n" +
+		"            notify()\n" +
+		"        ,\n" +
+		"        dialog.Trigger { \"Open dialog\" },\n" +
+		"        dialog.Content {\n" +
+		"            dialog.Title { title },\n" +
+		"            dialog.Description { \"Are you sure you want to delete this project?\" },\n" +
+		"        },\n" +
+		"    }\n" +
+		"end\n"
+	expected := "fn modal(open: Bool, title: String)\n" +
+		"    f {\n" +
+		"        -- keep dot stmt separate\n" +
+		"        \"a\",\n" +
+		"        .name\n" +
+		"    }\n" +
+		"    dialog.Root {\n" +
+		"        open: open,\n" +
+		"        onClick: =>\n" +
+		"            save()\n" +
+		"            notify()\n" +
+		"        ,\n" +
+		"        dialog.Trigger { \"Open dialog\" }\n" +
+		"        dialog.Content {\n" +
+		"            dialog.Title { title }\n" +
+		"            dialog.Description { \"Are you sure you want to delete this project?\" }\n" +
+		"        }\n" +
+		"    }\n" +
+		"end\n"
+	expect_format_ast_eq(t, raw, expected)
+}

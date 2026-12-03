@@ -74,6 +74,28 @@ check_scoped_capability_escapes :: proc(s: ^Sema) {
 }
 
 @(private = "file")
+row_tail_subsumed :: proc(s: ^Sema, body_tail: base.Row_Id, decl_tail: base.Row_Id) -> bool {
+	if body_tail == base.INVALID_ROW {
+		return true
+	}
+	bt := resolve_row_root(&s.tp, body_tail)
+	bk := s.tp.row_descs.items[u32(bt)].kind
+	if bk != .Gen && bk != .Rigid {
+		return true
+	}
+	if decl_tail == base.INVALID_ROW {
+		return false
+	}
+	dt := resolve_row_root(&s.tp, decl_tail)
+	if bt == dt {
+		return true
+	}
+	bd := s.tp.row_descs.items[u32(bt)]
+	dd := s.tp.row_descs.items[u32(dt)]
+	return bd.kind == dd.kind && bd.entries_start == dd.entries_start
+}
+
+@(private = "file")
 check_eff_row_subsumed :: proc(
 	s: ^Sema,
 	body_eff: base.Row_Id,
@@ -87,8 +109,8 @@ check_eff_row_subsumed :: proc(
 		buf_destroy(&be, s.scratch_alloc)
 		buf_destroy(&de, s.scratch_alloc)
 	}
-	_, _, _ = flatten_row(&s.uc, body_eff, &be)
-	_, _, _ = flatten_row(&s.uc, decl_eff, &de)
+	body_tail, _, _ := flatten_row(&s.uc, body_eff, &be)
+	decl_tail, _, _ := flatten_row(&s.uc, decl_eff, &de)
 	for b in buf_slice(&be) {
 		found := false
 		for d in buf_slice(&de) {
@@ -111,6 +133,12 @@ check_eff_row_subsumed :: proc(
 			return
 		}
 	}
+	if !row_tail_subsumed(s, body_tail, decl_tail) {
+		emit_sema_error(
+			s, .E0046_Unhandled_Effect, span,
+			"unhandled polymorphic effect row escapes function boundary",
+		)
+	}
 }
 
 @(private = "file")
@@ -127,8 +155,8 @@ check_err_row_subsumed :: proc(
 		buf_destroy(&be, s.scratch_alloc)
 		buf_destroy(&de, s.scratch_alloc)
 	}
-	_, _, _ = flatten_row(&s.uc, body_err, &be)
-	_, _, _ = flatten_row(&s.uc, decl_err, &de)
+	body_tail, _, _ := flatten_row(&s.uc, body_err, &be)
+	decl_tail, _, _ := flatten_row(&s.uc, decl_err, &de)
 	for b in buf_slice(&be) {
 		bpt := resolve_type_root(&s.tp, b.payload)
 		if bpt == base.INVALID_TYPE || s.tp.kinds.items[u32(bpt)] != .Fail_Set {
@@ -156,6 +184,12 @@ check_err_row_subsumed :: proc(
 			)
 			return
 		}
+	}
+	if !row_tail_subsumed(s, body_tail, decl_tail) {
+		emit_sema_error(
+			s, .E0046_Unhandled_Effect, span,
+			"unhandled polymorphic Fail error row escapes function boundary",
+		)
 	}
 }
 
@@ -234,13 +268,100 @@ collect_module_control_effects :: proc(
 	}
 }
 
+is_cap_passing_eff :: proc(s: ^Sema, eid: Eff_Def_Id) -> bool {
+	return eid != INVALID_EFF_DEF && eid != s.eff_fail_id && eid != s.eff_async_id &&
+		eid != s.eff_spawn_id && eid != s.eff_escape_id
+}
+
+eff_def_from_row_entry :: proc(s: ^Sema, e: Row_Entry) -> (Eff_Def_Id, bool) {
+	if e.payload != base.INVALID_TYPE {
+		pt := resolve_type_root(&s.tp, e.payload)
+		if pt != base.INVALID_TYPE && s.tp.kinds.items[u32(pt)] == .Handler {
+			eid := Eff_Def_Id(s.tp.a.items[u32(pt)])
+			if eid != INVALID_EFF_DEF && u32(eid) < s.eff_defs.count {
+				return eid, true
+			}
+		}
+	}
+	return find_eff_def(s, e.label_sym)
+}
+
+compare_eff_defs_canonical :: proc(s: ^Sema, a: Eff_Def_Id, b: Eff_Def_Id) -> int {
+	if a == b {
+		return 0
+	}
+	ea := s.eff_defs.items[u32(a)]
+	eb := s.eff_defs.items[u32(b)]
+	ma := get_sym_text(s, ea.origin_mod_name)
+	mb := get_sym_text(s, eb.origin_mod_name)
+	if ma != mb {
+		return -1 if ma < mb else 1
+	}
+	na := get_sym_text(s, ea.name)
+	nb := get_sym_text(s, eb.name)
+	if na != nb {
+		return -1 if na < nb else 1
+	}
+	if u32(ea.origin_module) != u32(eb.origin_module) {
+		return -1 if u32(ea.origin_module) < u32(eb.origin_module) else 1
+	}
+	return -1 if u32(a) < u32(b) else 1
+}
+
+sort_eff_def_ids_canonical :: proc(s: ^Sema, sl: []Eff_Def_Id) {
+	for i := 1; i < len(sl); i += 1 {
+		key := sl[i]
+		j := i - 1
+		for j >= 0 && compare_eff_defs_canonical(s, sl[j], key) > 0 {
+			sl[j + 1] = sl[j]
+			j -= 1
+		}
+		sl[j + 1] = key
+	}
+}
+
+collect_sorted_row_cap_effs :: proc(
+	s: ^Sema,
+	eff_row: base.Row_Id,
+	out: ^Dyn_Buf(Eff_Def_Id),
+) {
+	buf_clear(out)
+	if eff_row == base.INVALID_ROW {
+		return
+	}
+	es: Dyn_Buf(Row_Entry)
+	buf_init(&es, u32(MAX_ROW_LEN))
+	defer buf_destroy(&es, s.scratch_alloc)
+	_, _, err := flatten_row(&s.uc, eff_row, &es)
+	if err != .Ok {
+		return
+	}
+	for e in buf_slice(&es) {
+		eid, ok := eff_def_from_row_entry(s, e)
+		if !ok || !is_cap_passing_eff(s, eid) {
+			continue
+		}
+		dup := false
+		for prev in buf_slice(out) {
+			if prev == eid {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			_, _ = buf_push(out, s.scratch_alloc, eid)
+		}
+	}
+	sort_eff_def_ids_canonical(s, buf_slice(out))
+}
+
 @(private = "file")
 sort_and_store_fn_eff_caps :: proc(s: ^Sema, fd: ^Fn_Def, caps: ^Dyn_Buf(Fn_Eff_Cap)) {
 	sl := buf_slice(caps)
 	for i := 1; i < len(sl); i += 1 {
 		key := sl[i]
 		j := i - 1
-		for j >= 0 && u32(sl[j].eff_def) > u32(key.eff_def) {
+		for j >= 0 && compare_eff_defs_canonical(s, sl[j].eff_def, key.eff_def) > 0 {
 			sl[j + 1] = sl[j]
 			j -= 1
 		}
@@ -319,7 +440,7 @@ compute_single_fn_caps_and_abi :: proc(
 	_, _, _ = flatten_row(&s.uc, fdesc.effect_row, &es)
 	flags: core_ir.Effect_Flags = {}
 	for e in buf_slice(&es) {
-		eid, ok := find_eff_def(s, e.label_sym)
+		eid, ok := eff_def_from_row_entry(s, e)
 		if !ok || eid == s.eff_fail_id || eid == s.eff_spawn_id || eid == s.eff_escape_id {
 			continue
 		}
@@ -327,9 +448,9 @@ compute_single_fn_caps_and_abi :: proc(
 			flags += {.Async}
 			continue
 		}
-		if int(eid) < len(eff_multi) && eff_multi[u32(eid)] {
+		if !fd.is_synth_hdl_ctor && int(eid) < len(eff_multi) && eff_multi[u32(eid)] {
 			flags += {.Multi_Shot}
-		} else if int(eid) < len(eff_ctrl) && eff_ctrl[u32(eid)] {
+		} else if !fd.is_synth_hdl_ctor && int(eid) < len(eff_ctrl) && eff_ctrl[u32(eid)] {
 			flags += {.One_Shot}
 		} else {
 			flags += {.Service}

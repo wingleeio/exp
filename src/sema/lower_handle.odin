@@ -44,7 +44,7 @@ collect_clauses_captures :: proc(
 	for ci := u32(0); ci < u32(cl_len); ci += 1 {
 		ic := s.inline_clauses.items[cl_start + ci]
 		for u in buf_slice(&s.closure_eff_uses) {
-			if u.closure_node != ic.ast_node {
+			if u.closure_node != ic.ast_node || closure_has_latent_eff(s, ic.ast_node, u.eff_def) {
 				continue
 			}
 			append_unique_eff_cap_init(lc, eff_start, u.eff_def, wires, layer_caps, state_inits, sp)
@@ -126,6 +126,21 @@ restore_pending_caps_and_effs :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		})
 		cloc, _ := core_ir.add_func_cap_param(lc.b, pc.core_fn, core_ir.Core_Local{
 			name = make_synth_sym(lc, "__ecap_"), type_id = hty, ownership = .Lent, is_cap = true,
+		})
+		sh: core_ir.Handler_Shape = .Multi_Shot_Control if lc.eff_is_multi[u32(eid)] else (
+			.One_Shot_Control if lc.eff_is_control[u32(eid)] else .Service
+		)
+		_, _ = buf_push(&lc.active_caps, lc.scratch, Active_Eff_Cap{
+			eff_def = eid, cap_loc = cloc, shape = sh,
+		})
+	}
+	for i := u32(0); i < u32(pc.latent_effs_len); i += 1 {
+		eid := lc.pending_latent_effs.items[pc.latent_effs_start + i]
+		hty, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
+			kind = .Handler, handler_effect_id = lc.eff_def_to_core[u32(eid)],
+		})
+		cloc, _ := core_ir.add_func_cap_param(lc.b, pc.core_fn, core_ir.Core_Local{
+			name = make_synth_sym(lc, "__lcap_"), type_id = hty, ownership = .Lent, is_cap = true,
 		})
 		sh: core_ir.Handler_Shape = .Multi_Shot_Control if lc.eff_is_multi[u32(eid)] else (
 			.One_Shot_Control if lc.eff_is_control[u32(eid)] else .Service
@@ -505,6 +520,10 @@ lower_pending_inline_eff_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		})
 		_, _ = buf_push(&p_locs, lc.scratch, pl)
 	}
+	bidir_caps: Dyn_Buf(Active_Eff_Cap)
+	buf_init(&bidir_caps, 8)
+	defer buf_destroy(&bidir_caps, lc.scratch)
+	bind_op_bidir_cap_params(lc, pc.core_fn, op, &bidir_caps)
 	if ic.has_resume {
 		rloc, _ := core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
 			name = make_synth_sym(lc, "__res"), type_id = lc.cty_poly, ownership = .Lent,
@@ -514,6 +533,7 @@ lower_pending_inline_eff_clause :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		}
 	}
 	restore_pending_caps_and_effs(lc, pc)
+	push_active_caps(lc, buf_slice(&bidir_caps))
 	for pi := u32(0); pi < p_locs.count; pi += 1 {
 		pl := p_locs.items[pi]
 		g, _ := core_ir.emit_local_get(lc.b, pl, lc.b.locals.items[u32(pl)].type_id, sp)
@@ -610,6 +630,10 @@ lower_pending_inline_eff_group :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		})
 		_, _ = buf_push(&p_locs, lc.scratch, pl)
 	}
+	bidir_caps: Dyn_Buf(Active_Eff_Cap)
+	buf_init(&bidir_caps, 8)
+	defer buf_destroy(&bidir_caps, lc.scratch)
+	bind_op_bidir_cap_params(lc, pc.core_fn, op, &bidir_caps)
 	rloc := core_ir.INVALID_LOCAL
 	if pc.is_use_handle {
 		rloc, _ = core_ir.add_func_param(lc.b, pc.core_fn, core_ir.Core_Local{
@@ -617,6 +641,7 @@ lower_pending_inline_eff_group :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 		})
 	}
 	restore_pending_caps_and_effs(lc, pc)
+	push_active_caps(lc, buf_slice(&bidir_caps))
 	lbl := core_ir.Label_Id(lc.synth_idx + 1)
 	lc.synth_idx += 1
 	for ci := pc.stmts_idx; ci < pc.stmts_end; ci += 1 {

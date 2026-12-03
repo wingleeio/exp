@@ -38,16 +38,17 @@ export type ComboboxConfig = {
     options: List<ComboboxOption> = []
     multiple: Bool = false
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     defaultQuery: String = ""
-    query: Option<ui.Signal<String>> = None
-    controlledQuery: Option<() -> String> = None
-    onQueryChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    query: Option<() -> String> = None
+    bindQuery: Option<ui.Signal<String>> = None
+    onQueryChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bindOpen: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     asyncMode: Bool = false
     autoHighlight: Bool = true
     disabled: Bool = false
@@ -228,19 +229,19 @@ export fn comboboxController(cfg: ComboboxConfig) -> ComboboxController
     else
         ""
     end
-    valSt = kit.controlledList(
+    valSt = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
-    qSt = kit.controlledString(
+    qSt = kit.resolveState(
         initQuery,
         cfg.query,
-        cfg.controlledQuery,
+        cfg.bindQuery,
         cfg.onQueryChange,
     )
-    openSt = kit.controlledBool(cfg.defaultOpen, cfg.open, None, cfg.onOpenChange)
+    openSt = kit.resolveState(cfg.defaultOpen, cfg.open, cfg.bindOpen, cfg.onOpenChange)
     mode = if cfg.multiple then bs.SelectionMode.Multiple else bs.SelectionMode.Single end
     sel = bs.createSelectionModel(mode, toCbSelItems(cfg.options), valSt.peek(), cfg.loop)
     asyncSt: bs.AsyncOptionsState<ComboboxOption> = bs.createAsyncOptions()
@@ -618,10 +619,6 @@ handler ComboboxScopeHandler(ctrl: ComboboxController): ComboboxScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: ComboboxController) -> Handler<ComboboxScope>
-    ComboboxScopeHandler(ctrl)
-end
-
 fn openCbWithHosts(ctrl: ComboboxController, source: bt.InputSource) -> Bool
     use handle
         kit.activeFocusHost()
@@ -726,61 +723,65 @@ fn performComboboxAction(ctrl: ComboboxController, req: kit.AgentActionReq) -> k
 end
 
 fn registerComboboxAgent(ctrl: ComboboxController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "combobox",
-        label: ctrl.label,
-        role: "combobox",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            hl = match ctrl.selection.highlighted.peek() with
-                Some(v) then v
-                None then ""
-            end
-            [
-                "open": if ctrl.openState.peek() then "true" else "false" end,
-                "value": ctrl.valueState.peek().join(","),
-                "query": ctrl.queryState.peek(),
-                "highlighted": hl,
-                "matchCount": "{ctrl.filtered.peek().len()}",
-                "loading": if ctrl.asyncState.loading.peek() then "true" else "false" end,
-                "hasMore": if ctrl.asyncState.hasMore.peek() then "true" else "false" end,
-                "presentation": bt.presentationName(ctrl.resolvedPresentation),
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setQuery", description: "Update search query", paramNames: ["query"] },
-            kit.ActionSpec { name: "select", description: "Select an option value", paramNames: ["value"] },
-            kit.ActionSpec { name: "clear", description: "Clear selection and query", paramNames: [] },
-            kit.ActionSpec { name: "open", description: "Open combobox popup", paramNames: [] },
-            kit.ActionSpec { name: "close", description: "Close combobox popup", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performComboboxAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "combobox",
+            label: ctrl.label,
+            role: "combobox",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                hl = match ctrl.selection.highlighted.peek() with
+                    Some(v) then v
+                    None then ""
+                end
+                [
+                    "open": if ctrl.openState.peek() then "true" else "false" end,
+                    "value": ctrl.valueState.peek().join(","),
+                    "query": ctrl.queryState.peek(),
+                    "highlighted": hl,
+                    "matchCount": "{ctrl.filtered.peek().len()}",
+                    "loading": if ctrl.asyncState.loading.peek() then "true" else "false" end,
+                    "hasMore": if ctrl.asyncState.hasMore.peek() then "true" else "false" end,
+                    "presentation": bt.presentationName(ctrl.resolvedPresentation),
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setQuery", description: "Update search query", paramNames: ["query"] },
+                kit.ActionSpec { name: "select", description: "Select an option value", paramNames: ["value"] },
+                kit.ActionSpec { name: "clear", description: "Clear selection and query", paramNames: [] },
+                kit.ActionSpec { name: "open", description: "Open combobox popup", paramNames: [] },
+                kit.ActionSpec { name: "close", description: "Close combobox popup", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performComboboxAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Combobox Parts: Root, Input, Trigger, Clear, Content, Item, Empty, Group, GroupLabel
 -- ============================================================================
 
-export type ComboboxRootProps<c> = {
+export type ComboboxRootProps = {
     id: String = ""
     controller: Option<ComboboxController> = None
     options: List<ComboboxOption> = []
     multiple: Bool = false
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     defaultQuery: String = ""
-    query: Option<ui.Signal<String>> = None
-    onQueryChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    query: Option<() -> String> = None
+    bindQuery: Option<ui.Signal<String>> = None
+    onQueryChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bindOpen: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     asyncMode: Bool = false
     autoHighlight: Bool = true
     disabled: Bool = false
@@ -789,10 +790,12 @@ export type ComboboxRootProps<c> = {
     placement: bt.PlacementConfig = bt.defaultPlacementConfig()
     placeholder: String = ""
     label: String = ""
-    children: (Handler<ComboboxScope>) -> c ! e
 }
 
-export fn Root<c>(props: ComboboxRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: ComboboxRootProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.options.len() > 0 then
@@ -809,13 +812,15 @@ export fn Root<c>(props: ComboboxRootProps<c>) -> c ! {Ui | e}
                 multiple: props.multiple,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 defaultQuery: props.defaultQuery,
                 query: props.query,
+                bindQuery: props.bindQuery,
                 onQueryChange: props.onQueryChange,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
+                bindOpen: props.bindOpen,
                 onOpenChange: props.onOpenChange,
                 asyncMode: props.asyncMode,
                 autoHighlight: props.autoHighlight,
@@ -827,10 +832,8 @@ export fn Root<c>(props: ComboboxRootProps<c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = ComboboxScopeHandler(ctrl)
-    res = props.children(scopeH)
+    handle children() with ComboboxScopeHandler(ctrl)
     registerComboboxAgent(ctrl)
-    res
 end
 
 export type ComboboxInputProps = {
@@ -839,6 +842,57 @@ export type ComboboxInputProps = {
     ariaLabel: String = ""
     testId: String = ""
 }
+
+fn buildComboboxInputAttrs(
+    ctrl: ComboboxController,
+    props: ComboboxInputProps,
+    fieldOpt: Option<field.FieldContext>,
+    effId: String,
+) -> kit.PartAttrs
+    isOpen = ctrl.isOpen()
+    isDis = ctrl.disabled.get() or match fieldOpt with
+        Some(fc) then fc.disabled.get()
+        None then false
+    end
+    lblBy = match fieldOpt with
+        Some(fc) then if fc.hasLabel then fc.labelId else "" end
+        None then ""
+    end
+    descBy = match fieldOpt with
+        Some(fc) then fc.describedBy()
+        None then ""
+    end
+    extra: List<(String, String)> = [("aria-autocomplete", "list")]
+    ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
+    if ph.len() > 0 then
+        extra = extra.push(("placeholder", ph))
+    end
+    if isOpen then
+        match ctrl.highlightedValue() with
+            Some(hl) then
+                extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
+            None then ()
+        end
+    end
+    kit.PartAttrs {
+        tag: "input",
+        slot: "combobox-input",
+        id: effId,
+        className: props.class,
+        role: "combobox",
+        ariaLabel: props.ariaLabel,
+        ariaLabelledBy: lblBy,
+        ariaDescribedBy: descBy,
+        ariaControls: if isOpen then ctrl.contentId else "" end,
+        ariaExpanded: Some(isOpen),
+        ariaDisabled: isDis,
+        tabIndex: if isDis then None else Some(0) end,
+        open: isOpen,
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
 
 export fn Input(props: ComboboxInputProps) ! {Ui, ComboboxScope}
     ctrl = ComboboxScope.controller()
@@ -858,217 +912,220 @@ export fn Input(props: ComboboxInputProps) ! {Ui, ComboboxScope}
         Some(fc) then fc.controlId
         None then ctrl.inputId
     end
-    buildAttrs = do
-        isOpen = ctrl.isOpen()
-        isDis = ctrl.disabled.get() or match fieldOpt with
-            Some(fc) then fc.disabled.get()
-            None then false
-        end
-        lblBy = match fieldOpt with
-            Some(fc) then if fc.hasLabel then fc.labelId else "" end
-            None then ""
-        end
-        descBy = match fieldOpt with
-            Some(fc) then fc.describedBy()
-            None then ""
-        end
-        extra: List<(String, String)> = [("aria-autocomplete", "list")]
-        ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
-        if ph.len() > 0 then
-            extra = extra.push(("placeholder", ph))
-        end
-        if isOpen then
-            match ctrl.highlightedValue() with
-                Some(hl) then
-                    extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
-                None then ()
-            end
-        end
-        kit.PartAttrs {
-            tag: "input",
-            slot: "combobox-input",
-            id: effId,
-            className: props.class,
-            role: "combobox",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: lblBy,
-            ariaDescribedBy: descBy,
-            ariaControls: if isOpen then ctrl.contentId else "" end,
-            ariaExpanded: Some(isOpen),
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            open: isOpen,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleCbKeyWithHosts(ctrl, ev)
-        end),
-        onInput: Some(do |nextQ: String|
-            _ = setQueryCbWithHosts(ctrl, nextQ, bt.InputSource.Keyboard)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildComboboxInputAttrs(ctrl, props, fieldOpt, effId),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleCbKeyWithHosts(ctrl, ev)
+                end),
+                onInput: Some(do |nextQ: String|
+                    _ = setQueryCbWithHosts(ctrl, nextQ, bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(do buildComboboxInputAttrs(ctrl, props, fieldOpt, effId) end),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end,
+    )
 end
 
-export type ComboboxTriggerProps<c> = {
+export type ComboboxTriggerProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: ComboboxTriggerProps<c>) -> c ! {Ui, ComboboxScope | e}
-    ctrl = ComboboxScope.controller()
-    buildAttrs = do
-        isDis = ctrl.disabled.get()
-        kit.PartAttrs {
-            tag: "button",
-            slot: "combobox-trigger",
-            id: ctrl.triggerId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaControls: ctrl.contentId,
-            ariaExpanded: Some(ctrl.isOpen()),
-            ariaDisabled: isDis,
-            tabIndex: Some(-1),
-            open: ctrl.isOpen(),
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button")],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not ctrl.disabled.peek() then
-                if ctrl.openState.peek() then
-                    _ = closeCbWithHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
-                else
-                    ctrl.filterActive = false
-                    _ = openCbWithHosts(ctrl, bt.InputSource.Mouse)
-                end
-            end
-        end),
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
+fn buildComboboxTriggerAttrs(
+    ctrl: ComboboxController,
+    props: ComboboxTriggerProps,
+) -> kit.PartAttrs
+    isDis = ctrl.disabled.get()
+    kit.PartAttrs {
+        tag: "button",
+        slot: "combobox-trigger",
+        id: ctrl.triggerId,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaControls: ctrl.contentId,
+        ariaExpanded: Some(ctrl.isOpen()),
+        ariaDisabled: isDis,
+        tabIndex: Some(-1),
+        open: ctrl.isOpen(),
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button")],
     }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
-export type ComboboxClearProps<c> = {
+export fn Trigger(
+    props: ComboboxTriggerProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui, ComboboxScope | e}
+    ctrl = ComboboxScope.controller()
+    kit.emitPartLazy(
+        buildComboboxTriggerAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not ctrl.disabled.peek() then
+                        if ctrl.openState.peek() then
+                            _ = closeCbWithHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                        else
+                            ctrl.filterActive = false
+                            _ = openCbWithHosts(ctrl, bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildComboboxTriggerAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle ComboboxScopeHandler(ctrl)
+            children()
+        end,
+    )
+end
+
+export type ComboboxClearProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Clear<c>(props: ComboboxClearProps<c>) -> c ! {Ui, ComboboxScope | e}
-    ctrl = ComboboxScope.controller()
-    buildAttrs = do
-        isDis = ctrl.disabled.get()
-        kit.PartAttrs {
-            tag: "button",
-            slot: "combobox-clear",
-            id: ctrl.clearId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button")],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not ctrl.disabled.peek() then
-                _ = clearCbWithHosts(ctrl, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
+fn buildComboboxClearAttrs(
+    ctrl: ComboboxController,
+    props: ComboboxClearProps,
+) -> kit.PartAttrs
+    isDis = ctrl.disabled.get()
+    kit.PartAttrs {
+        tag: "button",
+        slot: "combobox-clear",
+        id: ctrl.clearId,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: isDis,
+        tabIndex: if isDis then None else Some(0) end,
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button")],
     }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
 end
 
-export type ComboboxContentProps<c> = {
+export fn Clear(
+    props: ComboboxClearProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui, ComboboxScope | e}
+    ctrl = ComboboxScope.controller()
+    kit.emitPartLazy(
+        buildComboboxClearAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not ctrl.disabled.peek() then
+                        _ = clearCbWithHosts(ctrl, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildComboboxClearAttrs(ctrl, props) end),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle ComboboxScopeHandler(ctrl)
+            children()
+        end,
+    )
+end
+
+export type ComboboxContentProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: ComboboxContentProps<c>) ! {Ui, ComboboxScope | e}
+fn buildComboboxContentAttrs(
+    ctrl: ComboboxController,
+    props: ComboboxContentProps,
+) -> kit.PartAttrs
+    sideStr = match ctrl.lastPlacement.get() with
+        Some(p) then bt.sideName(p.side)
+        None then bt.sideName(ctrl.placementCfg.side)
+    end
+    alignStr = match ctrl.lastPlacement.get() with
+        Some(p) then bt.alignName(p.align)
+        None then bt.alignName(ctrl.placementCfg.align)
+    end
+    extra: List<(String, String)> = []
+    if ctrl.multiple then
+        extra = extra.push(("aria-multiselectable", "true"))
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "combobox-content",
+        id: ctrl.contentId,
+        className: props.class,
+        role: "listbox",
+        open: ctrl.isOpen(),
+        startingStyle: ctrl.presence.isStartingStyle(),
+        endingStyle: ctrl.presence.isEndingStyle(),
+        hidden: ctrl.presence.isHidden(),
+        side: sideStr,
+        align: alignStr,
+        presentation: bt.presentationName(ctrl.resolvedPresentation),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Content(
+    props: ComboboxContentProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui, ComboboxScope | e}
     ctrl = ComboboxScope.controller()
     if not ctrl.isMounted() then
         return ()
     end
-    buildAttrs = do
-        sideStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(ctrl.placementCfg.side)
-        end
-        alignStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(ctrl.placementCfg.align)
-        end
-        extra: List<(String, String)> = []
-        if ctrl.multiple then
-            extra = extra.push(("aria-multiselectable", "true"))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "combobox-content",
-            id: ctrl.contentId,
-            className: props.class,
-            role: "listbox",
-            open: ctrl.isOpen(),
-            startingStyle: ctrl.presence.isStartingStyle(),
-            endingStyle: ctrl.presence.isEndingStyle(),
-            hidden: ctrl.presence.isHidden(),
-            side: sideStr,
-            align: alignStr,
-            presentation: bt.presentationName(ctrl.resolvedPresentation),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleCbKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildComboboxContentAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleCbKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildComboboxContentAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle ComboboxScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type ComboboxGroupProps<c> = {
+export type ComboboxGroupProps = {
     id: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Group<c>(props: ComboboxGroupProps<c>) -> c ! {Ui, ComboboxScope | e}
-    _ = ComboboxScope.controller()
+export fn Group(
+    props: ComboboxGroupProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui, ComboboxScope | e}
+    ctrl = ComboboxScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
         slot: "combobox-group",
@@ -1077,17 +1134,22 @@ export fn Group<c>(props: ComboboxGroupProps<c>) -> c ! {Ui, ComboboxScope | e}
         role: "group",
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle ComboboxScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type ComboboxGroupLabelProps<c> = {
+export type ComboboxGroupLabelProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn GroupLabel<c>(props: ComboboxGroupLabelProps<c>) -> c ! {Ui, ComboboxScope | e}
-    _ = ComboboxScope.controller()
+export fn GroupLabel(
+    props: ComboboxGroupLabelProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui, ComboboxScope | e}
+    ctrl = ComboboxScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
         slot: "combobox-group-label",
@@ -1095,20 +1157,49 @@ export fn GroupLabel<c>(props: ComboboxGroupLabelProps<c>) -> c ! {Ui, ComboboxS
         role: "presentation",
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle ComboboxScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type ComboboxItemProps<c> = {
+export type ComboboxItemProps = {
     value: String
     label: String = ""
     keywords: List<String> = []
     disabled: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: ComboboxItemProps<c>) -> c ! {Ui, ComboboxScope | e}
+fn buildComboboxItemAttrs(
+    ctrl: ComboboxController,
+    props: ComboboxItemProps,
+    itemId: String,
+) -> kit.PartAttrs
+    sel = ctrl.isSelected(props.value)
+    hl = ctrl.isHighlighted(props.value)
+    kit.PartAttrs {
+        tag: "div",
+        slot: "combobox-item",
+        id: itemId,
+        className: props.class,
+        role: "option",
+        ariaSelected: Some(sel),
+        ariaDisabled: props.disabled,
+        selected: sel,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+end
+
+export fn Item(
+    props: ComboboxItemProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui, ComboboxScope | e}
     ctrl = ComboboxScope.controller()
     effLabel = if props.label.len() > 0 then props.label else props.value end
     if not ctrl.asyncMode then
@@ -1120,49 +1211,40 @@ export fn Item<c>(props: ComboboxItemProps<c>) -> c ! {Ui, ComboboxScope | e}
         })
     end
     itemId = "{ctrl.id}-opt-{props.value}"
-    buildAttrs = do
-        sel = ctrl.isSelected(props.value)
-        hl = ctrl.isHighlighted(props.value)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "combobox-item",
-            id: itemId,
-            className: props.class,
-            role: "option",
-            ariaSelected: Some(sel),
-            ariaDisabled: props.disabled,
-            selected: sel,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = selectCbWithHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleCbKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildComboboxItemAttrs(ctrl, props, itemId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = selectCbWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleCbKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildComboboxItemAttrs(ctrl, props, itemId) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle ComboboxScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type ComboboxEmptyProps<c> = {
+export type ComboboxEmptyProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Empty<c>(props: ComboboxEmptyProps<c>) ! {Ui, ComboboxScope | e}
+export fn Empty(
+    props: ComboboxEmptyProps,
+    children: () -> Unit ! {Ui, ComboboxScope | e},
+) ! {Ui, ComboboxScope | e}
     ctrl = ComboboxScope.controller()
     if not ctrl.isOpen() or ctrl.filtered.get().len() > 0 or ctrl.isLoading() then
         return ()
@@ -1175,5 +1257,8 @@ export fn Empty<c>(props: ComboboxEmptyProps<c>) ! {Ui, ComboboxScope | e}
         role: "status",
         testId: props.testId,
     }
-    _ = kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle ComboboxScopeHandler(ctrl)
+        children()
+    end)
 end

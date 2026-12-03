@@ -430,6 +430,19 @@ format_type_canonical :: proc(s: ^Sema, ty: base.Type_Id, out: ^base.Byte_Builde
 	return fmt_type(&f, ty, 0)
 }
 
+format_eff_row_canonical :: proc(
+	s: ^Sema,
+	eff_row: base.Row_Id,
+	err_row: base.Row_Id,
+	out: ^base.Byte_Builder,
+) -> bool {
+	assert(s != nil && out != nil)
+	f: Sig_Fmt
+	sig_fmt_init(&f, s, out)
+	defer sig_fmt_destroy(&f)
+	return fmt_eff_and_err_rows(&f, eff_row, err_row, 0)
+}
+
 format_fn_signature :: proc(s: ^Sema, fn_id: Fn_Def_Id, out: ^base.Byte_Builder) -> bool {
 	assert(s != nil && out != nil)
 	if u32(fn_id) == 0 || u32(fn_id) >= s.fn_defs.count {

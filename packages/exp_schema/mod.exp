@@ -357,6 +357,7 @@ end
 export type Codec<t> = {
     encodeJson: (t) -> String
     decodeJson: (String) -> t ! {Fail<SchemaError>}
+    decodeForm: (Map<String, String>) -> t ! {Fail<SchemaError>}
     jsonSchema: () -> String
 }
 
@@ -1634,10 +1635,25 @@ end
 -- Built-In Primitive Codec & StringCodec Instances
 -- ============================================================================
 
+fn decodeFormPrim<a>(
+    params: Map<String, String>,
+    dec: (String, String) -> a ! {Fail<SchemaError>},
+) -> a ! {Fail<SchemaError>}
+    match params.get("value") with
+        Some(s) then dec(s, "value")
+        None then
+            match params.get("") with
+                Some(s) then dec(s, "")
+                None then fail(SchemaError.MissingField("", "value"))
+            end
+    end
+end
+
 export fn stringCodec() -> Codec<String>
     {
         encodeJson: s => encodeStr(s),
         decodeJson: raw => decodeStr(parseJson(raw), "", defaultDecodeOptions()),
+        decodeForm: m => decodeFormPrim(m, decodeStrFromStr),
         jsonSchema: => "\{\"type\":\"string\"\}",
     }
 end
@@ -1646,6 +1662,7 @@ export fn intCodec() -> Codec<Int>
     {
         encodeJson: n => encodeInt(n),
         decodeJson: raw => decodeInt(parseJson(raw), "", defaultDecodeOptions()),
+        decodeForm: m => decodeFormPrim(m, decodeIntFromStr),
         jsonSchema: => "\{\"type\":\"integer\"\}",
     }
 end
@@ -1654,6 +1671,7 @@ export fn floatCodec() -> Codec<Float>
     {
         encodeJson: f => encodeFloat(f),
         decodeJson: raw => decodeFloat(parseJson(raw), "", defaultDecodeOptions()),
+        decodeForm: m => decodeFormPrim(m, decodeFloatFromStr),
         jsonSchema: => "\{\"type\":\"number\"\}",
     }
 end
@@ -1662,7 +1680,17 @@ export fn boolCodec() -> Codec<Bool>
     {
         encodeJson: b => encodeBool(b),
         decodeJson: raw => decodeBool(parseJson(raw), "", defaultDecodeOptions()),
+        decodeForm: m => decodeFormPrim(m, decodeBoolFromStr),
         jsonSchema: => "\{\"type\":\"boolean\"\}",
+    }
+end
+
+export fn rawFormCodec() -> Codec<Map<String, String>>
+    {
+        encodeJson: m => encodeMap(m, encodeStr),
+        decodeJson: raw => decodeMap(parseJson(raw), "", defaultDecodeOptions(), decodeStr),
+        decodeForm: m => m,
+        jsonSchema: => "\{\"type\":\"object\",\"additionalProperties\":\{\"type\":\"string\"\}\}",
     }
 end
 

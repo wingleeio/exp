@@ -359,10 +359,6 @@ handler ScrollAreaScopeHandler(ctrl: ScrollAreaController): ScrollAreaScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: ScrollAreaController) -> Handler<ScrollAreaScope>
-    ScrollAreaScopeHandler(ctrl)
-end
-
 struct ScrollbarStackEntry
     orientation: bt.Orientation
     trackSize: Float
@@ -402,40 +398,42 @@ fn performScrollAreaAction(
 end
 
 fn registerScrollAreaAgent(ctrl: ScrollAreaController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "scroll_area",
-        label: ctrl.label,
-        role: if ctrl.viewportRole.len() > 0 then ctrl.viewportRole else "region" end,
-        sensitive: false,
-        disabled: false,
-        readState: do
-            e = ctrl.edges.peek()
-            [
-                "scrollTop": "{ctrl.scrollTop.peek():.1}",
-                "scrollLeft": "{ctrl.scrollLeft.peek():.1}",
-                "atTop": if e.atTop then "true" else "false" end,
-                "atBottom": if e.atBottom then "true" else "false" end,
-                "atLeft": if e.atLeft then "true" else "false" end,
-                "atRight": if e.atRight then "true" else "false" end,
-                "followingEnd": if ctrl.followingEnd.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "scrollToTop", description: "Scroll viewport to top", paramNames: [] },
-            kit.ActionSpec { name: "scrollToBottom", description: "Scroll viewport to bottom", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performScrollAreaAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "scroll_area",
+            label: ctrl.label,
+            role: if ctrl.viewportRole.len() > 0 then ctrl.viewportRole else "region" end,
+            sensitive: false,
+            disabled: false,
+            readState: do
+                e = ctrl.edges.peek()
+                [
+                    "scrollTop": "{ctrl.scrollTop.peek():.1}",
+                    "scrollLeft": "{ctrl.scrollLeft.peek():.1}",
+                    "atTop": if e.atTop then "true" else "false" end,
+                    "atBottom": if e.atBottom then "true" else "false" end,
+                    "atLeft": if e.atLeft then "true" else "false" end,
+                    "atRight": if e.atRight then "true" else "false" end,
+                    "followingEnd": if ctrl.followingEnd.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "scrollToTop", description: "Scroll viewport to top", paramNames: [] },
+                kit.ActionSpec { name: "scrollToBottom", description: "Scroll viewport to bottom", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performScrollAreaAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- ScrollArea Parts: Root, Viewport, Scrollbar, Thumb, Corner
 -- ============================================================================
 
-export type ScrollAreaRootProps<c> = {
+export type ScrollAreaRootProps = {
     id: String = ""
     controller: Option<ScrollAreaController> = None
     viewportWidth: Float = 0.0
@@ -450,10 +448,35 @@ export type ScrollAreaRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<ScrollAreaScope>) -> c ! e
 }
 
-export fn Root<c>(props: ScrollAreaRootProps<c>) -> c ! {Ui | e}
+fn buildScrollAreaRootAttrs(
+    ctrl: ScrollAreaController,
+    props: ScrollAreaRootProps,
+) -> kit.PartAttrs
+    e = ctrl.edgeState()
+    extra: List<(String, String)> = []
+    if e.atTop then extra = extra.push(("data-at-top", "")) end
+    if e.atBottom then extra = extra.push(("data-at-bottom", "")) end
+    if e.atLeft then extra = extra.push(("data-at-left", "")) end
+    if e.atRight then extra = extra.push(("data-at-right", "")) end
+    if ctrl.hasOverflowY() then extra = extra.push(("data-overflow-y", "")) end
+    if ctrl.hasOverflowX() then extra = extra.push(("data-overflow-x", "")) end
+    if ctrl.isFollowingEnd() then extra = extra.push(("data-following-end", "")) end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "scroll-area-root",
+        id: ctrl.id,
+        className: props.class,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Root(
+    props: ScrollAreaRootProps,
+    children: () -> Unit ! {Ui, ScrollAreaScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -475,92 +498,94 @@ export fn Root<c>(props: ScrollAreaRootProps<c>) -> c ! {Ui | e}
                 label: props.ariaLabel,
             }
     end
-    buildAttrs = do
-        e = ctrl.edgeState()
-        extra: List<(String, String)> = []
-        if e.atTop then extra = extra.push(("data-at-top", "")) end
-        if e.atBottom then extra = extra.push(("data-at-bottom", "")) end
-        if e.atLeft then extra = extra.push(("data-at-left", "")) end
-        if e.atRight then extra = extra.push(("data-at-right", "")) end
-        if ctrl.hasOverflowY() then extra = extra.push(("data-overflow-y", "")) end
-        if ctrl.hasOverflowX() then extra = extra.push(("data-overflow-x", "")) end
-        if ctrl.isFollowingEnd() then extra = extra.push(("data-following-end", "")) end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "scroll-area-root",
-            id: ctrl.id,
-            className: props.class,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    scopeH = ScrollAreaScopeHandler(ctrl)
-    res = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
+    kit.emitPartLazy(
+        buildScrollAreaRootAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildScrollAreaRootAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle ScrollAreaScopeHandler(ctrl)
+            children()
+        end,
+    )
     registerScrollAreaAgent(ctrl)
-    res
 end
 
-export type ScrollAreaViewportProps<c> = {
+export type ScrollAreaViewportProps = {
     role: String = ""
     ariaLabel: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Viewport<c>(props: ScrollAreaViewportProps<c>) -> c ! {Ui, ScrollAreaScope | e}
+fn buildScrollAreaViewportAttrs(
+    ctrl: ScrollAreaController,
+    props: ScrollAreaViewportProps,
+    effRole: String,
+) -> kit.PartAttrs
+    scrollable = ctrl.hasOverflowY() or ctrl.hasOverflowX()
+    needsTabStop = scrollable and not ctrl.hasFocusableContent
+    kit.PartAttrs {
+        tag: "div",
+        slot: "scroll-area-viewport",
+        id: ctrl.viewportId,
+        className: props.class,
+        role: effRole,
+        ariaLabel: props.ariaLabel,
+        tabIndex: if needsTabStop then Some(0) else None end,
+        testId: props.testId,
+    }
+end
+
+export fn Viewport(
+    props: ScrollAreaViewportProps,
+    children: () -> Unit ! {Ui, ScrollAreaScope | e},
+) ! {Ui, ScrollAreaScope | e}
     ctrl = ScrollAreaScope.controller()
     if props.ariaLabel.len() > 0 and ctrl.label.len() == 0 then
         ctrl.label = props.ariaLabel
     end
     effRole = if props.role.len() > 0 then props.role else ctrl.viewportRole end
-    buildAttrs = do
-        scrollable = ctrl.hasOverflowY() or ctrl.hasOverflowX()
-        needsTabStop = scrollable and not ctrl.hasFocusableContent
-        kit.PartAttrs {
-            tag: "div",
-            slot: "scroll-area-viewport",
-            id: ctrl.viewportId,
-            className: props.class,
-            role: effRole,
-            ariaLabel: props.ariaLabel,
-            tabIndex: if needsTabStop then Some(0) else None end,
-            testId: props.testId,
-        }
-    end
     canFocus = (ctrl.hasOverflowY() or ctrl.hasOverflowX()) and not ctrl.hasFocusableContent
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleViewportKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: canFocus,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildScrollAreaViewportAttrs(ctrl, props, effRole),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleViewportKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildScrollAreaViewportAttrs(ctrl, props, effRole) end),
+                focusable: canFocus,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle ScrollAreaScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type ScrollAreaScrollbarProps<c> = {
+export type ScrollAreaScrollbarProps = {
     orientation: bt.Orientation = bt.Orientation.Vertical
     trackSize: Float = 0.0
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Scrollbar<c>(props: ScrollAreaScrollbarProps<c>) ! {Ui, ScrollAreaScope | e}
+export fn Scrollbar(
+    props: ScrollAreaScrollbarProps,
+    children: () -> Unit ! {Ui, ScrollAreaScope | e},
+) ! {Ui, ScrollAreaScope | e}
     ctrl = ScrollAreaScope.controller()
     visible = match props.orientation with
         bt.Orientation.Vertical then ctrl.hasOverflowY()
@@ -589,7 +614,10 @@ export fn Scrollbar<c>(props: ScrollAreaScrollbarProps<c>) ! {Ui, ScrollAreaScop
         orientation: oriStr,
         testId: props.testId,
     }
-    _ = kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle ScrollAreaScopeHandler(ctrl)
+        children()
+    end)
 end
 
 export type ScrollAreaThumbProps = {
@@ -597,38 +625,48 @@ export type ScrollAreaThumbProps = {
     testId: String = ""
 }
 
+fn buildScrollAreaThumbAttrs(
+    ctrl: ScrollAreaController,
+    props: ScrollAreaThumbProps,
+    sbEntry: ScrollbarStackEntry,
+    oriStr: String,
+) -> kit.PartAttrs
+    m = ctrl.thumbMetrics(sbEntry.orientation, sbEntry.trackSize)
+    extra: List<(String, String)> = [
+        ("data-thumb-ratio", "{m.ratio:.3}"),
+        ("data-thumb-size", "{m.sizePx:.1}"),
+        ("data-thumb-offset", "{m.offsetPx:.1}"),
+        ("data-thumb-progress", "{m.progress:.3}"),
+    ]
+    kit.PartAttrs {
+        tag: "div",
+        slot: "scroll-area-thumb",
+        id: "{ctrl.id}-thumb-{oriStr}",
+        className: props.class,
+        ariaHidden: true,
+        orientation: oriStr,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
 export fn Thumb(props: ScrollAreaThumbProps) ! {Ui, ScrollAreaScope}
     ctrl = ScrollAreaScope.controller()
     sbEntry = currentScrollbarEntry()
     oriStr = bt.orientationName(sbEntry.orientation)
-    buildAttrs = do
-        m = ctrl.thumbMetrics(sbEntry.orientation, sbEntry.trackSize)
-        extra: List<(String, String)> = [
-            ("data-thumb-ratio", "{m.ratio:.3}"),
-            ("data-thumb-size", "{m.sizePx:.1}"),
-            ("data-thumb-offset", "{m.offsetPx:.1}"),
-            ("data-thumb-progress", "{m.progress:.3}"),
-        ]
-        kit.PartAttrs {
-            tag: "div",
-            slot: "scroll-area-thumb",
-            id: "{ctrl.id}-thumb-{oriStr}",
-            className: props.class,
-            ariaHidden: true,
-            orientation: oriStr,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildScrollAreaThumbAttrs(ctrl, props, sbEntry, oriStr),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildScrollAreaThumbAttrs(ctrl, props, sbEntry, oriStr) end),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+    )
 end
 
 export type ScrollAreaCornerProps = {

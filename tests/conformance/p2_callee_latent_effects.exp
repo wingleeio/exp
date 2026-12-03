@@ -1,0 +1,140 @@
+-- feature: p2.eff.lexical_tunneling, p2.eff.service_handlers
+-- check-c-backend: true
+-- expect-stdout: basic:alpha|default
+-- expect-stdout: shadow:outer|(inner/deep/inner)|outer
+-- expect-stdout: composed:dlg:modal:title,dlg:modal:body,dlg:plain:footer
+-- expect-stdout: helper:outer-ctx:v1:leaf1,outer-ctx:v1:leaf2
+-- expect-stdout: use_flatten:u-outer->u-inner
+
+effect Scope
+    name() -> String
+end
+
+effect Tag
+    tag() -> String
+end
+
+effect Sink
+    write(item: String) -> Unit
+end
+
+handler ScopeHandler(n: String): Scope
+    fn name() => n
+end
+
+handler TagHandler(t: String): Tag
+    fn tag() => t
+end
+
+handler ListSink(buf: Ref<List<String>>): Sink
+    fn write(item)
+        buf.set(buf.get().push(item))
+    end
+end
+
+type ScopeProps = {
+    name: String = "default"
+}
+
+fn withScope<a>(props: ScopeProps, body: () -> a ! {Scope | e}) -> a ! e
+    use handle ScopeHandler(props.name)
+    body()
+end
+
+type TagProps = {
+    tag: String = "plain"
+}
+
+fn withTag<a>(props: TagProps, body: () -> a ! {Tag | e}) -> a ! e
+    use handle TagHandler(props.tag)
+    body()
+end
+
+fn withSink(body: () -> Unit ! {Sink | e}) -> List<String> ! e
+    buf = Ref.new([])
+    use handle ListSink(buf)
+    body()
+    buf.get()
+end
+
+-- Concrete helper requiring multiple callee-supplied scopes
+fn emitEntry(label: String) ! {Sink, Scope, Tag}
+    Sink.write("{Scope.name()}:{Tag.tag()}:{label}")
+end
+
+-- Effect-polymorphic helper transparently forwarding latent scopes
+type GroupProps = {
+    id: String = ""
+}
+
+fn group(_props: GroupProps, body: () -> Unit ! {Sink | e}) ! {Sink | e}
+    body()
+end
+
+fn runFlattened() -> String
+    use withScope({ name: "u-outer" })
+    first = Scope.name()
+    use withScope({ name: "u-inner" })
+    second = Scope.name()
+    "{first}->{second}"
+end
+
+export fn main()
+    -- 1. Basic callee-supplied latent scope (zero `do |s| use handle s`)
+    b1 = withScope { name: "alpha", Scope.name() }
+    b2 = withScope { Scope.name() }
+    print("basic:{b1}|{b2}")
+
+    -- 2. Nested same-effect shadowing and restoration
+    sh = withScope {
+        name: "outer",
+        before = Scope.name()
+        mid = withScope {
+            name: "inner",
+            m1 = Scope.name()
+            m2 = withScope { name: "deep", Scope.name() }
+            m3 = Scope.name()
+            "{m1}/{m2}/{m3}"
+        }
+        after = Scope.name()
+        "{before}|({mid})|{after}"
+    }
+    print("shadow:{sh}")
+
+    -- 3. Composed multi-scope (Sink + Scope + Tag) with inner shadowing
+    composed = withSink do
+        withScope {
+            name: "dlg",
+            withTag {
+                tag: "modal",
+                emitEntry("title")
+                emitEntry("body")
+            }
+            withTag {
+                emitEntry("footer")
+            }
+        }
+    end
+    print("composed:{composed.join(",")}")
+
+    -- 4. Helper inference through effect-polymorphic wrapper
+    helped = withSink do
+        withScope {
+            name: "outer-ctx",
+            withTag {
+                tag: "v1",
+                group {
+                    id: "g1",
+                    emitEntry("leaf1")
+                    group {
+                        emitEntry("leaf2")
+                    }
+                }
+            }
+        }
+    end
+    print("helper:{helped.join(",")}")
+
+    -- 5. `use` flattening with callee-supplied latent scope
+    print("use_flatten:{runFlattened()}")
+end

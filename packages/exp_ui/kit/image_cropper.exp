@@ -1,8 +1,9 @@
--- exp/ui/kit/image_cropper: 100% portable ImageCropper primitive with lexical CropperScope,
--- CropRect (x, y, width, height) clamped to image bounds with optional aspectRatio lock,
--- move & handle resize, pan/zoom (zoom, minZoom, maxZoom), keyboard nudge (Arrow keys +
--- Shift for 10px step), and AgentBridge actions ("setCrop", "setZoom", "reset").
--- Zero browser, DOM, or CSS assumptions.
+-- exp/ui/kit/image_cropper: 100% portable ImageCropper primitive with callee-supplied
+-- lexical CropperScope, unified state (defaultCrop + crop + bindCrop + onCropChange,
+-- defaultZoom + zoom + bindZoom + onZoomChange), CropRect (x, y, width, height) clamped
+-- to image bounds with optional aspectRatio lock, move & handle resize, pan/zoom,
+-- keyboard nudge (Arrow keys + Shift for 10px step), zero-allocation lazy fast paths,
+-- and AgentBridge actions ("setCrop", "setZoom", "reset"). Zero browser/DOM/CSS assumptions.
 
 import ui = "exp/ui"
 import bt = "../behaviors/types"
@@ -17,6 +18,10 @@ end
 
 export fn cropRect(x: Float, y: Float, width: Float, height: Float) -> CropRect
     CropRect { x: x, y: y, width: width, height: height }
+end
+
+fn noopCropChange(_v: CropRect, _d: bt.ChangeDetails<String>)
+    ()
 end
 
 export enum CropHandle
@@ -138,14 +143,15 @@ export type CropperConfig = {
     minHeight: Float = 20.0
     aspectRatio: Option<Float> = None
     defaultCrop: Option<CropRect> = None
-    crop: Option<ui.Signal<CropRect>> = None
-    controlledCrop: Option<() -> CropRect> = None
-    onCropChange: Option<(CropRect, bt.ChangeDetails<String>) -> Unit> = None
+    crop: Option<() -> CropRect> = None
+    bindCrop: Option<ui.Signal<CropRect>> = None
+    onCropChange: (CropRect, bt.ChangeDetails<String>) -> Unit = noopCropChange
     defaultZoom: Float = 1.0
     minZoom: Float = 1.0
     maxZoom: Float = 4.0
-    zoom: Option<ui.Signal<Float>> = None
-    onZoomChange: Option<(Float, bt.ChangeDetails<String>) -> Unit> = None
+    zoom: Option<() -> Float> = None
+    bindZoom: Option<ui.Signal<Float>> = None
+    onZoomChange: (Float, bt.ChangeDetails<String>) -> Unit = kit.noopChangeFloat
     disabled: Bool = false
     label: String = ""
 }
@@ -181,16 +187,16 @@ export fn cropperController(cfg: CropperConfig) -> CropperController
         Some(r) then clampCropRect(r, imgW, imgH, cfg.minWidth, cfg.minHeight, cfg.aspectRatio)
         None then defaultCenteredCrop(imgW, imgH, cfg.minWidth, cfg.minHeight, cfg.aspectRatio)
     end
-    cSt = kit.controlledState(
+    cSt = kit.resolveState(
         initCrop,
         cfg.crop,
-        cfg.controlledCrop,
+        cfg.bindCrop,
         cfg.onCropChange,
     )
-    zSt = kit.controlledFloat(
+    zSt = kit.resolveState(
         initZ,
         cfg.zoom,
-        None,
+        cfg.bindZoom,
         cfg.onZoomChange,
     )
     CropperController {
@@ -246,7 +252,9 @@ export fn CropperController.setCrop(
     if not self.cropState.request(clamped, reason, source) then
         return false
     end
-    kit.notifyAgentEvent(self.id, "cropChange", "{clamped.x:.1},{clamped.y:.1},{clamped.width:.1},{clamped.height:.1}")
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "cropChange", "{clamped.x:.1},{clamped.y:.1},{clamped.width:.1},{clamped.height:.1}")
+    end
     true
 end
 
@@ -318,7 +326,9 @@ export fn CropperController.setZoom(
     if not self.zoomState.request(clamped, reason, source) then
         return false
     end
-    kit.notifyAgentEvent(self.id, "zoomChange", "{clamped:.2}")
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "zoomChange", "{clamped:.2}")
+    end
     true
 end
 
@@ -338,7 +348,9 @@ export fn CropperController.reset(self, source: bt.InputSource) -> Bool
     okZoom = self.zoomState.request(self.initialZoom, "reset", source)
     self.panX.set(0.0)
     self.panY.set(0.0)
-    kit.notifyAgentEvent(self.id, "reset", "reset")
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "reset", "reset")
+    end
     okCrop and okZoom
 end
 
@@ -391,10 +403,6 @@ end
 
 handler CropperScopeHandler(ctrl: CropperController): CropperScope
     fn controller() => ctrl
-end
-
-export fn scope(ctrl: CropperController) -> Handler<CropperScope>
-    CropperScopeHandler(ctrl)
 end
 
 fn parseArgF(args: List<String>, idx: Int) -> Option<Float>
@@ -451,40 +459,42 @@ fn performCropperAction(ctrl: CropperController, req: kit.AgentActionReq) -> kit
 end
 
 fn registerCropperAgent(ctrl: CropperController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "image-cropper",
-        label: ctrl.label,
-        role: "application",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            c = ctrl.peekCrop()
-            [
-                "x": "{c.x:.1}",
-                "y": "{c.y:.1}",
-                "width": "{c.width:.1}",
-                "height": "{c.height:.1}",
-                "zoom": "{ctrl.zoomState.peek():.2}",
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setCrop", description: "Set crop rectangle (x, y, width, height)", paramNames: ["x", "y", "width", "height"] },
-            kit.ActionSpec { name: "setZoom", description: "Set zoom factor", paramNames: ["zoom"] },
-            kit.ActionSpec { name: "reset", description: "Reset crop, zoom, and pan", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performCropperAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "image-cropper",
+            label: ctrl.label,
+            role: "application",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                c = ctrl.peekCrop()
+                [
+                    "x": "{c.x:.1}",
+                    "y": "{c.y:.1}",
+                    "width": "{c.width:.1}",
+                    "height": "{c.height:.1}",
+                    "zoom": "{ctrl.zoomState.peek():.2}",
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setCrop", description: "Set crop rectangle (x, y, width, height)", paramNames: ["x", "y", "width", "height"] },
+                kit.ActionSpec { name: "setZoom", description: "Set zoom factor", paramNames: ["zoom"] },
+                kit.ActionSpec { name: "reset", description: "Reset crop, zoom, and pan", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performCropperAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Parts: Root, Canvas, Selection, Handle
 -- ============================================================================
 
-export type CropperRootProps<c> = {
+export type CropperRootProps = {
     id: String = ""
     controller: Option<CropperController> = None
     imageWidth: Float = 800.0
@@ -493,22 +503,25 @@ export type CropperRootProps<c> = {
     minHeight: Float = 20.0
     aspectRatio: Option<Float> = None
     defaultCrop: Option<CropRect> = None
-    crop: Option<ui.Signal<CropRect>> = None
-    controlledCrop: Option<() -> CropRect> = None
-    onCropChange: Option<(CropRect, bt.ChangeDetails<String>) -> Unit> = None
+    crop: Option<() -> CropRect> = None
+    bindCrop: Option<ui.Signal<CropRect>> = None
+    onCropChange: (CropRect, bt.ChangeDetails<String>) -> Unit = noopCropChange
     defaultZoom: Float = 1.0
     minZoom: Float = 1.0
     maxZoom: Float = 4.0
-    zoom: Option<ui.Signal<Float>> = None
-    onZoomChange: Option<(Float, bt.ChangeDetails<String>) -> Unit> = None
+    zoom: Option<() -> Float> = None
+    bindZoom: Option<ui.Signal<Float>> = None
+    onZoomChange: (Float, bt.ChangeDetails<String>) -> Unit = kit.noopChangeFloat
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<CropperScope>) -> c ! e
 }
 
-export fn Root<c>(props: CropperRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: CropperRootProps,
+    children: () -> Unit ! {Ui, CropperScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.disabled then existing.disabled.set(true) end
@@ -526,12 +539,13 @@ export fn Root<c>(props: CropperRootProps<c>) -> c ! {Ui | e}
                 aspectRatio: props.aspectRatio,
                 defaultCrop: props.defaultCrop,
                 crop: props.crop,
-                controlledCrop: props.controlledCrop,
+                bindCrop: props.bindCrop,
                 onCropChange: props.onCropChange,
                 defaultZoom: props.defaultZoom,
                 minZoom: props.minZoom,
                 maxZoom: props.maxZoom,
                 zoom: props.zoom,
+                bindZoom: props.bindZoom,
                 onZoomChange: props.onZoomChange,
                 disabled: props.disabled,
                 label: props.ariaLabel,
@@ -547,21 +561,22 @@ export fn Root<c>(props: CropperRootProps<c>) -> c ! {Ui | e}
         disabled: ctrl.disabled.get(),
         testId: props.testId,
     }
-    scopeH = CropperScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle CropperScopeHandler(ctrl)
+        children()
     end)
     registerCropperAgent(ctrl)
-    res
 end
 
-export type CropperCanvasProps<c> = {
+export type CropperCanvasProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Canvas<c>(props: CropperCanvasProps<c>) -> c ! {Ui, CropperScope | e}
+export fn Canvas(
+    props: CropperCanvasProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, CropperScope | e}
     ctrl = CropperScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
@@ -571,17 +586,19 @@ export fn Canvas<c>(props: CropperCanvasProps<c>) -> c ! {Ui, CropperScope | e}
         testId: props.testId,
         extraAttrs: [("data-zoom", "{ctrl.zoom():.2}")],
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, children)
 end
 
-export type CropperSelectionProps<c> = {
+export type CropperSelectionProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Selection<c>(props: CropperSelectionProps<c>) -> c ! {Ui, CropperScope | e}
+export fn Selection(
+    props: CropperSelectionProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, CropperScope | e}
     ctrl = CropperScope.controller()
     buildAttrs = do
         c = ctrl.crop()
@@ -609,17 +626,22 @@ export fn Selection<c>(props: CropperSelectionProps<c>) -> c ! {Ui, CropperScope
             extraAttrs: extra,
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+        children,
+    )
 end
 
 export type CropperHandleProps = {
@@ -648,30 +670,34 @@ export fn Handle(props: CropperHandleProps) ! {Ui, CropperScope}
             extraAttrs: [("data-handle", hName)],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            step = if ev.shift then 10.0 else 1.0 end
-            if ev.key == "ArrowRight" then
-                ev.preventDefault()
-                ctrl.resizeBy(props.edge, step, 0.0, bt.InputSource.Keyboard)
-            else if ev.key == "ArrowLeft" then
-                ev.preventDefault()
-                ctrl.resizeBy(props.edge, -step, 0.0, bt.InputSource.Keyboard)
-            else if ev.key == "ArrowDown" then
-                ev.preventDefault()
-                ctrl.resizeBy(props.edge, 0.0, step, bt.InputSource.Keyboard)
-            else if ev.key == "ArrowUp" then
-                ev.preventDefault()
-                ctrl.resizeBy(props.edge, 0.0, -step, bt.InputSource.Keyboard)
-            else
-                false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    step = if ev.shift then 10.0 else 1.0 end
+                    if ev.key == "ArrowRight" then
+                        ev.preventDefault()
+                        ctrl.resizeBy(props.edge, step, 0.0, bt.InputSource.Keyboard)
+                    else if ev.key == "ArrowLeft" then
+                        ev.preventDefault()
+                        ctrl.resizeBy(props.edge, -step, 0.0, bt.InputSource.Keyboard)
+                    else if ev.key == "ArrowDown" then
+                        ev.preventDefault()
+                        ctrl.resizeBy(props.edge, 0.0, step, bt.InputSource.Keyboard)
+                    else if ev.key == "ArrowUp" then
+                        ev.preventDefault()
+                        ctrl.resizeBy(props.edge, 0.0, -step, bt.InputSource.Keyboard)
+                    else
+                        false
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: "",
+            }
+        end,
+    )
 end

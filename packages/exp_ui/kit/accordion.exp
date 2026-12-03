@@ -28,9 +28,9 @@ export type AccordionConfig = {
     mode: AccordionMode = AccordionMode.Single
     collapsible: Bool = true
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     keepMounted: Bool = false
     hiddenUntilFound: Bool = false
     loop: Bool = true
@@ -110,10 +110,10 @@ export fn accordionController(cfg: AccordionConfig) -> AccordionController
             end
         AccordionMode.Multiple then cfg.defaultValue
     end
-    valSt = kit.controlledList(
+    valSt = kit.resolveState(
         initVals,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     rf = bf.createRovingFocus(bt.Orientation.Vertical, bt.Direction.Ltr, cfg.loop, [])
@@ -301,10 +301,6 @@ handler AccordionScopeHandler(ctrl: AccordionController): AccordionScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: AccordionController) -> Handler<AccordionScope>
-    AccordionScopeHandler(ctrl)
-end
-
 struct AccordionItemCtx
     value: String
     disabled: Bool
@@ -395,49 +391,51 @@ fn performAccordionAction(ctrl: AccordionController, req: kit.AgentActionReq) ->
 end
 
 fn registerAccordionAgent(ctrl: AccordionController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "accordion",
-        label: ctrl.label,
-        role: "region",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            modeStr = match ctrl.mode with
-                AccordionMode.Single then "single"
-                AccordionMode.Multiple then "multiple"
-            end
-            [
-                "value": ctrl.valueState.peek().join(","),
-                "mode": modeStr,
-                "collapsible": if ctrl.collapsible then "true" else "false" end,
-                "itemCount": "{ctrl.entries.len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "toggle", description: "Toggle an accordion item", paramNames: ["value"] },
-            kit.ActionSpec { name: "expand", description: "Expand an accordion item", paramNames: ["value"] },
-            kit.ActionSpec { name: "collapse", description: "Collapse an accordion item", paramNames: ["value"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performAccordionAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "accordion",
+            label: ctrl.label,
+            role: "region",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                modeStr = match ctrl.mode with
+                    AccordionMode.Single then "single"
+                    AccordionMode.Multiple then "multiple"
+                end
+                [
+                    "value": ctrl.valueState.peek().join(","),
+                    "mode": modeStr,
+                    "collapsible": if ctrl.collapsible then "true" else "false" end,
+                    "itemCount": "{ctrl.entries.len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "toggle", description: "Toggle an accordion item", paramNames: ["value"] },
+                kit.ActionSpec { name: "expand", description: "Expand an accordion item", paramNames: ["value"] },
+                kit.ActionSpec { name: "collapse", description: "Collapse an accordion item", paramNames: ["value"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performAccordionAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Accordion Parts: Root, Item, Header, Trigger, Content
 -- ============================================================================
 
-export type AccordionRootProps<c> = {
+export type AccordionRootProps = {
     id: String = ""
     controller: Option<AccordionController> = None
     mode: AccordionMode = AccordionMode.Single
     collapsible: Bool = true
     defaultValue: List<String> = []
-    value: Option<ui.Signal<List<String>>> = None
-    controlledValue: Option<() -> List<String>> = None
-    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     keepMounted: Bool = false
     hiddenUntilFound: Bool = false
     loop: Bool = true
@@ -445,10 +443,12 @@ export type AccordionRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<AccordionScope>) -> c ! e
 }
 
-export fn Root<c>(props: AccordionRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: AccordionRootProps,
+    children: () -> Unit ! {Ui, AccordionScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -462,7 +462,7 @@ export fn Root<c>(props: AccordionRootProps<c>) -> c ! {Ui | e}
                 collapsible: props.collapsible,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 keepMounted: props.keepMounted,
                 hiddenUntilFound: props.hiddenUntilFound,
@@ -481,23 +481,24 @@ export fn Root<c>(props: AccordionRootProps<c>) -> c ! {Ui | e}
         orientation: "vertical",
         testId: props.testId,
     }
-    scopeH = AccordionScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle AccordionScopeHandler(ctrl)
+        children()
     end)
     registerAccordionAgent(ctrl)
-    res
 end
 
-export type AccordionItemProps<c> = {
+export type AccordionItemProps = {
     value: String
     disabled: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: AccordionItemProps<c>) -> c ! {Ui, AccordionScope | e}
+export fn Item(
+    props: AccordionItemProps,
+    children: () -> Unit ! {Ui, AccordionScope | e},
+) ! {Ui, AccordionScope | e}
     ctrl = AccordionScope.controller()
     ctrl.registerItem(props.value, props.disabled)
     pushAccItem(AccordionItemCtx { value: props.value, disabled: props.disabled })
@@ -515,18 +516,23 @@ export fn Item<c>(props: AccordionItemProps<c>) -> c ! {Ui, AccordionScope | e}
         testId: props.testId,
         extraAttrs: [("data-value", props.value)],
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle AccordionScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type AccordionHeaderProps<c> = {
+export type AccordionHeaderProps = {
     level: Int = 3
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Header<c>(props: AccordionHeaderProps<c>) -> c ! {Ui, AccordionScope | e}
-    _ = AccordionScope.controller()
+export fn Header(
+    props: AccordionHeaderProps,
+    children: () -> Unit ! {Ui, AccordionScope | e},
+) ! {Ui, AccordionScope | e}
+    ctrl = AccordionScope.controller()
     tagName = if props.level == 1 then
         "h1"
     else if props.level == 2 then
@@ -546,19 +552,53 @@ export fn Header<c>(props: AccordionHeaderProps<c>) -> c ! {Ui, AccordionScope |
         className: props.class,
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle AccordionScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type AccordionTriggerProps<c> = {
+export type AccordionTriggerProps = {
     value: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: AccordionTriggerProps<c>) -> c ! {Ui, AccordionScope | e}
+fn buildAccordionTriggerAttrs(
+    ctrl: AccordionController,
+    props: AccordionTriggerProps,
+    val: String,
+    itemDis: Bool,
+    trigId: String,
+    cid: String,
+) -> kit.PartAttrs
+    isExp = ctrl.isExpanded(val)
+    lockedOpen = isExp and ctrl.mode == AccordionMode.Single and not ctrl.collapsible
+    hardDis = itemDis or ctrl.disabled.get()
+    kit.PartAttrs {
+        tag: "button",
+        slot: "accordion-trigger",
+        id: trigId,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaControls: cid,
+        ariaExpanded: Some(isExp),
+        ariaDisabled: hardDis or lockedOpen,
+        tabIndex: Some(0),
+        open: isExp,
+        disabled: hardDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button"), ("data-value", val)],
+    }
+end
+
+export fn Trigger(
+    props: AccordionTriggerProps,
+    children: () -> Unit ! {Ui, AccordionScope | e},
+) ! {Ui, AccordionScope | e}
     ctrl = AccordionScope.controller()
     itemCtx = currentAccItem()
     val = if props.value.len() > 0 then
@@ -576,57 +616,78 @@ export fn Trigger<c>(props: AccordionTriggerProps<c>) -> c ! {Ui, AccordionScope
     trigId = "{ctrl.id}-trigger-{val}"
     cid = "{ctrl.id}-content-{val}"
 
-    buildAttrs = do
-        isExp = ctrl.isExpanded(val)
-        lockedOpen = isExp and ctrl.mode == AccordionMode.Single and not ctrl.collapsible
-        hardDis = itemDis or ctrl.disabled.get()
-        kit.PartAttrs {
-            tag: "button",
-            slot: "accordion-trigger",
-            id: trigId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaControls: cid,
-            ariaExpanded: Some(isExp),
-            ariaDisabled: hardDis or lockedOpen,
-            tabIndex: Some(0),
-            open: isExp,
-            disabled: hardDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("data-value", val)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not itemDis and not ctrl.disabled.peek() then
-                _ = ctrl.roving.setActive(trigId)
-                _ = toggleAccWithHosts(ctrl, val, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if itemDis then
-                false
-            else
-                handleAccKeyWithHosts(ctrl, val, ev)
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAccordionTriggerAttrs(ctrl, props, val, itemDis, trigId, cid),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not itemDis and not ctrl.disabled.peek() then
+                        _ = ctrl.roving.setActive(trigId)
+                        _ = toggleAccWithHosts(ctrl, val, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if itemDis then
+                        false
+                    else
+                        handleAccKeyWithHosts(ctrl, val, ev)
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildAccordionTriggerAttrs(ctrl, props, val, itemDis, trigId, cid) end),
+                focusable: true,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle AccordionScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type AccordionContentProps<c> = {
+export type AccordionContentProps = {
     value: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: AccordionContentProps<c>) ! {Ui, AccordionScope | e}
+fn buildAccordionContentAttrs(
+    ctrl: AccordionController,
+    props: AccordionContentProps,
+    val: String,
+    trigId: String,
+    cid: String,
+    pres: bo.PresenceMachine,
+) -> kit.PartAttrs
+    isExp = ctrl.isExpanded(val)
+    extra: List<(String, String)> = [("data-value", val)]
+    useHidden = false
+    if not isExp and ctrl.hiddenUntilFound then
+        extra = extra.push(("hidden", "until-found"))
+    else if not isExp and ctrl.keepMounted then
+        useHidden = true
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "accordion-content",
+        id: cid,
+        className: props.class,
+        role: "region",
+        ariaLabelledBy: trigId,
+        open: isExp,
+        startingStyle: pres.isStartingStyle(),
+        endingStyle: pres.isEndingStyle(),
+        hidden: useHidden,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Content(
+    props: AccordionContentProps,
+    children: () -> Unit ! {Ui, AccordionScope | e},
+) ! {Ui, AccordionScope | e}
     ctrl = AccordionScope.controller()
     val = if props.value.len() > 0 then
         props.value
@@ -643,37 +704,21 @@ export fn Content<c>(props: AccordionContentProps<c>) ! {Ui, AccordionScope | e}
     trigId = "{ctrl.id}-trigger-{val}"
     cid = "{ctrl.id}-content-{val}"
 
-    buildAttrs = do
-        isExp = ctrl.isExpanded(val)
-        extra: List<(String, String)> = [("data-value", val)]
-        useHidden = false
-        if not isExp and ctrl.hiddenUntilFound then
-            extra = extra.push(("hidden", "until-found"))
-        else if not isExp and ctrl.keepMounted then
-            useHidden = true
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "accordion-content",
-            id: cid,
-            className: props.class,
-            role: "region",
-            ariaLabelledBy: trigId,
-            open: isExp,
-            startingStyle: pres.isStartingStyle(),
-            endingStyle: pres.isEndingStyle(),
-            hidden: useHidden,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildAccordionContentAttrs(ctrl, props, val, trigId, cid, pres),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildAccordionContentAttrs(ctrl, props, val, trigId, cid, pres) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle AccordionScopeHandler(ctrl)
+            children()
+        end,
+    )
 end

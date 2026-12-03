@@ -82,12 +82,40 @@ Field_Info :: struct {
 	attrs:       []Attr_Info,
 }
 
+Ctor_Info :: struct {
+	name:             string,
+	tag:              u32,
+	has_named_fields: bool,
+	attrs:            []Attr_Info,
+	fields:           []Field_Info,
+}
+
 Type_Info_View :: struct {
 	type_name: string,
 	kind:      string,
 	base_type: string,
 	attrs:     []Attr_Info,
 	fields:    []Field_Info,
+	ctors:     []Ctor_Info,
+}
+
+Effect_Op_Param_Info :: struct {
+	name:      string,
+	type_name: string,
+}
+
+Effect_Op_Info :: struct {
+	name:       string,
+	ret_type:   string,
+	effect_row: string,
+	attrs:      []Attr_Info,
+	params:     []Effect_Op_Param_Info,
+}
+
+Effect_Info_View :: struct {
+	effect_name: string,
+	attrs:       []Attr_Info,
+	ops:         []Effect_Op_Info,
 }
 
 sema_node_type :: proc(ctx: ^Context, node: Node_Ref) -> (Type_View, bool) {
@@ -273,6 +301,29 @@ rd_attr_info_slice :: proc(ctx: ^Context, r: ^Wire_Reader) -> []Attr_Info {
 	return out
 }
 
+@(private = "file")
+rd_field_info_slice :: proc(ctx: ^Context, r: ^Wire_Reader) -> []Field_Info {
+	fcnt := rd_u32(r)
+	if fcnt == 0 || !r.ok {
+		return nil
+	}
+	fields := make([]Field_Info, int(fcnt), ctx.arena)
+	for i := u32(0); i < fcnt && r.ok; i += 1 {
+		fname := rd_str(r)
+		ftname := rd_str(r)
+		flags := rd_u8(r)
+		fattrs := rd_attr_info_slice(ctx, r)
+		fields[i] = Field_Info{
+			name        = fname,
+			type_name   = ftname,
+			has_default = (flags & 1) != 0,
+			is_mut      = (flags & 2) != 0,
+			attrs       = fattrs,
+		}
+	}
+	return fields
+}
+
 sema_type_info :: proc(ctx: ^Context, type_name: string) -> (Type_Info_View, bool) {
 	if ctx.phase == .Syntax || len(type_name) == 0 {
 		return {}, false
@@ -291,24 +342,77 @@ sema_type_info :: proc(ctx: ^Context, type_name: string) -> (Type_Info_View, boo
 		kind      = rd_str(&r),
 		base_type = rd_str(&r),
 		attrs     = rd_attr_info_slice(ctx, &r),
+		fields    = rd_field_info_slice(ctx, &r),
 	}
-	fcnt := rd_u32(&r)
-	if fcnt > 0 && r.ok {
-		fields := make([]Field_Info, int(fcnt), ctx.arena)
-		for i := u32(0); i < fcnt && r.ok; i += 1 {
-			fname := rd_str(&r)
-			ftname := rd_str(&r)
-			flags := rd_u8(&r)
-			fattrs := rd_attr_info_slice(ctx, &r)
-			fields[i] = Field_Info{
-				name        = fname,
-				type_name   = ftname,
-				has_default = (flags & 1) != 0,
-				is_mut      = (flags & 2) != 0,
-				attrs       = fattrs,
+	if r.ok && int(r.pos) < len(r.bytes) {
+		ccnt := rd_u32(&r)
+		if ccnt > 0 && r.ok {
+			ctors := make([]Ctor_Info, int(ccnt), ctx.arena)
+			for i := u32(0); i < ccnt && r.ok; i += 1 {
+				cname := rd_str(&r)
+				ctag := rd_u32(&r)
+				cflags := rd_u8(&r)
+				cattrs := rd_attr_info_slice(ctx, &r)
+				cfields := rd_field_info_slice(ctx, &r)
+				ctors[i] = Ctor_Info{
+					name             = cname,
+					tag              = ctag,
+					has_named_fields = (cflags & 1) != 0,
+					attrs            = cattrs,
+					fields           = cfields,
+				}
 			}
+			tv.ctors = ctors
 		}
-		tv.fields = fields
 	}
 	return tv, r.ok
+}
+
+sema_effect_info :: proc(ctx: ^Context, effect_name: string) -> (Effect_Info_View, bool) {
+	if ctx.phase == .Syntax || len(effect_name) == 0 {
+		return {}, false
+	}
+	w: Wire_Writer
+	wire_writer_init(&w, ctx.arena)
+	wr_u8(&w, u8(Sema_Query_Kind.Effect_Info))
+	wr_str(&w, effect_name)
+	st, payload := host_call_sema(ctx, w.buf[:])
+	if st != .Ok || len(payload) == 0 {
+		return {}, false
+	}
+	r := Wire_Reader{bytes = payload, pos = 0, ok = true}
+	ev := Effect_Info_View{
+		effect_name = rd_str(&r),
+		attrs       = rd_attr_info_slice(ctx, &r),
+	}
+	ocnt := rd_u32(&r)
+	if ocnt > 0 && r.ok {
+		ops := make([]Effect_Op_Info, int(ocnt), ctx.arena)
+		for i := u32(0); i < ocnt && r.ok; i += 1 {
+			oname := rd_str(&r)
+			oret := rd_str(&r)
+			oeff := rd_str(&r)
+			oattrs := rd_attr_info_slice(ctx, &r)
+			pcnt := rd_u32(&r)
+			params: []Effect_Op_Param_Info
+			if pcnt > 0 && r.ok {
+				params = make([]Effect_Op_Param_Info, int(pcnt), ctx.arena)
+				for pi := u32(0); pi < pcnt && r.ok; pi += 1 {
+					params[pi] = Effect_Op_Param_Info{
+						name      = rd_str(&r),
+						type_name = rd_str(&r),
+					}
+				}
+			}
+			ops[i] = Effect_Op_Info{
+				name       = oname,
+				ret_type   = oret,
+				effect_row = oeff,
+				attrs      = oattrs,
+				params     = params,
+			}
+		}
+		ev.ops = ops
+	}
+	return ev, r.ok
 }

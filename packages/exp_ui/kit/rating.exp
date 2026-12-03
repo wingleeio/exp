@@ -81,6 +81,10 @@ fn snapRating(val: Float, maxStars: Int, allowHalf: Bool) -> Float
     clampRatingF(k.toFloat() * step, step, hi)
 end
 
+fn noopChangeOptFloat(_v: Option<Float>, _d: bt.ChangeDetails<String>)
+    ()
+end
+
 export type RatingConfig = {
     id: String = ""
     name: String = ""
@@ -88,9 +92,9 @@ export type RatingConfig = {
     allowHalf: Bool = false
     deselectable: Bool = false
     defaultValue: Option<Float> = None
-    value: Option<ui.Signal<Option<Float>>> = None
-    controlledValue: Option<() -> Option<Float>> = None
-    onValueChange: Option<(Option<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<Float>> = None
+    bind: Option<ui.Signal<Option<Float>>> = None
+    onValueChange: (Option<Float>, bt.ChangeDetails<String>) -> Unit = noopChangeOptFloat
     dir: bt.Direction = bt.Direction.Ltr
     disabled: Bool = false
     readOnly: Bool = false
@@ -132,10 +136,10 @@ export fn ratingController(cfg: RatingConfig) -> RatingController
         Some(v) then if v >= step then v else step end
         None then step
     end
-    st = kit.controlledOption(
+    st = kit.resolveState(
         initVal,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     RatingController {
@@ -367,10 +371,6 @@ handler RatingScopeHandler(ctrl: RatingController): RatingScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: RatingController) -> Handler<RatingScope>
-    RatingScopeHandler(ctrl)
-end
-
 fn handleRatingKeyWithActiveHost(ctrl: RatingController, val: Float, ev: bt.KeyEvent) -> Bool
     use handle kit.activeFocusHost()
     ctrl.handleKeyDown(val, ev)
@@ -420,46 +420,48 @@ fn performRatingAction(ctrl: RatingController, req: kit.AgentActionReq) -> kit.A
 end
 
 fn registerRatingAgent(ctrl: RatingController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "rating",
-        label: ctrl.label,
-        role: if ctrl.readOnly.peek() then "img" else "radiogroup" end,
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            valStr = match ctrl.peekValue() with
-                Some(v) then formatRatingValue(v)
-                None then ""
-            end
-            [
-                "value": valStr,
-                "max": "{ctrl.max}",
-                "allowHalf": if ctrl.allowHalf then "true" else "false" end,
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Set star rating score", paramNames: ["value"] },
-            kit.ActionSpec { name: "clear", description: "Clear rating score", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performRatingAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "rating",
+            label: ctrl.label,
+            role: if ctrl.readOnly.peek() then "img" else "radiogroup" end,
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                valStr = match ctrl.peekValue() with
+                    Some(v) then formatRatingValue(v)
+                    None then ""
+                end
+                [
+                    "value": valStr,
+                    "max": "{ctrl.max}",
+                    "allowHalf": if ctrl.allowHalf then "true" else "false" end,
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Set star rating score", paramNames: ["value"] },
+                kit.ActionSpec { name: "clear", description: "Clear rating score", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performRatingAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
-export type RatingRootProps<c> = {
+export type RatingRootProps = {
     id: String = ""
     name: String = ""
     max: Int = 5
     allowHalf: Bool = false
     deselectable: Bool = false
     defaultValue: Option<Float> = None
-    value: Option<ui.Signal<Option<Float>>> = None
-    controlledValue: Option<() -> Option<Float>> = None
-    onValueChange: Option<(Option<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<Float>> = None
+    bind: Option<ui.Signal<Option<Float>>> = None
+    onValueChange: (Option<Float>, bt.ChangeDetails<String>) -> Unit = noopChangeOptFloat
     dir: bt.Direction = bt.Direction.Ltr
     disabled: Bool = false
     readOnly: Bool = false
@@ -469,10 +471,12 @@ export type RatingRootProps<c> = {
     ariaLabelledBy: String = ""
     testId: String = ""
     controller: Option<RatingController> = None
-    children: (Handler<RatingScope>) -> c ! e
 }
 
-export fn Root<c>(props: RatingRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: RatingRootProps,
+    children: () -> Unit ! {Ui, RatingScope | e},
+) ! {Ui | e}
     fieldOpt = field.currentField()
     effLabel = if props.ariaLabel.len() > 0 then
         props.ariaLabel
@@ -504,7 +508,7 @@ export fn Root<c>(props: RatingRootProps<c>) -> c ! {Ui | e}
                 deselectable: props.deselectable,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 dir: props.dir,
                 disabled: effDis,
@@ -513,136 +517,154 @@ export fn Root<c>(props: RatingRootProps<c>) -> c ! {Ui | e}
                 label: effLabel,
             }
     end
-    buildAttrs = do
-        isDis = ctrl.disabled.get() or match fieldOpt with
-            Some(fc) then fc.disabled.get()
-            None then false
-        end
-        isRo = ctrl.readOnly.get()
-        lblBy = if props.ariaLabelledBy.len() > 0 then
-            props.ariaLabelledBy
-        else
-            match fieldOpt with
-                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            isDis = ctrl.disabled.get() or match fieldOpt with
+                Some(fc) then fc.disabled.get()
+                None then false
+            end
+            isRo = ctrl.readOnly.get()
+            lblBy = if props.ariaLabelledBy.len() > 0 then
+                props.ariaLabelledBy
+            else
+                match fieldOpt with
+                    Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                    None then ""
+                end
+            end
+            descBy = match fieldOpt with
+                Some(fc) then fc.describedBy()
                 None then ""
             end
+            extra: List<(String, String)> = [("dir", bt.directionName(ctrl.dir))]
+            if isRo then
+                extra = extra.push(("data-readonly", ""))
+            end
+            if ctrl.hoverValue.get().isSome() then
+                extra = extra.push(("data-hovering", ""))
+            end
+            if ctrl.required.get() then
+                extra = extra.push(("aria-required", "true"))
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "rating",
+                id: ctrl.id,
+                className: props.class,
+                role: if isRo then "img" else "radiogroup" end,
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: lblBy,
+                ariaDescribedBy: descBy,
+                ariaDisabled: isDis,
+                disabled: isDis,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        descBy = match fieldOpt with
-            Some(fc) then fc.describedBy()
-            None then ""
-        end
-        extra: List<(String, String)> = [("dir", bt.directionName(ctrl.dir))]
-        if isRo then
-            extra = extra.push(("data-readonly", ""))
-        end
-        if ctrl.hoverValue.get().isSome() then
-            extra = extra.push(("data-hovering", ""))
-        end
-        if ctrl.required.get() then
-            extra = extra.push(("aria-required", "true"))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "rating",
-            id: ctrl.id,
-            className: props.class,
-            role: if isRo then "img" else "radiogroup" end,
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: lblBy,
-            ariaDescribedBy: descBy,
-            ariaDisabled: isDis,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end, do
+            use handle RatingScopeHandler(ctrl)
+            children()
+        end)
+        registerRatingAgent(ctrl)
+    else
+        cls = if props.class.len() > 0 then "exp-rating {props.class}" else "exp-rating" end
+        Ui.emitOpen("div", cls, ctrl.id)
+        use handle RatingScopeHandler(ctrl)
+        children()
+        Ui.emitClose("div")
     end
-    scopeH = RatingScopeHandler(ctrl)
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    res = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
-    registerRatingAgent(ctrl)
-    res
 end
 
-export type RatingItemProps<c> = {
+export type RatingItemProps = {
     id: String = ""
     value: Float
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: RatingItemProps<c>) -> c ! {Ui, RatingScope | e}
+export fn Item(
+    props: RatingItemProps,
+    children: () -> Unit ! {Ui, RatingScope | e},
+) ! {Ui, RatingScope | e}
     ctrl = RatingScope.controller()
     valStr = formatRatingValue(props.value)
     itemId = if props.id.len() > 0 then props.id else "{ctrl.id}-star-{valStr}" end
     ctrl.registerItemId(props.value, itemId)
 
-    buildAttrs = do
-        isDis = ctrl.disabled.get()
-        isRo = ctrl.readOnly.get()
-        shown = ctrl.displayValue()
-        checked = match ctrl.value() with
-            Some(v) then (v - props.value).abs() < 0.0001
-            None then false
-        end
-        filled = shown >= props.value - 0.0001
-        partial = (not filled) and shown > props.value - 1.0 + 0.0001 and shown < props.value
-        highlighted = match ctrl.hoverValue.get() with
-            Some(hv) then props.value <= hv + 0.0001
-            None then false
-        end
-        extra: List<(String, String)> = [
-            ("type", "button"),
-            ("data-value", valStr),
-        ]
-        if filled then
-            extra = extra.push(("data-filled", ""))
-        end
-        if partial then
-            extra = extra.push(("data-partial", ""))
-        end
-        ti = if isDis or isRo then None else Some(ctrl.tabIndexFor(props.value)) end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "rating-item",
-            id: itemId,
-            className: props.class,
-            role: if isRo then "presentation" else "radio" end,
-            ariaLabel: props.ariaLabel,
-            ariaChecked: if isRo then "" else if checked then "true" else "false" end,
-            ariaDisabled: isDis,
-            ariaHidden: isRo,
-            tabIndex: ti,
-            disabled: isDis,
-            checked: checked,
-            highlighted: highlighted,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not ctrl.disabled.peek() and not ctrl.readOnly.peek() then
-                _ = ctrl.selectItem(props.value, RatingReason.Click, bt.InputSource.Mouse)
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            isDis = ctrl.disabled.get()
+            isRo = ctrl.readOnly.get()
+            shown = ctrl.displayValue()
+            checked = match ctrl.value() with
+                Some(v) then (v - props.value).abs() < 0.0001
+                None then false
             end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleRatingKeyWithActiveHost(ctrl, props.value, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek() and not ctrl.readOnly.peek(),
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+            filled = shown >= props.value - 0.0001
+            partial = (not filled) and shown > props.value - 1.0 + 0.0001 and shown < props.value
+            highlighted = match ctrl.hoverValue.get() with
+                Some(hv) then props.value <= hv + 0.0001
+                None then false
+            end
+            extra: List<(String, String)> = [
+                ("type", "button"),
+                ("data-value", valStr),
+            ]
+            if filled then
+                extra = extra.push(("data-filled", ""))
+            end
+            if partial then
+                extra = extra.push(("data-partial", ""))
+            end
+            ti = if isDis or isRo then None else Some(ctrl.tabIndexFor(props.value)) end
+            kit.PartAttrs {
+                tag: "button",
+                slot: "rating-item",
+                id: itemId,
+                className: props.class,
+                role: if isRo then "presentation" else "radio" end,
+                ariaLabel: props.ariaLabel,
+                ariaChecked: if isRo then "" else if checked then "true" else "false" end,
+                ariaDisabled: isDis,
+                ariaHidden: isRo,
+                tabIndex: ti,
+                disabled: isDis,
+                checked: checked,
+                highlighted: highlighted,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not ctrl.disabled.peek() and not ctrl.readOnly.peek() then
+                        _ = ctrl.selectItem(props.value, RatingReason.Click, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleRatingKeyWithActiveHost(ctrl, props.value, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek() and not ctrl.readOnly.peek(),
+                scopeId: ctrl.id,
+            }
+        end, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-rating-item {props.class}" else "exp-rating-item" end
+        Ui.emitOpen("button", cls, itemId)
+        children()
+        Ui.emitClose("button")
+    end
 end

@@ -200,6 +200,11 @@ static void exp_dispatch_wrap(
         exp_copy_vals(out_k + nenv, caps, ncaps);
         return;
     }
+    if (fn_p == nargs && fn_k == nenv) {
+        exp_copy_vals(out_p, args, nargs);
+        exp_copy_vals(out_k, env, nenv);
+        return;
+    }
     if (fn_p >= nargs && fn_k >= ncaps && (fn_p - nargs) + (fn_k - ncaps) <= nenv) {
         size_t sp = fn_p - nargs, sk = fn_k - ncaps;
         exp_copy_vals(out_p, env, sp);

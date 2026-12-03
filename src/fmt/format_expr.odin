@@ -247,14 +247,129 @@ compute_interp_width :: proc(f: ^Formatter, items: []u32) -> u32 {
 }
 
 @(private = "file")
+compute_record_field_explicit_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
+	d := ast.ast_get_data(f.ast_mod, id)
+	name_len := u32(len(get_sym_text(f, base.Str_Id(d.a))))
+	return add_width(name_len + 2, get_flat_width(f, base.Node_Id(d.b)))
+}
+
+@(private = "file")
+compute_record_call_item_width :: proc(f: ^Formatter, id: base.Node_Id) -> u32 {
+	if id != base.INVALID_NODE && ast.ast_get_kind(f.ast_mod, id) == .Record_Field {
+		return compute_record_field_explicit_width(f, id)
+	}
+	return get_flat_width(f, id)
+}
+
+@(private = "file")
+compute_record_lit_call_width :: proc(f: ^Formatter, rec_id: base.Node_Id) -> u32 {
+	if rec_id == base.INVALID_NODE || ast.ast_get_kind(f.ast_mod, rec_id) != .Record_Lit {
+		return get_flat_width(f, rec_id)
+	}
+	sp := ast.ast_get_span(f.ast_mod, rec_id)
+	if has_comment_in_range(f, sp.start_bytes, sp.end_bytes) {
+		return FLAT_MULTILINE
+	}
+	d := ast.ast_get_data(f.ast_mod, rec_id)
+	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
+	if len(items) == 0 {
+		return 2
+	}
+	w: u32 = 4
+	for raw, i in items {
+		if i > 0 {
+			w = add_width(w, 2)
+		}
+		w = add_width(w, compute_record_call_item_width(f, base.Node_Id(raw)))
+	}
+	return w
+}
+
+@(private = "file")
+extract_mixed_brace_parts :: proc(
+	mod: ^ast.Ast_Module,
+	rec_id: base.Node_Id,
+	do_id: base.Node_Id,
+) -> ([]u32, []u32, bool) {
+	if rec_id == base.INVALID_NODE || ast.ast_get_kind(mod, rec_id) != .Record_Lit {
+		return nil, nil, false
+	}
+	if do_id == base.INVALID_NODE || ast.ast_get_kind(mod, do_id) != .Do_Block {
+		return nil, nil, false
+	}
+	rd := ast.ast_get_data(mod, rec_id)
+	named_items := ast.ast_get_extra_slice(mod, rd.a, rd.b)
+	dd := ast.ast_get_data(mod, do_id)
+	do_items := ast.ast_get_extra_slice(mod, dd.a, dd.b)
+	if len(do_items) != 1 {
+		return nil, nil, false
+	}
+	blk := base.Node_Id(do_items[0])
+	if blk == base.INVALID_NODE || ast.ast_get_kind(mod, blk) != .Block {
+		return nil, nil, false
+	}
+	bd := ast.ast_get_data(mod, blk)
+	body_stmts := ast.ast_get_extra_slice(mod, bd.a, bd.b)
+	return named_items, body_stmts, len(body_stmts) > 0
+}
+
+@(private = "file")
+is_inline_brace_body_entry :: proc(mod: ^ast.Ast_Module, id: base.Node_Id) -> bool {
+	if is_simple_rvalue_expr(mod, id) {
+		return true
+	}
+	return id != base.INVALID_NODE && ast.ast_get_kind(mod, id) == .If_Expr
+}
+
+@(private = "file")
+compute_mixed_brace_tail_width :: proc(
+	f: ^Formatter,
+	rec_id: base.Node_Id,
+	do_id: base.Node_Id,
+) -> u32 {
+	named_items, body_stmts, ok := extract_mixed_brace_parts(f.ast_mod, rec_id, do_id)
+	if !ok {
+		return FLAT_MULTILINE
+	}
+	for raw_s in body_stmts {
+		if !is_inline_brace_body_entry(f.ast_mod, base.Node_Id(raw_s)) {
+			return FLAT_MULTILINE
+		}
+	}
+	w: u32 = 5
+	entry_idx := 0
+	for raw_n in named_items {
+		if entry_idx > 0 {
+			w = add_width(w, 2)
+		}
+		w = add_width(w, compute_record_call_item_width(f, base.Node_Id(raw_n)))
+		entry_idx += 1
+	}
+	for raw_s in body_stmts {
+		if entry_idx > 0 {
+			w = add_width(w, 2)
+		}
+		w = add_width(w, get_flat_width(f, base.Node_Id(raw_s)))
+		entry_idx += 1
+	}
+	return w
+}
+
+@(private = "file")
 compute_call_width :: proc(f: ^Formatter, id: base.Node_Id, items: []u32) -> u32 {
 	if len(items) == 0 {
 		return 0
 	}
 	flags := ast.ast_get_flags(f.ast_mod, id)
 	w := get_flat_width(f, base.Node_Id(items[0]))
+	if ast.CALL_FLAG_RECORD_CALL in flags && .Is_Trailing_Do in flags && len(items) == 3 {
+		tail_w := compute_mixed_brace_tail_width(
+			f, base.Node_Id(items[1]), base.Node_Id(items[2]),
+		)
+		return add_width(w, tail_w)
+	}
 	if ast.CALL_FLAG_RECORD_CALL in flags && len(items) == 2 {
-		return add_width(w, add_width(1, get_flat_width(f, base.Node_Id(items[1]))))
+		return add_width(w, add_width(1, compute_record_lit_call_width(f, base.Node_Id(items[1]))))
 	}
 	if .Is_Trailing_Do in flags && len(items) >= 2 {
 		paren_args := items[1 : len(items) - 1]
@@ -768,11 +883,179 @@ format_delim_items_multiline :: proc(
 }
 
 @(private = "file")
+expr_starts_with_dot :: proc(mod: ^ast.Ast_Module, id: base.Node_Id) -> bool {
+	cur := id
+	for step := u32(0); step < base.MAX_NESTING_DEPTH && cur != base.INVALID_NODE; step += 1 {
+		k := ast.ast_get_kind(mod, cur)
+		if k == .Field_Accessor {
+			return true
+		}
+		d := ast.ast_get_data(mod, cur)
+		if k == .Field_Access || k == .Index_Access || k == .Range_Expr ||
+		   k == .Typed_Expr || k == .Assign {
+			cur = base.Node_Id(d.a)
+			continue
+		}
+		if k == .Binary_Op {
+			pair := ast.ast_get_extra_slice(mod, d.b, d.b + 2)
+			cur = base.Node_Id(pair[0])
+			continue
+		}
+		if k == .Call {
+			items := ast.ast_get_extra_slice(mod, d.a, d.b)
+			if len(items) > 0 {
+				cur = base.Node_Id(items[0])
+				continue
+			}
+		}
+		break
+	}
+	return false
+}
+
+@(private = "file")
+format_record_call_item :: proc(f: ^Formatter, id: base.Node_Id) {
+	if id != base.INVALID_NODE && ast.ast_get_kind(f.ast_mod, id) == .Record_Field {
+		d := ast.ast_get_data(f.ast_mod, id)
+		emit_sym(f, base.Str_Id(d.a))
+		emit_str(f, ": ")
+		format_expr(f, base.Node_Id(d.b))
+		return
+	}
+	format_expr(f, id)
+}
+
+@(private = "file")
+format_record_call_named_lines :: proc(
+	f: ^Formatter,
+	items: []u32,
+	always_comma_after_lambda: bool,
+) {
+	for raw_item, i in items {
+		item := base.Node_Id(raw_item)
+		sp := ast.ast_get_span(f.ast_mod, item)
+		_ = emit_comments_before(f, sp.start_bytes, i > 0, false)
+		emit_indent(f)
+		format_record_call_item(f, item)
+		if ends_with_lambda_block(f, item) {
+			if always_comma_after_lambda || i + 1 < len(items) {
+				emit_indent(f)
+				emit_byte(f, ',')
+				emit_newline(f)
+			}
+			continue
+		}
+		emit_byte(f, ',')
+		emit_trailing_comment(f, sp.end_bytes)
+		emit_newline(f)
+	}
+}
+
+@(private = "file")
+format_record_lit_call :: proc(f: ^Formatter, id: base.Node_Id) {
+	if id == base.INVALID_NODE || ast.ast_get_kind(f.ast_mod, id) != .Record_Lit {
+		format_expr(f, id)
+		return
+	}
+	d := ast.ast_get_data(f.ast_mod, id)
+	items := ast.ast_get_extra_slice(f.ast_mod, d.a, d.b)
+	if len(items) == 0 {
+		emit_str(f, "{}")
+		return
+	}
+	rec_w := compute_record_lit_call_width(f, id)
+	if rec_w != FLAT_MULTILINE && f.col + rec_w <= MAX_LINE_COLS {
+		emit_str(f, "{ ")
+		for raw_it, i in items {
+			if i > 0 {
+				emit_str(f, ", ")
+			}
+			format_record_call_item(f, base.Node_Id(raw_it))
+		}
+		emit_str(f, " }")
+		return
+	}
+	csp := ast.ast_get_span(f.ast_mod, id)
+	emit_byte(f, '{')
+	emit_newline(f)
+	f.indent += 1
+	format_record_call_named_lines(f, items, false)
+	_ = emit_comments_before(f, max(csp.start_bytes, csp.end_bytes - 1), len(items) > 0, false)
+	f.indent -= 1
+	emit_indent(f)
+	emit_byte(f, '}')
+}
+
+@(private = "file")
+format_mixed_brace_call_tail :: proc(f: ^Formatter, id: base.Node_Id, items: []u32) {
+	rec_id := base.Node_Id(items[1])
+	do_id := base.Node_Id(items[2])
+	named_items, body_stmts, ok := extract_mixed_brace_parts(f.ast_mod, rec_id, do_id)
+	if !ok {
+		f.failed = true
+		return
+	}
+	callee_end := ast.ast_get_span(f.ast_mod, base.Node_Id(items[0])).end_bytes
+	csp := ast.ast_get_span(f.ast_mod, id)
+	has_cm := has_comment_in_range(f, callee_end, csp.end_bytes)
+	tail_w := compute_mixed_brace_tail_width(f, rec_id, do_id)
+	if !has_cm && tail_w != FLAT_MULTILINE && f.col + tail_w <= MAX_LINE_COLS {
+		emit_str(f, " { ")
+		emitted := 0
+		for raw_n in named_items {
+			if emitted > 0 {
+				emit_str(f, ", ")
+			}
+			format_record_call_item(f, base.Node_Id(raw_n))
+			emitted += 1
+		}
+		for raw_s in body_stmts {
+			if emitted > 0 {
+				emit_str(f, ", ")
+			}
+			format_stmt(f, base.Node_Id(raw_s))
+			emitted += 1
+		}
+		emit_str(f, " }")
+		return
+	}
+	emit_str(f, " {\n")
+	f.indent += 1
+	format_record_call_named_lines(f, named_items, true)
+	had_prev := len(named_items) > 0
+	for raw_s, i in body_stmts {
+		st := base.Node_Id(raw_s)
+		sp := ast.ast_get_span(f.ast_mod, st)
+		want_blank := emit_comments_before(f, sp.start_bytes, had_prev, false)
+		if want_blank {
+			emit_newline(f)
+		}
+		emit_indent(f)
+		format_stmt(f, st)
+		if i + 1 < len(body_stmts) &&
+		   expr_starts_with_dot(f.ast_mod, base.Node_Id(body_stmts[i + 1])) {
+			emit_byte(f, ',')
+		}
+		emit_trailing_comment(f, sp.end_bytes)
+		emit_newline(f)
+		had_prev = true
+	}
+	_ = emit_comments_before(f, max(csp.start_bytes, csp.end_bytes - 1), had_prev, false)
+	f.indent -= 1
+	emit_indent(f)
+	emit_byte(f, '}')
+}
+
+@(private = "file")
 format_call_tail :: proc(f: ^Formatter, id: base.Node_Id, items: []u32) {
 	flags := ast.ast_get_flags(f.ast_mod, id)
+	if ast.CALL_FLAG_RECORD_CALL in flags && .Is_Trailing_Do in flags && len(items) == 3 {
+		format_mixed_brace_call_tail(f, id, items)
+		return
+	}
 	if ast.CALL_FLAG_RECORD_CALL in flags && len(items) == 2 {
 		emit_byte(f, ' ')
-		format_expr(f, base.Node_Id(items[1]))
+		format_record_lit_call(f, base.Node_Id(items[1]))
 		return
 	}
 	if .Is_Trailing_Do in flags && len(items) >= 2 {

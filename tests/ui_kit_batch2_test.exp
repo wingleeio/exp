@@ -1,7 +1,8 @@
 -- Comprehensive T0 headless test suite for Phase D2 — Batch 2:
--- All 15 Menus, Selection, Disclosure & Layout Primitives:
+-- All 16 Menus, Selection, Disclosure & Layout Primitives (Declarative Mixed-Entry API):
 -- menu, menubar, navigation_menu, trigger_menu, combobox, autocomplete, listbox,
--- command, tabs, segmented_control, accordion, collapsible, separator, scroll_area, resizable.
+-- command, tabs, segmented_control, accordion, collapsible, separator, scroll_area,
+-- resizable, pagination.
 
 import ui = "exp/ui"
 import bt = "exp/ui/behaviors/types"
@@ -22,10 +23,468 @@ import collapsible = "exp/ui/kit/collapsible"
 import separator = "exp/ui/kit/separator"
 import scrollArea = "exp/ui/kit/scroll_area"
 import resizable = "exp/ui/kit/resizable"
+import pagination = "exp/ui/kit/pagination"
 import testing = "exp/ui/testing"
 
 fn approxEq(a: Float, b: Float, eps: Float) -> Bool
     (a - b).abs() <= eps
+end
+
+-- ============================================================================
+-- Declarative #ui.component Test Views (zero do |s| use handle s, zero Ui.emitText)
+-- ============================================================================
+
+#ui.component
+fn FileMenuView(
+    mainMenu: menu.MenuController,
+    exportSub: menu.MenuController,
+    showGrid: ui.Signal<Bool>,
+    density: ui.Signal<String>,
+    lastAction: Ref<String>,
+) ! {Ui}
+    menu.Root {
+        controller: Some(mainMenu),
+        menu.Trigger { "File" }
+        menu.Content {
+            menu.Group {
+                menu.GroupLabel { "Actions" }
+                menu.Item {
+                    value: "new",
+                    label: "New File",
+                    shortcut: "mod+n",
+                    onSelect: => lastAction.set("new"),
+                    "New File"
+                }
+                menu.Item {
+                    value: "save",
+                    label: "Save",
+                    disabled: true,
+                    onSelect: => lastAction.set("save"),
+                    "Save"
+                }
+                menu.CheckboxItem {
+                    value: "grid",
+                    label: "Show Grid",
+                    bind: Some(showGrid),
+                    "Show Grid"
+                }
+            }
+            menu.Separator {}
+            menu.RadioGroup {
+                bind: Some(density),
+                menu.RadioItem { value: "compact", label: "Compact", "Compact" }
+                menu.RadioItem { value: "comfortable", label: "Comfortable", "Comfortable" }
+            }
+            menu.Sub {
+                controller: Some(exportSub),
+                menu.SubTrigger { value: "export", label: "Export", "Export" }
+                menu.SubContent {
+                    menu.Item {
+                        value: "pdf",
+                        label: "Export PDF",
+                        onSelect: => lastAction.set("export-pdf"),
+                        "Export PDF"
+                    }
+                    menu.Item {
+                        value: "csv",
+                        label: "Export CSV",
+                        onSelect: => lastAction.set("export-csv"),
+                        "Export CSV"
+                    }
+                }
+            }
+        }
+    }
+end
+
+#ui.component
+fn ContextMenuView(ctxMenu: menu.MenuController, ran: Ref<String>) ! {Ui}
+    menu.Root {
+        controller: Some(ctxMenu),
+        menu.ContextTrigger {
+            x: 120.0,
+            y: 200.0,
+            ariaLabel: "Canvas",
+            "Canvas Area"
+        }
+        menu.Content {
+            menu.Item {
+                value: "paste",
+                label: "Paste",
+                onSelect: => ran.set("paste"),
+                "Paste"
+            }
+        }
+    }
+end
+
+#ui.component
+fn AppMenubarView(bar: menubar.MenubarController, lastCmd: Ref<String>) ! {Ui}
+    menubar.Root {
+        controller: Some(bar),
+        ariaLabel: "Application Menu",
+        menubar.Menu {
+            value: "file",
+            menubar.Trigger { "File" }
+            menubar.Content {
+                menubar.Item {
+                    value: "open",
+                    label: "Open",
+                    onSelect: => lastCmd.set("file:open"),
+                    "Open"
+                }
+            }
+        }
+        menubar.Menu {
+            value: "disabled-menu",
+            disabled: true,
+            menubar.Trigger { "Locked" }
+            menubar.Content { () }
+        }
+        menubar.Menu {
+            value: "edit",
+            menubar.Trigger { "Edit" }
+            menubar.Content {
+                menubar.Item {
+                    value: "undo",
+                    label: "Undo",
+                    onSelect: => lastCmd.set("edit:undo"),
+                    "Undo"
+                }
+            }
+        }
+    }
+end
+
+#ui.component
+fn MainNavMenuView(navCtrl: nav.NavMenuController) ! {Ui}
+    nav.Root {
+        controller: Some(navCtrl),
+        ariaLabel: "Main Navigation",
+        nav.List {
+            nav.Item {
+                value: "products",
+                nav.Trigger { "Products" }
+                nav.Content {
+                    nav.Link {
+                        href: "/analytics",
+                        active: true,
+                        testId: "link-analytics",
+                        "Analytics"
+                    }
+                }
+            }
+            nav.Item {
+                value: "docs",
+                nav.Trigger { "Docs" }
+                nav.Content {
+                    nav.Link {
+                        href: "/guides",
+                        testId: "link-guides",
+                        "Guides"
+                    }
+                }
+            }
+        }
+        nav.Indicator {}
+        nav.Viewport { () }
+    }
+end
+
+#ui.component
+fn ComposerTriggerMenuView(tmCtrl: trig.TriggerMenuController) ! {Ui}
+    trig.Root {
+        controller: Some(tmCtrl),
+        trig.Input { ariaLabel: "Message Composer" }
+        trig.Content {
+            for opt in tmCtrl.filteredOptions() do
+                trig.Item {
+                    value: opt.value,
+                    trigger: opt.trigger,
+                    label: opt.label,
+                    insertText: opt.insertText,
+                    disabled: opt.disabled,
+                    opt.label
+                }
+            end
+            trig.Empty { "No matches" }
+        }
+    }
+end
+
+#ui.component
+fn LangComboboxView(cb: combobox.ComboboxController) ! {Ui}
+    combobox.Root {
+        controller: Some(cb),
+        combobox.Input { ariaLabel: "Languages" }
+        combobox.Trigger { ariaLabel: "Toggle list", "v" }
+        combobox.Clear { ariaLabel: "Clear languages", "x" }
+        combobox.Content {
+            combobox.Group {
+                combobox.GroupLabel { "Programming" }
+                for opt in cb.filteredOptions() do
+                    combobox.Item {
+                        value: opt.value,
+                        label: opt.label,
+                        disabled: opt.disabled,
+                        opt.label
+                    }
+                end
+            }
+            combobox.Empty { "No language found" }
+        }
+    }
+end
+
+#ui.component
+fn CityAutocompleteView(ac: autocomplete.AutocompleteController) ! {Ui}
+    autocomplete.Root {
+        controller: Some(ac),
+        autocomplete.Input { ariaLabel: "City" }
+        autocomplete.Content {
+            for s in ac.filteredSuggestions() do
+                autocomplete.Item {
+                    value: s.value,
+                    label: s.label,
+                    disabled: s.disabled,
+                    s.label
+                }
+            end
+            autocomplete.Empty { "No suggestions" }
+        }
+    }
+end
+
+#ui.component
+fn FruitsListboxView(lb: listbox.ListboxController) ! {Ui}
+    listbox.Root {
+        controller: Some(lb),
+        ariaLabel: "Fruits",
+        listbox.Group {
+            listbox.GroupLabel { "Fresh" }
+            listbox.Option { value: "apple", label: "Apple", "Apple" }
+            listbox.Option { value: "banana", label: "Banana", disabled: true, "Banana" }
+            listbox.Item { value: "cherry", label: "Cherry", "Cherry" }
+            listbox.Item { value: "date", label: "Date", "Date" }
+        }
+    }
+end
+
+#ui.component
+fn CommandPaletteView(cmd: command.CommandController) ! {Ui}
+    command.Root {
+        controller: Some(cmd),
+        ariaLabel: "Command Palette",
+        command.Input { ariaLabel: "Search commands" }
+        command.List {
+            command.Page {
+                id: "",
+                command.Group {
+                    heading: "General",
+                    command.Item { id: "open-settings", label: "Open Settings", shortcut: "mod+,", "Open Settings" }
+                    command.Item { id: "switch-theme", label: "Switch Theme", shortcut: "mod+shift+t", "Switch Theme" }
+                }
+            }
+            command.Page {
+                id: "theme",
+                command.Item { id: "set-dark", label: "Dark Theme", "Dark Theme" }
+                command.Item { id: "set-light", label: "Light Theme", "Light Theme" }
+            }
+            command.Empty { "No commands found" }
+        }
+    }
+end
+
+#ui.component
+fn TabsPairView(autoTabs: tabs.TabsController, manualTabs: tabs.TabsController) ! {Ui}
+    tabs.Root {
+        controller: Some(autoTabs),
+        tabs.List {
+            ariaLabel: "Settings Tabs",
+            tabs.Trigger { value: "profile", "Profile" }
+            tabs.Trigger { value: "billing", disabled: true, "Billing" }
+            tabs.Trigger { value: "security", "Security" }
+            tabs.Indicator {}
+        }
+        tabs.Content { value: "profile", "Profile Body" }
+        tabs.Content { value: "security", "Security Body" }
+    }
+    tabs.Root {
+        controller: Some(manualTabs),
+        tabs.List {
+            ariaLabel: "Manual Tabs",
+            tabs.Trigger { value: "a", "Tab A" }
+            tabs.Trigger { value: "b", "Tab B" }
+        }
+        tabs.Content { value: "a", "Panel A" }
+        tabs.Content { value: "b", "Panel B" }
+    }
+end
+
+#ui.component
+fn CalendarSegmentedView(sc: seg.SegmentedController) ! {Ui}
+    seg.Root {
+        controller: Some(sc),
+        ariaLabel: "Calendar View",
+        seg.Indicator {}
+        seg.Item { value: "day", "Day" }
+        seg.Item { value: "week", disabled: true, "Week" }
+        seg.Item { value: "month", "Month" }
+    }
+end
+
+#ui.component
+fn FaqAccordionsView(singleAcc: accordion.AccordionController, multiAcc: accordion.AccordionController) ! {Ui}
+    accordion.Root {
+        controller: Some(singleAcc),
+        accordion.Item {
+            value: "q1",
+            accordion.Header { accordion.Trigger { "Question 1" } }
+            accordion.Content { "Answer 1" }
+        }
+        accordion.Item {
+            value: "q2",
+            accordion.Header { accordion.Trigger { "Question 2" } }
+            accordion.Content { "Answer 2" }
+        }
+    }
+    accordion.Root {
+        controller: Some(multiAcc),
+        accordion.Item {
+            value: "m1",
+            accordion.Header { accordion.Trigger { "Multi 1" } }
+            accordion.Content { "Body 1" }
+        }
+        accordion.Item {
+            value: "m2",
+            accordion.Header { accordion.Trigger { "Multi 2" } }
+            accordion.Content { "Body 2" }
+        }
+    }
+end
+
+#ui.component
+fn AdvancedCollapsibleView(col: collapsible.CollapsibleController) ! {Ui}
+    collapsible.Root {
+        controller: Some(col),
+        collapsible.Trigger { "Advanced Settings" }
+        collapsible.Content { "Hidden Secret Text" }
+    }
+end
+
+#ui.component
+fn SeparatorsView() ! {Ui}
+    separator.Root { id: "sep-h", orientation: bt.Orientation.Horizontal, decorative: false }
+    separator.Root { id: "sep-v", orientation: bt.Orientation.Vertical, decorative: false }
+    separator.Root { id: "sep-dec", orientation: bt.Orientation.Horizontal, decorative: true }
+end
+
+#ui.component
+fn ChatScrollAreaView(sa: scrollArea.ScrollAreaController) ! {Ui}
+    scrollArea.Root {
+        controller: Some(sa),
+        scrollArea.Viewport {
+            ariaLabel: "Chat History",
+            "Messages"
+        }
+        scrollArea.Scrollbar {
+            orientation: bt.Orientation.Vertical,
+            trackSize: 200.0,
+            scrollArea.Thumb {}
+        }
+        scrollArea.Scrollbar {
+            orientation: bt.Orientation.Horizontal,
+            trackSize: 400.0,
+            scrollArea.Thumb {}
+        }
+        scrollArea.Corner {}
+    }
+end
+
+#ui.component
+fn IdeSplitView(rz: resizable.ResizableController) ! {Ui}
+    resizable.Group {
+        controller: Some(rz),
+        ariaLabel: "IDE Workspace Split",
+        resizable.Panel { id: "sidebar", defaultSize: 25.0, minSize: 15.0, maxSize: 50.0, collapsible: true, "Sidebar" }
+        resizable.Handle { index: 0, ariaLabel: "Resize sidebar" }
+        resizable.Panel { id: "editor", minSize: 20.0, maxSize: 85.0, "Editor" }
+        resizable.Handle { index: 1, ariaLabel: "Resize inspector" }
+        resizable.Panel { id: "inspector", defaultSize: 25.0, minSize: 10.0, maxSize: 40.0, collapsible: true, "Inspector" }
+    }
+end
+
+#ui.component
+fn GuardedPrimitivesView(
+    tCtrl: tabs.TabsController,
+    cCtrl: collapsible.CollapsibleController,
+    vSplit: resizable.ResizableController,
+) ! {Ui}
+    tabs.Root {
+        controller: Some(tCtrl),
+        tabs.List {
+            tabs.Trigger { value: "t1", "T1" }
+            tabs.Trigger { value: "t2", "T2" }
+        }
+    }
+    collapsible.Root {
+        controller: Some(cCtrl),
+        collapsible.Trigger { "Guard Col" }
+        collapsible.Content { "Body" }
+    }
+    resizable.Root {
+        controller: Some(vSplit),
+        resizable.Panel { id: "top", defaultSize: 30.0, minSize: 10.0, maxSize: 80.0, "Top" }
+        resizable.Handle { index: 0, ariaLabel: "Top handle" }
+        resizable.Panel { id: "mid", defaultSize: 40.0, minSize: 10.0, maxSize: 80.0, "Mid" }
+        resizable.Handle { index: 1, disabled: true, ariaLabel: "Locked bottom handle" }
+        resizable.Panel { id: "bot", defaultSize: 30.0, minSize: 10.0, maxSize: 80.0, "Bot" }
+    }
+end
+
+#ui.component
+fn ResultsPaginationView(pg: pagination.PaginationController) ! {Ui}
+    pagination.Root {
+        controller: Some(pg),
+        ariaLabel: "Search Results",
+        pagination.List {
+            pagination.Prev { ariaLabel: "Previous page", "Prev" }
+            for tok in pg.tokens() do
+                match tok with
+                    pagination.PageToken.PageNum(p) then
+                        pagination.Item { page: p, "{p}" }
+                    pagination.PageToken.Ellipsis then
+                        pagination.Ellipsis {}
+                end
+            end
+            pagination.Next { ariaLabel: "Next page", "Next" }
+        }
+    }
+end
+
+#ui.component
+fn RootOwnedUncontrolledView(selectedTab: ui.Signal<String>, pageSig: ui.Signal<Int>) ! {Ui}
+    tabs.Root {
+        id: "inline-tabs",
+        bind: Some(selectedTab),
+        tabs.List {
+            ariaLabel: "Inline Tabs",
+            tabs.Trigger { value: "one", "One" }
+            tabs.Trigger { value: "two", "Two" }
+        }
+        tabs.Content { value: "one", "First Body" }
+        tabs.Content { value: "two", "Second Body" }
+    }
+    pagination.Root {
+        id: "inline-pg",
+        totalPages: 5,
+        bind: Some(pageSig),
+        ariaLabel: "Inline Pagination",
+        pagination.Prev { ariaLabel: "Prev", "Prev" }
+        pagination.Item { page: 1, "1" }
+        pagination.Item { page: 2, "2" }
+        pagination.Next { ariaLabel: "Next", "Next" }
+    }
 end
 
 -- ============================================================================
@@ -47,78 +506,7 @@ test("1a. Menu: keyboard navigation, Typeahead, CheckboxItem, RadioGroup, and Su
 
     session.mount(do |hUi|
         use handle hUi
-        menu.Root {
-            controller: Some(mainMenu),
-            children: do |ms|
-                use handle ms
-                menu.Trigger { children: do Ui.emitText("File") end }
-                menu.Content {
-                    children: do
-                        menu.Group {
-                            children: do
-                                menu.GroupLabel { children: do Ui.emitText("Actions") end }
-                                menu.Item {
-                                    value: "new",
-                                    label: "New File",
-                                    shortcut: "mod+n",
-                                    onSelect: Some(do lastAction.set("new") end),
-                                    children: do Ui.emitText("New File") end,
-                                }
-                                menu.Item {
-                                    value: "save",
-                                    label: "Save",
-                                    disabled: true,
-                                    onSelect: Some(do lastAction.set("save") end),
-                                    children: do Ui.emitText("Save") end,
-                                }
-                                menu.CheckboxItem {
-                                    value: "grid",
-                                    label: "Show Grid",
-                                    checked: Some(showGrid),
-                                    children: do Ui.emitText("Show Grid") end,
-                                }
-                            end,
-                        }
-                        menu.Separator {}
-                        menu.RadioGroup {
-                            value: Some(density),
-                            children: do
-                                menu.RadioItem { value: "compact", label: "Compact", children: do Ui.emitText("Compact") end }
-                                menu.RadioItem { value: "comfortable", label: "Comfortable", children: do Ui.emitText("Comfortable") end }
-                            end,
-                        }
-                        menu.Sub {
-                            controller: Some(exportSub),
-                            children: do |subS|
-                                use handle subS
-                                menu.SubTrigger {
-                                    value: "export",
-                                    label: "Export",
-                                    children: do Ui.emitText("Export") end,
-                                }
-                                menu.SubContent {
-                                    children: do |innerMs|
-                                        use handle innerMs
-                                        menu.Item {
-                                            value: "pdf",
-                                            label: "Export PDF",
-                                            onSelect: Some(do lastAction.set("export-pdf") end),
-                                            children: do Ui.emitText("Export PDF") end,
-                                        }
-                                        menu.Item {
-                                            value: "csv",
-                                            label: "Export CSV",
-                                            onSelect: Some(do lastAction.set("export-csv") end),
-                                            children: do Ui.emitText("Export CSV") end,
-                                        }
-                                    end,
-                                }
-                            end,
-                        }
-                    end,
-                }
-            end,
-        }
+        FileMenuView(mainMenu, exportSub, showGrid, density, lastAction)
     end)
 
     session.assertAria("file-menu-trigger", "aria-haspopup", "menu")
@@ -199,28 +587,7 @@ test("1b. Menu: ContextTrigger position, adaptive Auto -> Sheet, and AgentBridge
 
     session.mount(do |hUi|
         use handle hUi
-        menu.Root {
-            controller: Some(ctxMenu),
-            children: do |ms|
-                use handle ms
-                menu.ContextTrigger {
-                    x: 120.0,
-                    y: 200.0,
-                    ariaLabel: "Canvas",
-                    children: do Ui.emitText("Canvas Area") end,
-                }
-                menu.Content {
-                    children: do
-                        menu.Item {
-                            value: "paste",
-                            label: "Paste",
-                            onSelect: Some(do ran.set("paste") end),
-                            children: do Ui.emitText("Paste") end,
-                        }
-                    end,
-                }
-            end,
-        }
+        ContextMenuView(ctxMenu, ran)
     end)
 
     assert(session.clickByLabel("Canvas"))
@@ -255,56 +622,7 @@ test("2. Menubar: RovingFocus single tab stop, cross-menu Arrow switching, Escap
 
     session.mount(do |hUi|
         use handle hUi
-        menubar.Root {
-            controller: Some(bar),
-            ariaLabel: "Application Menu",
-            children: do |bs|
-                use handle bs
-                menubar.Menu {
-                    value: "file",
-                    children: do |ms|
-                        use handle ms
-                        menubar.Trigger { children: do Ui.emitText("File") end }
-                        menubar.Content {
-                            children: do
-                                menubar.Item {
-                                    value: "open",
-                                    label: "Open",
-                                    onSelect: Some(do lastCmd.set("file:open") end),
-                                    children: do Ui.emitText("Open") end,
-                                }
-                            end,
-                        }
-                    end,
-                }
-                menubar.Menu {
-                    value: "disabled-menu",
-                    disabled: true,
-                    children: do |ms|
-                        use handle ms
-                        menubar.Trigger { children: do Ui.emitText("Locked") end }
-                        menubar.Content { children: do () end }
-                    end,
-                }
-                menubar.Menu {
-                    value: "edit",
-                    children: do |ms|
-                        use handle ms
-                        menubar.Trigger { children: do Ui.emitText("Edit") end }
-                        menubar.Content {
-                            children: do
-                                menubar.Item {
-                                    value: "undo",
-                                    label: "Undo",
-                                    onSelect: Some(do lastCmd.set("edit:undo") end),
-                                    children: do Ui.emitText("Undo") end,
-                                }
-                            end,
-                        }
-                    end,
-                }
-            end,
-        }
+        AppMenubarView(bar, lastCmd)
     end)
 
     session.assertAria("app-menubar", "role", "menubar")
@@ -363,50 +681,7 @@ test("3. NavigationMenu: hover open/close delay via TimerHost, aria-current=page
 
     session.mount(do |hUi|
         use handle hUi
-        nav.Root {
-            controller: Some(navCtrl),
-            ariaLabel: "Main Navigation",
-            children: do |ns|
-                use handle ns
-                nav.List {
-                    children: do
-                        nav.Item {
-                            value: "products",
-                            children: do
-                                nav.Trigger { children: do Ui.emitText("Products") end }
-                                nav.Content {
-                                    children: do
-                                        nav.Link {
-                                            href: "/analytics",
-                                            active: true,
-                                            testId: "link-analytics",
-                                            children: do Ui.emitText("Analytics") end,
-                                        }
-                                    end,
-                                }
-                            end,
-                        }
-                        nav.Item {
-                            value: "docs",
-                            children: do
-                                nav.Trigger { children: do Ui.emitText("Docs") end }
-                                nav.Content {
-                                    children: do
-                                        nav.Link {
-                                            href: "/guides",
-                                            testId: "link-guides",
-                                            children: do Ui.emitText("Guides") end,
-                                        }
-                                    end,
-                                }
-                            end,
-                        }
-                    end,
-                }
-                nav.Indicator {}
-                nav.Viewport { children: do () end }
-            end,
-        }
+        MainNavMenuView(navCtrl)
     end)
 
     -- Hover trigger: respects 200ms delayDuration via TimerHost
@@ -513,28 +788,7 @@ test("4. TriggerMenu: detectTriggerAtCaret (@, /, #), caret insertion, Escape & 
 
     session.mount(do |hUi|
         use handle hUi
-        trig.Root {
-            controller: Some(tmCtrl),
-            children: do |ts|
-                use handle ts
-                trig.Input { ariaLabel: "Message Composer" }
-                trig.Content {
-                    children: do
-                        for opt in tmCtrl.filteredOptions() do
-                            trig.Item {
-                                value: opt.value,
-                                trigger: opt.trigger,
-                                label: opt.label,
-                                insertText: opt.insertText,
-                                disabled: opt.disabled,
-                                children: do Ui.emitText(opt.label) end,
-                            }
-                        end
-                        trig.Empty { children: do Ui.emitText("No matches") end }
-                    end,
-                }
-            end,
-        }
+        ComposerTriggerMenuView(tmCtrl)
     end)
 
     -- Mid-sentence @ mention insertion returns exact { nextText, nextCaret }
@@ -600,33 +854,7 @@ test("5a. Combobox: textMatch filtering, aria-activedescendant, multiple + Backs
 
     session.mount(do |hUi|
         use handle hUi
-        combobox.Root {
-            controller: Some(cb),
-            children: do |cs|
-                use handle cs
-                combobox.Input { ariaLabel: "Languages" }
-                combobox.Trigger { ariaLabel: "Toggle list", children: do Ui.emitText("v") end }
-                combobox.Clear { ariaLabel: "Clear languages", children: do Ui.emitText("x") end }
-                combobox.Content {
-                    children: do
-                        combobox.Group {
-                            children: do
-                                combobox.GroupLabel { children: do Ui.emitText("Programming") end }
-                                for opt in cb.filteredOptions() do
-                                    combobox.Item {
-                                        value: opt.value,
-                                        label: opt.label,
-                                        disabled: opt.disabled,
-                                        children: do Ui.emitText(opt.label) end,
-                                    }
-                                end
-                            end,
-                        }
-                        combobox.Empty { children: do Ui.emitText("No language found") end }
-                    end,
-                }
-            end,
-        }
+        LangComboboxView(cb)
     end)
 
     session.assertAria("lang-cb-input", "aria-autocomplete", "list")
@@ -727,32 +955,13 @@ test("6. Autocomplete: free-text custom value, inline completion, Escape restore
             autocomplete.suggestion("sj", "San Jose", false),
             autocomplete.suggestion("sea", "Seattle", false),
         ],
-        onSubmit: Some(do |v: String| submitted.set(v) end),
+        onSubmit: do |v: String| submitted.set(v) end,
         label: "City",
     }
 
     session.mount(do |hUi|
         use handle hUi
-        autocomplete.Root {
-            controller: Some(ac),
-            children: do |as|
-                use handle as
-                autocomplete.Input { ariaLabel: "City" }
-                autocomplete.Content {
-                    children: do
-                        for s in ac.filteredSuggestions() do
-                            autocomplete.Item {
-                                value: s.value,
-                                label: s.label,
-                                disabled: s.disabled,
-                                children: do Ui.emitText(s.label) end,
-                            }
-                        end
-                        autocomplete.Empty { children: do Ui.emitText("No suggestions") end }
-                    end,
-                }
-            end,
-        }
+        CityAutocompleteView(ac)
     end)
 
     session.assertAria("city-ac-input", "aria-autocomplete", "both")
@@ -803,22 +1012,7 @@ test("7. Listbox: multi + Shift-range disabled skip, RovingFocus, Typeahead & Ag
 
     session.mount(do |hUi|
         use handle hUi
-        listbox.Root {
-            controller: Some(lb),
-            ariaLabel: "Fruits",
-            children: do |ls|
-                use handle ls
-                listbox.Group {
-                    children: do
-                        listbox.GroupLabel { children: do Ui.emitText("Fresh") end }
-                        listbox.Option { value: "apple", label: "Apple", children: do Ui.emitText("Apple") end }
-                        listbox.Option { value: "banana", label: "Banana", disabled: true, children: do Ui.emitText("Banana") end }
-                        listbox.Option { value: "cherry", label: "Cherry", children: do Ui.emitText("Cherry") end }
-                        listbox.Option { value: "date", label: "Date", children: do Ui.emitText("Date") end }
-                    end,
-                }
-            end,
-        }
+        FruitsListboxView(lb)
     end)
 
     session.assertAria("fruits-lb", "role", "listbox")
@@ -866,48 +1060,17 @@ test("8. Command: multi-page push/pop, Backspace pop, fuzzy textMatch ranking, s
         id: "cmdk",
         isMac: true,
         items: [
-            command.commandItem("open-settings", "Open Settings", "General", "", ["prefs"], "mod+,", false, Some(do ran.set("open-settings") end)),
-            command.commandItem("switch-theme", "Switch Theme", "Appearance", "", ["dark", "light"], "mod+shift+t", false, Some(do ran.set("switch-theme") end)),
-            command.commandItem("set-dark", "Dark Theme", "Themes", "theme", [], "", false, Some(do ran.set("dark") end)),
-            command.commandItem("set-light", "Light Theme", "Themes", "theme", [], "", false, Some(do ran.set("light") end)),
+            command.commandItem("open-settings", "Open Settings", "General", "", ["prefs"], "mod+,", false, do ran.set("open-settings") end),
+            command.commandItem("switch-theme", "Switch Theme", "Appearance", "", ["dark", "light"], "mod+shift+t", false, do ran.set("switch-theme") end),
+            command.commandItem("set-dark", "Dark Theme", "Themes", "theme", [], "", false, do ran.set("dark") end),
+            command.commandItem("set-light", "Light Theme", "Themes", "theme", [], "", false, do ran.set("light") end),
         ],
         label: "Command Palette",
     }
 
     session.mount(do |hUi|
         use handle hUi
-        command.Root {
-            controller: Some(cmd),
-            ariaLabel: "Command Palette",
-            children: do |cs|
-                use handle cs
-                command.Input { ariaLabel: "Search commands" }
-                command.List {
-                    children: do
-                        command.Page {
-                            id: "",
-                            children: do
-                                command.Group {
-                                    heading: "General",
-                                    children: do
-                                        command.Item { id: "open-settings", label: "Open Settings", shortcut: "mod+,", children: do Ui.emitText("Open Settings") end }
-                                        command.Item { id: "switch-theme", label: "Switch Theme", shortcut: "mod+shift+t", children: do Ui.emitText("Switch Theme") end }
-                                    end,
-                                }
-                            end,
-                        }
-                        command.Page {
-                            id: "theme",
-                            children: do
-                                command.Item { id: "set-dark", label: "Dark Theme", children: do Ui.emitText("Dark Theme") end }
-                                command.Item { id: "set-light", label: "Light Theme", children: do Ui.emitText("Light Theme") end }
-                            end,
-                        }
-                        command.Empty { children: do Ui.emitText("No commands found") end }
-                    end,
-                }
-            end,
-        }
+        CommandPaletteView(cmd)
     end)
 
     -- Mac shortcut formatting check
@@ -981,38 +1144,7 @@ test("9. Tabs: Automatic vs Manual activation, RTL mirroring, keepMounted & Agen
 
     session.mount(do |hUi|
         use handle hUi
-        tabs.Root {
-            controller: Some(autoTabs),
-            children: do |ts|
-                use handle ts
-                tabs.List {
-                    ariaLabel: "Settings Tabs",
-                    children: do
-                        tabs.Trigger { value: "profile", children: do Ui.emitText("Profile") end }
-                        tabs.Trigger { value: "billing", disabled: true, children: do Ui.emitText("Billing") end }
-                        tabs.Trigger { value: "security", children: do Ui.emitText("Security") end }
-                        tabs.Indicator {}
-                    end,
-                }
-                tabs.Content { value: "profile", children: do Ui.emitText("Profile Body") end }
-                tabs.Content { value: "security", children: do Ui.emitText("Security Body") end }
-            end,
-        }
-        tabs.Root {
-            controller: Some(manualTabs),
-            children: do |ts|
-                use handle ts
-                tabs.List {
-                    ariaLabel: "Manual Tabs",
-                    children: do
-                        tabs.Trigger { value: "a", children: do Ui.emitText("Tab A") end }
-                        tabs.Trigger { value: "b", children: do Ui.emitText("Tab B") end }
-                    end,
-                }
-                tabs.Content { value: "a", children: do Ui.emitText("Panel A") end }
-                tabs.Content { value: "b", children: do Ui.emitText("Panel B") end }
-            end,
-        }
+        TabsPairView(autoTabs, manualTabs)
     end)
 
     -- First enabled tab auto-selected, ARIA wired, keepMounted hides inactive panel with hidden=""
@@ -1065,17 +1197,7 @@ test("10. SegmentedControl: IndicatorGeometry measurement, RovingFocus & AgentBr
 
     session.mount(do |hUi|
         use handle hUi
-        seg.Root {
-            controller: Some(sc),
-            ariaLabel: "Calendar View",
-            children: do |ss|
-                use handle ss
-                seg.Indicator {}
-                seg.Item { value: "day", children: do Ui.emitText("Day") end }
-                seg.Item { value: "week", disabled: true, children: do Ui.emitText("Week") end }
-                seg.Item { value: "month", children: do Ui.emitText("Month") end }
-            end,
-        }
+        CalendarSegmentedView(sc)
     end)
 
     session.assertAria("view-seg", "role", "radiogroup")
@@ -1132,46 +1254,7 @@ test("11. Accordion: Single/Multiple modes, collapsible guard, RovingFocus, Pres
 
     session.mount(do |hUi|
         use handle hUi
-        accordion.Root {
-            controller: Some(singleAcc),
-            children: do |accS|
-                use handle accS
-                accordion.Item {
-                    value: "q1",
-                    children: do
-                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Question 1") end } end }
-                        accordion.Content { children: do Ui.emitText("Answer 1") end }
-                    end,
-                }
-                accordion.Item {
-                    value: "q2",
-                    children: do
-                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Question 2") end } end }
-                        accordion.Content { children: do Ui.emitText("Answer 2") end }
-                    end,
-                }
-            end,
-        }
-        accordion.Root {
-            controller: Some(multiAcc),
-            children: do |accS|
-                use handle accS
-                accordion.Item {
-                    value: "m1",
-                    children: do
-                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Multi 1") end } end }
-                        accordion.Content { children: do Ui.emitText("Body 1") end }
-                    end,
-                }
-                accordion.Item {
-                    value: "m2",
-                    children: do
-                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Multi 2") end } end }
-                        accordion.Content { children: do Ui.emitText("Body 2") end }
-                    end,
-                }
-            end,
-        }
+        FaqAccordionsView(singleAcc, multiAcc)
     end)
 
     -- Single non-collapsible: q1 cannot be collapsed, ArrowDown focuses q2, Enter expands q2 & collapses q1!
@@ -1225,14 +1308,7 @@ test("12. Collapsible: hiddenUntilFound, PresenceMachine lifecycle, module close
 
     session.mount(do |hUi|
         use handle hUi
-        collapsible.Root {
-            controller: Some(col),
-            children: do |cs|
-                use handle cs
-                collapsible.Trigger { children: do Ui.emitText("Advanced Settings") end }
-                collapsible.Content { children: do Ui.emitText("Hidden Secret Text") end }
-            end,
-        }
+        AdvancedCollapsibleView(col)
     end)
 
     -- Closed with hiddenUntilFound: mounted with hidden="until-found"!
@@ -1283,9 +1359,7 @@ test("13. Separator: semantic role=separator + aria-orientation vs decorative ro
 
     session.mount(do |hUi|
         use handle hUi
-        separator.Root { id: "sep-h", orientation: bt.Orientation.Horizontal, decorative: false }
-        separator.Root { id: "sep-v", orientation: bt.Orientation.Vertical, decorative: false }
-        separator.Root { id: "sep-dec", orientation: bt.Orientation.Horizontal, decorative: true }
+        SeparatorsView()
     end)
 
     session.assertAria("sep-h", "role", "separator")
@@ -1325,27 +1399,7 @@ test("14. ScrollArea: ScrollEdgeState, followToEnd auto-scroll, thumb math & Age
 
     session.mount(do |hUi|
         use handle hUi
-        scrollArea.Root {
-            controller: Some(sa),
-            children: do |sas|
-                use handle sas
-                scrollArea.Viewport {
-                    ariaLabel: "Chat History",
-                    children: do Ui.emitText("Messages") end,
-                }
-                scrollArea.Scrollbar {
-                    orientation: bt.Orientation.Vertical,
-                    trackSize: 200.0,
-                    children: do scrollArea.Thumb {} end,
-                }
-                scrollArea.Scrollbar {
-                    orientation: bt.Orientation.Horizontal,
-                    trackSize: 400.0,
-                    children: do scrollArea.Thumb {} end,
-                }
-                scrollArea.Corner {}
-            end,
-        }
+        ChatScrollAreaView(sa)
     end)
 
     -- Initially pinned at bottom (maxScrollTop = 800) with both overflows & Corner mounted
@@ -1426,18 +1480,7 @@ test("15. Resizable: 100%-sum math, keyboard/drag, collapse persistence, ARIA & 
 
     session.mount(do |hUi|
         use handle hUi
-        resizable.Group {
-            controller: Some(rz),
-            ariaLabel: "IDE Workspace Split",
-            children: do |rs|
-                use handle rs
-                resizable.Panel { id: "sidebar", defaultSize: 25.0, minSize: 15.0, maxSize: 50.0, collapsible: true, children: do Ui.emitText("Sidebar") end }
-                resizable.Handle { index: 0, ariaLabel: "Resize sidebar" }
-                resizable.Panel { id: "editor", minSize: 20.0, maxSize: 85.0, children: do Ui.emitText("Editor") end }
-                resizable.Handle { index: 1, ariaLabel: "Resize inspector" }
-                resizable.Panel { id: "inspector", defaultSize: 25.0, minSize: 10.0, maxSize: 40.0, collapsible: true, children: do Ui.emitText("Inspector") end }
-            end,
-        }
+        IdeSplitView(rz)
     end)
 
     -- Default sizes: 25 / 50 (auto-filled remainder) / 25 -> exact 100% sum!
@@ -1511,6 +1554,10 @@ test("15. Resizable: 100%-sum math, keyboard/drag, collapse persistence, ARIA & 
     assert(approxEq(rz.sizeOf("sidebar") + rz.sizeOf("editor") + rz.sizeOf("inspector"), 100.0, 0.01))
 end
 
+-- ============================================================================
+-- 16. Cross-cutting: details.cancel() guards, Resizable.Root vertical + disabled handle barrier
+-- ============================================================================
+
 test("16. Cross-cutting: details.cancel() guards, Resizable vertical + disabled handle barrier") do
     kit.resetKitIds()
     session = testing.createSession()
@@ -1520,17 +1567,17 @@ test("16. Cross-cutting: details.cancel() guards, Resizable vertical + disabled 
     tCtrl = tabs.tabsController {
         id: "guard-tabs",
         defaultValue: "t1",
-        onValueChange: Some(do |_v: String, d: bt.ChangeDetails<String>|
+        onValueChange: do |_v: String, d: bt.ChangeDetails<String>|
             if blockTabs.get() then d.cancel() end
-        end),
+        end,
     }
 
     blockCol = Ref.new(true)
     cCtrl = collapsible.collapsibleController {
         id: "guard-col",
-        onOpenChange: Some(do |_o: Bool, d: bt.ChangeDetails<String>|
+        onOpenChange: do |_o: Bool, d: bt.ChangeDetails<String>|
             if blockCol.get() then d.cancel() end
-        end),
+        end,
     }
 
     blockResize = Ref.new(true)
@@ -1543,44 +1590,14 @@ test("16. Cross-cutting: details.cancel() guards, Resizable vertical + disabled 
             resizable.panelSpec("mid", 40.0, 10.0, 80.0, false, 0.0),
             resizable.panelSpec("bot", 30.0, 10.0, 80.0, false, 0.0),
         ],
-        onLayoutChange: Some(do |_l: List<Float>, d: bt.ChangeDetails<String>|
+        onLayoutChange: do |_l: List<Float>, d: bt.ChangeDetails<String>|
             if blockResize.get() then d.cancel() end
-        end),
+        end,
     }
 
     session.mount(do |hUi|
         use handle hUi
-        tabs.Root {
-            controller: Some(tCtrl),
-            children: do |ts|
-                use handle ts
-                tabs.List {
-                    children: do
-                        tabs.Trigger { value: "t1", children: do Ui.emitText("T1") end }
-                        tabs.Trigger { value: "t2", children: do Ui.emitText("T2") end }
-                    end,
-                }
-            end,
-        }
-        collapsible.Root {
-            controller: Some(cCtrl),
-            children: do |cs|
-                use handle cs
-                collapsible.Trigger { children: do Ui.emitText("Guard Col") end }
-                collapsible.Content { children: do Ui.emitText("Body") end }
-            end,
-        }
-        resizable.Group {
-            controller: Some(vSplit),
-            children: do |rs|
-                use handle rs
-                resizable.Panel { id: "top", defaultSize: 30.0, minSize: 10.0, maxSize: 80.0, children: do Ui.emitText("Top") end }
-                resizable.Handle { index: 0, ariaLabel: "Top handle" }
-                resizable.Panel { id: "mid", defaultSize: 40.0, minSize: 10.0, maxSize: 80.0, children: do Ui.emitText("Mid") end }
-                resizable.Handle { index: 1, disabled: true, ariaLabel: "Locked bottom handle" }
-                resizable.Panel { id: "bot", defaultSize: 30.0, minSize: 10.0, maxSize: 80.0, children: do Ui.emitText("Bot") end }
-            end,
-        }
+        GuardedPrimitivesView(tCtrl, cCtrl, vSplit)
     end)
 
     -- details.cancel() blocks Tabs, Collapsible, and Resizable transitions
@@ -1609,4 +1626,86 @@ test("16. Cross-cutting: details.cancel() guards, Resizable vertical + disabled 
     assert(approxEq(vSplit.sizeOf("mid"), 10.0, 0.01))
     assert(approxEq(vSplit.sizeOf("bot"), 30.0, 0.01))
     assert(approxEq(vSplit.sizeOf("top") + vSplit.sizeOf("mid") + vSplit.sizeOf("bot"), 100.0, 0.01))
+end
+
+-- ============================================================================
+-- 17. Pagination: computePageRange, declarative List/Prev/Next/Item/Ellipsis,
+--     aria-current="page", root-owned bind state, and AgentBridge actions
+-- ============================================================================
+
+test("17. Pagination: computePageRange, declarative parts, aria-current=page, bind & AgentBridge") do
+    kit.resetKitIds()
+
+    -- Pure ellipsis range calculations
+    shortToks = pagination.computePageRange(2, 5, 1, 1)
+    assertEq(shortToks.len(), 5)
+    midToks = pagination.computePageRange(5, 10, 1, 1)
+    assertEq(midToks, [
+        pagination.PageToken.PageNum(page: 1),
+        pagination.PageToken.Ellipsis,
+        pagination.PageToken.PageNum(page: 4),
+        pagination.PageToken.PageNum(page: 5),
+        pagination.PageToken.PageNum(page: 6),
+        pagination.PageToken.Ellipsis,
+        pagination.PageToken.PageNum(page: 10),
+    ])
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    pg = pagination.paginationController {
+        id: "results-pg",
+        totalPages: 10,
+        defaultPage: 5,
+        siblingCount: 1,
+        boundaryCount: 1,
+        label: "Search Results",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        ResultsPaginationView(pg)
+    end)
+
+    session.assertAria("results-pg", "role", "navigation")
+    session.assertAria("results-pg-page-5", "aria-current", "page")
+    assertEq(session.getAria("results-pg-page-4", "aria-current"), None)
+
+    -- Keyboard Enter on Next advances to page 6
+    assert(session.focusById("results-pg-next"))
+    assert(session.pressKey("Enter"))
+    assertEq(pg.page(), 6)
+    session.rerender()
+    session.assertAria("results-pg-page-6", "aria-current", "page")
+
+    -- AgentBridge goToPage, prev, next + clamping bounds
+    r = session.act([
+        { ref: "results-pg", action: "goToPage", args: ["1"] },
+    ])
+    assert(r.ok)
+    assertEq(pg.page(), 1)
+    session.assertAria("results-pg-prev", "aria-disabled", "true")
+    assert(not session.act([{ ref: "results-pg", action: "prev", args: [] }]).ok)
+
+    r2 = session.act([
+        { ref: "results-pg", action: "next", args: [] },
+        { ref: "results-pg", action: "goToPage", args: ["10"] },
+    ])
+    assert(r2.ok)
+    assertEq(pg.page(), 10)
+    session.assertAria("results-pg-next", "aria-disabled", "true")
+    assert(not session.act([{ ref: "results-pg", action: "next", args: [] }]).ok)
+
+    -- Root-owned state with bind: Some(signal) (no external controller!)
+    selectedTab = ui.signal("one")
+    pageSig = ui.signal(1)
+    session.mount(do |hUi|
+        use handle hUi
+        RootOwnedUncontrolledView(selectedTab, pageSig)
+    end)
+
+    assert(session.act([{ ref: "inline-tabs", action: "setValue", args: ["two"] }]).ok)
+    assertEq(selectedTab.get(), "two")
+    assert(session.act([{ ref: "inline-pg", action: "next", args: [] }]).ok)
+    assertEq(pageSig.get(), 2)
 end

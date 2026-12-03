@@ -1,9 +1,10 @@
--- exp/ui/kit/field: 100% portable Field primitive with lexical FieldScope.
--- Auto-wires deterministic IDs across field.Root, field.Label, field.Description,
+-- exp/ui/kit/field: 100% portable Field primitive with callee-supplied lexical FieldScope.
+-- Auto-wires deterministic IDs across field.Root, field.Label, field.Input, field.Description,
 -- and field.Error, and automatically connects to enclosing FormScope when `name:` is given.
--- Zero browser, DOM, or CSS assumptions.
+-- Zero-allocation lazy fast paths; zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
+import bt = "../behaviors/types"
 import kit = "./common"
 import form = "./form"
 
@@ -112,11 +113,7 @@ fn popField()
     end
 end
 
-export fn fieldScope(ctx: FieldContext) -> Handler<FieldScope>
-    FieldScopeHandler(ctx)
-end
-
-export type FieldProps<c> = {
+export type FieldProps = {
     id: String = ""
     controlId: String = ""
     name: String = ""
@@ -126,15 +123,17 @@ export type FieldProps<c> = {
     error: Option<String> = None
     class: String = ""
     testId: String = ""
-    children: (Handler<FieldScope>) -> c ! e
 }
 
-export fn Root<c>(props: FieldProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: FieldProps,
+    children: () -> Unit ! {Ui, FieldScope | e},
+) ! {Ui | e}
     baseId = if props.id.len() > 0 then props.id else kit.nextKitId("field") end
     ctrlId = if props.controlId.len() > 0 then props.controlId else "{baseId}-control" end
     linkedForm = if props.name.len() > 0 then form.currentForm() else None end
     initErr = match props.error with
-        Some(e) then Some(e)
+        Some(errMsg) then Some(errMsg)
         None then
             match linkedForm with
                 Some(f) then f.errors.peek().get(props.name)
@@ -182,33 +181,34 @@ export fn Root<c>(props: FieldProps<c>) -> c ! {Ui | e}
     defer do
         popField()
     end
-    scopeH = FieldScopeHandler(ctx)
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle FieldScopeHandler(ctx)
+            children()
+        end,
+    )
 end
 
-fn captureFieldLabelText(captured: Ref<String>, txt: String) ! {Ui}
-    cur = captured.get()
-    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-    Ui.emitText(txt)
-end
-
-export type FieldLabelProps<c> = {
+export type FieldLabelProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Label<c>(props: FieldLabelProps<c>) -> c ! {Ui, FieldScope | e}
+export fn Label(
+    props: FieldLabelProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, FieldScope | e}
     ctx = FieldScope.field()
     ctx.hasLabel = true
     attrs = kit.PartAttrs {
@@ -219,27 +219,32 @@ export fn Label<c>(props: FieldLabelProps<c>) -> c ! {Ui, FieldScope | e}
         testId: props.testId,
         extraAttrs: [("for", ctx.controlId)],
     }
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitPart(attrs, props.children) end,
-    )
-    if captured.get().len() > 0 then
-        ctx.labelText = captured.get().trim()
+    if kit.hasAgentHook() or kit.hasPartObserver() then
+        captured = Ref.new("")
+        kit.withTextCapture(
+            do |txt: String|
+                cur = captured.get()
+                captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+            end,
+            do kit.emitChildren(attrs, children) end,
+        )
+        if captured.get().len() > 0 then
+            ctx.labelText = captured.get().trim()
+        end
+    else
+        kit.emitChildren(attrs, children)
     end
-    res
 end
 
-export type FieldDescriptionProps<c> = {
+export type FieldDescriptionProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Description<c>(props: FieldDescriptionProps<c>) -> c ! {Ui, FieldScope | e}
+export fn Description(
+    props: FieldDescriptionProps,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui, FieldScope | e}
     ctx = FieldScope.field()
     ctx.hasDescription = true
     attrs = kit.PartAttrs {
@@ -249,7 +254,223 @@ export fn Description<c>(props: FieldDescriptionProps<c>) -> c ! {Ui, FieldScope
         className: props.class,
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, children)
+end
+
+export type FieldInputProps = {
+    id: String = ""
+    type: String = "text"
+    placeholder: String = ""
+    defaultValue: String = ""
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
+    disabled: Bool = false
+    readOnly: Bool = false
+    sensitive: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+fn peekFieldInputVal(ctx: FieldContext, st: kit.ControlledString) -> String
+    if not st.isControlled() and st.externalSig.isNone() then
+        match ctx.form with
+            Some(f) then
+                if ctx.name.len() > 0 then
+                    match f.values.peek().get(ctx.name) with
+                        Some(v) then return v
+                        None then ()
+                    end
+                end
+            None then ()
+        end
+    end
+    st.peek()
+end
+
+fn setFieldInputVal(
+    ctx: FieldContext,
+    st: kit.ControlledString,
+    effId: String,
+    propDisabled: Bool,
+    readOnly: Bool,
+    isSens: Bool,
+    next: String,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if propDisabled or ctx.disabled.peek() or readOnly then
+        return false
+    end
+    if not st.request(next, reason, source) then
+        return false
+    end
+    match ctx.form with
+        Some(f) then
+            if ctx.name.len() > 0 then
+                if isSens then
+                    f.markSensitiveField(ctx.name)
+                end
+                f.setField(ctx.name, next)
+            end
+        None then ()
+    end
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(effId, "valueChange", kit.redactValue(isSens, next))
+    end
+    true
+end
+
+fn performFieldInputAction(
+    ctx: FieldContext,
+    st: kit.ControlledString,
+    effId: String,
+    propDisabled: Bool,
+    readOnly: Bool,
+    isSens: Bool,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    if propDisabled or ctx.disabled.peek() then
+        return kit.agentError("field input is disabled")
+    end
+    if readOnly then
+        return kit.agentError("field input is readOnly")
+    end
+    if req.action == "setValue" then
+        nextVal = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if not setFieldInputVal(ctx, st, effId, propDisabled, readOnly, isSens, nextVal, "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(kit.redactValue(isSens, peekFieldInputVal(ctx, st)))
+    end
+    if req.action == "clear" then
+        if not setFieldInputVal(ctx, st, effId, propDisabled, readOnly, isSens, "", "clear", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("")
+    end
+    kit.agentError("unknown field input action: {req.action}")
+end
+
+export fn Input(props: FieldInputProps) ! {Ui, FieldScope}
+    ctx = FieldScope.field()
+    effId = if props.id.len() > 0 then props.id else ctx.controlId end
+    effType = if props.type.len() > 0 then props.type else "text" end
+    isSens = props.sensitive or effType.trim().toLower() == "password"
+    effDis = props.disabled or ctx.disabled.peek()
+    initVal = if props.defaultValue.len() > 0 then
+        props.defaultValue
+    else
+        match ctx.form with
+            Some(f) then if ctx.name.len() > 0 then f.peekField(ctx.name) else "" end
+            None then ""
+        end
+    end
+    st = kit.resolveState(initVal, props.value, props.bind, props.onValueChange)
+
+    if isSens and ctx.name.len() > 0 then
+        match ctx.form with
+            Some(f) then f.markSensitiveField(ctx.name)
+            None then ()
+        end
+    end
+
+    buildAttrs = do
+        isDis = props.disabled or ctx.disabled.get()
+        isInv = ctx.isInvalid()
+        isReq = ctx.required.get()
+        lblBy = if ctx.hasLabel then ctx.labelId else "" end
+        descBy = ctx.describedBy()
+        extra: List<(String, String)> = [("type", effType)]
+        if ctx.name.len() > 0 then
+            extra = extra.push(("name", ctx.name))
+        end
+        if props.placeholder.len() > 0 then
+            extra = extra.push(("placeholder", props.placeholder))
+        end
+        if props.readOnly then
+            extra = extra.push(("readonly", ""))
+        end
+        if isInv then
+            extra = extra.push(("aria-invalid", "true"))
+            extra = extra.push(("data-invalid", ""))
+        end
+        if isReq then
+            extra = extra.push(("aria-required", "true"))
+        end
+        if isSens then
+            extra = extra.push(("data-sensitive", ""))
+        end
+        kit.PartAttrs {
+            tag: "input",
+            slot: "field-input",
+            id: effId,
+            className: props.class,
+            role: "textbox",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: Some(do |nextVal: String|
+                    _ = setFieldInputVal(ctx, st, effId, props.disabled, props.readOnly, isSens, nextVal, "input", bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(buildAttrs),
+                focusable: not effDis,
+                scopeId: "",
+            }
+        end,
+    )
+
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else if ctx.labelText.len() > 0 then
+        ctx.labelText
+    else
+        ctx.name
+    end
+
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: effId,
+            component: "field-input",
+            label: effLabel,
+            role: "textbox",
+            sensitive: isSens,
+            disabled: props.disabled or ctx.disabled.peek(),
+            readState: do
+                [
+                    "value": kit.redactValue(isSens, peekFieldInputVal(ctx, st)),
+                    "type": effType,
+                    "disabled": if props.disabled or ctx.disabled.peek() then "true" else "false" end,
+                    "readOnly": if props.readOnly then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Set field input value", paramNames: ["value"] },
+                kit.ActionSpec { name: "clear", description: "Clear field input value", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performFieldInputAction(ctx, st, effId, props.disabled, props.readOnly, isSens, req)
+            end,
+        }
+    end)
 end
 
 export type FieldErrorProps = {
@@ -279,19 +500,21 @@ export fn Error(props: FieldErrorProps) ! {Ui, FieldScope}
             extraAttrs: [("aria-live", "polite")],
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
+    makeCbs = do
+        kit.PartCallbacks {
+            onClick: None,
+            onKeyDown: None,
+            onInput: None,
+            readAttrs: Some(buildAttrs),
+            focusable: false,
+            scopeId: "",
+        }
+    end
     if msg.len() > 0 then
-        kit.emitInteractivePart(buildAttrs(), cbs, do
+        kit.emitPartLazy(buildAttrs(), makeCbs, do
             Ui.emitText(msg)
         end)
     else
-        kit.emitInteractiveVoid(buildAttrs(), cbs)
+        kit.emitVoidLazy(buildAttrs(), makeCbs)
     end
 end

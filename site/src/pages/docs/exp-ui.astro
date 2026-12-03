@@ -10,22 +10,231 @@ import {
 } from "../../components/BenchmarkCharts";
 import {
   A11Y_DIAGNOSTICS_OUTPUT,
-  A11Y_SOURCE,
-  CART_STORE_SOURCE,
-  COUNTER_SOURCE,
   MACRO_BUDGET_ROWS,
 } from "../../data/exp-ui-examples";
 import { WEB_BENCH_ENV, WEB_BENCH_FRAMEWORKS } from "../../data/benchmarks";
 
 const headings = [
   { id: "live-examples", text: "Live compiled EXP UI examples", depth: 2 as const },
-  { id: "first-class-syntax", text: "First-class EXP syntax, zero JSX", depth: 2 as const },
+  { id: "first-class-syntax", text: "Declarative EXP syntax, zero JSX", depth: 2 as const },
+  { id: "control-flow-styles", text: "Control flow, reactive styles & text normalization", depth: 2 as const },
+  { id: "declarative-kit", text: "Callee-supplied scopes & UI Kit composition", depth: 2 as const },
   { id: "signals-in-services", text: "Signals in Services (#ui.store)", depth: 2 as const },
   { id: "multi-target", text: "One source, five compilation targets", depth: 2 as const },
   { id: "ai-debugging", text: "AI debugging & headless navigation", depth: 2 as const },
   { id: "compile-time-a11y", text: "Compile-time accessibility & exp fix", depth: 2 as const },
   { id: "benchmarks", text: "Head-to-head Chromium benchmarks", depth: 2 as const },
 ];
+
+const counterSnippet = String.raw`import ui = "exp/ui"
+
+#ui.component
+export fn Counter(initial: Int)
+    count = ui.signal(initial)
+    ui.div {
+        class: "flex flex-col gap-4",
+        testId: "counter-root",
+        ui.text {
+            class: "text-lg font-semibold",
+            testId: "counter-display",
+            "Count: {count.get()}"
+        }
+        ui.div {
+            class: "flex items-center gap-2",
+            ui.button {
+                class: "btn-secondary",
+                testId: "btn-dec",
+                onClick: => count.update(n => n - 1),
+                "Decrement"
+            }
+            ui.button {
+                class: "btn-primary",
+                testId: "btn-inc",
+                onClick: => count.update(n => n + 1),
+                "Increment"
+            }
+        }
+    }
+end`;
+
+const profileCardSnippet = String.raw`import ui = "exp/ui"
+
+export struct UserProfile
+    name: String
+    avatarUrl: String
+    roles: List<String>
+end
+
+#ui.component
+export fn ProfileCard(user: UserProfile, loading: ui.Signal<Bool>, onFollow: () -> Unit)
+    ui.vstack {
+        class: "gap-3 rounded-xl border p-4",
+        ui.hstack {
+            class: "items-center gap-3",
+            ui.image { src: user.avatarUrl, alt: "{user.name} avatar", class: "h-10 w-10 rounded-full" }
+            ui.span { class: "font-semibold", user.name }
+        }
+        if loading.get() then
+            ui.hstack { class: "items-center gap-2", ui.spinner {}, "Syncing roles..." }
+        else
+            ui.ul {
+                class: "flex flex-wrap gap-1.5",
+                for role in user.roles do
+                    ui.li { key: role, class: "badge", role }
+                end
+            }
+        end
+        ui.button { class: "btn-primary", onClick: => onFollow(), "Follow" }
+    }
+end`;
+
+const dynamicStyleSnippet = String.raw`import ui = "exp/ui"
+
+#ui.component
+export fn ProgressBar(pct: ui.Signal<Float>, muted: ui.Signal<Bool>)
+    ui.div {
+        class: "h-2 w-full overflow-hidden rounded-full bg-subtle",
+        ui.div {
+            class: "h-full rounded-full bg-accent",
+            style: {
+                opacity: if muted.get() then 0.45 else 1.0 end,
+                width: "{pct.get():.0}%",
+            },
+            ui.span { class: "sr-only", "{pct.get():.0}%" }
+        }
+    }
+end`;
+
+const kitShowcaseSnippet = String.raw`import ui = "exp/ui"
+import schema = "exp/schema"
+import dialog = "exp/ui/kit/dialog"
+import di = "exp/ui/kit/date_input"
+import cal = "exp/ui/kit/calendar"
+import dp = "exp/ui/kit/date_picker"
+import form = "exp/ui/kit/form"
+import field = "exp/ui/kit/field"
+
+#derive(schema.Codec)
+export struct ProjectCreate
+    #schema.nonEmpty
+    name: String
+end
+
+#ui.component
+export fn WorkspaceKitShowcase(projectName: String, onCreate: (ProjectCreate) -> Unit)
+    -- Dialog: DialogScope is supplied automatically by dialog.Root
+    dialog.Root {
+        dialog.Trigger { class: "btn-destructive", "Delete project" }
+        dialog.Content {
+            class: "rounded-xl bg-surface p-6",
+            dialog.Title { "Delete {projectName}?" }
+            dialog.Description { "This action cannot be undone." }
+            dialog.Close { "Cancel" }
+        }
+    }
+
+    -- Date Input, Calendar (with AutoGrid), and Date Picker
+    di.Root {
+        order: di.DateOrder.Ymd,
+        class: "flex items-center gap-1",
+        ariaLabel: "Launch date",
+        di.Segment { segment: di.DateSegment.Year }, "-",
+        di.Segment { segment: di.DateSegment.Month }, "-",
+        di.Segment { segment: di.DateSegment.Day }
+    }
+    cal.Root {
+        ariaLabel: "Release calendar",
+        cal.Header { cal.PrevButton { "Previous" }, cal.Heading {}, cal.NextButton { "Next" } }
+        cal.AutoGrid {}
+    }
+    dp.Root {
+        label: "Publish date",
+        ariaLabel: "Publish date",
+        dp.Input {}
+        dp.Trigger { ui.icon { name: "calendar" }, "Calendar" }
+        dp.Clear { "Clear" }
+        dp.Content {}
+    }
+
+    -- Schema-typed Form + FieldScope auto-wiring
+    form.Root {
+        schema: ProjectCreate,
+        onSubmit: body => onCreate(body),
+        field.Root {
+            name: "name",
+            field.Label { "Project name" }
+            field.Input { placeholder: "My project" }
+            field.Error {}
+        }
+        form.Submit { "Create project" }
+    }
+end`;
+
+const cartStoreSnippet = String.raw`import ui = "exp/ui"
+
+export struct CartItem
+    sku: String
+    priceCents: Int
+    qty: Int
+end
+
+-- #ui.store expands into an algebraic effect + LiveCartStore / StaticCartStore handlers
+#ui.store
+export struct CartStore
+    items: List<CartItem> = []
+end
+
+-- Or declare any custom reactive service as an ordinary algebraic effect:
+export effect ThemeService
+    #ui.reactive
+    mode() -> ui.ReadSignal<String>
+    toggle() -> Unit
+end
+
+export fn cartTotalCents() -> Int ! {CartStore}
+    total = 0
+    for it in CartStore.items().get() do
+        total = total + it.priceCents * it.qty
+    end
+    total
+end
+
+#ui.component
+export fn CartHeader()
+    -- Inferred effect row: ! {ThemeService, CartStore}
+    -- Macro hoists capability reads once; 0 WeakMap/context lookups at runtime.
+    ui.div {
+        class: "header theme-{ThemeService.mode().get()}",
+        testId: "cart-header",
+        ui.text { class: "text-xl font-bold", testId: "cart-title", "Checkout" }
+        ui.text { class: "badge", testId: "cart-count", "{CartStore.items().get().len()} items" }
+        ui.text { testId: "cart-total", "Total: {cartTotalCents()} cents" }
+        ui.button { class: "btn-secondary", testId: "btn-theme", onClick: => ThemeService.toggle(), "Toggle Theme" }
+        ui.button { class: "btn-danger", testId: "btn-clear", onClick: => CartStore.setItems([]), "Clear" }
+    }
+end`;
+
+const a11yBadSnippet = String.raw`import ui = "exp/ui"
+
+#ui.component
+export fn BadCard(avatarUrl: String, items: ui.Signal<List<String>>)
+    ui.div {
+        class: "card",
+        -- E0078: missing \`alt\` or \`decorative: true\`
+        ui.image { src: avatarUrl }
+        -- E0078: icon-only button missing \`ariaLabel\`
+        ui.button {
+            onClick: => (),
+            ui.icon { name: "trash" }
+        }
+        -- W0011: reactive loop missing \`key:\`
+        ui.ul {
+            for item in items.get() do
+                ui.li { item }
+            end
+        }
+    }
+end`;
 
 const targetCliSnippet = `# 1. Web DOM production (0 B debug, erased non-escaping signals)
 exp build counter_app.exp --cfg ui=web --out-dir dist/web
@@ -42,7 +251,7 @@ exp build counter_app.exp --target=c --cfg ui=aether --out-dir dist/aether
 # 5. Headless AI TestHost directly on T0 interpreter (0 browser needed)
 exp eval counter_test.exp --cfg ui=headless`;
 
-const headlessTestSnippet = `import dbg = "exp/ui/debug"
+const headlessTestSnippet = String.raw`import dbg = "exp/ui/debug"
 import app = "./counter_app"
 
 export fn main()
@@ -67,7 +276,7 @@ const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
 
 <DocsLayout
   title="EXP UI Framework"
-  description="Zero-abstraction-tax, multi-target UI framework built as an external package (packages/exp_ui) on top of Exp's first-class syntax, algebraic effects, and Odin compile-time macros."
+  description="Zero-abstraction-tax, multi-target UI framework built as an external package (packages/exp_ui) on top of Exp's declarative mixed-entry syntax, callee-supplied algebraic effects, and Odin compile-time macros."
   section="Guide"
   headings={headings}
   wide={true}
@@ -102,9 +311,9 @@ const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
       >Dialog</a>{" "}
       or{" "}
       <a
-        href="/docs/ui-kit/select"
+        href="/docs/ui-kit/form"
         class="font-mono font-semibold text-[var(--accent-effect)] underline underline-offset-2"
-      >Select</a>,
+      >Form</a>,
       built with zero <code>web_dom</code> imports in <code>behaviors/</code> and{" "}
       <code>kit/</code>, separate native host handlers in{" "}
       <code>targets/&#123;web,headless,ssr,aether&#125;</code>, sub-ms{" "}
@@ -130,33 +339,72 @@ const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
     <LiveExpUiShowcase client:load />
   </div>
 
-  <h2 id="first-class-syntax">First-class EXP syntax, zero JSX</h2>
+  <h2 id="first-class-syntax">Declarative EXP syntax, zero JSX</h2>
   <p>
-    EXP UI does not invent a custom template dialect or JSX syntax. Components use two
-    general-purpose Exp language features that work identically for ordinary functions, builders,
+    EXP UI does not invent a custom template dialect or JSX syntax. Components rely on three
+    general-purpose Exp language mechanisms that work identically for ordinary functions, builders,
     and libraries:
   </p>
   <ul>
     <li>
-      <strong>Record-based function calls:</strong>{" "}
-      <code>ui.button &#123; class: "btn-primary", onClick: ... &#125;</code> is standard syntax
-      sugar for <code>ui.button(&#123; class: "btn-primary", onClick: ... &#125;)</code> with
-      generic field defaults on <code>ElProps&lt;c&gt;</code>.
+      <strong>Mixed-entry trailing callbacks:</strong>{" "}
+      <code>ui.button &#123; class: "btn-primary", onClick: =&gt; save(), "Save" &#125;</code>{" "}
+      combines named record props (with defaults on <code>ElProps</code>) and positional child
+      entries inside a single <code>&#123; ... &#125;</code> block &mdash; desugaring cleanly to{" "}
+      <code>ui.button(&#123; class: "btn-primary", onClick: =&gt; save() &#125;, do ... end)</code>{" "}
+      with zero <code>children: do ... end</code> boilerplate.
     </li>
     <li>
-      <strong>Standalone multiline <code>do ... end</code> blocks:</strong>{" "}
-      <code>children: do ... end</code> and <code>onClick: do ... end</code> are explicit
-      first-class anonymous functions alongside single-expression{" "}
-      <code>=&gt;</code> lambdas, preserving Exp's escape-mode and lexical effect capture rules.
+      <strong>2-stage <code>#ui.component</code> text normalization:</strong> Inside a{" "}
+      <code>#ui.component</code> function, bare string literals (<code>"Save"</code>), string
+      interpolations (<code>"Count: &#123;count.get()&#125;"</code>), and <code>String</code>-typed
+      expressions (like <code>user.name</code>) are normalized across syntax &amp; typed semantic
+      phases directly into target-specialized text updates. Low-level{" "}
+      <code>Ui.emitOpen</code> / <code>Ui.emitText</code> / <code>Ui.emitClose</code> operations
+      remain strictly hidden renderer internals &mdash; application code never calls them.
     </li>
     <li>
-      <strong>Ordinary control flow:</strong> Conditional branches and lists use regular Exp{" "}
-      <code>if / then / else</code> and <code>for row in rows.get() do</code> &mdash; never
-      wrapper components like <code>&lt;Show&gt;</code> or <code>&lt;For&gt;</code>.
+      <strong>Non-<code>Option</code> event handlers:</strong> Props like <code>onClick</code>,{" "}
+      <code>onSubmit</code>, and <code>onValueChange</code> default to shared no-op functions, so
+      you write <code>onClick: =&gt; save()</code> instead of wrapping callbacks in{" "}
+      <code>Some(...)</code>.
     </li>
   </ul>
 
-  <CodeBlock code={COUNTER_SOURCE} lang="exp" title="tests/ui/apps/counter_app.exp" />
+  <CodeBlock code={counterSnippet} lang="exp" title="tests/ui/apps/counter_app.exp" />
+
+  <h2 id="control-flow-styles">Control flow, reactive styles &amp; text normalization</h2>
+  <p>
+    Conditional branches, reactive lists, and inline styles use ordinary Exp expressions &mdash;
+    never wrapper components like <code>&lt;Show&gt;</code> or <code>&lt;For&gt;</code>. Void
+    elements (<code>ui.image</code>, <code>ui.icon</code>, <code>ui.spinner</code>,{" "}
+    <code>ui.input</code>) take a single props record, while container elements accept mixed props
+    and children directly.
+  </p>
+
+  <CodeBlock code={profileCardSnippet} lang="exp" title="ProfileCard — conditional if, reactive for & ui.spinner" />
+
+  <p>
+    Dynamic inline styles use the typed <code>StyleProps</code> record (<code>opacity: Float</code>,{" "}
+    <code>width: String</code>, <code>transform: String</code>, etc.), verified at compile time and
+    lowered to targeted per-property updates across Web DOM, SSR, Headless, and C99 Aether:
+  </p>
+
+  <CodeBlock code={dynamicStyleSnippet} lang="exp" title="Typed reactive style: { opacity, width } on StyleProps" />
+
+  <h2 id="declarative-kit">Callee-supplied scopes &amp; UI Kit composition</h2>
+  <p>
+    Compound primitives in <code>exp/ui/kit/*</code> coordinate sub-parts through lexical algebraic
+    effects (<code>DialogScope</code>, <code>FieldScope</code>, <code>FormScope</code>,{" "}
+    <code>CalendarScope</code>, <code>DatePickerScope</code>). Because EXP supports{" "}
+    <strong>callee-supplied latent effects</strong>, calling <code>dialog.Root &#123; ... &#125;</code>{" "}
+    automatically installs <code>DialogScope</code> for its trailing block &mdash; with zero manual{" "}
+    <code>do |s| use handle s</code> plumbing. Calling <code>dialog.Title</code> or{" "}
+    <code>field.Error</code> outside its matching <code>Root</code> still fails immediately at
+    compile time with <code>E0046</code>.
+  </p>
+
+  <CodeBlock code={kitShowcaseSnippet} lang="exp" title="Dialog, Date Input, Calendar, Date Picker & Schema Form" />
 
   <h2 id="signals-in-services">Signals in Services (#ui.store)</h2>
   <p>
@@ -169,7 +417,7 @@ const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
     and the Phase 3 macro hoists service reads once into direct reactive subscriptions.
   </p>
 
-  <CodeBlock code={CART_STORE_SOURCE} lang="exp" title="Signals in Services — #ui.store + effect" />
+  <CodeBlock code={cartStoreSnippet} lang="exp" title="Signals in Services — #ui.store + effect" />
 
   <h2 id="multi-target">One source, five compilation targets</h2>
   <p>
@@ -228,7 +476,7 @@ const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
   <ul>
     <li>
       <strong>Deterministic paths &amp; source provenance:</strong> Every element receives a stable
-      hierarchical path (<code>CartPanel/div#0/button#5</code>) and exact source coordinates
+      hierarchical path (<code>CartHeader/div#0/button#5</code>) and exact source coordinates
       (<code>cart_store_app.exp:72:13</code>) via <code>data-exp-path</code> and{" "}
       <code>data-exp-src</code>.
     </li>
@@ -256,7 +504,7 @@ const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
   </p>
 
   <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
-    <CodeBlock code={A11Y_SOURCE} lang="exp" title="tests/ui/apps/a11y_bad.exp" />
+    <CodeBlock code={a11yBadSnippet} lang="exp" title="tests/ui/apps/a11y_bad.exp" />
     <CodeBlock code={A11Y_DIAGNOSTICS_OUTPUT} lang="bash" title="exp check & exp fix output" />
   </div>
 

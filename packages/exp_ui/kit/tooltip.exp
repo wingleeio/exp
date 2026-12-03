@@ -120,10 +120,6 @@ handler TooltipGroupScopeHandler(grp: TooltipGroupController): TooltipGroupScope
     fn group() => grp
 end
 
-export fn groupScope(grp: TooltipGroupController) -> Handler<TooltipGroupScope>
-    TooltipGroupScopeHandler(grp)
-end
-
 struct TooltipGroupStackState
     mut stack: List<TooltipGroupController>
 end
@@ -153,9 +149,9 @@ end
 export type TooltipConfig = {
     id: String = ""
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     openDelayMs: Option<Int> = None
     closeDelayMs: Option<Int> = None
     closeOnPress: Bool = true
@@ -216,10 +212,10 @@ export fn tooltipController(cfg: TooltipConfig) -> TooltipController
                 None then 0
             end
     end
-    openSt = kit.controlledBool(
+    openSt = kit.resolveState(
         cfg.defaultOpen,
         cfg.open,
-        cfg.controlledOpen,
+        cfg.bind,
         cfg.onOpenChange,
     )
     pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
@@ -496,10 +492,6 @@ handler TooltipScopeHandler(ctrl: TooltipController): TooltipScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: TooltipController) -> Handler<TooltipScope>
-    TooltipScopeHandler(ctrl)
-end
-
 fn handleTooltipKeyWithActiveHosts(ctrl: TooltipController, ev: bt.KeyEvent) -> Bool
     use handle
         kit.activeOverlayHost()
@@ -533,56 +525,60 @@ fn performTooltipAction(ctrl: TooltipController, req: kit.AgentActionReq) -> kit
 end
 
 fn registerTooltipAgent(ctrl: TooltipController)
-    lbl = if ctrl.label.len() > 0 then ctrl.label else ctrl.contentText end
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "tooltip",
-        label: lbl,
-        role: "tooltip",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            sideStr = match ctrl.lastPlacement.peek() with
-                Some(p) then bt.sideName(p.side)
-                None then bt.sideName(ctrl.placementCfg.side)
-            end
-            alignStr = match ctrl.lastPlacement.peek() with
-                Some(p) then bt.alignName(p.align)
-                None then bt.alignName(ctrl.placementCfg.align)
-            end
-            [
-                "open": if ctrl.peekOpen() then "true" else "false" end,
-                "instant": if ctrl.instant.peek() then "true" else "false" end,
-                "phase": bt.presencePhaseName(ctrl.presence.phase.peek()),
-                "side": sideStr,
-                "align": alignStr,
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "open", description: "Show tooltip", paramNames: [] },
-            kit.ActionSpec { name: "close", description: "Hide tooltip", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performTooltipAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        lbl = if ctrl.label.len() > 0 then ctrl.label else ctrl.contentText end
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "tooltip",
+            label: lbl,
+            role: "tooltip",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                sideStr = match ctrl.lastPlacement.peek() with
+                    Some(p) then bt.sideName(p.side)
+                    None then bt.sideName(ctrl.placementCfg.side)
+                end
+                alignStr = match ctrl.lastPlacement.peek() with
+                    Some(p) then bt.alignName(p.align)
+                    None then bt.alignName(ctrl.placementCfg.align)
+                end
+                [
+                    "open": if ctrl.peekOpen() then "true" else "false" end,
+                    "instant": if ctrl.instant.peek() then "true" else "false" end,
+                    "phase": bt.presencePhaseName(ctrl.presence.phase.peek()),
+                    "side": sideStr,
+                    "align": alignStr,
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "open", description: "Show tooltip", paramNames: [] },
+                kit.ActionSpec { name: "close", description: "Hide tooltip", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performTooltipAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Tooltip Parts: Group, Root, Trigger, Content, Arrow
 -- ============================================================================
 
-export type TooltipGroupProps<c> = {
+export type TooltipGroupProps = {
     id: String = ""
     openDelayMs: Int = 400
     closeDelayMs: Int = 0
     cooldownMs: Int = 300
     controller: Option<TooltipGroupController> = None
-    children: (Handler<TooltipGroupScope>) -> c ! e
 }
 
-export fn Group<c>(props: TooltipGroupProps<c>) -> c ! {Ui | e}
+export fn Group(
+    props: TooltipGroupProps,
+    children: () -> Unit ! {Ui, TooltipGroupScope | e},
+) ! {Ui | e}
     grp = match props.controller with
         Some(existing) then existing
         None then
@@ -597,17 +593,17 @@ export fn Group<c>(props: TooltipGroupProps<c>) -> c ! {Ui | e}
     defer do
         popTooltipGroup()
     end
-    scopeH = TooltipGroupScopeHandler(grp)
-    props.children(scopeH)
+    use handle TooltipGroupScopeHandler(grp)
+    children()
 end
 
-export type TooltipRootProps<c> = {
+export type TooltipRootProps = {
     id: String = ""
     controller: Option<TooltipController> = None
     defaultOpen: Bool = false
-    open: Option<ui.Signal<Bool>> = None
-    controlledOpen: Option<() -> Bool> = None
-    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     openDelayMs: Option<Int> = None
     closeDelayMs: Option<Int> = None
     closeOnPress: Bool = true
@@ -623,10 +619,12 @@ export type TooltipRootProps<c> = {
     flip: Bool = true
     shift: Bool = true
     label: String = ""
-    children: (Handler<TooltipScope>) -> c ! e
 }
 
-export fn Root<c>(props: TooltipRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: TooltipRootProps,
+    children: () -> Unit ! {Ui, TooltipScope | e},
+) ! {Ui | e}
     groupOpt = currentTooltipGroup()
     ctrl = match props.controller with
         Some(existing) then
@@ -639,7 +637,7 @@ export fn Root<c>(props: TooltipRootProps<c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultOpen: props.defaultOpen,
                 open: props.open,
-                controlledOpen: props.controlledOpen,
+                bind: props.bind,
                 onOpenChange: props.onOpenChange,
                 openDelayMs: props.openDelayMs,
                 closeDelayMs: props.closeDelayMs,
@@ -659,85 +657,117 @@ export fn Root<c>(props: TooltipRootProps<c>) -> c ! {Ui | e}
                 label: props.label,
             }
     end
-    scopeH = TooltipScopeHandler(ctrl)
-    res = props.children(scopeH)
+    use handle TooltipScopeHandler(ctrl)
+    children()
     registerTooltipAgent(ctrl)
-    res
 end
 
-export type TriggerProps<c> = {
+export type TriggerProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    onClick: Option<() -> Unit> = None
-    children: () -> c ! e
+    onClick: () -> Unit = kit.noop
 }
 
-export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, TooltipScope | e}
+export fn Trigger(
+    props: TriggerProps,
+    children: () -> Unit ! {Ui, TooltipScope | e},
+) ! {Ui, TooltipScope | e}
     ctrl = TooltipScope.controller()
     trigId = if props.id.len() > 0 then props.id else ctrl.triggerId end
     ctrl.triggerId = trigId
 
-    buildAttrs = do
-        descBy = if ctrl.disabled.get() then "" else ctrl.contentId end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "tooltip-trigger",
-            id: trigId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaDescribedBy: descBy,
-            ariaDisabled: props.disabled,
-            tabIndex: if props.disabled then None else Some(0) end,
-            disabled: props.disabled,
-            testId: props.testId,
-            extraAttrs: [("type", "button")],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                if ctrl.closeOnPress and ctrl.peekOpen() then
-                    _ = closeTooltipWithActiveHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
-                end
-                match props.onClick with
-                    Some(cb) then cb()
-                    None then ()
-                end
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleTooltipKeyWithActiveHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled,
-        scopeId: "",
-    }
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
-    )
-    if ctrl.label.len() == 0 then
-        if props.ariaLabel.len() > 0 then
-            ctrl.label = props.ariaLabel
-        else if captured.get().len() > 0 then
-            ctrl.label = captured.get().trim()
-        else
-            ()
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            descBy = if ctrl.disabled.get() then "" else ctrl.contentId end
+            kit.PartAttrs {
+                tag: "button",
+                slot: "tooltip-trigger",
+                id: trigId,
+                className: props.class,
+                role: "button",
+                ariaLabel: props.ariaLabel,
+                ariaDescribedBy: descBy,
+                ariaDisabled: props.disabled,
+                tabIndex: if props.disabled then None else Some(0) end,
+                disabled: props.disabled,
+                testId: props.testId,
+                extraAttrs: [("type", "button")],
+            }
         end
+        if kit.hasAgentHook() and ctrl.label.len() == 0 then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do
+                    kit.emitPartLazy(buildAttrs(), do
+                        kit.PartCallbacks {
+                            onClick: Some(do
+                                if not props.disabled then
+                                    if ctrl.closeOnPress and ctrl.peekOpen() then
+                                        _ = closeTooltipWithActiveHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                                    end
+                                    cb = props.onClick
+                                    cb()
+                                end
+                            end),
+                            onKeyDown: Some(do |ev: bt.KeyEvent|
+                                handleTooltipKeyWithActiveHosts(ctrl, ev)
+                            end),
+                            onInput: None,
+                            readAttrs: Some(buildAttrs),
+                            focusable: not props.disabled,
+                            scopeId: "",
+                        }
+                    end, do children() end)
+                end,
+            )
+            if props.ariaLabel.len() > 0 then
+                ctrl.label = props.ariaLabel
+            else if captured.get().len() > 0 then
+                ctrl.label = captured.get().trim()
+            else
+                ()
+            end
+        else
+            kit.emitPartLazy(buildAttrs(), do
+                kit.PartCallbacks {
+                    onClick: Some(do
+                        if not props.disabled then
+                            if ctrl.closeOnPress and ctrl.peekOpen() then
+                                _ = closeTooltipWithActiveHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                            end
+                            cb = props.onClick
+                            cb()
+                        end
+                    end),
+                    onKeyDown: Some(do |ev: bt.KeyEvent|
+                        handleTooltipKeyWithActiveHosts(ctrl, ev)
+                    end),
+                    onInput: None,
+                    readAttrs: Some(buildAttrs),
+                    focusable: not props.disabled,
+                    scopeId: "",
+                }
+            end, do children() end)
+            if ctrl.label.len() == 0 and props.ariaLabel.len() > 0 then
+                ctrl.label = props.ariaLabel
+            end
+        end
+    else
+        cls = if props.class.len() > 0 then "exp-tooltip-trigger {props.class}" else "exp-tooltip-trigger" end
+        Ui.emitOpen("button", cls, trigId)
+        children()
+        Ui.emitClose("button")
     end
-    res
 end
 
-export type ContentProps<c> = {
+export type ContentProps = {
     class: String = ""
     side: Option<bt.Side> = None
     align: Option<bt.Align> = None
@@ -745,10 +775,12 @@ export type ContentProps<c> = {
     alignOffset: Option<Float> = None
     collisionPadding: Option<Float> = None
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: ContentProps<c>) ! {Ui, TooltipScope | e}
+export fn Content(
+    props: ContentProps,
+    children: () -> Unit ! {Ui, TooltipScope | e},
+) ! {Ui, TooltipScope | e}
     ctrl = TooltipScope.controller()
     effSide = match props.side with
         Some(s) then s
@@ -786,57 +818,80 @@ export fn Content<c>(props: ContentProps<c>) ! {Ui, TooltipScope | e}
         return ()
     end
 
-    buildAttrs = do
-        isOpen = ctrl.isOpen()
-        sideStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(ctrl.placementCfg.side)
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            isOpen = ctrl.isOpen()
+            sideStr = match ctrl.lastPlacement.get() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(ctrl.placementCfg.side)
+            end
+            alignStr = match ctrl.lastPlacement.get() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(ctrl.placementCfg.align)
+            end
+            extra: List<(String, String)> = []
+            if ctrl.isInstant() then
+                extra = extra.push(("data-instant", ""))
+            end
+            if not isOpen then
+                extra = extra.push(("data-closed", ""))
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "tooltip-content",
+                id: ctrl.contentId,
+                className: props.class,
+                role: "tooltip",
+                open: isOpen,
+                startingStyle: ctrl.presence.isStartingStyle(),
+                endingStyle: ctrl.presence.isEndingStyle(),
+                hidden: ctrl.presence.isHidden(),
+                side: sideStr,
+                align: alignStr,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
         end
-        alignStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(ctrl.placementCfg.align)
+        if kit.hasAgentHook() then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do
+                    kit.emitPartLazy(buildAttrs(), do
+                        kit.PartCallbacks {
+                            onClick: None,
+                            onKeyDown: None,
+                            onInput: None,
+                            readAttrs: Some(buildAttrs),
+                            focusable: false,
+                            scopeId: "",
+                        }
+                    end, do children() end)
+                end,
+            )
+            if captured.get().len() > 0 then
+                ctrl.contentText = captured.get().trim()
+            end
+        else
+            kit.emitPartLazy(buildAttrs(), do
+                kit.PartCallbacks {
+                    onClick: None,
+                    onKeyDown: None,
+                    onInput: None,
+                    readAttrs: Some(buildAttrs),
+                    focusable: false,
+                    scopeId: "",
+                }
+            end, do children() end)
         end
-        extra: List<(String, String)> = []
-        if ctrl.isInstant() then
-            extra = extra.push(("data-instant", ""))
-        end
-        if not isOpen then
-            extra = extra.push(("data-closed", ""))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "tooltip-content",
-            id: ctrl.contentId,
-            className: props.class,
-            role: "tooltip",
-            open: isOpen,
-            startingStyle: ctrl.presence.isStartingStyle(),
-            endingStyle: ctrl.presence.isEndingStyle(),
-            hidden: ctrl.presence.isHidden(),
-            side: sideStr,
-            align: alignStr,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    captured = Ref.new("")
-    _ = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
-    )
-    if captured.get().len() > 0 then
-        ctrl.contentText = captured.get().trim()
+    else
+        cls = if props.class.len() > 0 then "exp-tooltip-content {props.class}" else "exp-tooltip-content" end
+        Ui.emitOpen("div", cls, ctrl.contentId)
+        children()
+        Ui.emitClose("div")
     end
 end
 
@@ -847,33 +902,40 @@ export type ArrowProps = {
 
 export fn Arrow(props: ArrowProps) ! {Ui, TooltipScope}
     ctrl = TooltipScope.controller()
-    buildAttrs = do
-        sideStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.sideName(p.side)
-            None then bt.sideName(ctrl.placementCfg.side)
+    if kit.needsPartTracking() then
+        buildAttrs = do
+            sideStr = match ctrl.lastPlacement.get() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(ctrl.placementCfg.side)
+            end
+            alignStr = match ctrl.lastPlacement.get() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(ctrl.placementCfg.align)
+            end
+            kit.PartAttrs {
+                tag: "div",
+                slot: "tooltip-arrow",
+                className: props.class,
+                ariaHidden: true,
+                open: ctrl.isOpen(),
+                side: sideStr,
+                align: alignStr,
+                testId: props.testId,
+            }
         end
-        alignStr = match ctrl.lastPlacement.get() with
-            Some(p) then bt.alignName(p.align)
-            None then bt.alignName(ctrl.placementCfg.align)
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "tooltip-arrow",
-            className: props.class,
-            ariaHidden: true,
-            open: ctrl.isOpen(),
-            side: sideStr,
-            align: alignStr,
-            testId: props.testId,
-        }
+        kit.emitVoidLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-tooltip-arrow {props.class}" else "exp-tooltip-arrow" end
+        Ui.emitOpen("div", cls, "")
+        Ui.emitClose("div")
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end

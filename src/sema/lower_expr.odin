@@ -1472,6 +1472,9 @@ lower_field_access :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 		id, _ := core_ir.emit_variant_new(lc.b, u32(cd.tag), nil, ty, sp)
 		return id
 	}
+	if res.kind == .Handler_Ctor {
+		return lower_handler_new_from_def(lc, Hdl_Def_Id(res.id), nil, nil, nil, sp)
+	}
 	if (res.flags & NODE_FLAG_BOUND_METHOD) != 0 {
 		return lower_bound_method_ref(lc, obj, res, s.node_types[u32(node)], sp)
 	}

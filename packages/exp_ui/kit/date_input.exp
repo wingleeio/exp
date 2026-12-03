@@ -1,9 +1,10 @@
 -- exp/ui/kit/date_input: 100% portable DateInput primitive with pure Gregorian calendar
 -- math (isLeapYear, daysInMonth, dayOfWeek, compareDate, addDays, addMonths,
--- formatIsoDate, parseIsoDate), lexical DateInputScope, locale-ordered spinbutton
--- segments (Ymd | Mdy | Dmy), ArrowUp/Down clamping, ArrowLeft/Right segment movement,
--- numeric typing, FieldScope/FormScope wiring, and AgentBridge action ("setDate").
--- Zero browser, DOM, or CSS assumptions.
+-- formatIsoDate, parseIsoDate), callee-supplied lexical DateInputScope, unified state
+-- (defaultValue + value + bind + onValueChange), locale-ordered spinbutton segments
+-- (Ymd | Mdy | Dmy), ArrowUp/Down clamping, ArrowLeft/Right segment movement, numeric
+-- typing, FieldScope/FormScope wiring, zero-allocation lazy fast paths, and AgentBridge
+-- action ("setDate"). Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
 import bt = "../behaviors/types"
@@ -20,6 +21,10 @@ end
 
 export fn calendarDate(year: Int, month: Int, day: Int) -> CalendarDate
     CalendarDate { year: year, month: month, day: day }
+end
+
+fn noopDateChange(_v: Option<CalendarDate>, _d: bt.ChangeDetails<String>)
+    ()
 end
 
 export fn isLeapYear(year: Int) -> Bool
@@ -185,9 +190,9 @@ export type DateInputConfig = {
     id: String = ""
     name: String = ""
     defaultValue: Option<CalendarDate> = None
-    value: Option<ui.Signal<Option<CalendarDate>>> = None
-    controlledValue: Option<() -> Option<CalendarDate>> = None
-    onValueChange: Option<(Option<CalendarDate>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<CalendarDate>> = None
+    bind: Option<ui.Signal<Option<CalendarDate>>> = None
+    onValueChange: (Option<CalendarDate>, bt.ChangeDetails<String>) -> Unit = noopDateChange
     order: DateOrder = DateOrder.Ymd
     minDate: Option<CalendarDate> = None
     maxDate: Option<CalendarDate> = None
@@ -216,10 +221,10 @@ end
 
 export fn dateInputController(cfg: DateInputConfig) -> DateInputController
     did = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("date-input") end
-    st = kit.controlledOption(
+    st = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     segs = orderedSegments(cfg.order)
@@ -355,7 +360,9 @@ export fn DateInputController.setDate(
             end
         None then ()
     end
-    kit.notifyAgentEvent(self.id, "dateChange", iso)
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "dateChange", iso)
+    end
     true
 end
 
@@ -601,10 +608,6 @@ handler DateInputScopeHandler(ctrl: DateInputController): DateInputScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: DateInputController) -> Handler<DateInputScope>
-    DateInputScopeHandler(ctrl)
-end
-
 fn focusActiveSegment(ctrl: DateInputController)
     use handle kit.activeFocusHost()
     _ = FocusHost.focusById(ctrl.segmentId(ctrl.activeSegment.peek()))
@@ -641,46 +644,48 @@ fn performDateInputAction(ctrl: DateInputController, req: kit.AgentActionReq) ->
 end
 
 fn registerDateInputAgent(ctrl: DateInputController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "date-input",
-        label: ctrl.label,
-        role: "group",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            iso = match ctrl.peekDate() with
-                Some(d) then formatIsoDate(d)
-                None then ""
-            end
-            [
-                "value": iso,
-                "activeSegment": dateSegmentName(ctrl.activeSegment.peek()),
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setDate", description: "Set ISO date (YYYY-MM-DD)", paramNames: ["isoDate"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performDateInputAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "date-input",
+            label: ctrl.label,
+            role: "group",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                iso = match ctrl.peekDate() with
+                    Some(d) then formatIsoDate(d)
+                    None then ""
+                end
+                [
+                    "value": iso,
+                    "activeSegment": dateSegmentName(ctrl.activeSegment.peek()),
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setDate", description: "Set ISO date (YYYY-MM-DD)", paramNames: ["isoDate"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performDateInputAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Parts: Root, Segment
 -- ============================================================================
 
-export type DateInputRootProps<c> = {
+export type DateInputRootProps = {
     id: String = ""
     name: String = ""
     controller: Option<DateInputController> = None
     defaultValue: Option<CalendarDate> = None
-    value: Option<ui.Signal<Option<CalendarDate>>> = None
-    controlledValue: Option<() -> Option<CalendarDate>> = None
-    onValueChange: Option<(Option<CalendarDate>, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> Option<CalendarDate>> = None
+    bind: Option<ui.Signal<Option<CalendarDate>>> = None
+    onValueChange: (Option<CalendarDate>, bt.ChangeDetails<String>) -> Unit = noopDateChange
     order: DateOrder = DateOrder.Ymd
     minDate: Option<CalendarDate> = None
     maxDate: Option<CalendarDate> = None
@@ -689,10 +694,12 @@ export type DateInputRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<DateInputScope>) -> c ! e
 }
 
-export fn Root<c>(props: DateInputRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: DateInputRootProps,
+    children: () -> Unit ! {Ui, DateInputScope | e},
+) ! {Ui | e}
     fieldOpt = field.currentField()
     effName = if props.name.len() > 0 then
         props.name
@@ -736,7 +743,7 @@ export fn Root<c>(props: DateInputRootProps<c>) -> c ! {Ui | e}
                 name: effName,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 order: props.order,
                 minDate: props.minDate,
@@ -782,20 +789,24 @@ export fn Root<c>(props: DateInputRootProps<c>) -> c ! {Ui | e}
             extraAttrs: extra,
         }
     end
-    scopeH = DateInputScopeHandler(ctrl)
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    res = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+        do
+            use handle DateInputScopeHandler(ctrl)
+            children()
+        end,
+    )
     registerDateInputAgent(ctrl)
-    res
 end
 
 export type DateSegmentProps = {
@@ -857,26 +868,31 @@ export fn Segment(props: DateSegmentProps) ! {Ui, DateInputScope}
             extraAttrs: extra,
         }
     end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not ctrl.disabled.peek() then
-                ctrl.activeSegment.set(props.segment)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handled = ctrl.handleKeyDown(props.segment, ev)
-            if handled then
-                focusActiveSegment(ctrl)
-            end
-            handled
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
-    }
     txt = ctrl.segmentText(props.segment)
-    kit.emitInteractivePart(buildAttrs(), cbs, do
-        Ui.emitText(txt)
-    end)
+    kit.emitPartLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not ctrl.disabled.peek() then
+                        ctrl.activeSegment.set(props.segment)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handled = ctrl.handleKeyDown(props.segment, ev)
+                    if handled then
+                        focusActiveSegment(ctrl)
+                    end
+                    handled
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            Ui.emitText(txt)
+        end,
+    )
 end

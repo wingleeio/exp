@@ -11,6 +11,7 @@ Unify_Error_Kind :: enum u8 {
 	Arity_Mismatch,
 	Linearity_Conflict,
 	Ctor_Set_Conflict,
+	Effect_Mismatch,
 	Unify_Steps_Exceeded,
 	Row_Limit_Exceeded,
 	Capacity_Exceeded,
@@ -690,7 +691,9 @@ reconcile_row_tails :: proc(
 	tp := uc.tp
 	t1_var := t1 != base.INVALID_ROW && tp.row_descs.items[u32(t1)].kind == .Var
 	t2_var := t2 != base.INVALID_ROW && tp.row_descs.items[u32(t2)].kind == .Var
-	miss_err: Unify_Error_Kind = .Missing_Field if domain == .Record else .Ctor_Set_Conflict
+	miss_err: Unify_Error_Kind = .Missing_Field if domain == .Record else (
+		.Effect_Mismatch if domain == .Effect else .Ctor_Set_Conflict
+	)
 	if !t1_var && !t2_var {
 		if lbl, has1 := row_entries_has_active(tp, domain, only1); has1 {
 			return Unify_Result{err = miss_err, missing_label = lbl}
@@ -708,7 +711,7 @@ reconcile_row_tails :: proc(
 				return Unify_Result{err = .Ok}
 			}
 		}
-		return Unify_Result{err = .Type_Mismatch}
+		return Unify_Result{err = .Effect_Mismatch if domain == .Effect else .Type_Mismatch}
 	}
 	if t1_var && !t2_var {
 		if lbl, has1 := row_entries_has_active(tp, domain, only1); has1 {
@@ -1168,7 +1171,25 @@ generalize_type :: proc(uc: ^Unify_Ctx, ty: base.Type_Id, min_level: u16) -> (u3
 	return next_ty_gen, next_row_gen
 }
 
-@(private = "file")
+generalize_eff_op :: proc(
+	uc: ^Unify_Ctx,
+	params: []base.Type_Id,
+	ret_ty: base.Type_Id,
+	eff_r: base.Row_Id,
+	err_r: base.Row_Id,
+	min_level: u16,
+	start_ty_gen: u32,
+) {
+	next_ty_gen := start_ty_gen
+	next_row_gen: u32 = 0
+	for p in params {
+		gen_walk_type(uc, p, min_level, &next_ty_gen, &next_row_gen, 0)
+	}
+	gen_walk_type(uc, ret_ty, min_level, &next_ty_gen, &next_row_gen, 0)
+	gen_walk_row(uc, eff_r, min_level, &next_ty_gen, &next_row_gen, 0)
+	gen_walk_row(uc, err_r, min_level, &next_ty_gen, &next_row_gen, 0)
+}
+
 inst_row_rec :: proc(
 	uc: ^Unify_Ctx,
 	raw_row: base.Row_Id,

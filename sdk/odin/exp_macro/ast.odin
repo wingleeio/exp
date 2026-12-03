@@ -410,6 +410,416 @@ ast_fn_decl :: proc(ctx: ^Context, ref: Node_Ref) -> (Fn_Decl_View, bool) {
 	return view, true
 }
 
+Distinct_Decl_View :: struct {
+	ref:         Node_Ref,
+	name:        string,
+	is_exported: bool,
+	attrs:       []Node_Ref,
+	type_params: []Node_Ref,
+	base_ref:    Node_Ref,
+	span:        Span,
+}
+
+ast_distinct_decl :: proc(ctx: ^Context, ref: Node_Ref) -> (Distinct_Decl_View, bool) {
+	if !ast_valid(ctx, ref) || ctx.nodes[ref].kind != .Type_Decl {
+		return {}, false
+	}
+	n := ctx.nodes[ref]
+	ch := ast_children(ctx, ref)
+	if len(ch) < 1 || ast_kind(ctx, ch[0]) != .Type_Distinct {
+		return {}, false
+	}
+	dch := ast_children(ctx, ch[0])
+	base_ref := dch[0] if len(dch) >= 1 else INVALID_NODE_REF
+	attr_cnt := n.aux_u32 & 0xFF
+	tp_cnt := (n.aux_u32 >> 8) & 0xFF
+	view := Distinct_Decl_View{
+		ref         = ref,
+		name        = n.text,
+		is_exported = (n.flags & NODE_FLAG_EXPORTED) != 0,
+		base_ref    = base_ref,
+		span        = n.span,
+	}
+	off := u32(1)
+	if off + attr_cnt <= u32(len(ch)) {
+		view.attrs = ch[off : off + attr_cnt]
+		off += attr_cnt
+	}
+	if off + tp_cnt <= u32(len(ch)) {
+		view.type_params = ch[off : off + tp_cnt]
+	}
+	return view, true
+}
+
+Effect_Op_View :: struct {
+	ref:          Node_Ref,
+	name:         string,
+	ret_type:     Node_Ref,
+	eff_row:      Node_Ref,
+	type_params:  []Node_Ref,
+	params:       []Param_View,
+	member_attrs: []Member_Attr,
+	span:         Span,
+}
+
+Effect_Decl_View :: struct {
+	ref:         Node_Ref,
+	name:        string,
+	is_exported: bool,
+	attrs:       []Node_Ref,
+	type_params: []Node_Ref,
+	ops:         []Effect_Op_View,
+	span:        Span,
+}
+
+ast_effect_decl :: proc(ctx: ^Context, ref: Node_Ref) -> (Effect_Decl_View, bool) {
+	if !ast_valid(ctx, ref) || ctx.nodes[ref].kind != .Effect_Decl {
+		return {}, false
+	}
+	n := ctx.nodes[ref]
+	ch := ast_children(ctx, ref)
+	attr_cnt := n.aux_u32 & 0xFF
+	tp_cnt := (n.aux_u32 >> 8) & 0xFF
+	op_cnt := (n.aux_u32 >> 16) & 0xFF
+	view := Effect_Decl_View{
+		ref         = ref,
+		name        = n.text,
+		is_exported = (n.flags & NODE_FLAG_EXPORTED) != 0,
+		span        = n.span,
+	}
+	off := u32(0)
+	if off + attr_cnt <= u32(len(ch)) {
+		view.attrs = ch[off : off + attr_cnt]
+		off += attr_cnt
+	}
+	if off + tp_cnt <= u32(len(ch)) {
+		view.type_params = ch[off : off + tp_cnt]
+		off += tp_cnt
+	}
+	ops := make([dynamic]Effect_Op_View, ctx.arena)
+	for i := u32(0); i < op_cnt && off < u32(len(ch)); i += 1 {
+		op_ref := ch[off]
+		off += 1
+		if !ast_valid(ctx, op_ref) || ctx.nodes[op_ref].kind != .Fn_Sig {
+			continue
+		}
+		on := ctx.nodes[op_ref]
+		och := ast_children(ctx, op_ref)
+		ret_ty := och[0] if len(och) >= 1 else INVALID_NODE_REF
+		eff_rw := och[1] if len(och) >= 2 else INVALID_NODE_REF
+		otp_cnt := on.aux_u32 & 0xFF
+		oparam_cnt := (on.aux_u32 >> 8) & 0xFF
+		poff := u32(2)
+		otps: []Node_Ref
+		if poff + otp_cnt <= u32(len(och)) {
+			otps = och[poff : poff + otp_cnt]
+			poff += otp_cnt
+		}
+		params := make([dynamic]Param_View, ctx.arena)
+		for pi := u32(0); pi < oparam_cnt && poff < u32(len(och)); pi += 1 {
+			pr := och[poff]
+			poff += 1
+			if ast_valid(ctx, pr) {
+				pn := ctx.nodes[pr]
+				pch := ast_children(ctx, pr)
+				pty := pch[0] if len(pch) >= 1 else INVALID_NODE_REF
+				append(&params, Param_View{
+					ref = pr, name = pn.text, type_ref = pty, span = pn.span,
+				})
+			}
+		}
+		append(&ops, Effect_Op_View{
+			ref          = op_ref,
+			name         = on.text,
+			ret_type     = ret_ty,
+			eff_row      = eff_rw,
+			type_params  = otps,
+			params       = params[:],
+			member_attrs = ast_member_attrs(ctx, op_ref),
+			span         = on.span,
+		})
+	}
+	view.ops = ops[:]
+	return view, true
+}
+
+@(private = "file")
+attr_split_top_level_args :: proc(ctx: ^Context, raw: string) -> []string {
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	parts := make([dynamic]string, ctx.arena)
+	start := 0
+	depth := 0
+	i := 0
+	for i < len(trimmed) {
+		c := trimmed[i]
+		if c == '\'' && i + 2 < len(trimmed) && trimmed[i + 1] == '\'' && trimmed[i + 2] == '\'' {
+			i += 3
+			for i + 2 < len(trimmed) {
+				if trimmed[i] == '\'' && trimmed[i + 1] == '\'' && trimmed[i + 2] == '\'' {
+					i += 3
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if c == '"' {
+			i += 1
+			for i < len(trimmed) {
+				if trimmed[i] == '\\' && i + 1 < len(trimmed) {
+					i += 2
+					continue
+				}
+				if trimmed[i] == '"' {
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if c == '(' || c == '[' || c == '{' {
+			depth += 1
+		} else if (c == ')' || c == ']' || c == '}') && depth > 0 {
+			depth -= 1
+		} else if c == ',' && depth == 0 {
+			seg := strings.trim_space(trimmed[start:i])
+			if len(seg) > 0 {
+				append(&parts, seg)
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	if start < len(trimmed) {
+		seg := strings.trim_space(trimmed[start:])
+		if len(seg) > 0 {
+			append(&parts, seg)
+		}
+	}
+	return parts[:]
+}
+
+@(private = "file")
+attr_split_named_arg :: proc(seg: string) -> (key: string, val: string, is_named: bool) {
+	i := 0
+	for i < len(seg) {
+		c := seg[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+			(i > 0 && c >= '0' && c <= '9') {
+			i += 1
+			continue
+		}
+		break
+	}
+	if i == 0 || i >= len(seg) {
+		return "", seg, false
+	}
+	key_end := i
+	for i < len(seg) && (seg[i] == ' ' || seg[i] == '\t') {
+		i += 1
+	}
+	if i < len(seg) && (seg[i] == ':' || seg[i] == '=') {
+		return seg[:key_end], strings.trim_space(seg[i + 1:]), true
+	}
+	return "", seg, false
+}
+
+@(private = "file")
+attr_parse_string_val :: proc(ctx: ^Context, val: string) -> (string, bool) {
+	s := strings.trim_space(val)
+	if len(s) >= 6 && strings.has_prefix(s, "'''") && strings.has_suffix(s, "'''") {
+		copied, _ := strings.clone(s[3 : len(s) - 3], ctx.arena)
+		return copied, true
+	}
+	if len(s) < 2 || s[0] != '"' || s[len(s) - 1] != '"' {
+		return "", false
+	}
+	inner := s[1 : len(s) - 1]
+	out := make([dynamic]u8, 0, len(inner), ctx.arena)
+	i := 0
+	for i < len(inner) {
+		if inner[i] == '\\' && i + 1 < len(inner) {
+			nxt := inner[i + 1]
+			if nxt == '"' || nxt == '\\' || nxt == '{' || nxt == '}' || nxt == '$' {
+				append(&out, nxt)
+				i += 2
+				continue
+			}
+			if nxt == 'n' {
+				append(&out, '\n')
+				i += 2
+				continue
+			}
+			if nxt == 't' {
+				append(&out, '\t')
+				i += 2
+				continue
+			}
+			if nxt == 'r' {
+				append(&out, '\r')
+				i += 2
+				continue
+			}
+		}
+		append(&out, inner[i])
+		i += 1
+	}
+	return string(out[:]), true
+}
+
+@(private = "file")
+attr_parse_int_val :: proc(val: string) -> (i64, bool) {
+	s := strings.trim_space(val)
+	if len(s) == 0 {
+		return 0, false
+	}
+	return strconv.parse_i64_of_base(s, 10)
+}
+
+attr_node_named_string :: proc(ctx: ^Context, attr_ref: Node_Ref, key: string) -> (string, bool) {
+	if !ast_valid(ctx, attr_ref) {
+		return "", false
+	}
+	for ch in ast_children(ctx, attr_ref) {
+		if ast_valid(ctx, ch) && ctx.nodes[ch].kind == .Named_Arg && ctx.nodes[ch].text == key {
+			ach := ast_children(ctx, ch)
+			if len(ach) > 0 {
+				return ast_lit_string(ctx, ach[0])
+			}
+		}
+	}
+	return "", false
+}
+
+attr_raw_named_string :: proc(ctx: ^Context, raw_args: string, key: string) -> (string, bool) {
+	for seg in attr_split_top_level_args(ctx, raw_args) {
+		k, v, named := attr_split_named_arg(seg)
+		if named && k == key {
+			return attr_parse_string_val(ctx, v)
+		}
+	}
+	return "", false
+}
+
+attr_node_named_int :: proc(ctx: ^Context, attr_ref: Node_Ref, key: string) -> (i64, bool) {
+	if !ast_valid(ctx, attr_ref) {
+		return 0, false
+	}
+	for ch in ast_children(ctx, attr_ref) {
+		if ast_valid(ctx, ch) && ctx.nodes[ch].kind == .Named_Arg && ctx.nodes[ch].text == key {
+			ach := ast_children(ctx, ch)
+			if len(ach) > 0 {
+				return ast_lit_int(ctx, ach[0])
+			}
+		}
+	}
+	return 0, false
+}
+
+attr_raw_named_int :: proc(ctx: ^Context, raw_args: string, key: string) -> (i64, bool) {
+	for seg in attr_split_top_level_args(ctx, raw_args) {
+		k, v, named := attr_split_named_arg(seg)
+		if named && k == key {
+			return attr_parse_int_val(v)
+		}
+	}
+	return 0, false
+}
+
+attr_node_pos_string :: proc(ctx: ^Context, attr_ref: Node_Ref, index := 0) -> (string, bool) {
+	if !ast_valid(ctx, attr_ref) || index < 0 {
+		return "", false
+	}
+	pos := 0
+	for ch in ast_children(ctx, attr_ref) {
+		if !ast_valid(ctx, ch) || ctx.nodes[ch].kind == .Named_Arg {
+			continue
+		}
+		if pos == index {
+			return ast_lit_string(ctx, ch)
+		}
+		pos += 1
+	}
+	return "", false
+}
+
+attr_raw_pos_string :: proc(ctx: ^Context, raw_args: string, index := 0) -> (string, bool) {
+	if index < 0 {
+		return "", false
+	}
+	pos := 0
+	for seg in attr_split_top_level_args(ctx, raw_args) {
+		_, _, named := attr_split_named_arg(seg)
+		if named {
+			continue
+		}
+		if pos == index {
+			return attr_parse_string_val(ctx, seg)
+		}
+		pos += 1
+	}
+	return "", false
+}
+
+attr_node_pos_int :: proc(ctx: ^Context, attr_ref: Node_Ref, index := 0) -> (i64, bool) {
+	if !ast_valid(ctx, attr_ref) || index < 0 {
+		return 0, false
+	}
+	pos := 0
+	for ch in ast_children(ctx, attr_ref) {
+		if !ast_valid(ctx, ch) || ctx.nodes[ch].kind == .Named_Arg {
+			continue
+		}
+		if pos == index {
+			return ast_lit_int(ctx, ch)
+		}
+		pos += 1
+	}
+	return 0, false
+}
+
+attr_raw_pos_int :: proc(ctx: ^Context, raw_args: string, index := 0) -> (i64, bool) {
+	if index < 0 {
+		return 0, false
+	}
+	pos := 0
+	for seg in attr_split_top_level_args(ctx, raw_args) {
+		_, _, named := attr_split_named_arg(seg)
+		if named {
+			continue
+		}
+		if pos == index {
+			return attr_parse_int_val(seg)
+		}
+		pos += 1
+	}
+	return 0, false
+}
+
+attr_named_string :: proc {
+	attr_node_named_string,
+	attr_raw_named_string,
+}
+
+attr_named_int :: proc {
+	attr_node_named_int,
+	attr_raw_named_int,
+}
+
+attr_pos_string :: proc {
+	attr_node_pos_string,
+	attr_raw_pos_string,
+}
+
+attr_pos_int :: proc {
+	attr_node_pos_int,
+	attr_raw_pos_int,
+}
+
 ast_type_name :: proc(ctx: ^Context, ref: Node_Ref) -> string {
 	if !ast_valid(ctx, ref) {
 		return ""

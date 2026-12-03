@@ -41,6 +41,10 @@ export fn panelSpec(
     }
 end
 
+fn noopLayoutChange(_v: List<Float>, _d: bt.ChangeDetails<String>)
+    ()
+end
+
 export type ResizableConfig = {
     id: String = ""
     panels: List<ResizablePanelSpec> = []
@@ -49,9 +53,9 @@ export type ResizableConfig = {
     step: Float = 5.0
     largeStep: Float = 15.0
     defaultLayout: List<Float> = []
-    layout: Option<ui.Signal<List<Float>>> = None
-    controlledLayout: Option<() -> List<Float>> = None
-    onLayoutChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    layout: Option<() -> List<Float>> = None
+    bind: Option<ui.Signal<List<Float>>> = None
+    onLayoutChange: (List<Float>, bt.ChangeDetails<String>) -> Unit = noopLayoutChange
     disabled: Bool = false
     label: String = ""
 }
@@ -241,10 +245,10 @@ end
 export fn resizableController(cfg: ResizableConfig) -> ResizableController
     rid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("resizable") end
     initSizes = computeInitialLayout(cfg.panels, cfg.defaultLayout)
-    st = kit.controlledList(
+    st = kit.resolveState(
         initSizes,
         cfg.layout,
-        cfg.controlledLayout,
+        cfg.bind,
         cfg.onLayoutChange,
     )
     expanded: Map<String, Float> = [:]
@@ -1006,10 +1010,6 @@ handler ResizableScopeHandler(ctrl: ResizableController): ResizableScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: ResizableController) -> Handler<ResizableScope>
-    ResizableScopeHandler(ctrl)
-end
-
 fn performResizableAction(
     ctrl: ResizableController,
     req: kit.AgentActionReq,
@@ -1059,36 +1059,38 @@ fn performResizableAction(
 end
 
 fn registerResizableAgent(ctrl: ResizableController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "resizable",
-        label: ctrl.label,
-        role: "group",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            [
-                "layout": serializeLayout(ctrl),
-                "orientation": bt.orientationName(ctrl.orientation),
-                "panelCount": "{ctrl.panels.len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "resize", description: "Resize a panel to target percentage", paramNames: ["panelId", "size"] },
-            kit.ActionSpec { name: "collapse", description: "Collapse a collapsible panel", paramNames: ["panelId"] },
-            kit.ActionSpec { name: "expand", description: "Expand a collapsed panel", paramNames: ["panelId"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performResizableAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "resizable",
+            label: ctrl.label,
+            role: "group",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                [
+                    "layout": serializeLayout(ctrl),
+                    "orientation": bt.orientationName(ctrl.orientation),
+                    "panelCount": "{ctrl.panels.len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "resize", description: "Resize a panel to target percentage", paramNames: ["panelId", "size"] },
+                kit.ActionSpec { name: "collapse", description: "Collapse a collapsible panel", paramNames: ["panelId"] },
+                kit.ActionSpec { name: "expand", description: "Expand a collapsed panel", paramNames: ["panelId"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performResizableAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
--- Resizable Parts: Group, Panel, Handle
+-- Resizable Parts: Root (+ Group alias), Panel, Handle
 -- ============================================================================
 
-export type ResizableGroupProps<c> = {
+export type ResizableRootProps = {
     id: String = ""
     controller: Option<ResizableController> = None
     panels: List<ResizablePanelSpec> = []
@@ -1097,17 +1099,21 @@ export type ResizableGroupProps<c> = {
     step: Float = 5.0
     largeStep: Float = 15.0
     defaultLayout: List<Float> = []
-    layout: Option<ui.Signal<List<Float>>> = None
-    controlledLayout: Option<() -> List<Float>> = None
-    onLayoutChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    layout: Option<() -> List<Float>> = None
+    bind: Option<ui.Signal<List<Float>>> = None
+    onLayoutChange: (List<Float>, bt.ChangeDetails<String>) -> Unit = noopLayoutChange
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<ResizableScope>) -> c ! e
 }
 
-export fn Group<c>(props: ResizableGroupProps<c>) -> c ! {Ui | e}
+export type ResizableGroupProps = ResizableRootProps
+
+export fn Root(
+    props: ResizableRootProps,
+    children: () -> Unit ! {Ui, ResizableScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -1124,7 +1130,7 @@ export fn Group<c>(props: ResizableGroupProps<c>) -> c ! {Ui | e}
                 largeStep: props.largeStep,
                 defaultLayout: props.defaultLayout,
                 layout: props.layout,
-                controlledLayout: props.controlledLayout,
+                bind: props.bind,
                 onLayoutChange: props.onLayoutChange,
                 disabled: props.disabled,
                 label: props.ariaLabel,
@@ -1140,15 +1146,21 @@ export fn Group<c>(props: ResizableGroupProps<c>) -> c ! {Ui | e}
         disabled: ctrl.disabled.get(),
         testId: props.testId,
     }
-    scopeH = ResizableScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle ResizableScopeHandler(ctrl)
+        children()
     end)
     registerResizableAgent(ctrl)
-    res
 end
 
-export type ResizablePanelProps<c> = {
+export fn Group(
+    props: ResizableGroupProps,
+    children: () -> Unit ! {Ui, ResizableScope | e},
+) ! {Ui | e}
+    Root(props, children)
+end
+
+export type ResizablePanelProps = {
     id: String
     defaultSize: Float = 0.0
     minSize: Float = 0.0
@@ -1157,10 +1169,35 @@ export type ResizablePanelProps<c> = {
     collapsedSize: Float = 0.0
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Panel<c>(props: ResizablePanelProps<c>) -> c ! {Ui, ResizableScope | e}
+fn buildResizablePanelAttrs(
+    ctrl: ResizableController,
+    props: ResizablePanelProps,
+) -> kit.PartAttrs
+    sz = ctrl.sizeOf(props.id)
+    col = ctrl.isCollapsed(props.id)
+    extra: List<(String, String)> = [
+        ("data-panel-size", "{sz:.1}"),
+        ("style", "flex-basis:{sz:.2}%"),
+    ]
+    if col then
+        extra = extra.push(("data-collapsed", ""))
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "resizable-panel",
+        id: props.id,
+        className: props.class,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Panel(
+    props: ResizablePanelProps,
+    children: () -> Unit ! {Ui, ResizableScope | e},
+) ! {Ui, ResizableScope | e}
     ctrl = ResizableScope.controller()
     ctrl.registerPanel(panelSpec(
         props.id,
@@ -1170,34 +1207,23 @@ export fn Panel<c>(props: ResizablePanelProps<c>) -> c ! {Ui, ResizableScope | e
         props.collapsible,
         props.collapsedSize,
     ))
-    buildAttrs = do
-        sz = ctrl.sizeOf(props.id)
-        col = ctrl.isCollapsed(props.id)
-        extra: List<(String, String)> = [
-            ("data-panel-size", "{sz:.1}"),
-            ("style", "flex-basis:{sz:.2}%"),
-        ]
-        if col then
-            extra = extra.push(("data-collapsed", ""))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "resizable-panel",
-            id: props.id,
-            className: props.class,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildResizablePanelAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildResizablePanelAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle ResizableScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
 export type ResizableHandleProps = {
@@ -1208,6 +1234,42 @@ export type ResizableHandleProps = {
     testId: String = ""
 }
 
+fn buildResizableHandleAttrs(
+    ctrl: ResizableController,
+    props: ResizableHandleProps,
+    handleId: String,
+    handleOri: String,
+) -> kit.PartAttrs
+    isDis = props.disabled or ctrl.disabled.get()
+    (minB, maxB) = ctrl.handleBounds(props.index)
+    curVal = getFloatAt(ctrl.layoutState.get(), props.index)
+    controlsId = match ctrl.panels.get(props.index) with
+        Some(p) then p.id
+        None then ""
+    end
+    extra: List<(String, String)> = [
+        ("aria-orientation", handleOri),
+        ("aria-valuenow", "{curVal:.0}"),
+        ("aria-valuemin", "{minB:.0}"),
+        ("aria-valuemax", "{maxB:.0}"),
+    ]
+    kit.PartAttrs {
+        tag: "div",
+        slot: "resizable-handle",
+        id: handleId,
+        className: props.class,
+        role: "separator",
+        ariaLabel: props.ariaLabel,
+        ariaControls: controlsId,
+        ariaDisabled: isDis,
+        tabIndex: if isDis then None else Some(0) end,
+        disabled: isDis,
+        orientation: handleOri,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
 export fn Handle(props: ResizableHandleProps) ! {Ui, ResizableScope}
     ctrl = ResizableScope.controller()
     ctrl.setHandleDisabled(props.index, props.disabled)
@@ -1217,45 +1279,19 @@ export fn Handle(props: ResizableHandleProps) ! {Ui, ResizableScope}
         bt.Orientation.Horizontal then "vertical"
         bt.Orientation.Vertical then "horizontal"
     end
-    buildAttrs = do
-        isDis = props.disabled or ctrl.disabled.get()
-        (minB, maxB) = ctrl.handleBounds(props.index)
-        curVal = getFloatAt(ctrl.layoutState.get(), props.index)
-        controlsId = match ctrl.panels.get(props.index) with
-            Some(p) then p.id
-            None then ""
-        end
-        extra: List<(String, String)> = [
-            ("aria-orientation", handleOri),
-            ("aria-valuenow", "{curVal:.0}"),
-            ("aria-valuemin", "{minB:.0}"),
-            ("aria-valuemax", "{maxB:.0}"),
-        ]
-        kit.PartAttrs {
-            tag: "div",
-            slot: "resizable-handle",
-            id: handleId,
-            className: props.class,
-            role: "separator",
-            ariaLabel: props.ariaLabel,
-            ariaControls: controlsId,
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(0) end,
-            disabled: isDis,
-            orientation: handleOri,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(props.index, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled and not ctrl.disabled.peek(),
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildResizableHandleAttrs(ctrl, props, handleId, handleOri),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(props.index, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildResizableHandleAttrs(ctrl, props, handleId, handleOri) end),
+                focusable: not props.disabled and not ctrl.disabled.peek(),
+                scopeId: ctrl.id,
+            }
+        end,
+    )
 end

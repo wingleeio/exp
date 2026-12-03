@@ -65,7 +65,7 @@ export fn insertBeforeRaw(parent: dom.Node, child: dom.Node, ref: Option<dom.Nod
 end
 
 #extern(js, method: "addEventListener", raw: true)
-fn addInputEvt(n: dom.Node, evName: String, cb: (dom.Node) -> Unit)
+fn addInputEvt(n: dom.Node, evName: String, cb: (dom.Node) -> Unit ! e) ! e
 end
 
 #extern(js, get: "target", raw: true)

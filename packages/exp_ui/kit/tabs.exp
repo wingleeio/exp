@@ -25,9 +25,9 @@ end
 export type TabsConfig = {
     id: String = ""
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     activation: TabsActivation = TabsActivation.Automatic
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
@@ -80,10 +80,10 @@ end
 
 export fn tabsController(cfg: TabsConfig) -> TabsController
     tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("tabs") end
-    valSt = kit.controlledString(
+    valSt = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     rf = bf.createRovingFocus(cfg.orientation, cfg.dir, cfg.loop, [])
@@ -227,10 +227,6 @@ handler TabsScopeHandler(ctrl: TabsController): TabsScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: TabsController) -> Handler<TabsScope>
-    TabsScopeHandler(ctrl)
-end
-
 fn setTabValueWithHosts(ctrl: TabsController, val: String, source: bt.InputSource) -> Bool
     use handle kit.activeOverlayHost()
     ctrl.setValue(val, source)
@@ -262,45 +258,47 @@ fn performTabsAction(ctrl: TabsController, req: kit.AgentActionReq) -> kit.Agent
 end
 
 fn registerTabsAgent(ctrl: TabsController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "tabs",
-        label: ctrl.label,
-        role: "tablist",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            actMode = match ctrl.activation with
-                TabsActivation.Automatic then "automatic"
-                TabsActivation.Manual then "manual"
-            end
-            [
-                "value": ctrl.valueState.peek(),
-                "activation": actMode,
-                "orientation": bt.orientationName(ctrl.orientation),
-                "tabCount": "{ctrl.entries.len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Select a tab by value", paramNames: ["value"] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performTabsAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "tabs",
+            label: ctrl.label,
+            role: "tablist",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                actMode = match ctrl.activation with
+                    TabsActivation.Automatic then "automatic"
+                    TabsActivation.Manual then "manual"
+                end
+                [
+                    "value": ctrl.valueState.peek(),
+                    "activation": actMode,
+                    "orientation": bt.orientationName(ctrl.orientation),
+                    "tabCount": "{ctrl.entries.len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Select a tab by value", paramNames: ["value"] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performTabsAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Tabs Parts: Root, List, Trigger, Indicator, Content
 -- ============================================================================
 
-export type TabsRootProps<c> = {
+export type TabsRootProps = {
     id: String = ""
     controller: Option<TabsController> = None
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     activation: TabsActivation = TabsActivation.Automatic
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
@@ -310,10 +308,12 @@ export type TabsRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<TabsScope>) -> c ! e
 }
 
-export fn Root<c>(props: TabsRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: TabsRootProps,
+    children: () -> Unit ! {Ui, TabsScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -325,7 +325,7 @@ export fn Root<c>(props: TabsRootProps<c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 activation: props.activation,
                 orientation: props.orientation,
@@ -346,22 +346,23 @@ export fn Root<c>(props: TabsRootProps<c>) -> c ! {Ui | e}
         testId: props.testId,
         extraAttrs: [("dir", bt.directionName(ctrl.dir))],
     }
-    scopeH = TabsScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle TabsScopeHandler(ctrl)
+        children()
     end)
     registerTabsAgent(ctrl)
-    res
 end
 
-export type TabsListProps<c> = {
+export type TabsListProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn List<c>(props: TabsListProps<c>) -> c ! {Ui, TabsScope | e}
+export fn List(
+    props: TabsListProps,
+    children: () -> Unit ! {Ui, TabsScope | e},
+) ! {Ui, TabsScope | e}
     ctrl = TabsScope.controller()
     if props.ariaLabel.len() > 0 and ctrl.label.len() == 0 then
         ctrl.label = props.ariaLabel
@@ -377,65 +378,84 @@ export fn List<c>(props: TabsListProps<c>) -> c ! {Ui, TabsScope | e}
         testId: props.testId,
         extraAttrs: [("aria-orientation", bt.orientationName(ctrl.orientation))],
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle TabsScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type TabsTriggerProps<c> = {
+export type TabsTriggerProps = {
     value: String
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: TabsTriggerProps<c>) -> c ! {Ui, TabsScope | e}
+fn buildTabsTriggerAttrs(
+    ctrl: TabsController,
+    props: TabsTriggerProps,
+    trigId: String,
+    panelId: String,
+) -> kit.PartAttrs
+    isDis = props.disabled or ctrl.disabled.get()
+    isSel = ctrl.isSelected(props.value)
+    ti = if isDis then Some(-1) else Some(ctrl.roving.tabIndexFor(trigId)) end
+    kit.PartAttrs {
+        tag: "button",
+        slot: "tabs-trigger",
+        id: trigId,
+        className: props.class,
+        role: "tab",
+        ariaLabel: props.ariaLabel,
+        ariaSelected: Some(isSel),
+        ariaControls: panelId,
+        ariaDisabled: isDis,
+        tabIndex: ti,
+        selected: isSel,
+        disabled: isDis,
+        testId: props.testId,
+        extraAttrs: [("type", "button"), ("data-value", props.value)],
+    }
+end
+
+export fn Trigger(
+    props: TabsTriggerProps,
+    children: () -> Unit ! {Ui, TabsScope | e},
+) ! {Ui, TabsScope | e}
     ctrl = TabsScope.controller()
     ctrl.registerTab(props.value, props.disabled)
     trigId = "{ctrl.id}-tab-{props.value}"
     panelId = "{ctrl.id}-panel-{props.value}"
     effDis = props.disabled or ctrl.disabled.peek()
 
-    buildAttrs = do
-        isDis = props.disabled or ctrl.disabled.get()
-        isSel = ctrl.isSelected(props.value)
-        ti = if isDis then Some(-1) else Some(ctrl.roving.tabIndexFor(trigId)) end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "tabs-trigger",
-            id: trigId,
-            className: props.class,
-            role: "tab",
-            ariaLabel: props.ariaLabel,
-            ariaSelected: Some(isSel),
-            ariaControls: panelId,
-            ariaDisabled: isDis,
-            tabIndex: ti,
-            selected: isSel,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not effDis then
-                _ = setTabValueWithHosts(ctrl, props.value, bt.InputSource.Mouse)
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if effDis then
-                false
-            else
-                handleTabKeyWithHosts(ctrl, props.value, ev)
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not effDis,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildTabsTriggerAttrs(ctrl, props, trigId, panelId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not effDis then
+                        _ = setTabValueWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if effDis then
+                        false
+                    else
+                        handleTabKeyWithHosts(ctrl, props.value, ev)
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildTabsTriggerAttrs(ctrl, props, trigId, panelId) end),
+                focusable: not effDis,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle TabsScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
 export type TabsIndicatorProps = {
@@ -443,49 +463,82 @@ export type TabsIndicatorProps = {
     testId: String = ""
 }
 
-export fn Indicator(props: TabsIndicatorProps) ! {Ui, TabsScope}
-    ctrl = TabsScope.controller()
-    buildAttrs = do
-        extra: List<(String, String)> = []
-        match ctrl.indicatorRect.get() with
-            Some(r) then
-                extra = extra.push(("--indicator-x", "{r.left:.1}px"))
-                extra = extra.push(("--indicator-width", "{r.width:.1}px"))
-                extra = extra.push(("--indicator-y", "{r.top:.1}px"))
-                extra = extra.push(("--indicator-height", "{r.height:.1}px"))
-            None then ()
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "tabs-indicator",
-            id: "{ctrl.id}-indicator",
-            className: props.class,
-            ariaHidden: true,
-            orientation: bt.orientationName(ctrl.orientation),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
+fn buildTabsIndicatorAttrs(
+    ctrl: TabsController,
+    props: TabsIndicatorProps,
+) -> kit.PartAttrs
+    extra: List<(String, String)> = []
+    match ctrl.indicatorRect.get() with
+        Some(r) then
+            extra = extra.push(("--indicator-x", "{r.left:.1}px"))
+            extra = extra.push(("--indicator-width", "{r.width:.1}px"))
+            extra = extra.push(("--indicator-y", "{r.top:.1}px"))
+            extra = extra.push(("--indicator-height", "{r.height:.1}px"))
+        None then ()
     end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
+    kit.PartAttrs {
+        tag: "div",
+        slot: "tabs-indicator",
+        id: "{ctrl.id}-indicator",
+        className: props.class,
+        ariaHidden: true,
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+        extraAttrs: extra,
     }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
 end
 
-export type TabsContentProps<c> = {
+export fn Indicator(props: TabsIndicatorProps) ! {Ui, TabsScope}
+    ctrl = TabsScope.controller()
+    kit.emitVoidLazy(
+        buildTabsIndicatorAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildTabsIndicatorAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+    )
+end
+
+export type TabsContentProps = {
     value: String
     keepMounted: Bool = false
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: TabsContentProps<c>) ! {Ui, TabsScope | e}
+fn buildTabsContentAttrs(
+    ctrl: TabsController,
+    props: TabsContentProps,
+    trigId: String,
+    panelId: String,
+    stayMounted: Bool,
+) -> kit.PartAttrs
+    sel = ctrl.isSelected(props.value)
+    kit.PartAttrs {
+        tag: "div",
+        slot: "tabs-content",
+        id: panelId,
+        className: props.class,
+        role: "tabpanel",
+        ariaLabelledBy: trigId,
+        tabIndex: if sel then Some(0) else Some(-1) end,
+        selected: sel,
+        hidden: not sel and stayMounted,
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+end
+
+export fn Content(
+    props: TabsContentProps,
+    children: () -> Unit ! {Ui, TabsScope | e},
+) ! {Ui, TabsScope | e}
     ctrl = TabsScope.controller()
     isActive = ctrl.isSelected(props.value)
     stayMounted = props.keepMounted or ctrl.keepMounted
@@ -494,29 +547,21 @@ export fn Content<c>(props: TabsContentProps<c>) ! {Ui, TabsScope | e}
     end
     trigId = "{ctrl.id}-tab-{props.value}"
     panelId = "{ctrl.id}-panel-{props.value}"
-    buildAttrs = do
-        sel = ctrl.isSelected(props.value)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "tabs-content",
-            id: panelId,
-            className: props.class,
-            role: "tabpanel",
-            ariaLabelledBy: trigId,
-            tabIndex: if sel then Some(0) else Some(-1) end,
-            selected: sel,
-            hidden: not sel and stayMounted,
-            testId: props.testId,
-            extraAttrs: [("data-value", props.value)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: isActive,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildTabsContentAttrs(ctrl, props, trigId, panelId, stayMounted),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildTabsContentAttrs(ctrl, props, trigId, panelId, stayMounted) end),
+                focusable: isActive,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle TabsScopeHandler(ctrl)
+            children()
+        end,
+    )
 end

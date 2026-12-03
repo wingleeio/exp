@@ -973,3 +973,184 @@ end
 	)
 	testing.expect(t, !ok2)
 }
+
+@(private = "file")
+expect_brace_call_shape :: proc(
+	t: ^testing.T,
+	mod: ^ast.Ast_Module,
+	stmt_id: base.Node_Id,
+	want_mixed: bool,
+	want_named: int,
+	want_body: int,
+) {
+	testing.expect_value(t, ast.ast_get_kind(mod, stmt_id), ast.Ast_Kind.Call)
+	flags := ast.ast_get_flags(mod, stmt_id)
+	testing.expect(t, ast.CALL_FLAG_RECORD_CALL in flags)
+	testing.expect_value(t, .Is_Trailing_Do in flags, want_mixed)
+	cd := ast.ast_get_data(mod, stmt_id)
+	items := ast.ast_get_extra_slice(mod, cd.a, cd.b)
+	testing.expect_value(t, len(items), 3 if want_mixed else 2)
+	rec := base.Node_Id(items[1])
+	testing.expect_value(t, ast.ast_get_kind(mod, rec), ast.Ast_Kind.Record_Lit)
+	rd := ast.ast_get_data(mod, rec)
+	testing.expect_value(t, len(ast.ast_get_extra_slice(mod, rd.a, rd.b)), want_named)
+	if want_mixed {
+		do_node := base.Node_Id(items[2])
+		testing.expect_value(t, ast.ast_get_kind(mod, do_node), ast.Ast_Kind.Do_Block)
+		dd := ast.ast_get_data(mod, do_node)
+		do_items := ast.ast_get_extra_slice(mod, dd.a, dd.b)
+		testing.expect_value(t, len(do_items), 1)
+		blk := base.Node_Id(do_items[0])
+		testing.expect_value(t, ast.ast_get_kind(mod, blk), ast.Ast_Kind.Block)
+		bd := ast.ast_get_data(mod, blk)
+		testing.expect_value(t, len(ast.ast_get_extra_slice(mod, bd.a, bd.b)), want_body)
+	}
+}
+
+@(test)
+test_mixed_entry_brace_calls_ast_shapes :: proc(t: ^testing.T) {
+	src := `fn demo(base, p, pair, name, title, text)
+    f {}
+    f { a: 1, b: 2 }
+    f { ...base, a: 1 }
+    f { a: 1, name, title }
+    f { name, title }
+    ui.text { name }
+    dialog.Title { title }
+    Title { text }
+    Point { x, y } = p
+    (Point { a, b }, c) = pair
+    Point { u, v }: Point = p
+    x + y + a + b + c + u + v
+end
+`
+	h: Test_Parse_Harness
+	testing.expect_value(t, parse_harness_init(&h, u32(len(src)), false), mem.Allocator_Error.None)
+	defer parse_harness_destroy(t, &h)
+	ok := parse_module(
+		src, &h.ast_mod, &h.interner, &h.str_buf, &h.diags, &h.counters, h.explicit_alloc, false,
+	)
+	testing.expect(t, ok)
+	testing.expect(t, ast.ast_verify_post_order(&h.ast_mod))
+
+	mod_d := ast.ast_get_data(&h.ast_mod, h.ast_mod.root)
+	decls := ast.ast_get_extra_slice(&h.ast_mod, mod_d.a, mod_d.b)
+	fn_d := ast.ast_get_data(&h.ast_mod, base.Node_Id(decls[0]))
+	fn_items := ast.ast_get_extra_slice(&h.ast_mod, fn_d.a, fn_d.b)
+	body_d := ast.ast_get_data(&h.ast_mod, base.Node_Id(fn_items[4]))
+	stmts := ast.ast_get_extra_slice(&h.ast_mod, body_d.a, body_d.b)
+	testing.expect_value(t, len(stmts), 12)
+
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[0]), false, 0, 0)
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[1]), false, 2, 0)
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[2]), false, 2, 0)
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[3]), true, 1, 2)
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[4]), true, 0, 2)
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[5]), true, 0, 1)
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[6]), true, 0, 1)
+	expect_brace_call_shape(t, &h.ast_mod, base.Node_Id(stmts[7]), true, 0, 1)
+
+	k8 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[8]))
+	testing.expect_value(t, k8, ast.Ast_Kind.Bind_Pattern)
+	bp8 := ast.ast_get_data(&h.ast_mod, base.Node_Id(stmts[8]))
+	testing.expect_value(t, ast.ast_get_kind(&h.ast_mod, base.Node_Id(bp8.a)), ast.Ast_Kind.Pat_Ctor)
+	testing.expect(
+		t, ast.CALL_FLAG_RECORD_CALL in ast.ast_get_flags(&h.ast_mod, base.Node_Id(bp8.a)),
+	)
+	k9 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[9]))
+	k10 := ast.ast_get_kind(&h.ast_mod, base.Node_Id(stmts[10]))
+	testing.expect_value(t, k9, ast.Ast_Kind.Bind_Pattern)
+	testing.expect_value(t, k10, ast.Ast_Kind.Bind_Pattern)
+}
+
+@(test)
+test_mixed_entry_brace_calls_general_and_disambiguation :: proc(t: ^testing.T) {
+	src := `fn demo(userId: Int, users, loading, isOpen, title, base, p, o, a, b, c, d)
+    ui.button { class: "btn", onClick: => save(), ui.icon { name: "check" }, "Save" }
+    ui.div { if loading.get() then ui.spinner {} else ProfileCard(u) end }
+    ui.div { for u in users do ProfileCard(u) end }
+    ui.div {
+        match loading.get() with
+            true then ui.spinner {}
+            false then ui.text { title }
+        end
+    }
+    ui.label { for: "email", type: "text", "Email" }
+    timed {
+        label: "load-profile",
+        profile = Users.find(userId)
+        enrich(profile)
+    }
+    timed {
+        label: "typed",
+        x: Int = 1,
+        xs: List<Map<String, Int>> = [],
+        ys: List<Int>=[],
+        cb: (Int) -> Int ! {Async} = n => n,
+        r: { k: Int } = { k: x },
+        (xs, ys, cb, r)
+    }
+    f { ok: a < b, hi: c > d, mode: Dark, eq: a == b, "child" }
+    f { ...base, class: "x", "Save" }
+    f { u = 1, v = 2, add(u, v) }
+    f {
+        use conn = acquire()
+        defer conn.close()
+        Point { px, py } = p
+        conn.query(px + py)
+    }
+    http.serve {
+        port: 3000,
+        http.get("/health") do |_req|
+            http.json({ healthy: true })
+        end,
+        http.mount(projects.httpHandler {
+            default: publicRequest,
+            member: memberRequest
+        })
+    }
+    dialog.Root {
+        open: isOpen,
+        dialog.Trigger { "Open dialog" },
+        dialog.Content {
+            dialog.Title { title }
+            dialog.Description { "Are you sure?" }
+        }
+    }
+    Outer { inner: Point { ox, oy } } = o
+    Point { rx, y: ry } = p
+    Outer { inner: DialogTitle { title } }
+    ox + oy + rx + ry
+end
+`
+	testing.expect(t, run_parse_ok(t, src))
+}
+
+@(test)
+test_mixed_entry_brace_calls_errors :: proc(t: ^testing.T) {
+	run_parse_expect_code(
+		t,
+		"fn f()\n    g { \"hello\", a: 1 }\nend\n",
+		.E0011_Unexpected_Token,
+	)
+	run_parse_expect_code(
+		t,
+		"fn f()\n    g { a: 1, x = 2, b: 3 }\nend\n",
+		.E0011_Unexpected_Token,
+	)
+	run_parse_expect_code(
+		t,
+		"fn f(base)\n    g { \"hello\", ...base }\nend\n",
+		.E0011_Unexpected_Token,
+	)
+	run_parse_expect_code(
+		t,
+		"fn f()\n    g { \"hello\", type: \"text\" }\nend\n",
+		.E0011_Unexpected_Token,
+	)
+	run_parse_expect_code(
+		t,
+		"fn f(p)\n    Point { \"bad\" } = p\nend\n",
+		.E0018_Invalid_Assignment_Target,
+	)
+}

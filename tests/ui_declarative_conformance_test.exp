@@ -1,0 +1,780 @@
+-- Comprehensive Section 23 UI Declarative Semantics & Cross-Target Parity Conformance Suite.
+-- Verifies:
+--   1. Multiple text children, mixed text + component children, dynamic interpolated text
+--   2. Nested components, conditional if/else, reactive for lists, dynamic style props
+--   3. Controlled getter (value: Some(...)), two-way bind (bind: Some(sig)), uncontrolled defaultValue
+--   4. Compound scope inference & nested root isolation (dialog.Root in dialog.Root,
+--      date_input.Root in date_input.Root, helper scope inference)
+--   5. Schema-typed form.Root + field.Input + self-rendering dp.Content {} / cal.Heading {} / cal.AutoGrid {}
+--   6. Mount/unmount lifecycle, Async.scope + openAsync cancellation, reactive disposal (createRoot/onCleanup)
+--   7. Cross-target observable output parity across Headless T0, SSR (exp/ui/ssr), and Aether (exp/ui/aether)
+
+import ui = "exp/ui"
+import ssr = "exp/ui/ssr"
+import ae = "exp/ui/aether"
+import "exp/ui/debug"
+import "exp/ui/agent"
+import schema = "exp/schema"
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import kit = "exp/ui/kit/common"
+import button = "exp/ui/kit/button"
+import toggle = "exp/ui/kit/toggle"
+import input = "exp/ui/kit/input"
+import select = "exp/ui/kit/select"
+import dialog = "exp/ui/kit/dialog"
+import form = "exp/ui/kit/form"
+import field = "exp/ui/kit/field"
+import di = "exp/ui/kit/date_input"
+import cal = "exp/ui/kit/calendar"
+import dp = "exp/ui/kit/date_picker"
+import overlays = "exp/ui/kit/overlays"
+import testing = "exp/ui/testing"
+
+-- ============================================================================
+-- Helper: Portable Container (keeps #ui.component polymorphic ! {Ui} in T0/SSR/Aether)
+-- ============================================================================
+
+type PanelProps = {
+    id: String = ""
+    class: String = ""
+    style: ui.StyleProps = {}
+}
+
+fn Panel(props: PanelProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    if kit.hasPartObserver() then
+        extra: List<(String, String)> = []
+        if props.style.width.len() > 0 then
+            extra = extra.push(("data-style-width", props.style.width))
+        end
+        extra = extra.push(("data-style-opacity", "{props.style.opacity}"))
+        attrs = kit.PartAttrs {
+            tag: "div",
+            slot: "panel",
+            id: props.id,
+            className: props.class,
+            extraAttrs: extra,
+        }
+        kit.emitChildren(attrs, children)
+    else
+        Ui.emitOpen("div", props.class, props.id)
+        children()
+        Ui.emitClose("div")
+    end
+end
+
+-- ============================================================================
+-- 1. Multiple Text Children, Mixed Text + Component, Dynamic Interpolated Text
+-- ============================================================================
+
+#ui.component
+fn MultiTextAndMixedView(count: ui.Signal<Int>, clicks: Ref<Int>) ! {Ui}
+    Panel {
+        id: "mixed-panel",
+        "Hello",
+        "World",
+        "Count: {count.get()}",
+        button.Root {
+            id: "btn-bump",
+            onClick: do
+                count.update(n => n + 1)
+                clicks.set(clicks.get() + 1)
+            end,
+            "Increment",
+        },
+        "Done",
+    }
+end
+
+test("1. Multiple text children, mixed text + component children, and dynamic interpolated text") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    count = ui.signal(10)
+    clicks = Ref.new(0)
+
+    session.mount(do |hUi|
+        use handle hUi
+        MultiTextAndMixedView(count, clicks)
+    end)
+
+    -- Verify initial multiple text children + dynamic interpolation + button label
+    rootPart = session.parts[0]
+    assert(rootPart.text.contains("Hello"))
+    assert(rootPart.text.contains("World"))
+    assert(rootPart.text.contains("Count: 10"))
+    assert(rootPart.text.contains("Done"))
+
+    -- Click button and rerender: dynamic interpolated text reflects signal update
+    assert(session.clickByLabel("Increment"))
+    assertEq(clicks.get(), 1)
+    assertEq(count.get(), 11)
+    session.rerender()
+    assert(session.parts[0].text.contains("Count: 11"))
+end
+
+-- ============================================================================
+-- 2. Nested Components, Conditional if/else, Reactive for Lists, Dynamic Style
+-- ============================================================================
+
+#ui.component
+fn TagBadge(label: String) ! {Ui}
+    Panel {
+        class: "badge",
+        "Tag: {label}",
+    }
+end
+
+#ui.component
+fn DynamicLayoutView(
+    showHeader: ui.Signal<Bool>,
+    items: ui.Signal<List<String>>,
+    opacitySig: ui.Signal<Float>,
+    widthSig: ui.Signal<String>,
+) ! {Ui}
+    Panel {
+        id: "styled-root",
+        style: { opacity: opacitySig.get(), width: widthSig.get() },
+        if showHeader.get() then
+            TagBadge("Active")
+        else
+            Panel { id: "empty-banner", "Inactive" }
+        end,
+        ui.ul {
+            id: "dynamic-list",
+            for it in items.get() do
+                ui.li { id: "row-{it}", "Item {it}" }
+            end,
+        },
+    }
+end
+
+test("2. Nested components, conditional if/else, reactive for lists, and dynamic style props") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    showHeader = ui.signal(true)
+    items = ui.signal(["alpha", "beta"])
+    opacitySig = ui.signal(0.5)
+    widthSig = ui.signal("240px")
+
+    session.mount(do |hUi|
+        use handle hUi
+        DynamicLayoutView(showHeader, items, opacitySig, widthSig)
+    end)
+
+    -- Initial conditional true branch + dynamic style + 2 list items
+    session.assertAria("styled-root", "data-style-width", "240px")
+    session.assertAria("styled-root", "data-style-opacity", "0.5")
+    tree1 = session.debugHost().tree()
+    assert(tree1.contains("Tag: Active"))
+    assert(not tree1.contains("Inactive"))
+    assert(tree1.contains("Item alpha"))
+    assert(tree1.contains("Item beta"))
+
+    -- Flip conditional, mutate list, mutate dynamic style -> verify update
+    showHeader.set(false)
+    items.setForce(["alpha", "beta", "gamma"])
+    opacitySig.set(1.0)
+    widthSig.set("480px")
+    session.rerender()
+
+    session.assertAria("styled-root", "data-style-width", "480px")
+    session.assertAria("styled-root", "data-style-opacity", "1")
+    tree2 = session.debugHost().tree()
+    assert(not tree2.contains("Tag: Active"))
+    assert(tree2.contains("Inactive"))
+    assert(tree2.contains("Item gamma"))
+end
+
+-- ============================================================================
+-- 3. Uncontrolled defaultValue, Two-Way bind: Some(sig), Controlled value: Some(...)
+-- ============================================================================
+
+#ui.component
+fn StateModesView(
+    uncontrolledLog: Ref<String>,
+    boundText: ui.Signal<String>,
+    controlledText: ui.Signal<String>,
+    blockControlled: Ref<Bool>,
+    boundToggle: ui.Signal<Bool>,
+    controlledToggle: ui.Signal<Bool>,
+    boundSelect: ui.Signal<List<String>>,
+) ! {Ui}
+    Panel {
+        id: "state-modes-panel",
+        input.Root {
+            id: "inp-uncontrolled",
+            ariaLabel: "Uncontrolled Input",
+            defaultValue: "init-u",
+            onValueChange: do |next: String, _d: bt.ChangeDetails<String>|
+                uncontrolledLog.set(next)
+            end,
+        },
+        input.Root {
+            id: "inp-bound",
+            ariaLabel: "Bound Input",
+            bind: Some(boundText),
+        },
+        input.Root {
+            id: "inp-controlled",
+            ariaLabel: "Controlled Input",
+            value: Some(=> controlledText.get()),
+            onValueChange: do |next: String, details: bt.ChangeDetails<String>|
+                if blockControlled.get() then
+                    details.cancel()
+                else
+                    controlledText.set(next)
+                end
+            end,
+        },
+        toggle.Root {
+            id: "tog-bound",
+            bind: Some(boundToggle),
+            "Bound Toggle",
+        },
+        toggle.Root {
+            id: "tog-controlled",
+            pressed: Some(=> controlledToggle.get()),
+            onPressedChange: do |next: Bool, _d: bt.ChangeDetails<String>|
+                controlledToggle.set(next)
+            end,
+            "Controlled Toggle",
+        },
+        select.Root {
+            id: "sel-bound",
+            options: [
+                select.option("s1", "One", false),
+                select.option("s2", "Two", false),
+            ],
+            bind: Some(boundSelect),
+            select.Trigger { ariaLabel: "Bound Select", select.Value {} },
+            select.Content {
+                select.Item { value: "s1", label: "One", "One" },
+                select.Item { value: "s2", label: "Two", "Two" },
+            },
+        },
+    }
+end
+
+test("3. Controlled getter value: Some(...), two-way bind: Some(sig), and uncontrolled defaultValue") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    uncontrolledLog = Ref.new("")
+    boundText = ui.signal("hello")
+    controlledText = ui.signal("locked")
+    blockControlled = Ref.new(true)
+    boundToggle = ui.signal(false)
+    controlledToggle = ui.signal(false)
+    boundSelect = ui.signal(["s1"])
+
+    session.mount(do |hUi|
+        use handle hUi
+        StateModesView(
+            uncontrolledLog,
+            boundText,
+            controlledText,
+            blockControlled,
+            boundToggle,
+            controlledToggle,
+            boundSelect,
+        )
+    end)
+
+    -- Uncontrolled defaultValue + onValueChange
+    assertEq(session.bridge.snapshotOf("inp-uncontrolled").unwrap().state.get("value"), Some("init-u"))
+    assert(session.act([{ ref: "inp-uncontrolled", action: "setValue", args: ["typed-u"] }]).ok)
+    assertEq(uncontrolledLog.get(), "typed-u")
+
+    -- Two-way bind: UI edit updates Signal, external Signal.set updates snapshot!
+    assertEq(session.bridge.snapshotOf("inp-bound").unwrap().state.get("value"), Some("hello"))
+    assert(session.act([{ ref: "inp-bound", action: "setValue", args: ["from-ui"] }]).ok)
+    assertEq(boundText.get(), "from-ui")
+    boundText.set("from-code")
+    assertEq(session.bridge.snapshotOf("inp-bound").unwrap().state.get("value"), Some("from-code"))
+
+    -- Controlled getter + details.cancel() guard
+    blocked = session.act([{ ref: "inp-controlled", action: "setValue", args: ["rejected"] }])
+    assert(not blocked.ok)
+    assert(blocked.results[0].cancelled)
+    assertEq(controlledText.get(), "locked")
+    blockControlled.set(false)
+    assert(session.act([{ ref: "inp-controlled", action: "setValue", args: ["accepted"] }]).ok)
+    assertEq(controlledText.get(), "accepted")
+
+    -- Toggle bind & controlled getter
+    assert(session.clickByLabel("Bound Toggle"))
+    assert(boundToggle.get())
+    boundToggle.set(false)
+    session.rerender()
+    session.assertAria("Bound Toggle", "aria-pressed", "false")
+
+    assert(session.clickByLabel("Controlled Toggle"))
+    assert(controlledToggle.get())
+    session.rerender()
+    session.assertAria("Controlled Toggle", "aria-pressed", "true")
+
+    -- Select two-way bind
+    assertEq(boundSelect.get(), ["s1"])
+    assert(session.act([{ ref: "sel-bound", action: "setValue", args: ["s2"] }]).ok)
+    assertEq(boundSelect.get(), ["s2"])
+end
+
+-- ============================================================================
+-- 4. Compound Scope Inference & Nested Root Isolation
+--    (dialog.Root inside dialog.Root, date_input.Root inside date_input.Root)
+-- ============================================================================
+
+#ui.component
+fn DialogFooterActions(closeId: String, closeLabel: String) ! {Ui, dialog.DialogScope}
+    dialog.Close { id: closeId, closeLabel }
+end
+
+#ui.component
+fn NestedDialogsView(
+    outerDlg: dialog.DialogController<String, Bool>,
+    innerDlg: dialog.DialogController<String, Bool>,
+) ! {Ui}
+    dialog.Root {
+        controller: Some(outerDlg),
+        dialog.Trigger { id: "open-outer", "Open Outer" },
+        dialog.Backdrop {},
+        dialog.Content {
+            dialog.Title { "Outer Dialog" },
+            dialog.Description { "Contains a nested dialog" },
+            dialog.Root {
+                controller: Some(innerDlg),
+                dialog.Trigger { id: "open-inner", "Open Inner" },
+                dialog.Backdrop {},
+                dialog.Content {
+                    dialog.Title { "Inner Dialog" },
+                    DialogFooterActions("close-inner", "Close Inner"),
+                },
+            },
+            DialogFooterActions("close-outer", "Close Outer"),
+        },
+    }
+end
+
+#ui.component
+fn NestedDateInputsView(
+    outerDate: di.DateInputController,
+    innerDate: di.DateInputController,
+) ! {Ui}
+    di.Root {
+        controller: Some(outerDate),
+        order: di.DateOrder.Ymd,
+        ariaLabel: "Outer Date",
+        di.Segment { segment: di.DateSegment.Year },
+        "-",
+        di.Segment { segment: di.DateSegment.Month },
+        "-",
+        di.Segment { segment: di.DateSegment.Day },
+        di.Root {
+            controller: Some(innerDate),
+            order: di.DateOrder.Ymd,
+            ariaLabel: "Inner Date",
+            di.Segment { segment: di.DateSegment.Year },
+            "-",
+            di.Segment { segment: di.DateSegment.Month },
+            "-",
+            di.Segment { segment: di.DateSegment.Day },
+        },
+    }
+end
+
+test("4a. Nested dialog.Root isolation and helper scope inference") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    outerDlg: dialog.DialogController<String, Bool> = dialog.dialogController { id: "outer-dlg" }
+    innerDlg: dialog.DialogController<String, Bool> = dialog.dialogController { id: "inner-dlg" }
+
+    session.mount(do |hUi|
+        use handle hUi
+        NestedDialogsView(outerDlg, innerDlg)
+    end)
+
+    assert(not outerDlg.isOpen())
+    assert(not innerDlg.isOpen())
+
+    -- Open outer dialog; inner remains closed
+    assert(session.clickByLabel("Open Outer"))
+    assert(outerDlg.isOpen())
+    assert(not innerDlg.isOpen())
+    session.assertAria("outer-dlg-content", "aria-labelledby", "outer-dlg-title")
+
+    -- Open inner dialog inside outer dialog; both are open simultaneously
+    assert(session.clickByLabel("Open Inner"))
+    assert(outerDlg.isOpen())
+    assert(innerDlg.isOpen())
+    session.assertAria("inner-dlg-content", "aria-labelledby", "inner-dlg-title")
+
+    -- Close inner via helper DialogFooterActions: ONLY inner closes; outer stays open!
+    assert(session.clickByLabel("Close Inner"))
+    assert(not innerDlg.isOpen())
+    assert(outerDlg.isOpen())
+
+    -- Close outer via helper DialogFooterActions: outer now closes!
+    assert(session.clickByLabel("Close Outer"))
+    assert(not outerDlg.isOpen())
+end
+
+test("4b. Nested date_input.Root isolation") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    outerDate = di.dateInputController {
+        id: "outer-date",
+        defaultValue: Some(di.calendarDate(2026, 3, 10)),
+        label: "Outer Date",
+    }
+    innerDate = di.dateInputController {
+        id: "inner-date",
+        defaultValue: Some(di.calendarDate(2030, 8, 20)),
+        label: "Inner Date",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        NestedDateInputsView(outerDate, innerDate)
+    end)
+
+    -- Step inner Year segment: ONLY innerDate changes (2030 -> 2031); outerDate stays 2026-03-10!
+    assert(session.focusById("inner-date-year"))
+    assert(session.pressKey("ArrowUp"))
+    assertEq(di.formatIsoDate(innerDate.getDate().unwrap()), "2031-08-20")
+    assertEq(di.formatIsoDate(outerDate.getDate().unwrap()), "2026-03-10")
+
+    -- Step outer Day segment: ONLY outerDate changes (10 -> 11); innerDate stays 2031-08-20!
+    assert(session.focusById("outer-date-day"))
+    assert(session.pressKey("ArrowUp"))
+    assertEq(di.formatIsoDate(outerDate.getDate().unwrap()), "2026-03-11")
+    assertEq(di.formatIsoDate(innerDate.getDate().unwrap()), "2031-08-20")
+end
+
+-- ============================================================================
+-- 5. Schema-Typed form.Root + field.Input + Self-Rendering dp.Content / cal.AutoGrid
+-- ============================================================================
+
+#derive(schema.Codec)
+struct BookingReq
+    #schema.minLen(2)
+    guest: String
+    #schema.min(1)
+    nights: Int = 2
+end
+
+#ui.component
+fn BookingFormAndPickerView(
+    frm: form.FormController,
+    picker: dp.DatePickerController,
+    onBooked: (BookingReq) -> Unit,
+) ! {Ui}
+    form.Root {
+        controller: Some(frm),
+        schema: BookingReq,
+        onSubmit: req => onBooked(req),
+        field.Root {
+            id: "f-guest",
+            name: "guest",
+            required: true,
+            field.Label { "Guest Name" },
+            field.Input { placeholder: "Ada" },
+            field.Error {},
+        },
+        field.Root {
+            id: "f-nights",
+            name: "nights",
+            field.Label { "Nights" },
+            field.Input { defaultValue: "2" },
+            field.Error {},
+        },
+        form.Submit { id: "btn-book", "Book Stay" },
+    }
+    dp.Root {
+        controller: Some(picker),
+        dp.Input {},
+        dp.Trigger { testId: "dp-trig", "Pick Date" },
+        dp.Content {},
+        dp.Clear { testId: "dp-clear", "Clear" },
+    }
+end
+
+test("5. Schema-typed form.Root + field.Input + self-rendering dp.Content {} / cal.Heading {} / cal.AutoGrid {}") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    booked: Ref<Option<BookingReq>> = Ref.new(None)
+    frm = form.formController { id: "booking-form", label: "Booking" }
+    picker = dp.datePickerController {
+        id: "stay-date",
+        defaultDate: Some(di.calendarDate(2026, 6, 15)),
+        label: "Check-in Date",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        BookingFormAndPickerView(frm, picker, req => booked.set(Some(req)))
+    end)
+
+    -- Invalid submit caught by BookingReq schema before calling onBooked
+    assert(session.clickByLabel("Book Stay"))
+    assert(frm.getFieldError("guest").isSome())
+    assert(booked.get().isNone())
+
+    -- Valid fields pass BookingReq schema & deliver typed BookingReq
+    assert(session.act([
+        { label: "Guest Name", action: "setValue", args: ["Ada Lovelace"] },
+        { label: "Nights", action: "setValue", args: ["4"] },
+    ]).ok)
+    assert(session.clickByLabel("Book Stay"))
+    match booked.get() with
+        Some(b) then
+            assertEq(b.guest, "Ada Lovelace")
+            assertEq(b.nights, 4)
+        None then assert(false)
+    end
+
+    -- Self-rendering dp.Content {} renders cal.Heading {} + cal.AutoGrid {} and selects date
+    assert(session.clickByLabel("Pick Date"))
+    assert(picker.isOpen())
+    session.rerender()
+    assert(session.debugHost().tree().contains("June 2026"))
+    assert(session.act([{ ref: "stay-date", action: "setDate", args: ["2026-06-22"] }]).ok)
+    assertEq(di.formatIsoDate(picker.dateInput.getDate().unwrap()), "2026-06-22")
+end
+
+-- ============================================================================
+-- 6. Mount/Unmount Lifecycle, Async.scope Cancellation, and Reactive Disposal
+-- ============================================================================
+
+#ui.component
+fn MountableSectionView(mounted: ui.Signal<Bool>) ! {Ui}
+    Panel {
+        id: "mount-host",
+        if mounted.get() then
+            Panel { id: "mounted-child", "Mounted Content" }
+        else
+            Panel { id: "unmounted-placeholder", "Empty" }
+        end,
+    }
+end
+
+test("6. Mount/unmount behavior, Async.scope + openAsync cancellation, and reactive resource disposal") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    -- A. Conditional mount / unmount
+    mounted = ui.signal(true)
+    session.mount(do |hUi|
+        use handle hUi
+        MountableSectionView(mounted)
+    end)
+    assert(session.debugHost().tree().contains("Mounted Content"))
+    mounted.set(false)
+    session.rerender()
+    assert(not session.debugHost().tree().contains("Mounted Content"))
+    assert(session.debugHost().tree().contains("Empty"))
+    mounted.set(true)
+    session.rerender()
+    assert(session.debugHost().tree().contains("Mounted Content"))
+
+    -- B. Reactive createRoot / createEffect / onCleanup disposal lifecycle
+    src = ui.signal(1)
+    runs = Ref.new(0)
+    cleanups = Ref.new(0)
+    disposeRoot = ui.createRoot(do |disp: () -> Unit|
+        _ = ui.createEffect(do
+            _ = src.get()
+            runs.set(runs.get() + 1)
+            ui.onCleanup(do
+                cleanups.set(cleanups.get() + 1)
+            end)
+        end)
+        disp
+    end)
+    assertEq(runs.get(), 1)
+    assertEq(cleanups.get(), 0)
+    src.set(2)
+    assertEq(runs.get(), 2)
+    assertEq(cleanups.get(), 1)
+    disposeRoot()
+    assertEq(cleanups.get(), 2)
+    src.set(3)
+    -- Disposed effect MUST NOT fire after disposal!
+    assertEq(runs.get(), 2)
+
+    -- C. Async.scope cancellation + Async.timeout cleanly auto-close openAsync dialog
+    session.activateHosts()
+    dlgCancel: dialog.DialogController<String, Bool> = dialog.dialogController {
+        id: "conf-async-cancel",
+        dismissible: false,
+    }
+    Async.scope do
+        f = Async.spawn do
+            _ = dlgCancel.openAsync(Some("payload"))
+            ()
+        end
+        Async.sleep(5)
+        assert(dlgCancel.isOpen())
+        assert(session.isModalPresented("conf-async-cancel-content"))
+        f.cancel()
+    end
+    assert(not dlgCancel.isOpen())
+    assert(not session.isPresented("conf-async-cancel-content"))
+
+    dlgTimeout: dialog.DialogController<String, Bool> = dialog.dialogController { id: "conf-async-to" }
+    _ = Async.timeout(15) do
+        _ = dlgTimeout.openAsync(Some("wait"))
+        1
+    end
+    assert(not dlgTimeout.isOpen())
+    assert(not session.isPresented("conf-async-to-content"))
+end
+
+-- ============================================================================
+-- 7. Cross-Target Observable Parity (Headless T0 vs SSR vs Aether Scene Graph)
+-- ============================================================================
+
+#ui.component
+fn CrossTargetParityView(count: ui.Signal<Int>, items: ui.Signal<List<String>>) ! {Ui}
+    Panel {
+        id: "parity-root",
+        class: "flex flex-col gap-4",
+        "Count: {count.get()}",
+        if count.get() > 0 then
+            Panel { id: "parity-pos", "Positive" }
+        else
+            Panel { id: "parity-zero", "Zero" }
+        end,
+        for item in items.get() do
+            Panel { id: "p-{item}", "Row:{item}" }
+        end,
+        button.Root {
+            id: "parity-inc",
+            onClick: => count.update(n => n + 1),
+            "Add One",
+        },
+    }
+end
+
+handler SsrUiBridge: Ui
+    fn emitOpen(tag, cls, eid)
+        ssr.writeRaw("<" ++ tag)
+        if eid.len() > 0 then
+            ssr.writeRaw(" id=\"" ++ ssr.escapeHtml(eid) ++ "\"")
+        end
+        if cls.len() > 0 then
+            ssr.writeRaw(" class=\"" ++ ssr.escapeHtml(cls) ++ "\"")
+        end
+        ssr.writeRaw(">")
+    end
+    fn emitText(txt)
+        ssr.writeEscaped(txt)
+    end
+    fn emitClose(tag)
+        ssr.writeRaw("</" ++ tag ++ ">")
+    end
+end
+
+handler AetherUiBridge: Ui
+    stack: Ref<List<Int>> = Ref.new([])
+    fn emitOpen(tag, _cls, _eid)
+        parent = match stack.get().get(stack.get().len() - 1) with
+            Some(p) then p
+            None then 0
+        end
+        nid = if tag == "button" then
+            ae.allocButton(parent, ae.defaultStyle(), "")
+        else
+            ae.allocContainer(parent, ae.defaultStyle())
+        end
+        stack.set(stack.get().push(nid))
+    end
+    fn emitText(txt)
+        parent = match stack.get().get(stack.get().len() - 1) with
+            Some(p) then p
+            None then 0
+        end
+        _ = ae.allocText(parent, ae.defaultStyle(), txt)
+    end
+    fn emitClose(_tag)
+        cur = stack.get()
+        if cur.len() > 0 then
+            stack.set(cur.slice(0, cur.len() - 1))
+        end
+    end
+end
+
+test("7. Cross-target observable output parity across Headless T0, SSR (exp/ui/ssr), and Aether (exp/ui/aether)") do
+    kit.resetKitIds()
+    count = ui.signal(0)
+    items = ui.signal(["x", "y"])
+
+    -- 1. Headless T0 UiTestSession
+    session = testing.createSession()
+    defer do session.dispose() end
+    session.mount(do |hUi|
+        use handle hUi
+        CrossTargetParityView(count, items)
+    end)
+    headlessTree0 = session.debugHost().tree()
+
+    -- 2. SSR (exp/ui/ssr)
+    ssrHtml0 = ssr.renderToString(do
+        use handle SsrUiBridge
+        CrossTargetParityView(count, items)
+    end)
+
+    -- 3. Aether Scene Graph (exp/ui/aether)
+    aeScene0 = ae.mountAether(do
+        use handle AetherUiBridge
+        CrossTargetParityView(count, items)
+    end)
+    aeDump0 = ae.dumpScene(aeScene0)
+
+    -- All 3 targets produce identical observable text, conditional branch, list items, and button label!
+    for token in ["Count: 0", "Zero", "Row:x", "Row:y", "Add One"] do
+        assert(headlessTree0.contains(token))
+        assert(ssrHtml0.contains(token))
+        assert(aeDump0.contains(token))
+    end
+    assert(not headlessTree0.contains("Positive"))
+    assert(not ssrHtml0.contains("Positive"))
+    assert(not aeDump0.contains("Positive"))
+
+    -- Trigger state transition via Headless button click, add list item, verify ALL 3 targets stay in parity!
+    assert(session.clickByLabel("Add One"))
+    assertEq(count.get(), 1)
+    items.setForce(["x", "y", "z"])
+    session.rerender()
+
+    headlessTree1 = session.debugHost().tree()
+    ssrHtml1 = ssr.renderToString(do
+        use handle SsrUiBridge
+        CrossTargetParityView(count, items)
+    end)
+    aeScene1 = ae.mountAether(do
+        use handle AetherUiBridge
+        CrossTargetParityView(count, items)
+    end)
+    aeDump1 = ae.dumpScene(aeScene1)
+
+    for token in ["Count: 1", "Positive", "Row:x", "Row:y", "Row:z", "Add One"] do
+        assert(headlessTree1.contains(token))
+        assert(ssrHtml1.contains(token))
+        assert(aeDump1.contains(token))
+    end
+    assert(not headlessTree1.contains("Zero"))
+    assert(not ssrHtml1.contains("Zero"))
+    assert(not aeDump1.contains("Zero"))
+end

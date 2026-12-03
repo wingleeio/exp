@@ -1,5 +1,6 @@
 package sema
 
+import "core:mem"
 import "exp:ast"
 import "exp:base"
 import "exp:core_ir"
@@ -598,14 +599,23 @@ apply_row_cb_step :: proc(
 		}
 	}
 	cb_core := lower_expr(lc, cb_node)
-	cfl, cabi := fn_type_call_effects(lc, resolve_indirect_callee_type(s, cb_node))
+	cb_sema := resolve_indirect_callee_type(s, cb_node)
+	cfl, cabi := fn_type_call_effects(lc, cb_sema)
+	icaps: Dyn_Buf(base.Core_Id)
+	buf_init(&icaps, 8)
+	defer buf_destroy(&icaps, lc.scratch)
+	build_indirect_call_eff_caps(lc, cb_sema, &icaps, sp)
 	if acc_core != base.INVALID_CORE {
 		ca := [2]base.Core_Id{acc_core, field_core}
-		id, _ := core_ir.emit_call_indirect(lc.b, cb_core, ca[:], nil, out_ty, {}, cfl, cabi, sp)
+		id, _ := core_ir.emit_call_indirect(
+			lc.b, cb_core, ca[:], buf_slice(&icaps), out_ty, {}, cfl, cabi, sp,
+		)
 		return id
 	}
 	ca := [1]base.Core_Id{field_core}
-	id, _ := core_ir.emit_call_indirect(lc.b, cb_core, ca[:], nil, out_ty, {}, cfl, cabi, sp)
+	id, _ := core_ir.emit_call_indirect(
+		lc.b, cb_core, ca[:], buf_slice(&icaps), out_ty, {}, cfl, cabi, sp,
+	)
 	return id
 }
 
@@ -1272,7 +1282,7 @@ fn_type_call_effects :: proc(
 	defer buf_destroy(&es, lc.scratch)
 	_, _, _ = flatten_row(&s.uc, fdesc.effect_row, &es)
 	for e in buf_slice(&es) {
-		if eid, ok := find_eff_def(s, e.label_sym); ok {
+		if eid, ok := eff_def_from_row_entry(s, e); ok {
 			if eid == s.eff_async_id {
 				fl += {.Async}
 			} else if lc.eff_is_multi[u32(eid)] {
@@ -1311,6 +1321,37 @@ resolve_indirect_callee_type :: proc(s: ^Sema, callee: base.Node_Id) -> base.Typ
 }
 
 @(private = "file")
+build_indirect_call_eff_caps :: proc(
+	lc: ^Lower_Ctx,
+	callee_sema_ty: base.Type_Id,
+	out_caps: ^Dyn_Buf(base.Core_Id),
+	sp: base.Byte_Span,
+) {
+	s := lc.s
+	if callee_sema_ty == base.INVALID_TYPE {
+		return
+	}
+	rt := resolve_type_root(&s.tp, callee_sema_ty)
+	if rt == base.INVALID_TYPE || s.tp.kinds.items[u32(rt)] != .Fn {
+		return
+	}
+	fdesc := get_fn_desc(&s.tp, rt)
+	effs: Dyn_Buf(Eff_Def_Id)
+	buf_init(&effs, 16)
+	defer buf_destroy(&effs, lc.scratch)
+	collect_sorted_row_cap_effs(s, fdesc.effect_row, &effs)
+	for eid in buf_slice(&effs) {
+		if cloc, _, ok := find_active_cap(lc, eid); ok {
+			ty := lc.b.locals.items[u32(cloc)].type_id
+			g, _ := core_ir.emit_local_get(lc.b, cloc, ty, sp)
+			_, _ = buf_push(out_caps, lc.scratch, g)
+		} else {
+			_, _ = buf_push(out_caps, lc.scratch, emit_unit(lc, sp))
+		}
+	}
+}
+
+@(private = "file")
 lower_indirect_call :: proc(
 	lc: ^Lower_Ctx,
 	callee: base.Node_Id,
@@ -1325,8 +1366,15 @@ lower_indirect_call :: proc(
 	for raw in args {
 		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
 	}
-	cfl, cabi := fn_type_call_effects(lc, resolve_indirect_callee_type(lc.s, callee))
-	id, _ := core_ir.emit_call_indirect(lc.b, cc, buf_slice(&cargs), nil, res_ty, {}, cfl, cabi, sp)
+	callee_ty := resolve_indirect_callee_type(lc.s, callee)
+	cfl, cabi := fn_type_call_effects(lc, callee_ty)
+	icaps: Dyn_Buf(base.Core_Id)
+	buf_init(&icaps, 8)
+	defer buf_destroy(&icaps, lc.scratch)
+	build_indirect_call_eff_caps(lc, callee_ty, &icaps, sp)
+	id, _ := core_ir.emit_call_indirect(
+		lc.b, cc, buf_slice(&cargs), buf_slice(&icaps), res_ty, {}, cfl, cabi, sp,
+	)
 	return id
 }
 
@@ -1381,6 +1429,81 @@ restore_pending_dicts_pub :: proc(lc: ^Lower_Ctx, pc: Pending_Closure) {
 	}
 }
 
+@(private = "file")
+push_unique_eff_id :: proc(buf: ^Dyn_Buf(Eff_Def_Id), alloc: mem.Allocator, eid: Eff_Def_Id) {
+	for prev in buf_slice(buf) {
+		if prev == eid {
+			return
+		}
+	}
+	_, _ = buf_push(buf, alloc, eid)
+}
+
+@(private = "file")
+eff_id_in_slice :: proc(sl: []Eff_Def_Id, eid: Eff_Def_Id) -> bool {
+	for x in sl {
+		if x == eid {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+collect_closure_eff_and_latent_caps :: proc(
+	lc: ^Lower_Ctx,
+	node: base.Node_Id,
+	cap_exprs: ^Dyn_Buf(base.Core_Id),
+	cfl: ^core_ir.Effect_Flags,
+	sp: base.Byte_Span,
+) -> (u32, u16, u32, u16) {
+	s := lc.s
+	lat: Dyn_Buf(Eff_Def_Id)
+	buf_init(&lat, 16)
+	defer buf_destroy(&lat, lc.scratch)
+	for le in buf_slice(&s.closure_latent_effs) {
+		if le.closure_node == node {
+			push_unique_eff_id(&lat, lc.scratch, le.eff_def)
+		}
+	}
+	eff_start := lc.pending_eff_caps.count
+	for u in buf_slice(&s.closure_eff_uses) {
+		if u.closure_node != node {
+			continue
+		}
+		if u.eff_def == s.eff_async_id {
+			cfl^ += {.Async}
+		} else if lc.eff_is_multi[u32(u.eff_def)] {
+			cfl^ += {.Multi_Shot}
+		} else if lc.eff_is_control[u32(u.eff_def)] {
+			cfl^ += {.One_Shot}
+		}
+		if eff_id_in_slice(buf_slice(&lat), u.eff_def) {
+			continue
+		}
+		if cloc, _, ok := find_active_cap(lc, u.eff_def); ok {
+			g, _ := core_ir.emit_local_get(lc.b, cloc, lc.b.locals.items[u32(cloc)].type_id, sp)
+			_, _ = buf_push(cap_exprs, lc.scratch, g)
+			_, _ = buf_push(&lc.pending_eff_caps, lc.scratch, u.eff_def)
+		} else if is_cap_passing_eff(s, u.eff_def) {
+			push_unique_eff_id(&lat, lc.scratch, u.eff_def)
+		}
+	}
+	sort_eff_def_ids_canonical(s, buf_slice(&lat))
+	lat_start := lc.pending_latent_effs.count
+	for eid in buf_slice(&lat) {
+		if lc.eff_is_multi[u32(eid)] {
+			cfl^ += {.Multi_Shot}
+		} else if lc.eff_is_control[u32(eid)] {
+			cfl^ += {.One_Shot}
+		}
+		_, _ = buf_push(&lc.pending_latent_effs, lc.scratch, eid)
+	}
+	eff_len := u16(lc.pending_eff_caps.count - eff_start)
+	lat_len := u16(lc.pending_latent_effs.count - lat_start)
+	return eff_start, eff_len, lat_start, lat_len
+}
+
 lower_closure_expr :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 	return lower_closure_expr_ex(lc, node, false)
 }
@@ -1420,32 +1543,17 @@ lower_closure_expr_ex :: proc(
 	}
 	local_caps_len := u16(cap_exprs.count)
 	dicts_start, dicts_len := capture_active_dicts_pub(lc, &cap_exprs, sp)
-	eff_start := lc.pending_eff_caps.count
-	for u in buf_slice(&s.closure_eff_uses) {
-		if u.closure_node != node {
-			continue
-		}
-		if u.eff_def == s.eff_async_id {
-			cfl += {.Async}
-		} else if lc.eff_is_multi[u32(u.eff_def)] {
-			cfl += {.Multi_Shot}
-		} else if lc.eff_is_control[u32(u.eff_def)] {
-			cfl += {.One_Shot}
-		}
-		if cloc, _, ok := find_active_cap(lc, u.eff_def); ok {
-			g, _ := core_ir.emit_local_get(lc.b, cloc, lc.b.locals.items[u32(cloc)].type_id, sp)
-			_, _ = buf_push(&cap_exprs, lc.scratch, g)
-			_, _ = buf_push(&lc.pending_eff_caps, lc.scratch, u.eff_def)
-		}
-	}
+	eff_start, eff_len, lat_start, lat_len := collect_closure_eff_and_latent_caps(
+		lc, node, &cap_exprs, &cfl, sp,
+	)
 	cabi := core_ir.compute_abi_mode(cfl)
-	eff_len := u16(lc.pending_eff_caps.count - eff_start)
 	cfn, _ := core_ir.reserve_func(lc.b, make_synth_sym(lc, "__clos_"), ret_ty, cfl, cabi, {}, sp)
 	_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
 		kind = .Ast_Closure, core_fn = cfn, ast_node = node, fn_type = fn_sema_ty,
 		caps_start = caps_start, caps_len = local_caps_len,
 		dicts_start = dicts_start, dicts_len = dicts_len,
 		eff_caps_start = eff_start, eff_caps_len = eff_len,
+		latent_effs_start = lat_start, latent_effs_len = lat_len,
 	})
 	esc := core_ir.Escape_Mode.First_Class
 	if s.node_esc[u32(node)] != INVALID_ESC_NODE {
@@ -1626,6 +1734,32 @@ emit_use_prelude_method :: proc(
 }
 
 @(private = "file")
+emit_use_effect_op_rhs :: proc(
+	lc: ^Lower_Ctx,
+	callee: base.Node_Id,
+	rres: Node_Res,
+	cargs: ^Dyn_Buf(base.Core_Id),
+	res_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> base.Core_Id {
+	eff_id := Eff_Def_Id(rres.id)
+	op_idx := u16(rres.aux)
+	if (rres.flags & NODE_FLAG_HANDLER_METHOD) != 0 {
+		obj_node := base.Node_Id(ast.ast_get_data(lc.s.ast_mod, callee).a)
+		obj_core := lower_expr(lc, obj_node)
+		stmts: Dyn_Buf(base.Core_Id)
+		buf_init(&stmts, 4)
+		defer buf_destroy(&stmts, lc.scratch)
+		hloc := make_temp_local(lc, lc.b.types[u32(obj_core)], obj_core, sp, &stmts)
+		perf := emit_handler_method_perform(lc, hloc, eff_id, op_idx, cargs, res_ty, sp)
+		_, _ = buf_push(&stmts, lc.scratch, perf)
+		seq, _ := core_ir.emit_seq(lc.b, buf_slice(&stmts), res_ty, sp)
+		return seq
+	}
+	return emit_effect_op_perform(lc, eff_id, op_idx, cargs, res_ty, sp)
+}
+
+@(private = "file")
 emit_use_rhs_call :: proc(
 	lc: ^Lower_Ctx,
 	rhs_node: base.Node_Id,
@@ -1666,6 +1800,9 @@ emit_use_rhs_call :: proc(
 		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
 	}
 	_, _ = buf_push(&cargs, lc.scratch, clos)
+	if rres.kind == .Effect_Op {
+		return emit_use_effect_op_rhs(lc, callee, rres, &cargs, res_ty, sp)
+	}
 	if rres.kind == .Fn || rres.kind == .Method_Fn || rres.kind == .Ufcs_Fn {
 		dcaps: Dyn_Buf(base.Core_Id)
 		buf_init(&dcaps)
@@ -1677,8 +1814,15 @@ emit_use_rhs_call :: proc(
 		)
 	}
 	cc := lower_expr(lc, callee)
-	cfl, cabi := fn_type_call_effects(lc, resolve_indirect_callee_type(s, callee))
-	id, _ := core_ir.emit_call_indirect(lc.b, cc, buf_slice(&cargs), nil, res_ty, {}, cfl, cabi, sp)
+	callee_ty := resolve_indirect_callee_type(s, callee)
+	cfl, cabi := fn_type_call_effects(lc, callee_ty)
+	icaps: Dyn_Buf(base.Core_Id)
+	buf_init(&icaps, 8)
+	defer buf_destroy(&icaps, lc.scratch)
+	build_indirect_call_eff_caps(lc, callee_ty, &icaps, sp)
+	id, _ := core_ir.emit_call_indirect(
+		lc.b, cc, buf_slice(&cargs), buf_slice(&icaps), res_ty, {}, cfl, cabi, sp,
+	)
 	return id
 }
 
@@ -1790,6 +1934,42 @@ capture_used_use_locals :: proc(
 	}
 }
 
+@(private = "file")
+collect_use_eff_and_latent_caps :: proc(
+	lc: ^Lower_Ctx,
+	use_node: base.Node_Id,
+	cap_exprs: ^Dyn_Buf(base.Core_Id),
+	sp: base.Byte_Span,
+) -> (u32, u16, u32, u16) {
+	s := lc.s
+	lat: Dyn_Buf(Eff_Def_Id)
+	buf_init(&lat, 16)
+	defer buf_destroy(&lat, lc.scratch)
+	for le in buf_slice(&s.closure_latent_effs) {
+		if le.closure_node == use_node {
+			push_unique_eff_id(&lat, lc.scratch, le.eff_def)
+		}
+	}
+	sort_eff_def_ids_canonical(s, buf_slice(&lat))
+	eff_start := lc.pending_eff_caps.count
+	for ai := u32(0); ai < lc.active_caps.count; ai += 1 {
+		ac := lc.active_caps.items[ai]
+		if eff_id_in_slice(buf_slice(&lat), ac.eff_def) {
+			continue
+		}
+		g, _ := core_ir.emit_local_get(lc.b, ac.cap_loc, lc.b.locals.items[u32(ac.cap_loc)].type_id, sp)
+		_, _ = buf_push(cap_exprs, lc.scratch, g)
+		_, _ = buf_push(&lc.pending_eff_caps, lc.scratch, ac.eff_def)
+	}
+	lat_start := lc.pending_latent_effs.count
+	for eid in buf_slice(&lat) {
+		_, _ = buf_push(&lc.pending_latent_effs, lc.scratch, eid)
+	}
+	eff_len := u16(lc.pending_eff_caps.count - eff_start)
+	lat_len := u16(lc.pending_latent_effs.count - lat_start)
+	return eff_start, eff_len, lat_start, lat_len
+}
+
 lower_use_stmt_rest :: proc(
 	lc: ^Lower_Ctx,
 	use_node: base.Node_Id,
@@ -1833,19 +2013,15 @@ lower_use_stmt_rest :: proc(
 	capture_used_use_locals(lc, rest_start, rest_end, &cap_exprs, sp)
 	local_caps_len := u16(cap_exprs.count)
 	dicts_start, dicts_len := capture_active_dicts_pub(lc, &cap_exprs, sp)
-	eff_start := lc.pending_eff_caps.count
-	for ai := u32(0); ai < lc.active_caps.count; ai += 1 {
-		ac := lc.active_caps.items[ai]
-		g, _ := core_ir.emit_local_get(lc.b, ac.cap_loc, lc.b.locals.items[u32(ac.cap_loc)].type_id, sp)
-		_, _ = buf_push(&cap_exprs, lc.scratch, g)
-		_, _ = buf_push(&lc.pending_eff_caps, lc.scratch, ac.eff_def)
-	}
-	eff_len := u16(lc.pending_eff_caps.count - eff_start)
+	eff_start, eff_len, lat_start, lat_len := collect_use_eff_and_latent_caps(
+		lc, use_node, &cap_exprs, sp,
+	)
 	_, _ = buf_push(&lc.pending, lc.scratch, Pending_Closure{
 		kind = .Use_Cont, core_fn = cfn, use_node = use_node, stmts_idx = rest_start,
 		stmts_end = rest_end, caps_start = caps_start, caps_len = local_caps_len,
 		dicts_start = dicts_start, dicts_len = dicts_len,
 		eff_caps_start = eff_start, eff_caps_len = eff_len,
+		latent_effs_start = lat_start, latent_effs_len = lat_len,
 	})
 	clos := emit_closure_new_node(lc, cfn, .Second_Class, buf_slice(&cap_exprs), cb_core_ty, sp)
 	return emit_use_rhs_call(lc, rhs_node, clos, cb_sema_ty, res_ty, sp)

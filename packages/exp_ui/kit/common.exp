@@ -26,10 +26,82 @@ export fn resetKitIds()
 end
 
 -- ============================================================================
+-- Shared Non-Option Default No-Op Callbacks (eliminates Option<on*> noise)
+-- ============================================================================
+
+export fn noop()
+    ()
+end
+
+export fn noopStr(_v: String)
+    ()
+end
+
+export fn noopBool(_v: Bool)
+    ()
+end
+
+export fn noopInt(_v: Int)
+    ()
+end
+
+export fn noopFloat(_v: Float)
+    ()
+end
+
+export fn noopListStr(_v: List<String>)
+    ()
+end
+
+export fn noopOptStr(_v: Option<String>)
+    ()
+end
+
+export fn noopChange<t>(_v: t, _d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopChangeStr(_v: String, _d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopChangeBool(_v: Bool, _d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopChangeInt(_v: Int, _d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopChangeFloat(_v: Float, _d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopChangeListStr(_v: List<String>, _d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopChangeOptStr(_v: Option<String>, _d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopDismiss(_d: bt.ChangeDetails<bt.DismissReason>)
+    ()
+end
+
+export fn noopCancel(_d: bt.ChangeDetails<String>)
+    ()
+end
+
+export fn noopKey(_ev: bt.KeyEvent) -> Bool
+    false
+end
+
+-- ============================================================================
 -- Unified Controlled / Uncontrolled Reactive State
--- Accepts defaultValue, optional external Signal<T>, or controlled getter +
--- onChange(next, details) honoring details.cancel() across user, controller,
--- and agent calls!
+-- Supports both the lean new API:
+--   defaultValue + value: Option<() -> t> = None + bind: Option<ui.Signal<t>> = None + onValueChange
+-- via `resolveState` / `bindState`, and preserves legacy `controlledState` exports.
 -- ============================================================================
 
 export struct ControlledState<t>
@@ -45,6 +117,59 @@ export type ControlledInt = ControlledState<Int>
 export type ControlledFloat = ControlledState<Float>
 export type ControlledList<t> = ControlledState<List<t>>
 export type ControlledOption<t> = ControlledState<Option<t>>
+
+export fn resolveState<t>(
+    defaultValue: t,
+    value: Option<() -> t>,
+    bind: Option<ui.Signal<t>>,
+    onValueChange: (t, bt.ChangeDetails<String>) -> Unit,
+) -> ControlledState<t>
+    ControlledState {
+        inner: ui.signal(defaultValue),
+        externalSig: bind,
+        controlledGet: value,
+        onChange: Some(onValueChange),
+    }
+end
+
+export fn bindState<t>(
+    defaultValue: t,
+    value: Option<() -> t>,
+    bind: Option<ui.Signal<t>>,
+    onValueChange: (t, bt.ChangeDetails<String>) -> Unit,
+) -> ControlledState<t>
+    resolveState(defaultValue, value, bind, onValueChange)
+end
+
+export fn resolveStateSimple<t>(
+    defaultValue: t,
+    value: Option<() -> t>,
+    bind: Option<ui.Signal<t>>,
+    onValueChange: (t) -> Unit,
+) -> ControlledState<t>
+    ControlledState {
+        inner: ui.signal(defaultValue),
+        externalSig: bind,
+        controlledGet: value,
+        onChange: Some(do |next: t, _d: bt.ChangeDetails<String>|
+            onValueChange(next)
+        end),
+    }
+end
+
+export fn resolveStateOpt<t>(
+    defaultValue: t,
+    value: Option<() -> t>,
+    bind: Option<ui.Signal<t>>,
+    onValueChange: Option<(t, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledState<t>
+    ControlledState {
+        inner: ui.signal(defaultValue),
+        externalSig: bind,
+        controlledGet: value,
+        onChange: onValueChange,
+    }
+end
 
 export fn controlledState<t>(
     defaultValue: t,
@@ -591,6 +716,18 @@ export fn hasPartObserver() -> Bool
     partObsSlot.observer.isSome()
 end
 
+export fn hasFocusableSink() -> Bool
+    partObsSlot.focusSinks.len() > 0
+end
+
+export fn hasTextCapture() -> Bool
+    partObsSlot.textSinks.len() > 0
+end
+
+export fn needsPartTracking() -> Bool
+    partObsSlot.observer.isSome() or partObsSlot.focusSinks.len() > 0
+end
+
 export fn withFocusableSink<a>(sink: (String) -> Unit, body: () -> a ! e) -> a ! e
     partObsSlot.focusSinks = partObsSlot.focusSinks.push(sink)
     defer do
@@ -664,44 +801,139 @@ fn notifyPartClose(tag: String)
     end
 end
 
+-- Lean zero-allocation fast-path helpers for declarative mixed-entry primitives.
+-- When no PartObserver or focus sink is active, skips PartCallbacks closure allocation completely!
+export fn emitPartLazy(
+    attrs: PartAttrs,
+    makeCbs: () -> PartCallbacks,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui | e}
+    tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
+    if partObsSlot.observer.isSome() or partObsSlot.focusSinks.len() > 0 then
+        notifyPartOpen(attrs, makeCbs())
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        children()
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        children()
+        Ui.emitClose(tag)
+    end
+end
+
+export fn emitVoidLazy(
+    attrs: PartAttrs,
+    makeCbs: () -> PartCallbacks,
+) ! {Ui}
+    tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
+    if partObsSlot.observer.isSome() or partObsSlot.focusSinks.len() > 0 then
+        notifyPartOpen(attrs, makeCbs())
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        Ui.emitClose(tag)
+    end
+end
+
+export fn emitChildren(
+    attrs: PartAttrs,
+    children: () -> Unit ! {Ui | e},
+) ! {Ui | e}
+    tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
+    if partObsSlot.observer.isSome() then
+        notifyPartOpen(attrs, emptyPartCallbacks())
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        children()
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        children()
+        Ui.emitClose(tag)
+    end
+end
+
 export fn emitInteractivePart<c>(
     attrs: PartAttrs,
     cbs: PartCallbacks,
     children: () -> c ! e,
 ) -> c ! {Ui | e}
     tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
-    notifyPartOpen(attrs, cbs)
-    Ui.emitOpen(tag, partClassName(attrs), attrs.id)
-    res = children()
-    Ui.emitClose(tag)
-    notifyPartClose(tag)
-    res
+    if partObsSlot.observer.isSome() or partObsSlot.focusSinks.len() > 0 then
+        notifyPartOpen(attrs, cbs)
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        res = children()
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+        res
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        res = children()
+        Ui.emitClose(tag)
+        res
+    end
 end
 
 export fn emitInteractiveVoid(attrs: PartAttrs, cbs: PartCallbacks) ! {Ui}
     tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
-    notifyPartOpen(attrs, cbs)
-    Ui.emitOpen(tag, partClassName(attrs), attrs.id)
-    Ui.emitClose(tag)
-    notifyPartClose(tag)
+    if partObsSlot.observer.isSome() or partObsSlot.focusSinks.len() > 0 then
+        notifyPartOpen(attrs, cbs)
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        Ui.emitClose(tag)
+    end
 end
 
 export fn emitPart<c>(attrs: PartAttrs, children: () -> c ! e) -> c ! {Ui | e}
-    emitInteractivePart(attrs, emptyPartCallbacks(), children)
+    tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
+    if partObsSlot.observer.isSome() then
+        notifyPartOpen(attrs, emptyPartCallbacks())
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        res = children()
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+        res
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        res = children()
+        Ui.emitClose(tag)
+        res
+    end
 end
 
 export fn emitPartText(attrs: PartAttrs, text: String) ! {Ui}
     tag = if attrs.tag.len() > 0 then attrs.tag else "span" end
-    notifyPartOpen(attrs, emptyPartCallbacks())
-    Ui.emitOpen(tag, partClassName(attrs), attrs.id)
-    notifyPartText(text)
-    Ui.emitText(text)
-    Ui.emitClose(tag)
-    notifyPartClose(tag)
+    if partObsSlot.observer.isSome() or partObsSlot.textSinks.len() > 0 then
+        notifyPartOpen(attrs, emptyPartCallbacks())
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        notifyPartText(text)
+        Ui.emitText(text)
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        Ui.emitText(text)
+        Ui.emitClose(tag)
+    end
 end
 
 export fn emitPartVoid(attrs: PartAttrs) ! {Ui}
-    emitInteractiveVoid(attrs, emptyPartCallbacks())
+    tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
+    if partObsSlot.observer.isSome() then
+        notifyPartOpen(attrs, emptyPartCallbacks())
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        Ui.emitClose(tag)
+        notifyPartClose(tag)
+    else
+        Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+        Ui.emitClose(tag)
+    end
 end
 
 -- ============================================================================
@@ -792,6 +1024,15 @@ export fn registerPrimitiveNode(info: PrimitiveNodeInfo)
         Some(h) then
             cb = h.onRegister
             cb(info)
+    end
+end
+
+export fn registerAgentLazy(makeInfo: () -> PrimitiveNodeInfo)
+    match agentSlot.hook with
+        None then ()
+        Some(h) then
+            cb = h.onRegister
+            cb(makeInfo())
     end
 end
 

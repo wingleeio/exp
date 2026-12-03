@@ -94,10 +94,6 @@ handler ToolbarScopeHandler(ctrl: ToolbarController): ToolbarScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: ToolbarController) -> Handler<ToolbarScope>
-    ToolbarScopeHandler(ctrl)
-end
-
 struct ToolbarGroupDisabledStack
     mut stack: List<Bool>
 end
@@ -176,38 +172,40 @@ fn performToolbarAction(ctrl: ToolbarController, req: kit.AgentActionReq) -> kit
 end
 
 fn registerToolbarAgent(ctrl: ToolbarController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "toolbar",
-        label: ctrl.label,
-        role: "toolbar",
-        sensitive: false,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            act = match ctrl.roving.activeId.peek() with
-                Some(v) then v
-                None then ""
-            end
-            [
-                "orientation": bt.orientationName(ctrl.roving.orientation),
-                "dir": bt.directionName(ctrl.roving.dir),
-                "activeId": act,
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "focusNext", description: "Focus next toolbar item", paramNames: [] },
-            kit.ActionSpec { name: "focusPrev", description: "Focus previous toolbar item", paramNames: [] },
-            kit.ActionSpec { name: "focusFirst", description: "Focus first toolbar item", paramNames: [] },
-            kit.ActionSpec { name: "focusLast", description: "Focus last toolbar item", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performToolbarAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "toolbar",
+            label: ctrl.label,
+            role: "toolbar",
+            sensitive: false,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                act = match ctrl.roving.activeId.peek() with
+                    Some(v) then v
+                    None then ""
+                end
+                [
+                    "orientation": bt.orientationName(ctrl.roving.orientation),
+                    "dir": bt.directionName(ctrl.roving.dir),
+                    "activeId": act,
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "focusNext", description: "Focus next toolbar item", paramNames: [] },
+                kit.ActionSpec { name: "focusPrev", description: "Focus previous toolbar item", paramNames: [] },
+                kit.ActionSpec { name: "focusFirst", description: "Focus first toolbar item", paramNames: [] },
+                kit.ActionSpec { name: "focusLast", description: "Focus last toolbar item", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performToolbarAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
-export type ToolbarRootProps<c> = {
+export type ToolbarRootProps = {
     id: String = ""
     controller: Option<ToolbarController> = None
     orientation: bt.Orientation = bt.Orientation.Horizontal
@@ -218,10 +216,12 @@ export type ToolbarRootProps<c> = {
     ariaLabel: String = ""
     ariaLabelledBy: String = ""
     testId: String = ""
-    children: (Handler<ToolbarScope>) -> c ! e
 }
 
-export fn Root<c>(props: ToolbarRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: ToolbarRootProps,
+    children: () -> Unit ! {Ui, ToolbarScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.disabled then
@@ -241,57 +241,67 @@ export fn Root<c>(props: ToolbarRootProps<c>) -> c ! {Ui | e}
                 label: props.ariaLabel,
             }
     end
-    buildAttrs = do
-        isDis = ctrl.disabled.get()
-        oriName = bt.orientationName(ctrl.roving.orientation)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "toolbar",
-            id: ctrl.id,
-            className: props.class,
-            role: "toolbar",
-            ariaLabel: props.ariaLabel,
-            ariaLabelledBy: props.ariaLabelledBy,
-            ariaDisabled: isDis,
-            disabled: isDis,
-            orientation: oriName,
-            testId: props.testId,
-            extraAttrs: [
-                ("aria-orientation", oriName),
-                ("dir", bt.directionName(ctrl.roving.dir)),
-            ],
-        }
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        buildAttrs = do
+            isDis = ctrl.disabled.get()
+            oriName = bt.orientationName(ctrl.roving.orientation)
+            kit.PartAttrs {
+                tag: "div",
+                slot: "toolbar",
+                id: ctrl.id,
+                className: props.class,
+                role: "toolbar",
+                ariaLabel: props.ariaLabel,
+                ariaLabelledBy: props.ariaLabelledBy,
+                ariaDisabled: isDis,
+                disabled: isDis,
+                orientation: oriName,
+                testId: props.testId,
+                extraAttrs: [
+                    ("aria-orientation", oriName),
+                    ("dir", bt.directionName(ctrl.roving.dir)),
+                ],
+            }
+        end
+        kit.emitPartLazy(buildAttrs(), do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleToolbarKeyWithActiveHost(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(buildAttrs),
+                focusable: false,
+                scopeId: "",
+            }
+        end, do
+            use handle ToolbarScopeHandler(ctrl)
+            children()
+        end)
+        registerToolbarAgent(ctrl)
+    else
+        cls = if props.class.len() > 0 then "exp-toolbar {props.class}" else "exp-toolbar" end
+        Ui.emitOpen("div", cls, ctrl.id)
+        use handle ToolbarScopeHandler(ctrl)
+        children()
+        Ui.emitClose("div")
     end
-    scopeH = ToolbarScopeHandler(ctrl)
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleToolbarKeyWithActiveHost(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    res = kit.emitInteractivePart(buildAttrs(), cbs, do
-        props.children(scopeH)
-    end)
-    registerToolbarAgent(ctrl)
-    res
 end
 
-export type ToolbarButtonProps<c> = {
+export type ToolbarButtonProps = {
     id: String = ""
     disabled: Bool = false
     focusableWhenDisabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    onClick: Option<() -> Unit> = None
-    children: () -> c ! e
+    onClick: () -> Unit = kit.noop
 }
 
-export fn Button<c>(props: ToolbarButtonProps<c>) -> c ! {Ui, ToolbarScope | e}
+export fn Button(
+    props: ToolbarButtonProps,
+    children: () -> Unit ! {Ui, ToolbarScope | e},
+) ! {Ui, ToolbarScope | e}
     ctrl = ToolbarScope.controller()
     bid = if props.id.len() > 0 then props.id else kit.nextKitId("{ctrl.id}-btn") end
     groupDis = isToolbarGroupDisabled()
@@ -299,110 +309,143 @@ export fn Button<c>(props: ToolbarButtonProps<c>) -> c ! {Ui, ToolbarScope | e}
     rovingDis = effDis and not props.focusableWhenDisabled
     ctrl.registerItem(bid, rovingDis)
 
-    labelRef = Ref.new(props.ariaLabel)
-    pressCount = Ref.new(0)
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        labelRef = Ref.new(props.ariaLabel)
+        pressCount = Ref.new(0)
 
-    triggerPress = do |source: bt.InputSource|
-        if props.disabled or groupDis or ctrl.disabled.peek() then
-            false
-        else
-            _ = ctrl.roving.setActive(bid)
-            pressCount.set(pressCount.get() + 1)
-            match props.onClick with
-                Some(cb) then cb()
-                None then ()
-            end
-            kit.notifyAgentEvent(bid, "press", bt.inputSourceName(source))
-            true
-        end
-    end
-
-    buildAttrs = do
-        isDis = props.disabled or groupDis or ctrl.disabled.get()
-        ti = if isDis and not props.focusableWhenDisabled then
-            None
-        else
-            Some(ctrl.roving.tabIndexFor(bid))
-        end
-        kit.PartAttrs {
-            tag: "button",
-            slot: "toolbar-button",
-            id: bid,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaDisabled: isDis,
-            tabIndex: ti,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: [("type", "button")],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = triggerPress(bt.InputSource.Mouse)
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if handleToolbarKeyWithActiveHost(ctrl, ev) then
-                true
-            else if not ev.ctrl and not ev.meta and not ev.alt and (ev.key == "Enter" or ev.key == " ") then
-                ev.preventDefault()
-                triggerPress(bt.InputSource.Keyboard)
-            else
+        triggerPress = do |source: bt.InputSource|
+            if props.disabled or groupDis or ctrl.disabled.peek() then
                 false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not rovingDis,
-        scopeId: ctrl.id,
-    }
-
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
-    )
-    if labelRef.get().len() == 0 and captured.get().len() > 0 then
-        labelRef.set(captured.get().trim())
-    end
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: bid,
-        component: "toolbar-button",
-        label: labelRef.get(),
-        role: "button",
-        sensitive: false,
-        disabled: effDis,
-        readState: do
-            isDis = props.disabled or groupDis or ctrl.disabled.peek()
-            [
-                "disabled": if isDis then "true" else "false" end,
-                "active": if ctrl.roving.activeId.peek() == Some(bid) then "true" else "false" end,
-                "pressCount": "{pressCount.get()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "press", description: "Press toolbar button", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            if req.action != "press" then
-                kit.agentError("unknown toolbar-button action: {req.action}")
-            else if props.disabled or groupDis or ctrl.disabled.peek() then
-                kit.agentError("toolbar button is disabled")
-            else if triggerPress(req.source) then
-                kit.agentOk("pressed")
             else
-                kit.agentError("toolbar button press blocked")
+                _ = ctrl.roving.setActive(bid)
+                pressCount.set(pressCount.get() + 1)
+                cb = props.onClick
+                cb()
+                kit.notifyAgentEvent(bid, "press", bt.inputSourceName(source))
+                true
             end
-        end,
-    })
-    res
+        end
+
+        buildAttrs = do
+            isDis = props.disabled or groupDis or ctrl.disabled.get()
+            ti = if isDis and not props.focusableWhenDisabled then
+                None
+            else
+                Some(ctrl.roving.tabIndexFor(bid))
+            end
+            kit.PartAttrs {
+                tag: "button",
+                slot: "toolbar-button",
+                id: bid,
+                className: props.class,
+                role: "button",
+                ariaLabel: props.ariaLabel,
+                ariaDisabled: isDis,
+                tabIndex: ti,
+                disabled: isDis,
+                testId: props.testId,
+                extraAttrs: [("type", "button")],
+            }
+        end
+
+        if kit.hasAgentHook() and labelRef.get().len() == 0 then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do
+                    kit.emitPartLazy(buildAttrs(), do
+                        kit.PartCallbacks {
+                            onClick: Some(do
+                                _ = triggerPress(bt.InputSource.Mouse)
+                            end),
+                            onKeyDown: Some(do |ev: bt.KeyEvent|
+                                if handleToolbarKeyWithActiveHost(ctrl, ev) then
+                                    true
+                                else if not ev.ctrl and not ev.meta and not ev.alt and (ev.key == "Enter" or ev.key == " ") then
+                                    ev.preventDefault()
+                                    triggerPress(bt.InputSource.Keyboard)
+                                else
+                                    false
+                                end
+                            end),
+                            onInput: None,
+                            readAttrs: Some(buildAttrs),
+                            focusable: not rovingDis,
+                            scopeId: ctrl.id,
+                        }
+                    end, do children() end)
+                end,
+            )
+            if captured.get().len() > 0 then
+                labelRef.set(captured.get().trim())
+            end
+        else
+            kit.emitPartLazy(buildAttrs(), do
+                kit.PartCallbacks {
+                    onClick: Some(do
+                        _ = triggerPress(bt.InputSource.Mouse)
+                    end),
+                    onKeyDown: Some(do |ev: bt.KeyEvent|
+                        if handleToolbarKeyWithActiveHost(ctrl, ev) then
+                            true
+                        else if not ev.ctrl and not ev.meta and not ev.alt and (ev.key == "Enter" or ev.key == " ") then
+                            ev.preventDefault()
+                            triggerPress(bt.InputSource.Keyboard)
+                        else
+                            false
+                        end
+                    end),
+                    onInput: None,
+                    readAttrs: Some(buildAttrs),
+                    focusable: not rovingDis,
+                    scopeId: ctrl.id,
+                }
+            end, do children() end)
+        end
+        kit.registerAgentLazy(do
+            kit.PrimitiveNodeInfo {
+                id: bid,
+                component: "toolbar-button",
+                label: labelRef.get(),
+                role: "button",
+                sensitive: false,
+                disabled: effDis,
+                readState: do
+                    isDis = props.disabled or groupDis or ctrl.disabled.peek()
+                    [
+                        "disabled": if isDis then "true" else "false" end,
+                        "active": if ctrl.roving.activeId.peek() == Some(bid) then "true" else "false" end,
+                        "pressCount": "{pressCount.get()}",
+                    ]
+                end,
+                actions: [
+                    kit.ActionSpec { name: "press", description: "Press toolbar button", paramNames: [] },
+                ],
+                perform: do |req: kit.AgentActionReq|
+                    if req.action != "press" then
+                        kit.agentError("unknown toolbar-button action: {req.action}")
+                    else if props.disabled or groupDis or ctrl.disabled.peek() then
+                        kit.agentError("toolbar button is disabled")
+                    else if triggerPress(req.source) then
+                        kit.agentOk("pressed")
+                    else
+                        kit.agentError("toolbar button press blocked")
+                    end
+                end,
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-toolbar-button {props.class}" else "exp-toolbar-button" end
+        Ui.emitOpen("button", cls, bid)
+        children()
+        Ui.emitClose("button")
+    end
 end
 
-export type ToolbarLinkProps<c> = {
+export type ToolbarLinkProps = {
     id: String = ""
     href: String = ""
     target: String = ""
@@ -410,117 +453,152 @@ export type ToolbarLinkProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    onClick: Option<() -> Unit> = None
-    children: () -> c ! e
+    onClick: () -> Unit = kit.noop
 }
 
-export fn Link<c>(props: ToolbarLinkProps<c>) -> c ! {Ui, ToolbarScope | e}
+export fn Link(
+    props: ToolbarLinkProps,
+    children: () -> Unit ! {Ui, ToolbarScope | e},
+) ! {Ui, ToolbarScope | e}
     ctrl = ToolbarScope.controller()
     lid = if props.id.len() > 0 then props.id else kit.nextKitId("{ctrl.id}-link") end
     groupDis = isToolbarGroupDisabled()
     effDis = props.disabled or groupDis or ctrl.disabled.peek()
     ctrl.registerItem(lid, effDis)
 
-    labelRef = Ref.new(props.ariaLabel)
+    if kit.needsPartTracking() or kit.hasAgentHook() then
+        labelRef = Ref.new(props.ariaLabel)
 
-    activate = do |source: bt.InputSource|
-        if props.disabled or groupDis or ctrl.disabled.peek() then
-            false
-        else
-            _ = ctrl.roving.setActive(lid)
-            match props.onClick with
-                Some(cb) then cb()
-                None then ()
-            end
-            kit.notifyAgentEvent(lid, "navigate", props.href)
-            _ = source
-            true
-        end
-    end
-
-    buildAttrs = do
-        isDis = props.disabled or groupDis or ctrl.disabled.get()
-        extra: List<(String, String)> = []
-        if props.href.len() > 0 and not isDis then
-            extra = extra.push(("href", props.href))
-        end
-        if props.target.len() > 0 then
-            extra = extra.push(("target", props.target))
-        end
-        kit.PartAttrs {
-            tag: "a",
-            slot: "toolbar-link",
-            id: lid,
-            className: props.class,
-            role: "link",
-            ariaLabel: props.ariaLabel,
-            ariaDisabled: isDis,
-            tabIndex: if isDis then None else Some(ctrl.roving.tabIndexFor(lid)) end,
-            disabled: isDis,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            _ = activate(bt.InputSource.Mouse)
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if handleToolbarKeyWithActiveHost(ctrl, ev) then
-                true
-            else if not ev.ctrl and not ev.meta and not ev.alt and ev.key == "Enter" then
-                ev.preventDefault()
-                activate(bt.InputSource.Keyboard)
-            else
+        activate = do |source: bt.InputSource|
+            if props.disabled or groupDis or ctrl.disabled.peek() then
                 false
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not effDis,
-        scopeId: ctrl.id,
-    }
-
-    captured = Ref.new("")
-    res = kit.withTextCapture(
-        do |txt: String|
-            cur = captured.get()
-            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
-        end,
-        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
-    )
-    if labelRef.get().len() == 0 and captured.get().len() > 0 then
-        labelRef.set(captured.get().trim())
-    end
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: lid,
-        component: "toolbar-link",
-        label: labelRef.get(),
-        role: "link",
-        sensitive: false,
-        disabled: effDis,
-        readState: do
-            [
-                "href": props.href,
-                "disabled": if effDis then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "press", description: "Activate toolbar link", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            if req.action != "press" then
-                kit.agentError("unknown toolbar-link action: {req.action}")
-            else if effDis then
-                kit.agentError("toolbar link is disabled")
-            else if activate(req.source) then
-                kit.agentOk(props.href)
             else
-                kit.agentError("toolbar link activation blocked")
+                _ = ctrl.roving.setActive(lid)
+                cb = props.onClick
+                cb()
+                kit.notifyAgentEvent(lid, "navigate", props.href)
+                _ = source
+                true
             end
-        end,
-    })
-    res
+        end
+
+        buildAttrs = do
+            isDis = props.disabled or groupDis or ctrl.disabled.get()
+            extra: List<(String, String)> = []
+            if props.href.len() > 0 and not isDis then
+                extra = extra.push(("href", props.href))
+            end
+            if props.target.len() > 0 then
+                extra = extra.push(("target", props.target))
+            end
+            kit.PartAttrs {
+                tag: "a",
+                slot: "toolbar-link",
+                id: lid,
+                className: props.class,
+                role: "link",
+                ariaLabel: props.ariaLabel,
+                ariaDisabled: isDis,
+                tabIndex: if isDis then None else Some(ctrl.roving.tabIndexFor(lid)) end,
+                disabled: isDis,
+                testId: props.testId,
+                extraAttrs: extra,
+            }
+        end
+
+        if kit.hasAgentHook() and labelRef.get().len() == 0 then
+            captured = Ref.new("")
+            kit.withTextCapture(
+                do |txt: String|
+                    cur = captured.get()
+                    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+                end,
+                do
+                    kit.emitPartLazy(buildAttrs(), do
+                        kit.PartCallbacks {
+                            onClick: Some(do
+                                _ = activate(bt.InputSource.Mouse)
+                            end),
+                            onKeyDown: Some(do |ev: bt.KeyEvent|
+                                if handleToolbarKeyWithActiveHost(ctrl, ev) then
+                                    true
+                                else if not ev.ctrl and not ev.meta and not ev.alt and ev.key == "Enter" then
+                                    ev.preventDefault()
+                                    activate(bt.InputSource.Keyboard)
+                                else
+                                    false
+                                end
+                            end),
+                            onInput: None,
+                            readAttrs: Some(buildAttrs),
+                            focusable: not effDis,
+                            scopeId: ctrl.id,
+                        }
+                    end, do children() end)
+                end,
+            )
+            if captured.get().len() > 0 then
+                labelRef.set(captured.get().trim())
+            end
+        else
+            kit.emitPartLazy(buildAttrs(), do
+                kit.PartCallbacks {
+                    onClick: Some(do
+                        _ = activate(bt.InputSource.Mouse)
+                    end),
+                    onKeyDown: Some(do |ev: bt.KeyEvent|
+                        if handleToolbarKeyWithActiveHost(ctrl, ev) then
+                            true
+                        else if not ev.ctrl and not ev.meta and not ev.alt and ev.key == "Enter" then
+                            ev.preventDefault()
+                            activate(bt.InputSource.Keyboard)
+                        else
+                            false
+                        end
+                    end),
+                    onInput: None,
+                    readAttrs: Some(buildAttrs),
+                    focusable: not effDis,
+                    scopeId: ctrl.id,
+                }
+            end, do children() end)
+        end
+        kit.registerAgentLazy(do
+            kit.PrimitiveNodeInfo {
+                id: lid,
+                component: "toolbar-link",
+                label: labelRef.get(),
+                role: "link",
+                sensitive: false,
+                disabled: effDis,
+                readState: do
+                    [
+                        "href": props.href,
+                        "disabled": if effDis then "true" else "false" end,
+                    ]
+                end,
+                actions: [
+                    kit.ActionSpec { name: "press", description: "Activate toolbar link", paramNames: [] },
+                ],
+                perform: do |req: kit.AgentActionReq|
+                    if req.action != "press" then
+                        kit.agentError("unknown toolbar-link action: {req.action}")
+                    else if effDis then
+                        kit.agentError("toolbar link is disabled")
+                    else if activate(req.source) then
+                        kit.agentOk(props.href)
+                    else
+                        kit.agentError("toolbar link activation blocked")
+                    end
+                end,
+            }
+        end)
+    else
+        cls = if props.class.len() > 0 then "exp-toolbar-link {props.class}" else "exp-toolbar-link" end
+        Ui.emitOpen("a", cls, lid)
+        children()
+        Ui.emitClose("a")
+    end
 end
 
 export type ToolbarSeparatorProps = {
@@ -530,50 +608,65 @@ export type ToolbarSeparatorProps = {
 
 export fn Separator(props: ToolbarSeparatorProps) ! {Ui, ToolbarScope}
     ctrl = ToolbarScope.controller()
-    sepOri = match ctrl.roving.orientation with
-        bt.Orientation.Horizontal then bt.Orientation.Vertical
-        bt.Orientation.Vertical then bt.Orientation.Horizontal
+    if kit.hasPartObserver() then
+        sepOri = match ctrl.roving.orientation with
+            bt.Orientation.Horizontal then bt.Orientation.Vertical
+            bt.Orientation.Vertical then bt.Orientation.Horizontal
+        end
+        oriStr = bt.orientationName(sepOri)
+        attrs = kit.PartAttrs {
+            tag: "div",
+            slot: "toolbar-separator",
+            className: props.class,
+            role: "separator",
+            orientation: oriStr,
+            testId: props.testId,
+            extraAttrs: [("aria-orientation", oriStr)],
+        }
+        kit.emitPartVoid(attrs)
+    else
+        cls = if props.class.len() > 0 then "exp-toolbar-separator {props.class}" else "exp-toolbar-separator" end
+        Ui.emitOpen("div", cls, "")
+        Ui.emitClose("div")
     end
-    oriStr = bt.orientationName(sepOri)
-    attrs = kit.PartAttrs {
-        tag: "div",
-        slot: "toolbar-separator",
-        className: props.class,
-        role: "separator",
-        orientation: oriStr,
-        testId: props.testId,
-        extraAttrs: [("aria-orientation", oriStr)],
-    }
-    kit.emitPartVoid(attrs)
 end
 
-export type ToolbarGroupProps<c> = {
+export type ToolbarGroupProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Group<c>(props: ToolbarGroupProps<c>) -> c ! {Ui, ToolbarScope | e}
+export fn Group(
+    props: ToolbarGroupProps,
+    children: () -> Unit ! {Ui, ToolbarScope | e},
+) ! {Ui, ToolbarScope | e}
     ctrl = ToolbarScope.controller()
-    effDis = props.disabled or ctrl.disabled.get()
-    attrs = kit.PartAttrs {
-        tag: "div",
-        slot: "toolbar-group",
-        id: props.id,
-        className: props.class,
-        role: "group",
-        ariaLabel: props.ariaLabel,
-        ariaDisabled: effDis,
-        disabled: effDis,
-        orientation: bt.orientationName(ctrl.roving.orientation),
-        testId: props.testId,
-    }
     pushToolbarGroupDisabled(props.disabled)
     defer do
         popToolbarGroupDisabled()
     end
-    kit.emitPart(attrs, props.children)
+    if kit.hasPartObserver() then
+        effDis = props.disabled or ctrl.disabled.get()
+        attrs = kit.PartAttrs {
+            tag: "div",
+            slot: "toolbar-group",
+            id: props.id,
+            className: props.class,
+            role: "group",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: effDis,
+            disabled: effDis,
+            orientation: bt.orientationName(ctrl.roving.orientation),
+            testId: props.testId,
+        }
+        kit.emitChildren(attrs, do children() end)
+    else
+        cls = if props.class.len() > 0 then "exp-toolbar-group {props.class}" else "exp-toolbar-group" end
+        Ui.emitOpen("div", cls, props.id)
+        children()
+        Ui.emitClose("div")
+    end
 end

@@ -426,6 +426,95 @@ make_synth_default_sym :: proc(s: ^Sema, td_name, fld_name: base.Str_Id) -> base
 	return sym
 }
 
+make_synth_hdl_ctor_sym :: proc(s: ^Sema, hdl_name: base.Str_Id) -> base.Str_Id {
+	bb: base.Byte_Builder
+	base.builder_init(&bb, s.scratch_alloc)
+	defer base.builder_destroy(&bb)
+	_ = base.push_string(&bb, "$hdl_")
+	_ = base.push_string(&bb, get_sym_text(s, hdl_name))
+	sym, _ := base.intern_string(s.interner, base.get_builder_string(&bb))
+	return sym
+}
+
+@(private = "file")
+build_synth_hdl_ctor_eff_row :: proc(s: ^Sema, hd: Hdl_Def) -> base.Row_Id {
+	entries: Dyn_Buf(Row_Entry)
+	buf_init(&entries, u32(MAX_ROW_LEN))
+	defer buf_destroy(&entries, s.scratch_alloc)
+	for ci := u32(0); ci < u32(hd.req_caps_len); ci += 1 {
+		eid := s.hdl_req_caps.items[hd.req_caps_start + ci]
+		ed := s.eff_defs.items[u32(eid)]
+		hty, _ := tp_new_handler(&s.tp, eid)
+		ent := make_row_entry(s.interner, ed.name, hty, 0, LIN_OPEN)
+		_, _ = buf_push(&entries, s.scratch_alloc, ent)
+	}
+	if row_has_effect_sym(s, hd.init_eff_row, s.prelude.s_async_eff) {
+		hty, _ := tp_new_handler(&s.tp, s.eff_async_id)
+		ent := make_row_entry(s.interner, s.prelude.s_async_eff, hty, 0, LIN_ONE)
+		_, _ = buf_push(&entries, s.scratch_alloc, ent)
+	}
+	if entries.count == 0 {
+		return ROW_EMPTY_EFF
+	}
+	r, _ := tp_new_row(&s.tp, .Effect, buf_slice(&entries), base.INVALID_ROW, 0)
+	return r
+}
+
+@(private = "file")
+build_closed_err_row :: proc(s: ^Sema, raw_err: base.Row_Id) -> base.Row_Id {
+	if raw_err == base.INVALID_ROW {
+		return ROW_EMPTY_ERR
+	}
+	es: Dyn_Buf(Row_Entry)
+	buf_init(&es, u32(MAX_ROW_LEN))
+	defer buf_destroy(&es, s.scratch_alloc)
+	_, _, _ = flatten_row(&s.uc, raw_err, &es)
+	if es.count == 0 {
+		return ROW_EMPTY_ERR
+	}
+	r, _ := tp_new_row(&s.tp, .Error, buf_slice(&es), base.INVALID_ROW, 0)
+	return r
+}
+
+@(private = "file")
+register_exported_handler_ctor_fns :: proc(s: ^Sema) {
+	ptys: Dyn_Buf(base.Type_Id)
+	buf_init(&ptys, 16)
+	defer buf_destroy(&ptys, s.scratch_alloc)
+	for i := u32(1); i < s.hdl_defs.count; i += 1 {
+		hd := s.hdl_defs.items[i]
+		if hd.is_imported || !hd.is_exported || hd.ast_node == base.INVALID_NODE ||
+		   hd.handler_type == base.INVALID_TYPE {
+			continue
+		}
+		buf_clear(&ptys)
+		for pi := u32(0); pi < u32(hd.params_len); pi += 1 {
+			ploc := s.fn_param_locals.items[hd.params_start + pi]
+			pt := resolve_type_root(&s.tp, s.locals.items[u32(ploc)].type_id)
+			_, _ = buf_push(&ptys, s.scratch_alloc, pt)
+		}
+		eff_r := build_synth_hdl_ctor_eff_row(s, hd)
+		err_r := build_closed_err_row(s, hd.init_err_row)
+		fn_ty, _ := tp_new_fn(&s.tp, buf_slice(&ptys), hd.handler_type, eff_r, err_r)
+		sym := make_synth_hdl_ctor_sym(s, hd.name)
+		f_idx, ok := buf_push(&s.fn_defs, s.comp_alloc, Fn_Def{
+			name              = sym,
+			ast_node          = base.INVALID_NODE,
+			span              = hd.span,
+			origin_module     = s.module_id,
+			is_exported       = true,
+			is_synth_hdl_ctor = true,
+			synth_hdl_id      = Hdl_Def_Id(i),
+			fn_type           = fn_ty,
+			params_len        = hd.params_len,
+		})
+		if ok {
+			s.fn_defs.items[f_idx].id = Fn_Def_Id(f_idx)
+			s.hdl_defs.items[i].ctor_fn = Fn_Def_Id(f_idx)
+		}
+	}
+}
+
 @(private = "file")
 register_exported_default_fns :: proc(s: ^Sema) {
 	for i := u32(1); i < s.type_defs.count; i += 1 {
@@ -592,10 +681,24 @@ bind_fn_type_params_and_where :: proc(
 	for i := u32(0); i < ex[6]; i += 1 {
 		tpn := base.Node_Id(ex[tp_base + i])
 		sym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, tpn).a))
-		is_row := is_row_type_param_used(s, ex[p_base:p_base + ex[7]], ret_node, eff_node, sym)
+		dom, is_row := classify_row_type_param(
+			s, ex[p_base:p_base + ex[7]], ret_node, eff_node, sym,
+		)
 		if is_row {
-			rv, _ := tp_new_row_rigid(&s.tp, .Record, sym, s.current_level)
-			b := Ty_Param_Binding{name = sym, row_id = rv, is_row = true}
+			rv, _ := tp_new_row_rigid(&s.tp, dom, sym, s.current_level)
+			ev := base.INVALID_ROW
+			if dom == .Effect {
+				ev, _ = tp_new_row_rigid(&s.tp, .Error, sym, s.current_level)
+			} else if dom == .Error {
+				ev = rv
+			}
+			b := Ty_Param_Binding{
+				name       = sym,
+				row_id     = rv,
+				err_row_id = ev,
+				row_domain = dom,
+				is_row     = true,
+			}
 			_, _ = buf_push(tp_binds, s.scratch_alloc, b)
 		} else {
 			tv, _ := tp_new_rigid(&s.tp, sym, s.current_level)
@@ -669,7 +772,7 @@ setup_fn_sig :: proc(s: ^Sema, fn_id: Fn_Def_Id, tp_binds: ^Dyn_Buf(Ty_Param_Bin
 	buf_init(&recv_targs, 8)
 	defer buf_destroy(&recv_targs, s.scratch_alloc)
 	bind_method_recv_tparams(s, fd^, tp_binds, &recv_targs)
-	env := Ty_Env{bindings = buf_slice(tp_binds), level = s.current_level}
+	env := Ty_Env{dyn_binds = tp_binds, level = s.current_level, use_rigid_rows = true}
 	ptys: Dyn_Buf(base.Type_Id)
 	buf_init(&ptys, 64)
 	defer buf_destroy(&ptys, s.scratch_alloc)
@@ -739,32 +842,68 @@ declare_param_placeholder :: proc(
 }
 
 @(private = "file")
-is_row_type_param_used :: proc(
+classify_row_type_param :: proc(
 	s: ^Sema,
 	params: []u32,
 	ret_node: base.Node_Id,
 	eff_node: base.Node_Id,
 	sym: base.Str_Id,
-) -> bool {
-	if eff_node != base.INVALID_NODE && node_mentions_row_var(s, eff_node, sym, 0) {
-		return true
+) -> (Row_Domain, bool) {
+	if eff_node != base.INVALID_NODE {
+		if dom, ok := node_classify_row_var(s, eff_node, sym, 0); ok {
+			return dom, true
+		}
 	}
-	if ret_node != base.INVALID_NODE && node_mentions_row_var(s, ret_node, sym, 0) {
-		return true
+	if ret_node != base.INVALID_NODE {
+		if dom, ok := node_classify_row_var(s, ret_node, sym, 0); ok {
+			return dom, true
+		}
 	}
 	for raw in params {
 		ty_n := base.Node_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(raw)).b)
-		if ty_n != base.INVALID_NODE && node_mentions_row_var(s, ty_n, sym, 0) {
-			return true
+		if ty_n != base.INVALID_NODE {
+			if dom, ok := node_classify_row_var(s, ty_n, sym, 0); ok {
+				return dom, true
+			}
+		}
+	}
+	return .Record, false
+}
+
+@(private = "file")
+err_arg_mentions_ty_var :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	sym: base.Str_Id,
+	depth: u32,
+) -> bool {
+	if node == base.INVALID_NODE || depth >= MAX_TYPE_DEPTH {
+		return false
+	}
+	k := ast.ast_get_kind(s.ast_mod, node)
+	d := ast.ast_get_data(s.ast_mod, node)
+	if k == .Ty_Var {
+		return map_ast_str(s, base.Str_Id(d.a)) == sym
+	}
+	if k == .Ty_Error_Union {
+		for raw in ast.ast_get_extra_slice(s.ast_mod, d.a, d.b) {
+			if err_arg_mentions_ty_var(s, base.Node_Id(raw), sym, depth + 1) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 @(private = "file")
-node_mentions_row_var :: proc(s: ^Sema, node: base.Node_Id, sym: base.Str_Id, depth: u32) -> bool {
+node_classify_row_var :: proc(
+	s: ^Sema,
+	node: base.Node_Id,
+	sym: base.Str_Id,
+	depth: u32,
+) -> (Row_Domain, bool) {
 	if node == base.INVALID_NODE || depth >= MAX_TYPE_DEPTH {
-		return false
+		return .Record, false
 	}
 	k := ast.ast_get_kind(s.ast_mod, node)
 	d := ast.ast_get_data(s.ast_mod, node)
@@ -773,22 +912,54 @@ node_mentions_row_var :: proc(s: ^Sema, node: base.Node_Id, sym: base.Str_Id, de
 		if len(items) > 0 && base.Node_Id(items[0]) != base.INVALID_NODE {
 			tsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(items[0])).a))
 			if tsym == sym {
-				return true
+				return (.Effect if k == .Ty_Effect_Row else .Record), true
 			}
 		}
+		for i := 1; i < len(items); i += 1 {
+			if dom, ok := node_classify_row_var(s, base.Node_Id(items[i]), sym, depth + 1); ok {
+				return dom, true
+			}
+		}
+		return .Record, false
 	}
-	if k == .Ty_Named || k == .Ty_Tuple || k == .Ty_Fn || k == .Ty_Record {
+	if k == .Ty_Effect_Entry {
+		return node_classify_row_var(s, base.Node_Id(d.a), sym, depth + 1)
+	}
+	if k == .Ty_Named {
 		items := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
-		for raw in items {
-			if node_mentions_row_var(s, base.Node_Id(raw), sym, depth + 1) {
-				return true
+		if len(items) >= 2 && ast.ast_get_kind(s.ast_mod, base.Node_Id(items[0])) == .Ident_Upper {
+			hsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, base.Node_Id(items[0])).a))
+			if hsym == s.prelude.s_fail_eff || hsym == s.prelude.s_error {
+				for raw in items[1:] {
+					if err_arg_mentions_ty_var(s, base.Node_Id(raw), sym, depth + 1) {
+						return .Error, true
+					}
+				}
 			}
 		}
+		for raw in items {
+			if dom, ok := node_classify_row_var(s, base.Node_Id(raw), sym, depth + 1); ok {
+				return dom, true
+			}
+		}
+		return .Record, false
+	}
+	if k == .Ty_Tuple || k == .Ty_Fn {
+		for raw in ast.ast_get_extra_slice(s.ast_mod, d.a, d.b) {
+			if dom, ok := node_classify_row_var(s, base.Node_Id(raw), sym, depth + 1); ok {
+				return dom, true
+			}
+		}
+		return .Record, false
 	}
 	if k == .Ty_Record_Field {
-		return node_mentions_row_var(s, base.Node_Id(d.b), sym, depth + 1)
+		return node_classify_row_var(s, base.Node_Id(d.b), sym, depth + 1)
 	}
-	return false
+	if k == .Field_Decl {
+		pair := ast.ast_get_extra_slice(s.ast_mod, d.b, d.b + 2)
+		return node_classify_row_var(s, base.Node_Id(pair[0]), sym, depth + 1)
+	}
+	return .Record, false
 }
 
 @(private = "file")
@@ -1365,6 +1536,7 @@ check_module :: proc(s: ^Sema, compute_hashes := true) -> bool {
 	default_int_lit_vars(&s.uc, 0)
 	check_all_ability_tasks(s)
 	solve_escape_modes(s)
+	register_exported_handler_ctor_fns(s)
 	finalize_effects_and_escapes(s)
 	validate_js_export_decls(s)
 	aff_mark := base.scratch_mark_save(s.scratch_alloc)

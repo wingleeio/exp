@@ -20,7 +20,7 @@ export struct CommandItemSpec
     keywords: List<String>
     shortcut: String
     disabled: Bool
-    onSelect: Option<() -> Unit>
+    onSelect: () -> Unit
 end
 
 export fn commandItem(
@@ -31,7 +31,7 @@ export fn commandItem(
     keywords: List<String>,
     shortcut: String,
     disabled: Bool,
-    onSelect: Option<() -> Unit>,
+    onSelect: () -> Unit,
 ) -> CommandItemSpec
     CommandItemSpec {
         id: id,
@@ -60,11 +60,11 @@ export type CommandConfig = {
     id: String = ""
     items: List<CommandItemSpec> = []
     defaultQuery: String = ""
-    query: Option<ui.Signal<String>> = None
-    controlledQuery: Option<() -> String> = None
-    onQueryChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
-    onRunCommand: Option<(String) -> Unit> = None
-    onDismiss: Option<() -> Unit> = None
+    query: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onQueryChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
+    onRunCommand: (String) -> Unit = kit.noopStr
+    onDismiss: () -> Unit = kit.noop
     autoHighlight: Bool = true
     loop: Bool = true
     isMac: Bool = false
@@ -84,10 +84,15 @@ export struct CommandController
     pageStack: ui.Signal<List<PageFrame>>
     selection: bs.SelectionModel
     lastRunCommand: ui.Signal<Option<String>>
-    onRunCommand: Option<(String) -> Unit>
-    onDismiss: Option<() -> Unit>
+    onRunCommand: (String) -> Unit
+    onDismiss: () -> Unit
     placeholder: String
+    mut specOnSelect: Map<String, () -> Unit>
     mut label: String
+end
+
+fn cmdKey(page: String, id: String) -> String
+    "{page}\n{id}"
 end
 
 fn currentPageFromStack(stack: List<PageFrame>) -> String
@@ -225,13 +230,17 @@ end
 
 export fn commandController(cfg: CommandConfig) -> CommandController
     cid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("command") end
-    qSt = kit.controlledString(
+    qSt = kit.resolveState(
         cfg.defaultQuery,
         cfg.query,
-        cfg.controlledQuery,
+        cfg.bind,
         cfg.onQueryChange,
     )
     sel = bs.createSelectionModel(bs.SelectionMode.Single, [], [], cfg.loop)
+    initHandlers: Map<String, () -> Unit> = [:]
+    for it in cfg.items do
+        initHandlers = initHandlers.set(cmdKey(it.page, it.id), it.onSelect)
+    end
     ctrl = CommandController {
         id: cid,
         inputId: "{cid}-input",
@@ -247,6 +256,7 @@ export fn commandController(cfg: CommandConfig) -> CommandController
         onRunCommand: cfg.onRunCommand,
         onDismiss: cfg.onDismiss,
         placeholder: cfg.placeholder,
+        specOnSelect: initHandlers,
         label: cfg.label,
     }
     recomputeCommandRanked(ctrl)
@@ -294,6 +304,11 @@ export fn CommandController.formatItemShortcut(self, raw: String) -> String
 end
 
 export fn CommandController.setItems(self, items: List<CommandItemSpec>)
+    handlers: Map<String, () -> Unit> = [:]
+    for it in items do
+        handlers = handlers.set(cmdKey(it.page, it.id), it.onSelect)
+    end
+    self.specOnSelect = handlers
     self.items.setForce(items)
     recomputeCommandRanked(self)
 end
@@ -312,7 +327,7 @@ export fn CommandController.registerItem(self, spec: CommandItemSpec)
                 keywords: if spec.keywords.len() > 0 then spec.keywords else ex.keywords end,
                 shortcut: if spec.shortcut.len() > 0 then spec.shortcut else ex.shortcut end,
                 disabled: spec.disabled or ex.disabled,
-                onSelect: if spec.onSelect.isSome() then spec.onSelect else ex.onSelect end,
+                onSelect: spec.onSelect,
             }
             next = next.push(merged)
             found = true
@@ -377,14 +392,14 @@ export fn CommandController.runCommand(self, cmdId: String, source: bt.InputSour
         return false
     end
     self.lastRunCommand.setForce(Some(spec.id))
-    match spec.onSelect with
-        Some(cb) then cb()
+    match self.specOnSelect.get(cmdKey(spec.page, spec.id)) with
+        Some(ctrlCb) then ctrlCb()
         None then ()
     end
-    match self.onRunCommand with
-        Some(cb) then cb(spec.id)
-        None then ()
-    end
+    itemCb = spec.onSelect
+    itemCb()
+    runCb = self.onRunCommand
+    runCb(spec.id)
     kit.notifyAgentEvent(self.id, "runCommand", "{spec.id}:{bt.inputSourceName(source)}")
     true
 end
@@ -432,13 +447,10 @@ export fn CommandController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
             ev.preventDefault()
             return self.popPage(bt.InputSource.Keyboard).isSome()
         end
-        match self.onDismiss with
-            Some(cb) then
-                ev.preventDefault()
-                cb()
-                return true
-            None then ()
-        end
+        cb = self.onDismiss
+        ev.preventDefault()
+        cb()
+        return true
     end
     false
 end
@@ -453,10 +465,6 @@ end
 
 handler CommandScopeHandler(ctrl: CommandController): CommandScope
     fn controller() => ctrl
-end
-
-export fn scope(ctrl: CommandController) -> Handler<CommandScope>
-    CommandScopeHandler(ctrl)
 end
 
 struct CommandContextStack
@@ -531,52 +539,54 @@ fn performCommandAction(ctrl: CommandController, req: kit.AgentActionReq) -> kit
 end
 
 fn registerCommandAgent(ctrl: CommandController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "command",
-        label: ctrl.label,
-        role: "combobox",
-        sensitive: false,
-        disabled: false,
-        readState: do
-            hl = match ctrl.selection.highlighted.peek() with
-                Some(v) then v
-                None then ""
-            end
-            [
-                "query": ctrl.queryState.peek(),
-                "page": currentPageFromStack(ctrl.pageStack.peek()),
-                "pageDepth": "{ctrl.pageStack.peek().len()}",
-                "highlighted": hl,
-                "resultCount": "{ctrl.ranked.peek().len()}",
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setQuery", description: "Filter command palette by query", paramNames: ["query"] },
-            kit.ActionSpec { name: "runCommand", description: "Run a command by id", paramNames: ["id"] },
-            kit.ActionSpec { name: "pushPage", description: "Navigate into a nested command page", paramNames: ["page"] },
-            kit.ActionSpec { name: "popPage", description: "Navigate back to previous command page", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performCommandAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "command",
+            label: ctrl.label,
+            role: "combobox",
+            sensitive: false,
+            disabled: false,
+            readState: do
+                hl = match ctrl.selection.highlighted.peek() with
+                    Some(v) then v
+                    None then ""
+                end
+                [
+                    "query": ctrl.queryState.peek(),
+                    "page": currentPageFromStack(ctrl.pageStack.peek()),
+                    "pageDepth": "{ctrl.pageStack.peek().len()}",
+                    "highlighted": hl,
+                    "resultCount": "{ctrl.ranked.peek().len()}",
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setQuery", description: "Filter command palette by query", paramNames: ["query"] },
+                kit.ActionSpec { name: "runCommand", description: "Run a command by id", paramNames: ["id"] },
+                kit.ActionSpec { name: "pushPage", description: "Navigate into a nested command page", paramNames: ["page"] },
+                kit.ActionSpec { name: "popPage", description: "Navigate back to previous command page", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performCommandAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- Command Parts: Root, Input, List, Group, Item, Empty, Page
 -- ============================================================================
 
-export type CommandRootProps<c> = {
+export type CommandRootProps = {
     id: String = ""
     controller: Option<CommandController> = None
     items: List<CommandItemSpec> = []
     defaultQuery: String = ""
-    query: Option<ui.Signal<String>> = None
-    controlledQuery: Option<() -> String> = None
-    onQueryChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
-    onRunCommand: Option<(String) -> Unit> = None
-    onDismiss: Option<() -> Unit> = None
+    query: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onQueryChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
+    onRunCommand: (String) -> Unit = kit.noopStr
+    onDismiss: () -> Unit = kit.noop
     autoHighlight: Bool = true
     loop: Bool = true
     isMac: Bool = false
@@ -584,10 +594,12 @@ export type CommandRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<CommandScope>) -> c ! e
 }
 
-export fn Root<c>(props: CommandRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: CommandRootProps,
+    children: () -> Unit ! {Ui, CommandScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.items.len() > 0 then
@@ -603,7 +615,7 @@ export fn Root<c>(props: CommandRootProps<c>) -> c ! {Ui | e}
                 items: props.items,
                 defaultQuery: props.defaultQuery,
                 query: props.query,
-                controlledQuery: props.controlledQuery,
+                bind: props.bind,
                 onQueryChange: props.onQueryChange,
                 onRunCommand: props.onRunCommand,
                 onDismiss: props.onDismiss,
@@ -622,12 +634,11 @@ export fn Root<c>(props: CommandRootProps<c>) -> c ! {Ui | e}
         ariaLabel: props.ariaLabel,
         testId: props.testId,
     }
-    scopeH = CommandScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle CommandScopeHandler(ctrl)
+        children()
     end)
     registerCommandAgent(ctrl)
-    res
 end
 
 export type CommandInputProps = {
@@ -637,59 +648,69 @@ export type CommandInputProps = {
     testId: String = ""
 }
 
+fn buildCommandInputAttrs(
+    ctrl: CommandController,
+    props: CommandInputProps,
+) -> kit.PartAttrs
+    extra: List<(String, String)> = [("aria-autocomplete", "list")]
+    ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
+    if ph.len() > 0 then
+        extra = extra.push(("placeholder", ph))
+    end
+    match ctrl.highlightedId() with
+        Some(hl) then
+            extra = extra.push(("aria-activedescendant", "{ctrl.id}-item-{hl}"))
+        None then ()
+    end
+    kit.PartAttrs {
+        tag: "input",
+        slot: "command-input",
+        id: ctrl.inputId,
+        className: props.class,
+        role: "combobox",
+        ariaLabel: props.ariaLabel,
+        ariaControls: ctrl.listId,
+        ariaExpanded: Some(true),
+        tabIndex: Some(0),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
 export fn Input(props: CommandInputProps) ! {Ui, CommandScope}
     ctrl = CommandScope.controller()
     if props.ariaLabel.len() > 0 then
         ctrl.label = props.ariaLabel
     end
-    buildAttrs = do
-        extra: List<(String, String)> = [("aria-autocomplete", "list")]
-        ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
-        if ph.len() > 0 then
-            extra = extra.push(("placeholder", ph))
-        end
-        match ctrl.highlightedId() with
-            Some(hl) then
-                extra = extra.push(("aria-activedescendant", "{ctrl.id}-item-{hl}"))
-            None then ()
-        end
-        kit.PartAttrs {
-            tag: "input",
-            slot: "command-input",
-            id: ctrl.inputId,
-            className: props.class,
-            role: "combobox",
-            ariaLabel: props.ariaLabel,
-            ariaControls: ctrl.listId,
-            ariaExpanded: Some(true),
-            tabIndex: Some(0),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: Some(do |nextQ: String|
-            _ = ctrl.setQuery(nextQ, bt.InputSource.Keyboard)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: true,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildCommandInputAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: Some(do |nextQ: String|
+                    _ = ctrl.setQuery(nextQ, bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(do buildCommandInputAttrs(ctrl, props) end),
+                focusable: true,
+                scopeId: ctrl.id,
+            }
+        end,
+    )
 end
 
-export type CommandListProps<c> = {
+export type CommandListProps = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn List<c>(props: CommandListProps<c>) -> c ! {Ui, CommandScope | e}
+export fn List(
+    props: CommandListProps,
+    children: () -> Unit ! {Ui, CommandScope | e},
+) ! {Ui, CommandScope | e}
     ctrl = CommandScope.controller()
     attrs = kit.PartAttrs {
         tag: "div",
@@ -700,17 +721,22 @@ export fn List<c>(props: CommandListProps<c>) -> c ! {Ui, CommandScope | e}
         ariaLabel: props.ariaLabel,
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle CommandScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type CommandPageProps<c> = {
+export type CommandPageProps = {
     id: String
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Page<c>(props: CommandPageProps<c>) ! {Ui, CommandScope | e}
+export fn Page(
+    props: CommandPageProps,
+    children: () -> Unit ! {Ui, CommandScope | e},
+) ! {Ui, CommandScope | e}
     ctrl = CommandScope.controller()
     cmdCtxStack.pages = cmdCtxStack.pages.push(props.id)
     defer do
@@ -730,17 +756,22 @@ export fn Page<c>(props: CommandPageProps<c>) ! {Ui, CommandScope | e}
         testId: props.testId,
         extraAttrs: [("data-page", props.id)],
     }
-    _ = kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle CommandScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type CommandGroupProps<c> = {
+export type CommandGroupProps = {
     heading: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Group<c>(props: CommandGroupProps<c>) -> c ! {Ui, CommandScope | e}
+export fn Group(
+    props: CommandGroupProps,
+    children: () -> Unit ! {Ui, CommandScope | e},
+) ! {Ui, CommandScope | e}
     ctrl = CommandScope.controller()
     cmdCtxStack.groups = cmdCtxStack.groups.push(props.heading)
     defer do
@@ -758,30 +789,62 @@ export fn Group<c>(props: CommandGroupProps<c>) -> c ! {Ui, CommandScope | e}
         ariaLabel: props.heading,
         testId: props.testId,
     }
-    kit.emitPart(attrs, do
+    kit.emitChildren(attrs, do
+        use handle CommandScopeHandler(ctrl)
         if props.heading.len() > 0 then
             kit.emitPartText(
                 kit.PartAttrs { tag: "div", slot: "command-group-heading", role: "presentation" },
                 props.heading,
             )
         end
-        props.children()
+        children()
     end)
 end
 
-export type CommandItemProps<c> = {
+export type CommandItemProps = {
     id: String
     label: String = ""
     keywords: List<String> = []
     shortcut: String = ""
     disabled: Bool = false
-    onSelect: Option<() -> Unit> = None
+    onSelect: () -> Unit = kit.noop
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: CommandItemProps<c>) ! {Ui, CommandScope | e}
+fn buildCommandItemAttrs(
+    ctrl: CommandController,
+    props: CommandItemProps,
+    itemDomId: String,
+    formattedShortcut: String,
+) -> kit.PartAttrs
+    hl = ctrl.isHighlighted(props.id)
+    extra: List<(String, String)> = [("data-value", props.id)]
+    if props.shortcut.len() > 0 then
+        spec = bi.parseShortcut(props.shortcut)
+        extra = extra.push(("aria-keyshortcuts", bi.formatAriaKeyshortcuts(spec, ctrl.isMac)))
+        extra = extra.push(("data-shortcut", formattedShortcut))
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "command-item",
+        id: itemDomId,
+        className: props.class,
+        role: "option",
+        ariaSelected: Some(hl),
+        ariaDisabled: props.disabled,
+        highlighted: hl,
+        disabled: props.disabled,
+        tabIndex: Some(-1),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Item(
+    props: CommandItemProps,
+    children: () -> Unit ! {Ui, CommandScope | e},
+) ! {Ui, CommandScope | e}
     ctrl = CommandScope.controller()
     effLabel = if props.label.len() > 0 then props.label else props.id end
     declPage = activeDeclPage()
@@ -801,62 +864,46 @@ export fn Item<c>(props: CommandItemProps<c>) ! {Ui, CommandScope | e}
     end
     itemDomId = "{ctrl.id}-item-{props.id}"
     formattedShortcut = ctrl.formatItemShortcut(props.shortcut)
-    buildAttrs = do
-        hl = ctrl.isHighlighted(props.id)
-        extra: List<(String, String)> = [("data-value", props.id)]
-        if props.shortcut.len() > 0 then
-            spec = bi.parseShortcut(props.shortcut)
-            extra = extra.push(("aria-keyshortcuts", bi.formatAriaKeyshortcuts(spec, ctrl.isMac)))
-            extra = extra.push(("data-shortcut", formattedShortcut))
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "command-item",
-            id: itemDomId,
-            className: props.class,
-            role: "option",
-            ariaSelected: Some(hl),
-            ariaDisabled: props.disabled,
-            highlighted: hl,
-            disabled: props.disabled,
-            tabIndex: Some(-1),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                _ = ctrl.runCommand(props.id, bt.InputSource.Mouse)
+    kit.emitPartLazy(
+        buildCommandItemAttrs(ctrl, props, itemDomId, formattedShortcut),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        _ = ctrl.runCommand(props.id, bt.InputSource.Mouse)
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildCommandItemAttrs(ctrl, props, itemDomId, formattedShortcut) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle CommandScopeHandler(ctrl)
+            children()
+            if formattedShortcut.len() > 0 then
+                kit.emitPartText(
+                    kit.PartAttrs { tag: "kbd", slot: "command-shortcut", ariaHidden: true },
+                    formattedShortcut,
+                )
             end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
-        res = props.children()
-        if formattedShortcut.len() > 0 then
-            kit.emitPartText(
-                kit.PartAttrs { tag: "kbd", slot: "command-shortcut", ariaHidden: true },
-                formattedShortcut,
-            )
-        end
-        res
-    end)
+        end,
+    )
 end
 
-export type CommandEmptyProps<c> = {
+export type CommandEmptyProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Empty<c>(props: CommandEmptyProps<c>) ! {Ui, CommandScope | e}
+export fn Empty(
+    props: CommandEmptyProps,
+    children: () -> Unit ! {Ui, CommandScope | e},
+) ! {Ui, CommandScope | e}
     ctrl = CommandScope.controller()
     if ctrl.ranked.get().len() > 0 then
         return ()
@@ -869,5 +916,8 @@ export fn Empty<c>(props: CommandEmptyProps<c>) ! {Ui, CommandScope | e}
         role: "status",
         testId: props.testId,
     }
-    _ = kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle CommandScopeHandler(ctrl)
+        children()
+    end)
 end

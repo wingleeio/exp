@@ -21,9 +21,9 @@ end
 export type NavMenuConfig = {
     id: String = ""
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     delayDuration: Int = 200
@@ -87,10 +87,10 @@ end
 export fn navMenuController(cfg: NavMenuConfig) -> NavMenuController
     nid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("nav-menu") end
     vpId = "{nid}-viewport"
-    valSt = kit.controlledString(
+    valSt = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     rf = bf.createRovingFocus(cfg.orientation, cfg.dir, false, [])
@@ -334,10 +334,6 @@ handler NavMenuScopeHandler(ctrl: NavMenuController): NavMenuScope
     fn controller() => ctrl
 end
 
-export fn scope(ctrl: NavMenuController) -> Handler<NavMenuScope>
-    NavMenuScopeHandler(ctrl)
-end
-
 struct NavItemStackState
     mut stack: List<String>
 end
@@ -428,42 +424,44 @@ fn performNavAction(ctrl: NavMenuController, req: kit.AgentActionReq) -> kit.Age
 end
 
 fn registerNavAgent(ctrl: NavMenuController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "navigation_menu",
-        label: ctrl.label,
-        role: "navigation",
-        sensitive: false,
-        disabled: false,
-        readState: do
-            [
-                "value": ctrl.valueState.peek(),
-                "open": if ctrl.valueState.peek().len() > 0 then "true" else "false" end,
-                "activeLink": ctrl.activeLink.peek(),
-                "orientation": bt.orientationName(ctrl.orientation),
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "openItem", description: "Open a navigation menu item panel", paramNames: ["value"] },
-            kit.ActionSpec { name: "close", description: "Close the open navigation panel", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performNavAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "navigation_menu",
+            label: ctrl.label,
+            role: "navigation",
+            sensitive: false,
+            disabled: false,
+            readState: do
+                [
+                    "value": ctrl.valueState.peek(),
+                    "open": if ctrl.valueState.peek().len() > 0 then "true" else "false" end,
+                    "activeLink": ctrl.activeLink.peek(),
+                    "orientation": bt.orientationName(ctrl.orientation),
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "openItem", description: "Open a navigation menu item panel", paramNames: ["value"] },
+                kit.ActionSpec { name: "close", description: "Close the open navigation panel", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performNavAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 -- ============================================================================
 -- NavigationMenu Parts: Root, List, Item, Trigger, Content, Link, Viewport, Indicator
 -- ============================================================================
 
-export type NavMenuRootProps<c> = {
+export type NavMenuRootProps = {
     id: String = ""
     controller: Option<NavMenuController> = None
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     orientation: bt.Orientation = bt.Orientation.Horizontal
     dir: bt.Direction = bt.Direction.Ltr
     delayDuration: Int = 200
@@ -472,10 +470,12 @@ export type NavMenuRootProps<c> = {
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: (Handler<NavMenuScope>) -> c ! e
 }
 
-export fn Root<c>(props: NavMenuRootProps<c>) -> c ! {Ui | e}
+export fn Root(
+    props: NavMenuRootProps,
+    children: () -> Unit ! {Ui, NavMenuScope | e},
+) ! {Ui | e}
     ctrl = match props.controller with
         Some(existing) then
             if props.ariaLabel.len() > 0 then
@@ -487,7 +487,7 @@ export fn Root<c>(props: NavMenuRootProps<c>) -> c ! {Ui | e}
                 id: props.id,
                 defaultValue: props.defaultValue,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 orientation: props.orientation,
                 dir: props.dir,
@@ -507,21 +507,22 @@ export fn Root<c>(props: NavMenuRootProps<c>) -> c ! {Ui | e}
         orientation: bt.orientationName(ctrl.orientation),
         testId: props.testId,
     }
-    scopeH = NavMenuScopeHandler(ctrl)
-    res = kit.emitPart(attrs, do
-        props.children(scopeH)
+    kit.emitChildren(attrs, do
+        use handle NavMenuScopeHandler(ctrl)
+        children()
     end)
     registerNavAgent(ctrl)
-    res
 end
 
-export type NavMenuListProps<c> = {
+export type NavMenuListProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn List<c>(props: NavMenuListProps<c>) -> c ! {Ui, NavMenuScope | e}
+export fn List(
+    props: NavMenuListProps,
+    children: () -> Unit ! {Ui, NavMenuScope | e},
+) ! {Ui, NavMenuScope | e}
     ctrl = NavMenuScope.controller()
     attrs = kit.PartAttrs {
         tag: "ul",
@@ -532,17 +533,22 @@ export fn List<c>(props: NavMenuListProps<c>) -> c ! {Ui, NavMenuScope | e}
         orientation: bt.orientationName(ctrl.orientation),
         testId: props.testId,
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle NavMenuScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type NavMenuItemProps<c> = {
+export type NavMenuItemProps = {
     value: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Item<c>(props: NavMenuItemProps<c>) -> c ! {Ui, NavMenuScope | e}
+export fn Item(
+    props: NavMenuItemProps,
+    children: () -> Unit ! {Ui, NavMenuScope | e},
+) ! {Ui, NavMenuScope | e}
     ctrl = NavMenuScope.controller()
     val = if props.value.len() > 0 then props.value else kit.nextKitId("nav-item") end
     pushNavItemValue(val)
@@ -558,19 +564,50 @@ export fn Item<c>(props: NavMenuItemProps<c>) -> c ! {Ui, NavMenuScope | e}
         testId: props.testId,
         extraAttrs: [("data-value", val)],
     }
-    kit.emitPart(attrs, props.children)
+    kit.emitChildren(attrs, do
+        use handle NavMenuScopeHandler(ctrl)
+        children()
+    end)
 end
 
-export type NavMenuTriggerProps<c> = {
+export type NavMenuTriggerProps = {
     value: String = ""
     disabled: Bool = false
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Trigger<c>(props: NavMenuTriggerProps<c>) -> c ! {Ui, NavMenuScope | e}
+fn buildNavTriggerAttrs(
+    ctrl: NavMenuController,
+    props: NavMenuTriggerProps,
+    val: String,
+    trigId: String,
+    cid: String,
+) -> kit.PartAttrs
+    isOpen = ctrl.isItemOpen(val)
+    kit.PartAttrs {
+        tag: "button",
+        slot: "navigation-menu-trigger",
+        id: trigId,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaControls: cid,
+        ariaExpanded: Some(isOpen),
+        ariaDisabled: props.disabled,
+        tabIndex: if props.disabled then None else Some(0) end,
+        open: isOpen,
+        disabled: props.disabled,
+        testId: props.testId,
+        extraAttrs: [("type", "button"), ("data-value", val)],
+    }
+end
+
+export fn Trigger(
+    props: NavMenuTriggerProps,
+    children: () -> Unit ! {Ui, NavMenuScope | e},
+) ! {Ui, NavMenuScope | e}
     ctrl = NavMenuScope.controller()
     val = if props.value.len() > 0 then props.value else currentNavItemValue() end
     trigId = "{ctrl.id}-trigger-{val}"
@@ -582,58 +619,72 @@ export fn Trigger<c>(props: NavMenuTriggerProps<c>) -> c ! {Ui, NavMenuScope | e
         disabled: props.disabled,
     })
 
-    buildAttrs = do
-        isOpen = ctrl.isItemOpen(val)
-        kit.PartAttrs {
-            tag: "button",
-            slot: "navigation-menu-trigger",
-            id: trigId,
-            className: props.class,
-            role: "button",
-            ariaLabel: props.ariaLabel,
-            ariaControls: cid,
-            ariaExpanded: Some(isOpen),
-            ariaDisabled: props.disabled,
-            tabIndex: if props.disabled then None else Some(0) end,
-            open: isOpen,
-            disabled: props.disabled,
-            testId: props.testId,
-            extraAttrs: [("type", "button"), ("data-value", val)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                if ctrl.valueState.peek() == val then
-                    _ = closeNavWithHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
-                else
-                    _ = openNavItemWithHosts(ctrl, val, bt.InputSource.Mouse)
-                end
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            if props.disabled then
-                false
-            else
-                handleNavTriggerKeyWithHosts(ctrl, val, ev)
-            end
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildNavTriggerAttrs(ctrl, props, val, trigId, cid),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        if ctrl.valueState.peek() == val then
+                            _ = closeNavWithHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                        else
+                            _ = openNavItemWithHosts(ctrl, val, bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    if props.disabled then
+                        false
+                    else
+                        handleNavTriggerKeyWithHosts(ctrl, val, ev)
+                    end
+                end),
+                onInput: None,
+                readAttrs: Some(do buildNavTriggerAttrs(ctrl, props, val, trigId, cid) end),
+                focusable: not props.disabled,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle NavMenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type NavMenuContentProps<c> = {
+export type NavMenuContentProps = {
     value: String = ""
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Content<c>(props: NavMenuContentProps<c>) ! {Ui, NavMenuScope | e}
+fn buildNavContentAttrs(
+    ctrl: NavMenuController,
+    props: NavMenuContentProps,
+    val: String,
+    cid: String,
+    trigId: String,
+) -> kit.PartAttrs
+    openNow = ctrl.isItemOpen(val)
+    kit.PartAttrs {
+        tag: "div",
+        slot: "navigation-menu-content",
+        id: cid,
+        className: props.class,
+        ariaLabelledBy: trigId,
+        open: openNow,
+        startingStyle: openNow and ctrl.presence.isStartingStyle(),
+        endingStyle: ctrl.presence.isEndingStyle(),
+        hidden: not openNow and ctrl.keepMounted,
+        testId: props.testId,
+        extraAttrs: [("data-value", val)],
+    }
+end
+
+export fn Content(
+    props: NavMenuContentProps,
+    children: () -> Unit ! {Ui, NavMenuScope | e},
+) ! {Ui, NavMenuScope | e}
     ctrl = NavMenuScope.controller()
     val = if props.value.len() > 0 then props.value else currentNavItemValue() end
     isOpen = ctrl.isItemOpen(val)
@@ -642,135 +693,154 @@ export fn Content<c>(props: NavMenuContentProps<c>) ! {Ui, NavMenuScope | e}
     end
     cid = "{ctrl.id}-content-{val}"
     trigId = "{ctrl.id}-trigger-{val}"
-    buildAttrs = do
-        openNow = ctrl.isItemOpen(val)
-        kit.PartAttrs {
-            tag: "div",
-            slot: "navigation-menu-content",
-            id: cid,
-            className: props.class,
-            ariaLabelledBy: trigId,
-            open: openNow,
-            startingStyle: openNow and ctrl.presence.isStartingStyle(),
-            endingStyle: ctrl.presence.isEndingStyle(),
-            hidden: not openNow and ctrl.keepMounted,
-            testId: props.testId,
-            extraAttrs: [("data-value", val)],
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleNavContentKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildNavContentAttrs(ctrl, props, val, cid, trigId),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleNavContentKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildNavContentAttrs(ctrl, props, val, cid, trigId) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle NavMenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type NavMenuLinkProps<c> = {
+export type NavMenuLinkProps = {
     href: String = "#"
     active: Bool = false
     disabled: Bool = false
     closeOnSelect: Bool = true
-    onSelect: Option<() -> Unit> = None
+    onSelect: () -> Unit = kit.noop
     class: String = ""
     ariaLabel: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Link<c>(props: NavMenuLinkProps<c>) -> c ! {Ui, NavMenuScope | e}
+fn buildNavLinkAttrs(
+    ctrl: NavMenuController,
+    props: NavMenuLinkProps,
+    linkId: String,
+) -> kit.PartAttrs
+    isAct = props.active or (ctrl.activeLink.get().len() > 0 and ctrl.activeLink.get() == props.href)
+    extra: List<(String, String)> = [("href", props.href)]
+    if isAct then
+        extra = extra.push(("aria-current", "page"))
+        extra = extra.push(("data-active", ""))
+    end
+    kit.PartAttrs {
+        tag: "a",
+        slot: "navigation-menu-link",
+        id: linkId,
+        className: props.class,
+        role: "link",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: props.disabled,
+        tabIndex: if props.disabled then None else Some(0) end,
+        disabled: props.disabled,
+        selected: isAct,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+export fn Link(
+    props: NavMenuLinkProps,
+    children: () -> Unit ! {Ui, NavMenuScope | e},
+) ! {Ui, NavMenuScope | e}
     ctrl = NavMenuScope.controller()
     if props.active then
         ctrl.activeLink.set(props.href)
     end
     linkId = "{ctrl.id}-link-{kit.nextKitId("l")}"
-    buildAttrs = do
-        isAct = props.active or (ctrl.activeLink.get().len() > 0 and ctrl.activeLink.get() == props.href)
-        extra: List<(String, String)> = [("href", props.href)]
-        if isAct then
-            extra = extra.push(("aria-current", "page"))
-            extra = extra.push(("data-active", ""))
-        end
-        kit.PartAttrs {
-            tag: "a",
-            slot: "navigation-menu-link",
-            id: linkId,
-            className: props.class,
-            role: "link",
-            ariaLabel: props.ariaLabel,
-            ariaDisabled: props.disabled,
-            tabIndex: if props.disabled then None else Some(0) end,
-            disabled: props.disabled,
-            selected: isAct,
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: Some(do
-            if not props.disabled then
-                ctrl.activeLink.set(props.href)
-                match props.onSelect with
-                    Some(cb) then cb()
-                    None then ()
-                end
-                if props.closeOnSelect and ctrl.valueState.peek().len() > 0 then
-                    _ = closeNavWithHosts(ctrl, bt.DismissReason.ItemSelect, bt.InputSource.Mouse)
-                end
-            end
-        end),
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleNavContentKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: not props.disabled,
-        scopeId: ctrl.id,
-    }
-    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildNavLinkAttrs(ctrl, props, linkId),
+        do
+            kit.PartCallbacks {
+                onClick: Some(do
+                    if not props.disabled then
+                        ctrl.activeLink.set(props.href)
+                        cb = props.onSelect
+                        cb()
+                        if props.closeOnSelect and ctrl.valueState.peek().len() > 0 then
+                            _ = closeNavWithHosts(ctrl, bt.DismissReason.ItemSelect, bt.InputSource.Mouse)
+                        end
+                    end
+                end),
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleNavContentKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildNavLinkAttrs(ctrl, props, linkId) end),
+                focusable: not props.disabled,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle NavMenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
-export type NavMenuViewportProps<c> = {
+export type NavMenuViewportProps = {
     class: String = ""
     testId: String = ""
-    children: () -> c ! e
 }
 
-export fn Viewport<c>(props: NavMenuViewportProps<c>) ! {Ui, NavMenuScope | e}
+fn buildNavViewportAttrs(
+    ctrl: NavMenuController,
+    props: NavMenuViewportProps,
+) -> kit.PartAttrs
+    kit.PartAttrs {
+        tag: "div",
+        slot: "navigation-menu-viewport",
+        id: ctrl.viewportId,
+        className: props.class,
+        open: ctrl.isOpen(),
+        startingStyle: ctrl.presence.isStartingStyle(),
+        endingStyle: ctrl.presence.isEndingStyle(),
+        hidden: ctrl.presence.isHidden(),
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+    }
+end
+
+export fn Viewport(
+    props: NavMenuViewportProps,
+    children: () -> Unit ! {Ui, NavMenuScope | e},
+) ! {Ui, NavMenuScope | e}
     ctrl = NavMenuScope.controller()
     if not ctrl.isMounted() then
         return ()
     end
-    buildAttrs = do
-        kit.PartAttrs {
-            tag: "div",
-            slot: "navigation-menu-viewport",
-            id: ctrl.viewportId,
-            className: props.class,
-            open: ctrl.isOpen(),
-            startingStyle: ctrl.presence.isStartingStyle(),
-            endingStyle: ctrl.presence.isEndingStyle(),
-            hidden: ctrl.presence.isHidden(),
-            orientation: bt.orientationName(ctrl.orientation),
-            testId: props.testId,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            handleNavContentKeyWithHosts(ctrl, ev)
-        end),
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: ctrl.id,
-    }
-    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+    kit.emitPartLazy(
+        buildNavViewportAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    handleNavContentKeyWithHosts(ctrl, ev)
+                end),
+                onInput: None,
+                readAttrs: Some(do buildNavViewportAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: ctrl.id,
+            }
+        end,
+        do
+            use handle NavMenuScopeHandler(ctrl)
+            children()
+        end,
+    )
 end
 
 export type NavMenuIndicatorProps = {
@@ -778,38 +848,46 @@ export type NavMenuIndicatorProps = {
     testId: String = ""
 }
 
+fn buildNavIndicatorAttrs(
+    ctrl: NavMenuController,
+    props: NavMenuIndicatorProps,
+) -> kit.PartAttrs
+    extra: List<(String, String)> = []
+    match ctrl.indicatorRect.get() with
+        Some(r) then
+            extra = extra.push(("data-indicator-x", "{r.left:.1}"))
+            extra = extra.push(("data-indicator-width", "{r.width:.1}"))
+        None then ()
+    end
+    kit.PartAttrs {
+        tag: "div",
+        slot: "navigation-menu-indicator",
+        id: "{ctrl.id}-indicator",
+        className: props.class,
+        ariaHidden: true,
+        open: ctrl.isOpen(),
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
 export fn Indicator(props: NavMenuIndicatorProps) ! {Ui, NavMenuScope}
     ctrl = NavMenuScope.controller()
     if not ctrl.isOpen() and not ctrl.keepMounted then
         return ()
     end
-    buildAttrs = do
-        extra: List<(String, String)> = []
-        match ctrl.indicatorRect.get() with
-            Some(r) then
-                extra = extra.push(("data-indicator-x", "{r.left:.1}"))
-                extra = extra.push(("data-indicator-width", "{r.width:.1}"))
-            None then ()
-        end
-        kit.PartAttrs {
-            tag: "div",
-            slot: "navigation-menu-indicator",
-            id: "{ctrl.id}-indicator",
-            className: props.class,
-            ariaHidden: true,
-            open: ctrl.isOpen(),
-            orientation: bt.orientationName(ctrl.orientation),
-            testId: props.testId,
-            extraAttrs: extra,
-        }
-    end
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: None,
-        onInput: None,
-        readAttrs: Some(buildAttrs),
-        focusable: false,
-        scopeId: "",
-    }
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildNavIndicatorAttrs(ctrl, props),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: None,
+                onInput: None,
+                readAttrs: Some(do buildNavIndicatorAttrs(ctrl, props) end),
+                focusable: false,
+                scopeId: "",
+            }
+        end,
+    )
 end

@@ -792,12 +792,427 @@ parse_postfix_call :: proc(p: ^Parser, callee: base.Node_Id) -> base.Node_Id {
 }
 
 @(private = "file")
-parse_postfix_record_call :: proc(p: ^Parser, callee: base.Node_Id) -> base.Node_Id {
-	start := node_span(p, callee).start_bytes
+scan_balanced_delims :: proc(
+	p: ^Parser,
+	idx: ^u32,
+	open_k: lexer.Token_Kind,
+	close_k: lexer.Token_Kind,
+) -> bool {
+	if peek_tok(p, idx^).kind != open_k {
+		return false
+	}
+	idx^ += 1
+	depth: u32 = 1
+	limit := lexer.MAX_LOOKAHEAD_TOKENS - 4
+	for idx^ < limit && depth > 0 {
+		k := peek_tok(p, idx^).kind
+		if k == .Eof || k == .Kw_End {
+			return false
+		}
+		if k == .LParen || k == .LBracket || k == .LBrace {
+			depth += 1
+		} else if k == .RParen || k == .RBracket || k == .RBrace {
+			depth -= 1
+			if depth == 0 && k != close_k {
+				return false
+			}
+		}
+		idx^ += 1
+	}
+	return depth == 0
+}
+
+@(private = "file")
+scan_type_angles :: proc(p: ^Parser, idx: ^u32) -> (ok: bool, trailing_eq: bool) {
+	idx^ += 1
+	angle_depth := i32(1)
+	delim_depth := i32(0)
+	limit := lexer.MAX_LOOKAHEAD_TOKENS - 4
+	for idx^ < limit && angle_depth > 0 {
+		k := peek_tok(p, idx^).kind
+		if k == .Eof || k == .Kw_End || k == .Kw_Do || k == .Kw_If || k == .Kw_For ||
+		   k == .Kw_While || k == .Kw_Match || k == .Kw_Loop || k == .Fat_Arrow {
+			return false, false
+		}
+		if k == .LParen || k == .LBracket || k == .LBrace {
+			delim_depth += 1
+		} else if k == .RParen || k == .RBracket || k == .RBrace {
+			if delim_depth == 0 {
+				return false, false
+			}
+			delim_depth -= 1
+		} else if delim_depth == 0 {
+			if k == .Eq || k == .Colon {
+				return false, false
+			}
+			if k == .Lt {
+				angle_depth += 1
+			} else if k == .Gt {
+				angle_depth -= 1
+			} else if k == .Shr {
+				angle_depth -= 2
+				if angle_depth < 0 {
+					return false, false
+				}
+			} else if k == .Ushr {
+				angle_depth -= 3
+				if angle_depth < 0 {
+					return false, false
+				}
+			} else if k == .Gt_Eq {
+				angle_depth -= 1
+				if angle_depth == 0 {
+					idx^ += 1
+					return true, true
+				}
+				return false, false
+			}
+		}
+		idx^ += 1
+	}
+	return angle_depth == 0, false
+}
+
+@(private = "file")
+scan_type_head :: proc(p: ^Parser, idx: ^u32, depth: u32) -> (ok: bool, trailing_eq: bool) {
+	if depth >= base.MAX_NESTING_DEPTH || idx^ >= lexer.MAX_LOOKAHEAD_TOKENS - 4 {
+		return false, false
+	}
+	t := peek_tok(p, idx^)
+	if t.kind == .LParen {
+		if !scan_balanced_delims(p, idx, .LParen, .RParen) {
+			return false, false
+		}
+		if peek_tok(p, idx^).kind == .Arrow {
+			idx^ += 1
+			ret_ok, ret_eq := scan_type_head(p, idx, depth + 1)
+			if !ret_ok || ret_eq {
+				return ret_ok, ret_eq
+			}
+			if peek_tok(p, idx^).kind == .Bang {
+				idx^ += 1
+				et := peek_tok(p, idx^)
+				if et.kind == .Ident_Lower {
+					idx^ += 1
+				} else if et.kind == .LBrace {
+					if !scan_balanced_delims(p, idx, .LBrace, .RBrace) {
+						return false, false
+					}
+				} else {
+					return false, false
+				}
+			}
+		}
+		return true, false
+	}
+	if t.kind == .LBrace {
+		return scan_balanced_delims(p, idx, .LBrace, .RBrace), false
+	}
+	if t.kind == .Ident_Upper ||
+	   (t.kind == .Ident_Lower && peek_tok(p, idx^ + 1).kind == .Dot &&
+		   peek_tok(p, idx^ + 2).kind == .Ident_Upper) {
+		idx^ += 1
+		for peek_tok(p, idx^).kind == .Dot && peek_tok(p, idx^ + 1).kind == .Ident_Upper {
+			idx^ += 2
+		}
+		if peek_tok(p, idx^).kind == .Lt {
+			ang_ok, ang_eq := scan_type_angles(p, idx)
+			if !ang_ok || ang_eq {
+				return ang_ok, ang_eq
+			}
+		}
+		nt := peek_tok(p, idx^)
+		if !tok_has_newline(nt) && nt.kind == .LBracket {
+			if !scan_balanced_delims(p, idx, .LBracket, .RBracket) {
+				return false, false
+			}
+		}
+		return true, false
+	}
+	if t.kind == .Ident_Lower {
+		idx^ += 1
+		return true, false
+	}
+	return false, false
+}
+
+@(private = "file")
+scan_type_then_eq :: proc(p: ^Parser, start_idx: u32) -> bool {
+	idx := start_idx
+	ok, trailing_eq := scan_type_head(p, &idx, 0)
+	if !ok {
+		return false
+	}
+	if trailing_eq {
+		return true
+	}
+	nxt := peek_tok(p, idx)
+	return nxt.kind == .Eq && !tok_has_newline(nxt)
+}
+
+@(private = "file")
+is_named_brace_entry :: proc(p: ^Parser) -> bool {
+	p0 := peek_tok(p, 0)
+	p1 := peek_tok(p, 1)
+	if p1.kind != .Colon || tok_has_newline(p1) {
+		return false
+	}
+	if lexer.is_keyword_token(p0.kind) {
+		return true
+	}
+	if p0.kind != .Ident_Lower {
+		return false
+	}
+	return !scan_type_then_eq(p, 2)
+}
+
+@(private = "file")
+is_non_pattern_val_kw :: proc(kind: lexer.Token_Kind) -> bool {
+	return kind == .Kw_Do || kind == .Kw_If || kind == .Kw_For || kind == .Kw_While ||
+		kind == .Kw_Match || kind == .Kw_Loop || kind == .Kw_Handle || kind == .Kw_Return ||
+		kind == .Kw_Defer || kind == .Kw_Use
+}
+
+@(private = "file")
+scan_ctor_pat_field_val :: proc(p: ^Parser, idx: ^u32) -> bool {
+	depth: u32 = 0
+	tokens: u32 = 0
+	limit := lexer.MAX_LOOKAHEAD_TOKENS - 4
+	for idx^ < limit {
+		k := peek_tok(p, idx^).kind
+		if k == .Eof || k == .Kw_End || k == .Fat_Arrow || k == .Eq {
+			return false
+		}
+		if is_non_pattern_val_kw(k) && peek_tok(p, idx^ + 1).kind != .Colon {
+			return false
+		}
+		if depth == 0 && (k == .Comma || k == .RBrace) {
+			return tokens > 0
+		}
+		if k == .LParen || k == .LBracket || k == .LBrace {
+			depth += 1
+		} else if k == .RParen || k == .RBracket || k == .RBrace {
+			if depth == 0 {
+				return false
+			}
+			depth -= 1
+		}
+		idx^ += 1
+		tokens += 1
+	}
+	return false
+}
+
+@(private = "file")
+scan_ctor_record_pat_body :: proc(p: ^Parser, idx: ^u32) -> bool {
+	if peek_tok(p, idx^).kind != .LBrace {
+		return false
+	}
+	idx^ += 1
+	limit := lexer.MAX_LOOKAHEAD_TOKENS - 4
+	for idx^ < limit {
+		t0 := peek_tok(p, idx^)
+		if t0.kind == .RBrace {
+			idx^ += 1
+			return true
+		}
+		if !lexer.is_field_name_token(t0.kind) {
+			return false
+		}
+		t1 := peek_tok(p, idx^ + 1)
+		if t1.kind == .Colon {
+			idx^ += 2
+			if !scan_ctor_pat_field_val(p, idx) {
+				return false
+			}
+		} else if t1.kind == .Comma || t1.kind == .RBrace {
+			idx^ += 1
+		} else {
+			return false
+		}
+		sep := peek_tok(p, idx^)
+		if sep.kind == .Comma {
+			idx^ += 1
+			continue
+		}
+		if sep.kind == .RBrace {
+			idx^ += 1
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file")
+peek_is_ctor_record_pattern :: proc(p: ^Parser) -> bool {
+	idx: u32 = 0
+	if !scan_ctor_record_pat_body(p, &idx) {
+		return false
+	}
+	closed: u32 = 0
+	inner_depth: u32 = 0
+	expect_sep := true
+	limit := lexer.MAX_LOOKAHEAD_TOKENS - 4
+	for idx < limit {
+		t := peek_tok(p, idx)
+		if inner_depth > 0 {
+			if t.kind == .Eof || t.kind == .Kw_End || t.kind == .Fat_Arrow {
+				return false
+			}
+			if t.kind == .LParen || t.kind == .LBrace || t.kind == .LBracket {
+				inner_depth += 1
+			} else if t.kind == .RParen || t.kind == .RBrace || t.kind == .RBracket {
+				inner_depth -= 1
+			}
+			idx += 1
+			continue
+		}
+		if !tok_has_newline(t) {
+			if t.kind == .Eq {
+				return true
+			}
+			if t.kind == .Colon && expect_sep {
+				return scan_type_then_eq(p, idx + 1)
+			}
+		}
+		if closed >= p.in_delim_depth {
+			return false
+		}
+		if t.kind == .RParen || t.kind == .RBrace {
+			closed += 1
+			expect_sep = true
+			idx += 1
+			continue
+		}
+		if t.kind == .Comma {
+			expect_sep = false
+			idx += 1
+			continue
+		}
+		if expect_sep {
+			return false
+		}
+		if t.kind == .LParen || t.kind == .LBrace || t.kind == .LBracket {
+			inner_depth += 1
+			idx += 1
+			continue
+		}
+		if t.kind == .Eof || t.kind == .Kw_End || t.kind == .Kw_Do || t.kind == .Fat_Arrow ||
+		   t.kind == .Eq {
+			return false
+		}
+		idx += 1
+	}
+	return false
+}
+
+@(private = "file")
+parse_brace_named_entry :: proc(p: ^Parser) -> base.Node_Id {
+	if at(p, .Dot_Dot_Dot) {
+		dots := next_tok(p)
+		val := parse_expr_rvalue(p)
+		sp := make_span(dots.start_bytes, p.last_end_bytes)
+		return emit_node(p, .Record_Spread, {}, ast.Ast_Data{a = u32(val)}, sp)
+	}
+	ftok := next_tok(p)
+	_ = next_tok(p)
+	sym := lexer.get_token_str_id(ftok)
+	val := parse_expr_rvalue(p)
+	sp := make_span(ftok.start_bytes, p.last_end_bytes)
+	return emit_node(p, .Record_Field, {}, ast.Ast_Data{a = u32(sym), b = u32(val)}, sp)
+}
+
+@(private = "file")
+parse_brace_call_do_block :: proc(p: ^Parser) -> base.Node_Id {
+	saved_delim := p.in_delim_depth
 	saved_lhs := p.in_lhs_cover
-	p.in_lhs_cover = saved_lhs && is_ctor_callee_node(p, callee)
-	rec := parse_record_lit(p)
-	p.in_lhs_cover = saved_lhs
+	saved_do := p.allow_trailing_do
+	p.in_delim_depth = 0
+	p.in_lhs_cover = false
+	p.allow_trailing_do = true
+	defer {
+		p.in_delim_depth = saved_delim
+		p.in_lhs_cover = saved_lhs
+		p.allow_trailing_do = saved_do
+	}
+	body_start := cur_span(p).start_bytes
+	mark := scratch_list_mark(&p.scratch)
+	last_stmt_end := body_start
+	for !at(p, .RBrace) && !at(p, .Eof) && !p.depth_exceeded && !p.node_limit_hit {
+		before := peek_tok(p, 0)
+		if at(p, .Dot_Dot_Dot) || is_named_brace_entry(p) {
+			emit_error(
+				p,
+				.E0011_Unexpected_Token,
+				cur_span(p),
+				"named arguments must precede body statements in '{ ... }' call",
+			)
+			_ = parse_brace_named_entry(p)
+		} else {
+			stmt := parse_stmt(p)
+			if stmt != base.INVALID_NODE && scratch_push(p, u32(stmt)) {
+				last_stmt_end = p.last_end_bytes
+			}
+		}
+		had_comma := eat(p, .Comma)
+		if at(p, .RBrace) {
+			break
+		}
+		if !had_comma && !tok_has_newline(peek_tok(p, 0)) {
+			break
+		}
+		after := peek_tok(p, 0)
+		if after.kind != .Eof && after.start_bytes == before.start_bytes &&
+		   after.kind == before.kind {
+			_ = next_tok(p)
+		}
+	}
+	_, _ = expect_close_delim(p, .RBrace)
+	rbrace_end := p.last_end_bytes
+	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+	scratch_list_pop(&p.scratch, mark)
+	if !ok {
+		return base.INVALID_NODE
+	}
+	blk := emit_node(
+		p, .Block, {}, ast.Ast_Data{a = rng.start, b = rng.end},
+		make_span(body_start, last_stmt_end),
+	)
+	do_arr := [1]u32{u32(blk)}
+	do_rng, do_ok := emit_extra_slice(p, do_arr[:])
+	if !do_ok {
+		return base.INVALID_NODE
+	}
+	return emit_node(
+		p, .Do_Block, {}, ast.Ast_Data{a = do_rng.start, b = do_rng.end},
+		make_span(body_start, rbrace_end),
+	)
+}
+
+@(private = "file")
+emit_record_call_node :: proc(
+	p: ^Parser,
+	start: u32,
+	callee: base.Node_Id,
+	rec: base.Node_Id,
+	do_node: base.Node_Id,
+) -> base.Node_Id {
+	if do_node != base.INVALID_NODE {
+		arr := [3]u32{u32(callee), u32(rec), u32(do_node)}
+		rng, ok := emit_extra_slice(p, arr[:])
+		if !ok {
+			return base.INVALID_NODE
+		}
+		sp := make_span(start, p.last_end_bytes)
+		return emit_node(
+			p,
+			.Call,
+			{ast.CALL_FLAG_RECORD_CALL, .Is_Trailing_Do},
+			ast.Ast_Data{a = rng.start, b = rng.end},
+			sp,
+		)
+	}
 	arr := [2]u32{u32(callee), u32(rec)}
 	rng, ok := emit_extra_slice(p, arr[:])
 	if !ok {
@@ -807,6 +1222,68 @@ parse_postfix_record_call :: proc(p: ^Parser, callee: base.Node_Id) -> base.Node
 	return emit_node(
 		p, .Call, {ast.CALL_FLAG_RECORD_CALL}, ast.Ast_Data{a = rng.start, b = rng.end}, sp,
 	)
+}
+
+@(private = "file")
+parse_postfix_record_call :: proc(p: ^Parser, callee: base.Node_Id) -> base.Node_Id {
+	start := node_span(p, callee).start_bytes
+	if p.in_lhs_cover && is_ctor_callee_node(p, callee) && peek_is_ctor_record_pattern(p) {
+		rec := parse_record_lit(p)
+		return emit_record_call_node(p, start, callee, rec, base.INVALID_NODE)
+	}
+	lbrace := next_tok(p)
+	lbrace_start := lbrace.start_bytes
+	lbrace_end := p.last_end_bytes
+	saved_do := p.allow_trailing_do
+	p.allow_trailing_do = true
+	p.in_delim_depth += 1
+	defer {
+		p.in_delim_depth -= 1
+		p.allow_trailing_do = saved_do
+	}
+	mark := scratch_list_mark(&p.scratch)
+	last_named_end := lbrace_end
+	has_body := false
+	for !at(p, .RBrace) && !at(p, .Eof) && !p.depth_exceeded && !p.node_limit_hit {
+		if !at(p, .Dot_Dot_Dot) && !is_named_brace_entry(p) {
+			has_body = true
+			break
+		}
+		item := parse_brace_named_entry(p)
+		_ = scratch_push(p, u32(item))
+		last_named_end = p.last_end_bytes
+		if eat(p, .Comma) || at(p, .RBrace) || tok_has_newline(peek_tok(p, 0)) {
+			continue
+		}
+		break
+	}
+	if !has_body {
+		_, _ = expect_close_delim(p, .RBrace)
+		rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+		scratch_list_pop(&p.scratch, mark)
+		if !ok {
+			return base.INVALID_NODE
+		}
+		rec := emit_node(
+			p, .Record_Lit, {}, ast.Ast_Data{a = rng.start, b = rng.end},
+			make_span(lbrace_start, p.last_end_bytes),
+		)
+		return emit_record_call_node(p, start, callee, rec, base.INVALID_NODE)
+	}
+	rng, ok := emit_extra_slice(p, scratch_list_slice(&p.scratch, mark))
+	scratch_list_pop(&p.scratch, mark)
+	if !ok {
+		return base.INVALID_NODE
+	}
+	rec := emit_node(
+		p, .Record_Lit, {}, ast.Ast_Data{a = rng.start, b = rng.end},
+		make_span(lbrace_start, last_named_end),
+	)
+	do_node := parse_brace_call_do_block(p)
+	if do_node == base.INVALID_NODE {
+		return base.INVALID_NODE
+	}
+	return emit_record_call_node(p, start, callee, rec, do_node)
 }
 
 @(private = "file")

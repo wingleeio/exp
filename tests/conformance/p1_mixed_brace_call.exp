@@ -1,0 +1,277 @@
+-- feature: p1.fn.lambdas_do_blocks, p1.type.named_records_defaults
+-- check-c-backend: true
+-- expect-stdout: named:only:7|def:1|spread:base:9
+-- expect-stdout: bare:10+20+30=60|rec:3,4|pat:3,4
+-- expect-stdout: empty_props:default:42
+-- expect-stdout: nested:[o:[i:leaf]]
+-- expect-stdout: non_ui:timed(load)=15|tx(serializable)=committed:77
+-- expect-stdout: deferred:skip=0|once=1|repeat=4
+-- expect-stdout: order:prop1,prop2,enter,body1,body2,exit
+-- expect-stdout: generic:int:99|str:ok|pair:7:hi
+-- expect-stdout: method:[pfx:m:val]
+-- expect-stdout: effect:log:a,b,c
+-- expect-stdout: escape:sync:5|later:12
+-- expect-stdout: affine:used:tk-42|defer:body,cleanup
+
+type Cfg = {
+    label: String = "def"
+    weight: Int = 1
+}
+
+fn cfgOnly(cfg: Cfg) -> String
+    "{cfg.label}:{cfg.weight}"
+end
+
+type RunCfg = {
+    label: String = "default"
+}
+
+fn timed<a>(cfg: RunCfg, body: () -> a ! e) -> (String, a) ! e
+    (cfg.label, body())
+end
+
+fn runBody<a>(_cfg: RunCfg, body: () -> a ! e) -> a ! e
+    body()
+end
+
+type TxCfg = {
+    isolation: String = "read-committed"
+}
+
+fn transaction<a>(cfg: TxCfg, body: () -> a ! e) -> String ! e
+    res = body()
+    "tx({cfg.isolation})=committed:{show(res)}"
+end
+
+type BoxCfg = {
+    name: String = "box"
+}
+
+fn wrapBox(cfg: BoxCfg, body: () -> String ! e) -> String ! e
+    "[{cfg.name}:{body()}]"
+end
+
+type MaybeCfg = {
+    active: Bool = true
+}
+
+fn maybeRun(cfg: MaybeCfg, body: () -> Unit ! e) ! e
+    if cfg.active then
+        body()
+    end
+end
+
+type RepeatCfg = {
+    times: Int = 1
+}
+
+fn repeat(cfg: RepeatCfg, body: () -> Unit ! e) ! e
+    i = 0
+    while i < cfg.times do
+        body()
+        i = i + 1
+    end
+end
+
+type OrderCfg = {
+    a: Int = 0
+    b: Int = 0
+}
+
+struct OrderLog
+    log: Ref<List<String>>
+end
+
+fn OrderLog.trace(self, _cfg: OrderCfg, body: () -> Unit ! e) ! e
+    self.log.set(self.log.get().push("enter"))
+    body()
+    self.log.set(self.log.get().push("exit"))
+end
+
+fn withMeta<t>(cfg: RunCfg, body: () -> t ! e) -> (String, t) ! e
+    (cfg.label, body())
+end
+
+struct Pair<a, b>
+    first: a
+    second: b
+end
+
+struct Point
+    x: Int
+    y: Int
+end
+
+struct Formatter
+    prefix: String
+end
+
+fn Formatter.wrap(self, cfg: { tag: String = "t" }, body: () -> String ! e) -> String ! e
+    "[{self.prefix}:{cfg.tag}:{body()}]"
+end
+
+effect Trace
+    emit(msg: String) -> Unit
+end
+
+fn makeDeferred(cfg: { tag: String = "later" }, body: () -> Int) -> () -> String
+    => "{cfg.tag}:{body()}"
+end
+
+struct Token
+    id: String
+end
+
+fn Token.close(self)
+    _ = self.id
+end
+
+fn consumeToken(tok: Token) -> String
+    id = tok.id
+    Token.close(tok)
+    "used:{id}"
+end
+
+fn withAudit(cfg: RunCfg, body: () -> String ! e) -> String ! e
+    _ = cfg.label
+    body()
+end
+
+export fn main()
+    -- 1. Named-only record calls unchanged (explicit, empty {}, spread)
+    base = { label: "base", weight: 2 }
+    n1 = cfgOnly { label: "only", weight: 7 }
+    n2 = cfgOnly {}
+    n3 = cfgOnly { ...base, weight: 9 }
+    print("named:{n1}|{n2}|spread:{n3}")
+
+    -- 2. Multiple unnamed expressions & bare identifiers vs plain records/patterns
+    a = 10
+    b = 20
+    c = 30
+    sumRef = Ref.new(0)
+    bareTotal = runBody {
+        sumRef.set(sumRef.get() + a)
+        sumRef.set(sumRef.get() + b)
+        sumRef.set(sumRef.get() + c)
+        sumRef.get()
+    }
+    x = 3
+    y = 4
+    plainRec = { x, y }
+    pt = Point { x: plainRec.x, y: plainRec.y }
+    Point { x: px, y: py } = pt
+    print("bare:{a}+{b}+{c}={bareTotal}|rec:{plainRec.x},{plainRec.y}|pat:{px},{py}")
+
+    -- 3. Empty {} props + unnamed content
+    (elbl, eval) = timed { 20 + 22 }
+    print("empty_props:{elbl}:{eval}")
+
+    -- 4. Nested mixed-entry brace calls
+    nested = wrapBox {
+        name: "o",
+        wrapBox {
+            name: "i",
+            "leaf",
+        },
+    }
+    print("nested:{nested}")
+
+    -- 5. Ordinary non-UI functions (timed, transaction)
+    (tlbl, tval) = timed {
+        label: "load",
+        v1 = 10
+        v2 = 5
+        v1 + v2
+    }
+    txOut = transaction {
+        isolation: "serializable",
+        70 + 7
+    }
+    print("non_ui:timed({tlbl})={tval}|{txOut}")
+
+    -- 6. Deferred evaluation proof: body runs ONLY when callee invokes callback
+    hits = Ref.new(0)
+    maybeRun {
+        active: false,
+        hits.set(hits.get() + 1)
+    }
+    skipHits = hits.get()
+    maybeRun {
+        active: true,
+        hits.set(hits.get() + 1)
+    }
+    onceHits = hits.get()
+    repeat {
+        times: 3,
+        hits.set(hits.get() + 1)
+    }
+    print("deferred:skip={skipHits}|once={onceHits}|repeat={hits.get()}")
+
+    -- 7. Evaluation order: props before callee enter, then body in order, then exit
+    ord = Ref.new([])
+    tracker = OrderLog { log: ord }
+    recStep = do |s: String|
+        ord.set(ord.get().push(s))
+        1
+    end
+    tracker.trace {
+        a: recStep("prop1"),
+        b: recStep("prop2"),
+        ord.set(ord.get().push("body1"))
+        ord.set(ord.get().push("body2"))
+    }
+    print("order:{ord.get().join(",")}")
+
+    -- 8. Generic functions with mixed-entry brace calls
+    (g1l, g1v) = withMeta { label: "int", 99 }
+    (g2l, g2v) = withMeta { label: "str", "ok" }
+    (g3l, g3v) = withMeta {
+        label: "pair",
+        Pair { first: 7, second: "hi" }
+    }
+    print("generic:{g1l}:{g1v}|{g2l}:{g2v}|{g3l}:{g3v.first}:{g3v.second}")
+
+    -- 9. Qualified / method mixed-entry brace calls
+    fmt = Formatter { prefix: "pfx" }
+    mout = fmt.wrap { tag: "m", "val" }
+    print("method:{mout}")
+
+    -- 10. Effect inference through mixed-entry body
+    traced = Ref.new([])
+    handle
+        runBody {
+            label: "traced",
+            Trace.emit("a")
+            runBody {
+                Trace.emit("b")
+                Trace.emit("c")
+            }
+        }
+    with
+        Trace.emit(m) => traced.set(traced.get().push(m))
+    end
+    print("effect:log:{traced.get().join(",")}")
+
+    -- 11. Callback escape modes: synchronous vs escaping stored thunk
+    syncVal = runBody { label: "sync", 2 + 3 }
+    baseNum = 10
+    laterThunk = makeDeferred {
+        tag: "later",
+        baseNum + 2
+    }
+    print("escape:sync:{syncVal}|{laterThunk()}")
+
+    -- 12. Affine ownership inside mixed-entry brace call + LIFO defer cleanup
+    affineRes = withAudit {
+        label: "consume",
+        tok = Token { id: "tk-42" }
+        consumeToken(tok)
+    }
+    dlog = Ref.new([])
+    runBody {
+        defer do dlog.set(dlog.get().push("cleanup")) end
+        dlog.set(dlog.get().push("body"))
+    }
+    print("affine:{affineRes}|defer:{dlog.get().join(",")}")
+end

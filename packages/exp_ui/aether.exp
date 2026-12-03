@@ -92,15 +92,29 @@ export fn withParent(parentId: Int, body: () -> Unit ! e) ! e
     body()
 end
 
+fn findNodeO1(sc: AetherScene, nodeId: Int) -> Option<AetherNode>
+    idx = nodeId - 1
+    if idx < 0 or idx >= sc.nodes.len() then
+        return None
+    end
+    match sc.nodes.get(idx) with
+        Some(nd) then
+            if nd.id == nodeId then
+                Some(nd)
+            else
+                None
+            end
+        None then None
+    end
+end
+
 export fn setText(nodeId: Int, text: String)
     match aeRt.active with
         None then ()
         Some(sc) then
-            for nd in sc.nodes do
-                if nd.id == nodeId then
-                    nd.text = text
-                    return ()
-                end
+            match findNodeO1(sc, nodeId) with
+                Some(nd) then nd.text = text
+                None then ()
             end
     end
 end
@@ -109,11 +123,9 @@ export fn onPress(nodeId: Int, cb: () -> Unit)
     match aeRt.active with
         None then ()
         Some(sc) then
-            for nd in sc.nodes do
-                if nd.id == nodeId then
-                    nd.onPress = Some(cb)
-                    return ()
-                end
+            match findNodeO1(sc, nodeId) with
+                Some(nd) then nd.onPress = Some(cb)
+                None then ()
             end
     end
 end
@@ -138,14 +150,13 @@ export fn press(sc: AetherScene, nodeId: Int)
     defer do
         aeRt.active = prevSc
     end
-    for nd in sc.nodes do
-        if nd.id == nodeId then
+    match findNodeO1(sc, nodeId) with
+        Some(nd) then
             match nd.onPress with
                 Some(cb) then cb()
                 None then ()
             end
-            return ()
-        end
+        None then ()
     end
 end
 

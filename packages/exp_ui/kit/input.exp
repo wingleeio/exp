@@ -1,6 +1,7 @@
--- exp/ui/kit/input: 100% portable Input primitive with automatic FieldScope ARIA wiring,
--- FormScope syncing, sensitive/password privacy redaction ("[REDACTED]"), and AgentBridge
--- actions ("setValue", "clear", blocked when disabled or readOnly, honoring details.cancel()).
+-- exp/ui/kit/input: 100% portable Input primitive with unified controlled/uncontrolled
+-- state (defaultValue + value + bind + onValueChange), automatic FieldScope ARIA wiring,
+-- FormScope syncing, sensitive/password privacy redaction ("[REDACTED]"), zero-allocation
+-- lazy fast paths, and AgentBridge actions ("setValue", "clear").
 -- Zero browser, DOM, or CSS assumptions.
 
 import ui = "exp/ui"
@@ -14,9 +15,9 @@ export type InputConfig = {
     name: String = ""
     type: String = "text"
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     placeholder: String = ""
     disabled: Bool = false
     readOnly: Bool = false
@@ -42,10 +43,10 @@ end
 export fn inputController(cfg: InputConfig) -> InputController
     iid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("input") end
     isSens = cfg.sensitive or cfg.type.trim().toLower() == "password"
-    st = kit.controlledString(
+    st = kit.resolveState(
         cfg.defaultValue,
         cfg.value,
-        cfg.controlledValue,
+        cfg.bind,
         cfg.onValueChange,
     )
     InputController {
@@ -111,11 +112,16 @@ export fn InputController.setValue(
     match self.form with
         Some(f) then
             if self.name.len() > 0 then
+                if self.sensitive then
+                    f.markSensitiveField(self.name)
+                end
                 f.setField(self.name, next)
             end
         None then ()
     end
-    kit.notifyAgentEvent(self.id, "valueChange", kit.redactValue(self.sensitive, next))
+    if kit.hasAgentHook() then
+        kit.notifyAgentEvent(self.id, "valueChange", kit.redactValue(self.sensitive, next))
+    end
     true
 end
 
@@ -160,30 +166,32 @@ fn performInputAction(ctrl: InputController, req: kit.AgentActionReq) -> kit.Age
 end
 
 fn registerInputAgent(ctrl: InputController)
-    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
-        id: ctrl.id,
-        component: "input",
-        label: ctrl.label,
-        role: "textbox",
-        sensitive: ctrl.sensitive,
-        disabled: ctrl.disabled.peek(),
-        readState: do
-            rawVal = ctrl.peekValue()
-            [
-                "value": kit.redactValue(ctrl.sensitive, rawVal),
-                "type": ctrl.inputType,
-                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
-                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
-            ]
-        end,
-        actions: [
-            kit.ActionSpec { name: "setValue", description: "Set input value", paramNames: ["value"] },
-            kit.ActionSpec { name: "clear", description: "Clear input value", paramNames: [] },
-        ],
-        perform: do |req: kit.AgentActionReq|
-            performInputAction(ctrl, req)
-        end,
-    })
+    kit.registerAgentLazy(do
+        kit.PrimitiveNodeInfo {
+            id: ctrl.id,
+            component: "input",
+            label: ctrl.label,
+            role: "textbox",
+            sensitive: ctrl.sensitive,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                rawVal = ctrl.peekValue()
+                [
+                    "value": kit.redactValue(ctrl.sensitive, rawVal),
+                    "type": ctrl.inputType,
+                    "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                    "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                ]
+            end,
+            actions: [
+                kit.ActionSpec { name: "setValue", description: "Set input value", paramNames: ["value"] },
+                kit.ActionSpec { name: "clear", description: "Clear input value", paramNames: [] },
+            ],
+            perform: do |req: kit.AgentActionReq|
+                performInputAction(ctrl, req)
+            end,
+        }
+    end)
 end
 
 export type InputProps = {
@@ -191,9 +199,9 @@ export type InputProps = {
     name: String = ""
     type: String = "text"
     defaultValue: String = ""
-    value: Option<ui.Signal<String>> = None
-    controlledValue: Option<() -> String> = None
-    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     placeholder: String = ""
     disabled: Bool = false
     readOnly: Bool = false
@@ -274,7 +282,7 @@ export fn Root(props: InputProps) ! {Ui}
                 type: props.type,
                 defaultValue: initVal,
                 value: props.value,
-                controlledValue: props.controlledValue,
+                bind: props.bind,
                 onValueChange: props.onValueChange,
                 placeholder: props.placeholder,
                 disabled: effDis,
@@ -352,19 +360,22 @@ export fn Root(props: InputProps) ! {Ui}
         }
     end
 
-    cbs = kit.PartCallbacks {
-        onClick: None,
-        onKeyDown: Some(do |ev: bt.KeyEvent|
-            ctrl.handleKeyDown(ev)
-        end),
-        onInput: Some(do |nextVal: String|
-            _ = ctrl.setValue(nextVal, "input", bt.InputSource.Keyboard)
-        end),
-        readAttrs: Some(buildAttrs),
-        focusable: not effDis,
-        scopeId: "",
-    }
-
-    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    kit.emitVoidLazy(
+        buildAttrs(),
+        do
+            kit.PartCallbacks {
+                onClick: None,
+                onKeyDown: Some(do |ev: bt.KeyEvent|
+                    ctrl.handleKeyDown(ev)
+                end),
+                onInput: Some(do |nextVal: String|
+                    _ = ctrl.setValue(nextVal, "input", bt.InputSource.Keyboard)
+                end),
+                readAttrs: Some(buildAttrs),
+                focusable: not effDis,
+                scopeId: "",
+            }
+        end,
+    )
     registerInputAgent(ctrl)
 end
