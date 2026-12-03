@@ -468,6 +468,7 @@ export type NavMenuRootProps = {
     closeDelay: Int = 150
     keepMounted: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -502,6 +503,7 @@ export fn Root(
         slot: "navigation-menu-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "navigation",
         ariaLabel: props.ariaLabel,
         orientation: bt.orientationName(ctrl.orientation),
@@ -516,6 +518,7 @@ end
 
 export type NavMenuListProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -529,6 +532,7 @@ export fn List(
         slot: "navigation-menu-list",
         id: "{ctrl.id}-list",
         className: props.class,
+        style: props.style,
         role: "list",
         orientation: bt.orientationName(ctrl.orientation),
         testId: props.testId,
@@ -542,6 +546,7 @@ end
 export type NavMenuItemProps = {
     value: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -560,6 +565,7 @@ export fn Item(
         slot: "navigation-menu-item",
         id: "{ctrl.id}-item-{val}",
         className: props.class,
+        style: props.style,
         open: ctrl.isItemOpen(val),
         testId: props.testId,
         extraAttrs: [("data-value", val)],
@@ -574,6 +580,7 @@ export type NavMenuTriggerProps = {
     value: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -591,6 +598,7 @@ fn buildNavTriggerAttrs(
         slot: "navigation-menu-trigger",
         id: trigId,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaControls: cid,
@@ -655,6 +663,7 @@ end
 export type NavMenuContentProps = {
     value: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -671,6 +680,7 @@ fn buildNavContentAttrs(
         slot: "navigation-menu-content",
         id: cid,
         className: props.class,
+        style: props.style,
         ariaLabelledBy: trigId,
         open: openNow,
         startingStyle: openNow and ctrl.presence.isStartingStyle(),
@@ -721,6 +731,7 @@ export type NavMenuLinkProps = {
     closeOnSelect: Bool = true
     onSelect: () -> Unit = kit.noop
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -741,6 +752,7 @@ fn buildNavLinkAttrs(
         slot: "navigation-menu-link",
         id: linkId,
         className: props.class,
+        style: props.style,
         role: "link",
         ariaLabel: props.ariaLabel,
         ariaDisabled: props.disabled,
@@ -793,6 +805,7 @@ end
 
 export type NavMenuViewportProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -805,6 +818,7 @@ fn buildNavViewportAttrs(
         slot: "navigation-menu-viewport",
         id: ctrl.viewportId,
         className: props.class,
+        style: props.style,
         open: ctrl.isOpen(),
         startingStyle: ctrl.presence.isStartingStyle(),
         endingStyle: ctrl.presence.isEndingStyle(),
@@ -845,6 +859,7 @@ end
 
 export type NavMenuIndicatorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -864,6 +879,7 @@ fn buildNavIndicatorAttrs(
         slot: "navigation-menu-indicator",
         id: "{ctrl.id}-indicator",
         className: props.class,
+        style: props.style,
         ariaHidden: true,
         open: ctrl.isOpen(),
         orientation: bt.orientationName(ctrl.orientation),

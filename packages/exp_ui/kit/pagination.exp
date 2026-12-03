@@ -296,6 +296,7 @@ export type PaginationRootProps = {
     boundaryCount: Int = 1
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -330,6 +331,7 @@ export fn Root(
         slot: "pagination",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "navigation",
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
@@ -344,6 +346,7 @@ end
 
 export type PaginationListProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -357,6 +360,7 @@ export fn List(
         slot: "pagination-list",
         id: "{ctrl.id}-list",
         className: props.class,
+        style: props.style,
         testId: props.testId,
     }
     kit.emitChildren(attrs, do
@@ -368,6 +372,7 @@ end
 export type PaginationStepProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -383,6 +388,7 @@ fn buildPaginationStepAttrs(
         slot: slot,
         id: bid,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaDisabled: isDis,
@@ -464,6 +470,7 @@ end
 export type PaginationItemProps = {
     page: Int
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -485,6 +492,7 @@ fn buildPaginationItemAttrs(
         slot: "pagination-item",
         id: iid,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaDisabled: isDis,
@@ -532,6 +540,7 @@ end
 
 export type PaginationEllipsisProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -541,6 +550,7 @@ export fn Ellipsis(props: PaginationEllipsisProps) ! {Ui, PaginationScope}
         tag: "span",
         slot: "pagination-ellipsis",
         className: props.class,
+        style: props.style,
         ariaHidden: true,
         testId: props.testId,
     }

@@ -24,9 +24,11 @@ Ui_Prop :: struct {
 }
 
 Style_Entry :: struct {
-	css_name:  string,
-	prop:      Ui_Prop,
-	is_string: bool,
+	field_name:  string,
+	css_name:    string,
+	prop:        Ui_Prop,
+	is_string:   bool,
+	is_css_vars: bool,
 }
 
 Match_Arm_IR :: struct {
@@ -75,6 +77,7 @@ Ui_Node :: struct {
 	disabled_prop: Ui_Prop,
 	onclick_prop:  Ui_Prop,
 	oninput_prop:  Ui_Prop,
+	style_prop:    Ui_Prop,
 	styles:        []Style_Entry,
 	decorative:    bool,
 	ec_idx:        int,
@@ -129,6 +132,7 @@ Ui_Comp_IR :: struct {
 	uses_reactive:  bool,
 	uses_reconcile: bool,
 	uses_ui_effect: bool,
+	uses_style_fmt: bool,
 	path_counter:   u32,
 }
 
@@ -1237,7 +1241,7 @@ analyze_component :: proc(ctx: ^m.Context, fv: m.Fn_Decl_View) -> (Ui_Comp_IR, b
 		if nd, is_ui := parse_ui_stmt(ctx, &ir, stmt, fv.name, "", nil); is_ui {
 			append(&roots, nd)
 		} else {
-			append(&ir.setup_stmts, m.ast_node_source(ctx, stmt))
+			append(&ir.setup_stmts, fold_style_merges_in_subtree_src(ctx, stmt))
 		}
 	}
 	if len(roots) == 0 {
@@ -1273,6 +1277,27 @@ parse_prop :: proc(
 		p.static_val = "true" if m.ast_get(ctx, val).int_val != 0 else "false"
 		return p
 	}
+	if fname == "class" {
+		fr := try_fold_style_merge_call(ctx, val)
+		if fr.matched {
+			if fr.all_static {
+				p.is_static = true
+				p.static_val = fr.static_val
+				p.raw_src = fr.rewritten_src
+				return p
+			}
+			if fr.changed {
+				p.raw_src = fr.rewritten_src
+			}
+		} else if s_val, is_stat := ui_extract_static_class_str(ctx, val); is_stat {
+			p.is_static = true
+			p.static_val = s_val
+			p.raw_src = ui_quote_str(ctx, s_val)
+			return p
+		} else {
+			p.raw_src = fold_style_merges_in_subtree_src(ctx, val)
+		}
+	}
 	scan_expr_reactivity(ctx, ir, val, &p.is_reactive, &p.erased_mask, sel_local)
 	if p.is_reactive {
 		ir.uses_reactive = true
@@ -1304,15 +1329,39 @@ camel_to_kebab :: proc(s: string, alloc := context.allocator) -> string {
 	return string(out[:])
 }
 
+is_style_string_type_name :: proc(name: string) -> bool {
+	switch name {
+	case "String", "Color", "Length", "Shadow", "FontFamily", "FontSize",
+		"FontWeight", "Motion", "Breakpoint", "Radius", "Spacing":
+		return true
+	}
+	return false
+}
+
 parse_style_props :: proc(
 	ctx: ^m.Context,
 	ir: ^Ui_Comp_IR,
 	rec: m.Node_Ref,
 	sel_local: string,
-) -> []Style_Entry {
+) -> (Ui_Prop, []Style_Entry) {
 	sref, ok := find_record_field(ctx, rec, "style")
-	if !ok || !m.ast_valid(ctx, sref) || m.ast_kind(ctx, sref) != .Record_Lit {
-		return nil
+	if !ok || !m.ast_valid(ctx, sref) {
+		return {}, nil
+	}
+	sp := Ui_Prop{
+		present = true,
+		ref     = sref,
+		raw_src = m.ast_node_source(ctx, sref),
+	}
+	scan_expr_reactivity(ctx, ir, sref, &sp.is_reactive, &sp.erased_mask, sel_local)
+	if sp.is_reactive {
+		ir.uses_reactive = true
+		ir.uses_ui_effect = true
+	}
+	if m.ast_kind(ctx, sref) != .Record_Lit {
+		ir.uses_style_fmt = true
+		ir.uses_ui_effect = true
+		return sp, nil
 	}
 	out := make([dynamic]Style_Entry, ctx.arena)
 	for fc in m.ast_children(ctx, sref) {
@@ -1324,7 +1373,9 @@ parse_style_props :: proc(
 			continue
 		}
 		val := fch[0]
-		css_name := camel_to_kebab(m.ast_text(ctx, fc), ctx.arena)
+		fname := m.ast_text(ctx, fc)
+		is_cv := fname == "cssVars"
+		css_name := "cssVars" if is_cv else camel_to_kebab(fname, ctx.arena)
 		p := Ui_Prop{
 			present = true,
 			ref     = val,
@@ -1341,8 +1392,10 @@ parse_style_props :: proc(
 			p.static_val = p.raw_src
 			is_str = false
 		} else {
-			if tv, tok := m.sema_node_type(ctx, val); tok {
-				is_str = tv.is_string || tv.name == "String"
+			if is_cv {
+				is_str = true
+			} else if tv, tok := m.sema_node_type(ctx, val); tok {
+				is_str = tv.is_string || is_style_string_type_name(tv.name)
 			}
 			scan_expr_reactivity(ctx, ir, val, &p.is_reactive, &p.erased_mask, sel_local)
 			if p.is_reactive {
@@ -1350,9 +1403,15 @@ parse_style_props :: proc(
 				ir.uses_ui_effect = true
 			}
 		}
-		append(&out, Style_Entry{css_name = css_name, prop = p, is_string = is_str})
+		append(&out, Style_Entry{
+			field_name  = fname,
+			css_name    = css_name,
+			prop        = p,
+			is_string   = is_str,
+			is_css_vars = is_cv,
+		})
 	}
-	return out[:]
+	return sp, out[:]
 }
 
 parse_ui_stmt :: proc(
@@ -1389,7 +1448,7 @@ parse_ui_stmt :: proc(
 			ast_ref    = ref,
 			src_loc    = node_src_loc(ctx, ref),
 			debug_path = next_debug_path(ctx, ir, parent_path, "comp"),
-			raw_src    = m.ast_node_source(ctx, ref),
+			raw_src    = fold_style_merges_in_subtree_src(ctx, ref),
 		}
 		return nd, true
 	}
@@ -1458,7 +1517,7 @@ parse_ui_element :: proc(
 	nd.disabled_prop = parse_prop(ctx, ir, rec, "disabled", sel_local)
 	nd.onclick_prop = parse_prop(ctx, ir, rec, "onClick", sel_local)
 	nd.oninput_prop = parse_prop(ctx, ir, rec, "onInput", sel_local)
-	nd.styles = parse_style_props(ctx, ir, rec, sel_local)
+	nd.style_prop, nd.styles = parse_style_props(ctx, ir, rec, sel_local)
 	if dec_ref, dok := find_record_field(ctx, rec, "decorative"); dok {
 		nd.decorative = m.ast_kind(ctx, dec_ref) == .Lit_Bool && m.ast_get(ctx, dec_ref).int_val != 0
 	}
@@ -1482,6 +1541,7 @@ parse_ui_element :: proc(
 			if m.ast_kind(ctx, nref) == .Lit_String {
 				tnd.text_is_stat = true
 				tnd.text_static = m.ast_text(ctx, nref)
+				tnd.text_src = m.ast_node_source(ctx, nref)
 			} else {
 				tnd.text_src = m.ast_node_source(ctx, nref)
 			}
@@ -1563,7 +1623,7 @@ make_text_or_raw_node :: proc(
 	nd.kind = .Raw_Stmt
 	nd.ast_ref = ref
 	nd.src_loc = node_src_loc(ctx, ref)
-	nd.raw_src = m.ast_node_source(ctx, ref)
+	nd.raw_src = fold_style_merges_in_subtree_src(ctx, ref)
 	return nd
 }
 
@@ -1859,11 +1919,11 @@ parse_ui_for :: proc(
 				ast_ref    = s,
 				src_loc    = node_src_loc(ctx, s),
 				debug_path = next_debug_path(ctx, ir, nd.debug_path, "comp"),
-				raw_src    = m.ast_node_source(ctx, s),
+				raw_src    = fold_style_merges_in_subtree_src(ctx, s),
 			}
 			nd.row_node = cnd
 		} else {
-			append(&loop_stmts, m.ast_node_source(ctx, s))
+			append(&loop_stmts, fold_style_merges_in_subtree_src(ctx, s))
 		}
 	}
 	nd.loop_stmts = loop_stmts[:]

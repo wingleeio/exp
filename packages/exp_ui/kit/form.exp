@@ -368,6 +368,7 @@ export type FormRootProps<t> = {
     initialValues: Map<String, String> = [:]
     validate: (Map<String, String>) -> Map<String, String> = noopFormValidate
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -420,6 +421,7 @@ export fn Root<t>(
         slot: "form",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "form",
         ariaLabel: props.ariaLabel,
         testId: props.testId,
@@ -444,6 +446,7 @@ export type RawFormRootProps = {
     validate: (Map<String, String>) -> Map<String, String> = noopFormValidate
     onSubmit: (Map<String, String>, FormController) -> Unit = noopFormSubmit
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -473,6 +476,7 @@ export fn RawRoot(
         slot: "form",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "form",
         ariaLabel: props.ariaLabel,
         testId: props.testId,
@@ -494,6 +498,7 @@ export type SubmitProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -533,6 +538,7 @@ export fn Submit(
             slot: "form-submit",
             id: sid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,

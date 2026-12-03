@@ -514,6 +514,7 @@ export type CropperRootProps = {
     onZoomChange: (Float, bt.ChangeDetails<String>) -> Unit = kit.noopChangeFloat
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -556,6 +557,7 @@ export fn Root(
         slot: "image-cropper",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "application",
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
@@ -570,6 +572,7 @@ end
 
 export type CropperCanvasProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -583,6 +586,7 @@ export fn Canvas(
         slot: "image-cropper-canvas",
         id: "{ctrl.id}-canvas",
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: [("data-zoom", "{ctrl.zoom():.2}")],
     }
@@ -591,6 +595,7 @@ end
 
 export type CropperSelectionProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -617,6 +622,7 @@ export fn Selection(
             slot: "image-cropper-selection",
             id: "{ctrl.id}-selection",
             className: props.class,
+            style: props.style,
             role: "region",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -647,6 +653,7 @@ end
 export type CropperHandleProps = {
     edge: CropHandle
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -661,6 +668,7 @@ export fn Handle(props: CropperHandleProps) ! {Ui, CropperScope}
             slot: "image-cropper-handle",
             id: "{ctrl.id}-handle-{hName}",
             className: props.class,
+            style: props.style,
             role: "slider",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,

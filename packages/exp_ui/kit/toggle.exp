@@ -444,6 +444,7 @@ export type ToggleProps = {
     onPressedChange: (Bool, bt.ChangeDetails<String>) -> Unit = kit.noopChangeBool
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     controller: Option<ToggleController> = None
@@ -501,6 +502,7 @@ export fn Root(props: ToggleProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
                 slot: "toggle",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: "button",
                 ariaLabel: props.ariaLabel,
                 ariaPressed: Some(isP),
@@ -596,6 +598,7 @@ export type ToggleGroupProps = {
     loopFocus: Bool = true
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     controller: Option<ToggleGroupController> = None
@@ -631,6 +634,7 @@ export fn ToggleGroup(
             slot: "toggle-group",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "group",
             ariaLabel: props.ariaLabel,
             disabled: ctrl.disabled.get(),

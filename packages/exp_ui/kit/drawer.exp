@@ -883,6 +883,7 @@ export type TriggerProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -902,6 +903,7 @@ export fn Trigger(
                 slot: "drawer-trigger",
                 id: trigId,
                 className: props.class,
+                style: props.style,
                 role: "button",
                 ariaLabel: props.ariaLabel,
                 ariaControls: core.contentId,
@@ -946,6 +948,7 @@ end
 
 export type BackdropProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -961,6 +964,7 @@ export fn Backdrop(props: BackdropProps) ! {Ui, DrawerScope}
                 slot: "drawer-backdrop",
                 id: "{core.id}-backdrop",
                 className: props.class,
+                style: props.style,
                 ariaHidden: true,
                 open: core.isOpen(),
                 startingStyle: core.presence.isStartingStyle(),
@@ -990,6 +994,7 @@ end
 
 export type ContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1016,6 +1021,7 @@ export fn Content(
                 slot: "drawer-content",
                 id: core.contentId,
                 className: props.class,
+                style: props.style,
                 role: "dialog",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
@@ -1071,6 +1077,7 @@ end
 export type HandleProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1098,6 +1105,7 @@ export fn Handle(props: HandleProps) ! {Ui, DrawerScope}
                 slot: "drawer-handle",
                 id: hid,
                 className: props.class,
+                style: props.style,
                 role: if interactive then "button" else "" end,
                 ariaLabel: props.ariaLabel,
                 ariaHidden: not interactive,
@@ -1139,6 +1147,7 @@ end
 
 export type TitleProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1154,6 +1163,7 @@ export fn Title(
             slot: "drawer-title",
             id: core.titleId,
             className: props.class,
+            style: props.style,
             testId: props.testId,
         }
         if kit.hasAgentHook() then
@@ -1181,6 +1191,7 @@ end
 
 export type DescriptionProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1196,6 +1207,7 @@ export fn Description(
             slot: "drawer-description",
             id: core.descriptionId,
             className: props.class,
+            style: props.style,
             testId: props.testId,
         }
         kit.emitChildren(attrs, do children() end)
@@ -1211,6 +1223,7 @@ export type CloseProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1230,6 +1243,7 @@ export fn Close(
             slot: "drawer-close",
             id: cid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: props.disabled,

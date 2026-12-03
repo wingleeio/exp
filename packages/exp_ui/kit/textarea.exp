@@ -283,6 +283,7 @@ export type TextareaProps = {
     submitShortcut: TextareaSubmitShortcut = TextareaSubmitShortcut.None
     onSubmit: (String) -> Unit = defaultTextareaSubmit
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     controller: Option<TextareaController> = None
@@ -427,6 +428,7 @@ export fn Root(props: TextareaProps) ! {Ui}
             slot: "textarea",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "textbox",
             ariaLabel: props.ariaLabel,
             ariaLabelledBy: lblBy,

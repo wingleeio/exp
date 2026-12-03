@@ -79,7 +79,13 @@ handle_ui_component :: proc(ctx: ^m.Context) {
 	}
 	ui_mode := m.target_cfg(ctx, "ui", "")
 	if len(ui_mode) == 0 {
-		ui_mode = "aether" if m.target_is_c(ctx) else "web"
+		if m.target_is_c(ctx) {
+			ui_mode = "aether"
+		} else if m.target_emit_js(ctx) {
+			ui_mode = "web"
+		} else {
+			ui_mode = "headless"
+		}
 	}
 	ui_debug := m.target_cfg_bool(ctx, "ui_debug", false)
 	if ui_mode == "ssr" {
@@ -245,6 +251,22 @@ emit_fn_header :: proc(cb: ^m.Code_Builder, ctx: ^m.Context, fv: m.Fn_Decl_View)
 		if len(rs) > 0 {
 			m.cb_str(cb, " -> ")
 			m.cb_str(cb, rs)
+		}
+	}
+	if m.ast_valid(ctx, fv.eff_row) {
+		es := strings.trim_space(m.ast_node_source(ctx, fv.eff_row))
+		if len(es) > 0 {
+			m.cb_str(cb, " ! ")
+			m.cb_str(cb, es)
+		}
+	}
+	if len(fv.constraints) > 0 {
+		m.cb_str(cb, " where ")
+		for c, i in fv.constraints {
+			if i > 0 {
+				m.cb_str(cb, ", ")
+			}
+			m.cb_str(cb, strings.trim_space(m.ast_node_source(ctx, c)))
 		}
 	}
 	m.cb_byte(cb, '\n')

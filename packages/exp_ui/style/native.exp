@@ -1,0 +1,914 @@
+-- exp/ui/style/native: Portable utility lowering into typed Aether/native layout,
+-- paint, and state-rule properties — zero HTML attributes or CSS parsing required.
+
+import mg = "./merge"
+import tk = "./tokens"
+import st = "./states"
+
+export struct NativeStateRule
+    stateBit: Int
+    opacity: Option<Float>
+    bgToken: Option<String>
+    fgToken: Option<String>
+    borderToken: Option<String>
+    scale: Option<Float>
+    ringWidthPx: Option<Float>
+end
+
+export struct NativeStyle
+    display: String
+    flexDirection: String
+    alignItems: String
+    justifyContent: String
+    gapPx: Float
+    padTopPx: Float
+    padRightPx: Float
+    padBottomPx: Float
+    padLeftPx: Float
+    marginTopPx: Float
+    marginRightPx: Float
+    marginBottomPx: Float
+    marginLeftPx: Float
+    widthPx: Option<Float>
+    widthPct: Option<Float>
+    widthFull: Bool
+    maxWidthPx: Option<Float>
+    heightPx: Option<Float>
+    heightFull: Bool
+    radiusPx: Float
+    radiusFull: Bool
+    bgToken: Option<String>
+    fgToken: Option<String>
+    borderToken: Option<String>
+    borderWidthPx: Float
+    opacity: Float
+    fontSizePx: Float
+    fontWeight: Int
+    shadowLevel: Int
+    ringWidthPx: Float
+    stateRules: List<NativeStateRule>
+    unsupported: List<String>
+end
+
+export struct ResolvedNativeStyle
+    display: String
+    flexDirection: String
+    alignItems: String
+    justifyContent: String
+    gapPx: Float
+    padTopPx: Float
+    padRightPx: Float
+    padBottomPx: Float
+    padLeftPx: Float
+    marginTopPx: Float
+    marginRightPx: Float
+    marginBottomPx: Float
+    marginLeftPx: Float
+    widthPx: Option<Float>
+    widthPct: Option<Float>
+    widthFull: Bool
+    maxWidthPx: Option<Float>
+    heightPx: Option<Float>
+    heightFull: Bool
+    radiusPx: Float
+    radiusFull: Bool
+    bgColor: Option<String>
+    fgColor: Option<String>
+    borderColor: Option<String>
+    borderWidthPx: Float
+    opacity: Float
+    scale: Float
+    fontSizePx: Float
+    fontWeight: Int
+    shadowLevel: Int
+    ringWidthPx: Float
+end
+
+struct NativeBuilder
+    mut display: String
+    mut flexDirection: String
+    mut alignItems: String
+    mut justifyContent: String
+    mut gapPx: Float
+    mut padTopPx: Float
+    mut padRightPx: Float
+    mut padBottomPx: Float
+    mut padLeftPx: Float
+    mut marginTopPx: Float
+    mut marginRightPx: Float
+    mut marginBottomPx: Float
+    mut marginLeftPx: Float
+    mut widthPx: Option<Float>
+    mut widthPct: Option<Float>
+    mut widthFull: Bool
+    mut maxWidthPx: Option<Float>
+    mut heightPx: Option<Float>
+    mut heightFull: Bool
+    mut radiusPx: Float
+    mut radiusFull: Bool
+    mut bgToken: Option<String>
+    mut fgToken: Option<String>
+    mut borderToken: Option<String>
+    mut borderWidthPx: Float
+    mut opacity: Float
+    mut fontSizePx: Float
+    mut fontWeight: Int
+    mut shadowLevel: Int
+    mut ringWidthPx: Float
+    mut stateRules: List<NativeStateRule>
+    mut unsupported: List<String>
+end
+
+fn splitWs(s: String) -> List<String>
+    bs = s.toBytes()
+    n = bs.len()
+    out: List<String> = []
+    i = 0
+    while i < n do
+        while i < n do
+            b = bs.get(i).unwrapOr(0)
+            if b == 32 or b == 9 or b == 10 or b == 13 then
+                i = i + 1
+            else
+                break
+            end
+        end
+        start = i
+        while i < n do
+            b = bs.get(i).unwrapOr(0)
+            if b == 32 or b == 9 or b == 10 or b == 13 then
+                break
+            else
+                i = i + 1
+            end
+        end
+        if i > start then
+            out = out.push(String.fromBytes(bs.slice(start, i)))
+        end
+    end
+    out
+end
+
+fn splitModsAndBase(tok: String) -> (List<String>, String)
+    bs = tok.toBytes()
+    n = bs.len()
+    mods: List<String> = []
+    depth = 0
+    segStart = 0
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(0)
+        if b == 91 or b == 40 then
+            depth = depth + 1
+        else if (b == 93 or b == 41) and depth > 0 then
+            depth = depth - 1
+        else if b == 58 and depth == 0 then
+            if i > segStart then
+                mods = mods.push(String.fromBytes(bs.slice(segStart, i)))
+            end
+            segStart = i + 1
+        end
+        i = i + 1
+    end
+    base = if segStart > 0 then String.fromBytes(bs.slice(segStart, n)) else tok end
+    if base.startsWith("!") then
+        base = base.slice(1, base.len())
+    end
+    (mods, base)
+end
+
+fn spacingPx(val: String) -> Option<Float>
+    if val == "0" then return Some(0.0) end
+    if val == "px" then return Some(1.0) end
+    if val.startsWith("[") and val.endsWith("]") and val.len() >= 3 then
+        inner = val.slice(1, val.len() - 1)
+        return Some(tk.parsePxValue(inner))
+    end
+    match val.toFloat() with
+        Some(f) then Some(f * 4.0)
+        None then None
+    end
+end
+
+fn parseFractionPct(val: String) -> Option<Float>
+    match val.indexOf("/") with
+        Some(idx) then
+            match val.slice(0, idx).toFloat() with
+                Some(num) then
+                    match val.slice(idx + 1, val.len()).toFloat() with
+                        Some(den) if den > 0.0 then Some((num / den) * 100.0)
+                        _ then None
+                    end
+                None then None
+            end
+        None then None
+    end
+end
+
+fn radiusScalePx(rest: String) -> Option<Float>
+    if rest == "none" then return Some(0.0) end
+    if rest == "sm" then return Some(2.0) end
+    if rest == "md" then return Some(6.0) end
+    if rest == "lg" then return Some(8.0) end
+    if rest == "xl" then return Some(12.0) end
+    if rest == "2xl" then return Some(16.0) end
+    if rest == "3xl" then return Some(24.0) end
+    if rest == "theme" then return Some(-1.0) end
+    if rest.startsWith("[") and rest.endsWith("]") and rest.len() >= 3 then
+        return Some(tk.parsePxValue(rest.slice(1, rest.len() - 1)))
+    end
+    None
+end
+
+fn fontSizeScalePx(rest: String) -> Option<Float>
+    base = match rest.indexOf("/") with
+        Some(idx) then rest.slice(0, idx)
+        None then rest
+    end
+    if base == "xs" then return Some(12.0) end
+    if base == "sm" then return Some(14.0) end
+    if base == "base" then return Some(16.0) end
+    if base == "lg" then return Some(18.0) end
+    if base == "xl" then return Some(20.0) end
+    if base == "2xl" then return Some(24.0) end
+    if base == "3xl" then return Some(30.0) end
+    if base == "4xl" then return Some(36.0) end
+    if base.startsWith("[") and base.endsWith("]") and base.len() >= 3 then
+        inner = base.slice(1, base.len() - 1)
+        if inner.endsWith("px") or inner.endsWith("rem") or inner.endsWith("em") or inner.endsWith("pt") then
+            return Some(tk.parsePxValue(inner))
+        end
+    end
+    None
+end
+
+fn fontWeightVal(rest: String) -> Option<Int>
+    if rest == "thin" then return Some(100) end
+    if rest == "extralight" then return Some(200) end
+    if rest == "light" then return Some(300) end
+    if rest == "normal" then return Some(400) end
+    if rest == "medium" then return Some(500) end
+    if rest == "semibold" then return Some(600) end
+    if rest == "bold" then return Some(700) end
+    if rest == "extrabold" then return Some(800) end
+    if rest == "black" then return Some(900) end
+    None
+end
+
+fn maxWidthScalePx(rest: String) -> Option<Float>
+    if rest == "xs" then return Some(320.0) end
+    if rest == "sm" then return Some(384.0) end
+    if rest == "md" then return Some(448.0) end
+    if rest == "lg" then return Some(512.0) end
+    if rest == "xl" then return Some(576.0) end
+    if rest == "2xl" then return Some(672.0) end
+    if rest == "3xl" then return Some(768.0) end
+    if rest == "4xl" then return Some(896.0) end
+    if rest.startsWith("[") and rest.endsWith("]") and rest.len() >= 3 then
+        return Some(tk.parsePxValue(rest.slice(1, rest.len() - 1)))
+    end
+    None
+end
+
+fn normalizeColorToken(val: String) -> String
+    if val.startsWith("[") and val.endsWith("]") and val.len() >= 3 then
+        return val.slice(1, val.len() - 1)
+    end
+    match val.indexOf("/") with
+        Some(idx) then val.slice(0, idx)
+        None then val
+    end
+end
+
+fn isPortableMetaUtil(u: String) -> Bool
+    u == "relative" or u == "absolute" or u == "fixed" or u == "sticky" or u == "static" or
+    u.startsWith("inset-") or u.startsWith("top-") or u.startsWith("right-") or
+    u.startsWith("bottom-") or u.startsWith("left-") or u.startsWith("z-") or
+    u.startsWith("overflow-") or u == "transition" or u.startsWith("transition-") or
+    u.startsWith("duration-") or u.startsWith("ease-") or u.startsWith("delay-") or
+    u.startsWith("cursor-") or u.startsWith("pointer-events-") or
+    u == "select-none" or u == "select-text" or u == "select-auto" or
+    u == "flex-1" or u == "flex-auto" or u == "flex-none" or u == "flex-wrap" or
+    u == "flex-nowrap" or u == "grow" or u == "shrink" or u == "shrink-0" or
+    u == "text-left" or u == "text-center" or u == "text-right" or u == "truncate" or
+    u == "outline-none" or u.startsWith("ring-offset-") or u.startsWith("ring-")
+end
+
+fn applyBaseUtil(b: NativeBuilder, rawTok: String, u: String)
+    -- Display
+    if u == "flex" or u == "inline-flex" or u == "block" or u == "inline-block" or u == "hidden" then
+        b.display = u
+        return ()
+    end
+    -- Flex direction & alignment
+    if u == "flex-row" or u == "flex-col" or u == "flex-row-reverse" or u == "flex-col-reverse" then
+        b.flexDirection = u
+        return ()
+    end
+    if u == "items-start" or u == "items-center" or u == "items-end" or u == "items-stretch" or u == "items-baseline" then
+        b.alignItems = u.slice(6, u.len())
+        return ()
+    end
+    if u == "justify-start" or u == "justify-center" or u == "justify-end" or
+       u == "justify-between" or u == "justify-around" or u == "justify-evenly" then
+        b.justifyContent = u.slice(8, u.len())
+        return ()
+    end
+    -- Gap
+    if u.startsWith("gap-") and not u.startsWith("gap-x-") and not u.startsWith("gap-y-") then
+        match spacingPx(u.slice(4, u.len())) with
+            Some(v) then
+                b.gapPx = v
+                return ()
+            None then ()
+        end
+    end
+    -- Padding
+    if u.startsWith("p-") then
+        match spacingPx(u.slice(2, u.len())) with
+            Some(v) then
+                b.padTopPx = v
+                b.padRightPx = v
+                b.padBottomPx = v
+                b.padLeftPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("px-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.padLeftPx = v
+                b.padRightPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("py-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.padTopPx = v
+                b.padBottomPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("pt-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.padTopPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("pr-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.padRightPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("pb-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.padBottomPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("pl-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.padLeftPx = v
+                return ()
+            None then ()
+        end
+    end
+    -- Margin
+    if u.startsWith("m-") then
+        match spacingPx(u.slice(2, u.len())) with
+            Some(v) then
+                b.marginTopPx = v
+                b.marginRightPx = v
+                b.marginBottomPx = v
+                b.marginLeftPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("mx-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.marginLeftPx = v
+                b.marginRightPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("my-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.marginTopPx = v
+                b.marginBottomPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("mt-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.marginTopPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("mr-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.marginRightPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("mb-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.marginBottomPx = v
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("ml-") then
+        match spacingPx(u.slice(3, u.len())) with
+            Some(v) then
+                b.marginLeftPx = v
+                return ()
+            None then ()
+        end
+    end
+    -- Width / Height / Size / Max-Width
+    if u == "w-full" then
+        b.widthFull = true
+        return ()
+    end
+    if u == "h-full" then
+        b.heightFull = true
+        return ()
+    end
+    if u.startsWith("w-") then
+        rest = u.slice(2, u.len())
+        match parseFractionPct(rest) with
+            Some(pct) then
+                b.widthPct = Some(pct)
+                return ()
+            None then ()
+        end
+        match spacingPx(rest) with
+            Some(v) then
+                b.widthPx = Some(v)
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("h-") then
+        match spacingPx(u.slice(2, u.len())) with
+            Some(v) then
+                b.heightPx = Some(v)
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("size-") then
+        match spacingPx(u.slice(5, u.len())) with
+            Some(v) then
+                b.widthPx = Some(v)
+                b.heightPx = Some(v)
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("max-w-") then
+        match maxWidthScalePx(u.slice(6, u.len())) with
+            Some(v) then
+                b.maxWidthPx = Some(v)
+                return ()
+            None then ()
+        end
+    end
+    -- Border Radius
+    if u == "rounded" then
+        b.radiusPx = 4.0
+        return ()
+    end
+    if u == "rounded-full" then
+        b.radiusFull = true
+        b.radiusPx = 9999.0
+        return ()
+    end
+    if u.startsWith("rounded-") then
+        match radiusScalePx(u.slice(8, u.len())) with
+            Some(v) then
+                b.radiusPx = v
+                return ()
+            None then ()
+        end
+    end
+    -- Border width & color
+    if u == "border" then
+        b.borderWidthPx = 1.0
+        return ()
+    end
+    if u == "border-0" then
+        b.borderWidthPx = 0.0
+        return ()
+    end
+    if u == "border-2" then
+        b.borderWidthPx = 2.0
+        return ()
+    end
+    if u == "border-4" then
+        b.borderWidthPx = 4.0
+        return ()
+    end
+    if u == "border-8" then
+        b.borderWidthPx = 8.0
+        return ()
+    end
+    if u.startsWith("border-") then
+        rest = u.slice(7, u.len())
+        if rest != "solid" and rest != "dashed" and rest != "dotted" and rest != "none" then
+            b.borderToken = Some(normalizeColorToken(rest))
+            return ()
+        end
+        return ()
+    end
+    -- Ring width
+    if u == "ring" then
+        b.ringWidthPx = 3.0
+        return ()
+    end
+    if u == "ring-0" then
+        b.ringWidthPx = 0.0
+        return ()
+    end
+    if u == "ring-1" then
+        b.ringWidthPx = 1.0
+        return ()
+    end
+    if u == "ring-2" then
+        b.ringWidthPx = 2.0
+        return ()
+    end
+    if u == "ring-4" then
+        b.ringWidthPx = 4.0
+        return ()
+    end
+    -- Background color
+    if u.startsWith("bg-") then
+        rest = u.slice(3, u.len())
+        if rest.startsWith("gradient-") or rest.startsWith("linear-") or rest.startsWith("radial-") or rest.startsWith("[url(") then
+            b.unsupported = b.unsupported.push(rawTok)
+            return ()
+        end
+        b.bgToken = Some(normalizeColorToken(rest))
+        return ()
+    end
+    -- Text size or foreground color
+    if u.startsWith("text-") then
+        rest = u.slice(5, u.len())
+        if rest == "left" or rest == "center" or rest == "right" or rest == "justify" or rest == "wrap" or rest == "nowrap" then
+            return ()
+        end
+        match fontSizeScalePx(rest) with
+            Some(sz) then
+                b.fontSizePx = sz
+                return ()
+            None then ()
+        end
+        b.fgToken = Some(normalizeColorToken(rest))
+        return ()
+    end
+    -- Font weight
+    if u.startsWith("font-") then
+        rest = u.slice(5, u.len())
+        match fontWeightVal(rest) with
+            Some(w) then
+                b.fontWeight = w
+                return ()
+            None then return ()
+        end
+    end
+    -- Opacity
+    if u.startsWith("opacity-") then
+        match u.slice(8, u.len()).toInt() with
+            Some(pct) then
+                b.opacity = pct.toFloat() / 100.0
+                return ()
+            None then ()
+        end
+    end
+    -- Shadow
+    if u == "shadow-none" then
+        b.shadowLevel = 0
+        return ()
+    end
+    if u == "shadow-sm" or u == "shadow-xs" then
+        b.shadowLevel = 1
+        return ()
+    end
+    if u == "shadow" or u == "shadow-md" then
+        b.shadowLevel = 2
+        return ()
+    end
+    if u == "shadow-lg" then
+        b.shadowLevel = 3
+        return ()
+    end
+    if u == "shadow-xl" or u == "shadow-2xl" then
+        b.shadowLevel = 4
+        return ()
+    end
+    -- Portable no-op layout/interaction metadata
+    if isPortableMetaUtil(u) then
+        return ()
+    end
+    -- Anything else (CSS-only utilities like backdrop-blur, grid-cols, mix-blend, etc.)
+    b.unsupported = b.unsupported.push(rawTok)
+end
+
+fn upsertStateRule(
+    rules: List<NativeStateRule>,
+    bit: Int,
+    op: Option<Float>,
+    bg: Option<String>,
+    fg: Option<String>,
+    bd: Option<String>,
+    sc: Option<Float>,
+    rw: Option<Float>,
+) -> List<NativeStateRule>
+    out: List<NativeStateRule> = []
+    found = false
+    for r in rules do
+        if r.stateBit == bit then
+            found = true
+            out = out.push(NativeStateRule {
+                stateBit: bit,
+                opacity: if op.isSome() then op else r.opacity end,
+                bgToken: if bg.isSome() then bg else r.bgToken end,
+                fgToken: if fg.isSome() then fg else r.fgToken end,
+                borderToken: if bd.isSome() then bd else r.borderToken end,
+                scale: if sc.isSome() then sc else r.scale end,
+                ringWidthPx: if rw.isSome() then rw else r.ringWidthPx end,
+            })
+        else
+            out = out.push(r)
+        end
+    end
+    if not found then
+        out = out.push(NativeStateRule {
+            stateBit: bit,
+            opacity: op,
+            bgToken: bg,
+            fgToken: fg,
+            borderToken: bd,
+            scale: sc,
+            ringWidthPx: rw,
+        })
+    end
+    out
+end
+
+fn applyStateUtil(b: NativeBuilder, rawTok: String, bit: Int, u: String)
+    if u.startsWith("opacity-") then
+        match u.slice(8, u.len()).toInt() with
+            Some(pct) then
+                b.stateRules = upsertStateRule(b.stateRules, bit, Some(pct.toFloat() / 100.0), None, None, None, None, None)
+                return ()
+            None then ()
+        end
+    end
+    if u.startsWith("bg-") then
+        tok = normalizeColorToken(u.slice(3, u.len()))
+        b.stateRules = upsertStateRule(b.stateRules, bit, None, Some(tok), None, None, None, None)
+        return ()
+    end
+    if u.startsWith("text-") then
+        rest = u.slice(5, u.len())
+        if fontSizeScalePx(rest).isNone() then
+            tok = normalizeColorToken(rest)
+            b.stateRules = upsertStateRule(b.stateRules, bit, None, None, Some(tok), None, None, None)
+            return ()
+        end
+    end
+    if u.startsWith("border-") then
+        tok = normalizeColorToken(u.slice(7, u.len()))
+        b.stateRules = upsertStateRule(b.stateRules, bit, None, None, None, Some(tok), None, None)
+        return ()
+    end
+    if u.startsWith("scale-") then
+        match u.slice(6, u.len()).toInt() with
+            Some(pct) then
+                b.stateRules = upsertStateRule(b.stateRules, bit, None, None, None, None, Some(pct.toFloat() / 100.0), None)
+                return ()
+            None then ()
+        end
+    end
+    if u == "ring" then
+        b.stateRules = upsertStateRule(b.stateRules, bit, None, None, None, None, None, Some(3.0))
+        return ()
+    end
+    if u == "ring-0" or u == "ring-1" or u == "ring-2" or u == "ring-4" then
+        rw = u.slice(5, u.len()).toFloat().unwrapOr(0.0)
+        b.stateRules = upsertStateRule(b.stateRules, bit, None, None, None, None, None, Some(rw))
+        return ()
+    end
+    if isPortableMetaUtil(u) then
+        return ()
+    end
+    b.unsupported = b.unsupported.push(rawTok)
+end
+
+export fn compileToNativeWithStates(classes: String, customStates: List<st.StateMapping>) -> NativeStyle
+    merged = mg.merge([classes])
+    b = NativeBuilder {
+        display: "flex",
+        flexDirection: "flex-row",
+        alignItems: "stretch",
+        justifyContent: "start",
+        gapPx: 0.0,
+        padTopPx: 0.0,
+        padRightPx: 0.0,
+        padBottomPx: 0.0,
+        padLeftPx: 0.0,
+        marginTopPx: 0.0,
+        marginRightPx: 0.0,
+        marginBottomPx: 0.0,
+        marginLeftPx: 0.0,
+        widthPx: None,
+        widthPct: None,
+        widthFull: false,
+        maxWidthPx: None,
+        heightPx: None,
+        heightFull: false,
+        radiusPx: 0.0,
+        radiusFull: false,
+        bgToken: None,
+        fgToken: None,
+        borderToken: None,
+        borderWidthPx: 0.0,
+        opacity: 1.0,
+        fontSizePx: 14.0,
+        fontWeight: 400,
+        shadowLevel: 0,
+        ringWidthPx: 0.0,
+        stateRules: [],
+        unsupported: [],
+    }
+    for tok in splitWs(merged) do
+        (mods, base) = splitModsAndBase(tok)
+        if mods.len() == 0 then
+            applyBaseUtil(b, tok, base)
+        else
+            mask = 0
+            allPortable = true
+            for m in mods do
+                match st.resolveStateModifier(m, customStates) with
+                    Some(sm) if sm.portable then
+                        mask = mask | sm.nativeBit
+                    _ then
+                        allPortable = false
+                end
+            end
+            if allPortable and mask != 0 then
+                applyStateUtil(b, tok, mask, base)
+            else
+                b.unsupported = b.unsupported.push(tok)
+            end
+        end
+    end
+    NativeStyle {
+        display: b.display,
+        flexDirection: b.flexDirection,
+        alignItems: b.alignItems,
+        justifyContent: b.justifyContent,
+        gapPx: b.gapPx,
+        padTopPx: b.padTopPx,
+        padRightPx: b.padRightPx,
+        padBottomPx: b.padBottomPx,
+        padLeftPx: b.padLeftPx,
+        marginTopPx: b.marginTopPx,
+        marginRightPx: b.marginRightPx,
+        marginBottomPx: b.marginBottomPx,
+        marginLeftPx: b.marginLeftPx,
+        widthPx: b.widthPx,
+        widthPct: b.widthPct,
+        widthFull: b.widthFull,
+        maxWidthPx: b.maxWidthPx,
+        heightPx: b.heightPx,
+        heightFull: b.heightFull,
+        radiusPx: b.radiusPx,
+        radiusFull: b.radiusFull,
+        bgToken: b.bgToken,
+        fgToken: b.fgToken,
+        borderToken: b.borderToken,
+        borderWidthPx: b.borderWidthPx,
+        opacity: b.opacity,
+        fontSizePx: b.fontSizePx,
+        fontWeight: b.fontWeight,
+        shadowLevel: b.shadowLevel,
+        ringWidthPx: b.ringWidthPx,
+        stateRules: b.stateRules,
+        unsupported: b.unsupported,
+    }
+end
+
+export fn compileToNative(classes: String) -> NativeStyle
+    compileToNativeWithStates(classes, [])
+end
+
+fn resolveThemeColor(tokOpt: Option<String>, theme: tk.NativeTheme) -> Option<String>
+    match tokOpt with
+        None then None
+        Some(tok) then
+            match theme.colors.get(tok) with
+                Some(c) then Some(c)
+                None then Some(tok)
+            end
+    end
+end
+
+export fn resolveNative(base: NativeStyle, activeMask: Int, theme: tk.NativeTheme) -> ResolvedNativeStyle
+    op = base.opacity
+    bgTok = base.bgToken
+    fgTok = base.fgToken
+    bdTok = base.borderToken
+    sc = 1.0
+    rw = base.ringWidthPx
+    for rule in base.stateRules do
+        if st.hasState(activeMask, rule.stateBit) then
+            match rule.opacity with
+                Some(v) then op = v
+                None then ()
+            end
+            match rule.bgToken with
+                Some(v) then bgTok = Some(v)
+                None then ()
+            end
+            match rule.fgToken with
+                Some(v) then fgTok = Some(v)
+                None then ()
+            end
+            match rule.borderToken with
+                Some(v) then bdTok = Some(v)
+                None then ()
+            end
+            match rule.scale with
+                Some(v) then sc = v
+                None then ()
+            end
+            match rule.ringWidthPx with
+                Some(v) then rw = v
+                None then ()
+            end
+        end
+    end
+    rad = if base.radiusPx < 0.0 then
+        theme.lengthsPx.get("radius").unwrapOr(6.0)
+    else
+        base.radiusPx
+    end
+    ResolvedNativeStyle {
+        display: base.display,
+        flexDirection: base.flexDirection,
+        alignItems: base.alignItems,
+        justifyContent: base.justifyContent,
+        gapPx: base.gapPx,
+        padTopPx: base.padTopPx,
+        padRightPx: base.padRightPx,
+        padBottomPx: base.padBottomPx,
+        padLeftPx: base.padLeftPx,
+        marginTopPx: base.marginTopPx,
+        marginRightPx: base.marginRightPx,
+        marginBottomPx: base.marginBottomPx,
+        marginLeftPx: base.marginLeftPx,
+        widthPx: base.widthPx,
+        widthPct: base.widthPct,
+        widthFull: base.widthFull,
+        maxWidthPx: base.maxWidthPx,
+        heightPx: base.heightPx,
+        heightFull: base.heightFull,
+        radiusPx: rad,
+        radiusFull: base.radiusFull,
+        bgColor: resolveThemeColor(bgTok, theme),
+        fgColor: resolveThemeColor(fgTok, theme),
+        borderColor: resolveThemeColor(bdTok, theme),
+        borderWidthPx: base.borderWidthPx,
+        opacity: op,
+        scale: sc,
+        fontSizePx: base.fontSizePx,
+        fontWeight: base.fontWeight,
+        shadowLevel: base.shadowLevel,
+        ringWidthPx: rw,
+    }
+end

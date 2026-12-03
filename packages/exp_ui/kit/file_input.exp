@@ -408,6 +408,7 @@ export type FileInputRootProps = {
     multiple: Bool = true
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -455,6 +456,7 @@ export fn Root(
         slot: "file-input",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
         testId: props.testId,
@@ -469,6 +471,7 @@ end
 export type DropzoneProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -492,6 +495,7 @@ export fn Dropzone(
             slot: "file-input-dropzone",
             id: did,
             className: props.class,
+            style: props.style,
             role: "region",
             ariaLabel: props.ariaLabel,
             ariaDisabled: ctrl.disabled.get(),
@@ -519,6 +523,7 @@ end
 export type FileTriggerProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     onTrigger: () -> Unit = kit.noop
@@ -538,6 +543,7 @@ export fn Trigger(
             slot: "file-input-trigger",
             id: tid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -578,6 +584,7 @@ end
 export type FileListProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -593,6 +600,7 @@ export fn List(
         slot: "file-input-list",
         id: lid,
         className: props.class,
+        style: props.style,
         role: "list",
         ariaLabel: props.ariaLabel,
         testId: props.testId,
@@ -603,6 +611,7 @@ end
 export type FileItemProps = {
     file: FileEntry
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -631,6 +640,7 @@ export fn Item(
             slot: "file-input-item",
             id: iid,
             className: props.class,
+            style: props.style,
             role: "listitem",
             ariaDisabled: isDis,
             tabIndex: if isDis then None else Some(ctrl.roving.tabIndexFor(iid)) end,
@@ -662,6 +672,7 @@ end
 export type FileItemRemoveProps = {
     fileId: String
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -679,6 +690,7 @@ export fn ItemRemove(
             slot: "file-input-item-remove",
             id: rid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,

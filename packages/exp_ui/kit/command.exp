@@ -592,6 +592,7 @@ export type CommandRootProps = {
     isMac: Bool = false
     placeholder: String = "Type a command or search..."
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -631,6 +632,7 @@ export fn Root(
         slot: "command-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         ariaLabel: props.ariaLabel,
         testId: props.testId,
     }
@@ -644,6 +646,7 @@ end
 export type CommandInputProps = {
     placeholder: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -667,6 +670,7 @@ fn buildCommandInputAttrs(
         slot: "command-input",
         id: ctrl.inputId,
         className: props.class,
+        style: props.style,
         role: "combobox",
         ariaLabel: props.ariaLabel,
         ariaControls: ctrl.listId,
@@ -703,6 +707,7 @@ end
 
 export type CommandListProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -717,6 +722,7 @@ export fn List(
         slot: "command-list",
         id: ctrl.listId,
         className: props.class,
+        style: props.style,
         role: "listbox",
         ariaLabel: props.ariaLabel,
         testId: props.testId,
@@ -730,6 +736,7 @@ end
 export type CommandPageProps = {
     id: String
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -753,6 +760,7 @@ export fn Page(
         slot: "command-page",
         id: "{ctrl.id}-page-{props.id}",
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: [("data-page", props.id)],
     }
@@ -765,6 +773,7 @@ end
 export type CommandGroupProps = {
     heading: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -785,6 +794,7 @@ export fn Group(
         slot: "command-group",
         id: "{ctrl.id}-group-{props.heading}",
         className: props.class,
+        style: props.style,
         role: "group",
         ariaLabel: props.heading,
         testId: props.testId,
@@ -809,6 +819,7 @@ export type CommandItemProps = {
     disabled: Bool = false
     onSelect: () -> Unit = kit.noop
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -830,6 +841,7 @@ fn buildCommandItemAttrs(
         slot: "command-item",
         id: itemDomId,
         className: props.class,
+        style: props.style,
         role: "option",
         ariaSelected: Some(hl),
         ariaDisabled: props.disabled,
@@ -897,6 +909,7 @@ end
 
 export type CommandEmptyProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -913,6 +926,7 @@ export fn Empty(
         slot: "command-empty",
         id: "{ctrl.id}-empty",
         className: props.class,
+        style: props.style,
         role: "status",
         testId: props.testId,
     }

@@ -390,6 +390,7 @@ export type RadioGroupProps = {
     readOnly: Bool = false
     required: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     ariaLabelledBy: String = ""
     ariaDescribedBy: String = ""
@@ -480,6 +481,7 @@ export fn Root(
                 slot: "radio-group",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: "radiogroup",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,
@@ -527,6 +529,7 @@ export type RadioItemProps = {
     value: String
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -563,6 +566,7 @@ export fn Item(
                 slot: "radio-item",
                 id: itemId,
                 className: props.class,
+                style: props.style,
                 role: "radio",
                 ariaLabel: props.ariaLabel,
                 ariaChecked: if ch then "true" else "false" end,
@@ -602,6 +606,7 @@ end
 export type RadioIndicatorProps = {
     keepMounted: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -628,6 +633,7 @@ export fn Indicator(props: RadioIndicatorProps) ! {Ui}
                 tag: "span",
                 slot: "radio-indicator",
                 className: props.class,
+                style: props.style,
                 ariaHidden: true,
                 checked: curCh,
                 disabled: isDis,

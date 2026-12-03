@@ -667,6 +667,7 @@ end
 export type TriggerMenuInputProps = {
     placeholder: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -693,6 +694,7 @@ fn buildTriggerMenuInputAttrs(
         slot: "trigger-menu-input",
         id: ctrl.inputId,
         className: props.class,
+        style: props.style,
         role: "combobox",
         ariaLabel: props.ariaLabel,
         ariaControls: if isOpen then ctrl.contentId else "" end,
@@ -732,6 +734,7 @@ end
 
 export type TriggerMenuContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -744,6 +747,7 @@ fn buildTriggerMenuContentAttrs(
         slot: "trigger-menu-content",
         id: ctrl.contentId,
         className: props.class,
+        style: props.style,
         role: "listbox",
         open: ctrl.isOpen(),
         testId: props.testId,
@@ -786,6 +790,7 @@ export type TriggerMenuItemProps = {
     insertText: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -800,6 +805,7 @@ fn buildTriggerMenuItemAttrs(
         slot: "trigger-menu-item",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "option",
         ariaSelected: Some(hl),
         ariaDisabled: props.disabled,
@@ -853,6 +859,7 @@ end
 
 export type TriggerMenuEmptyProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -869,6 +876,7 @@ export fn Empty(
         slot: "trigger-menu-empty",
         id: "{ctrl.id}-empty",
         className: props.class,
+        style: props.style,
         role: "status",
         testId: props.testId,
     }

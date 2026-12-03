@@ -1,0 +1,19 @@
+-- feature: p6.macros.compile_time
+-- expect-error: E0078
+-- expect-error: WCAG AA contrast violation
+
+import style = "exp/ui/style"
+
+#style.strict
+#style.tokens
+export struct LowContrastTheme
+    primary: style.Color
+    primaryForeground: style.Color
+end
+
+export fn makeBadTheme() -> LowContrastTheme
+    LowContrastTheme {
+        primary: style.color("#93c5fd"),
+        primaryForeground: style.color("#ffffff"),
+    }
+end

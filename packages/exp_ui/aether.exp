@@ -1,6 +1,8 @@
 -- exp/ui/aether: Native C99 / Arena Scene Graph target runtime for macro-specialized EXP UI.
 -- Zero HTML, zero CSS parser, zero DOM, zero JS: compiles to standalone native C99!
 
+import ui = "exp/ui"
+
 export struct AetherLayoutStyle
     dir: Int
     gap: Int
@@ -16,6 +18,8 @@ export struct AetherNode
     kind: Int
     parent: Int
     style: AetherLayoutStyle
+    mut stateMask: Int
+    mut inlineStyle: ui.StyleProps
     mut text: String
     mut onPress: Option<() -> Unit>
 end
@@ -59,6 +63,8 @@ fn pushNode(kind: Int, parent: Int, style: AetherLayoutStyle, text: String) -> I
                 kind: kind,
                 parent: parent,
                 style: style,
+                stateMask: 0,
+                inlineStyle: {},
                 text: text,
                 onPress: None,
             }
@@ -127,6 +133,60 @@ export fn onPress(nodeId: Int, cb: () -> Unit)
                 Some(nd) then nd.onPress = Some(cb)
                 None then ()
             end
+    end
+end
+
+-- O(1) direct semantic state bitmask & typed StyleProps hooks (no HTML/CSS parsing!)
+export fn AetherScene.setStateMask(self, nid: Int, mask: Int)
+    match findNodeO1(self, nid) with
+        Some(nd) then nd.stateMask = mask
+        None then ()
+    end
+end
+
+export fn AetherScene.getStateMask(self, nid: Int) -> Int
+    match findNodeO1(self, nid) with
+        Some(nd) then nd.stateMask
+        None then 0
+    end
+end
+
+export fn AetherScene.hasState(self, nid: Int, bit: Int) -> Bool
+    (self.getStateMask(nid) & bit) != 0
+end
+
+export fn AetherScene.setInlineStyle(self, nid: Int, st: ui.StyleProps)
+    match findNodeO1(self, nid) with
+        Some(nd) then nd.inlineStyle = st
+        None then ()
+    end
+end
+
+export fn AetherScene.getInlineStyle(self, nid: Int) -> ui.StyleProps
+    match findNodeO1(self, nid) with
+        Some(nd) then nd.inlineStyle
+        None then {}
+    end
+end
+
+export fn setStateMask(nodeId: Int, mask: Int)
+    match aeRt.active with
+        None then ()
+        Some(sc) then sc.setStateMask(nodeId, mask)
+    end
+end
+
+export fn getStateMask(nodeId: Int) -> Int
+    match aeRt.active with
+        None then 0
+        Some(sc) then sc.getStateMask(nodeId)
+    end
+end
+
+export fn setInlineStyle(nodeId: Int, st: ui.StyleProps)
+    match aeRt.active with
+        None then ()
+        Some(sc) then sc.setInlineStyle(nodeId, st)
     end
 end
 

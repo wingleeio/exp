@@ -621,6 +621,7 @@ export type SliderRootProps = {
     disabled: Bool = false
     readOnly: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     ariaLabelledBy: String = ""
     testId: String = ""
@@ -701,6 +702,7 @@ export fn Root(
                 slot: "slider",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: "group",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,
@@ -738,6 +740,7 @@ end
 export type SliderTrackProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -754,6 +757,7 @@ export fn Track(
                 slot: "slider-track",
                 id: tid,
                 className: props.class,
+                style: props.style,
                 disabled: ctrl.disabled.get(),
                 orientation: bt.orientationName(ctrl.orientation),
                 testId: props.testId,
@@ -783,6 +787,7 @@ end
 
 export type SliderRangeProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -795,6 +800,7 @@ export fn Range(props: SliderRangeProps) ! {Ui, SliderScope}
                 tag: "div",
                 slot: "slider-range",
                 className: props.class,
+                style: props.style,
                 disabled: ctrl.disabled.get(),
                 orientation: bt.orientationName(ctrl.orientation),
                 testId: props.testId,
@@ -825,6 +831,7 @@ export type SliderThumbProps = {
     id: String = ""
     index: Int = 0
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     ariaValueText: String = ""
     testId: String = ""
@@ -888,6 +895,7 @@ export fn Thumb(props: SliderThumbProps) ! {Ui, SliderScope}
                 slot: "slider-thumb",
                 id: thumbId,
                 className: props.class,
+                style: props.style,
                 role: "slider",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,

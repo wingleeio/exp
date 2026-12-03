@@ -1,0 +1,10 @@
+-- feature: p6.macros.compile_time
+-- expect-error: E0078
+-- expect-error: hardcoded color
+
+import style = "exp/ui/style"
+
+#style.strict
+export fn badColorBadge() -> String
+    style.merge(["rounded-md px-2 bg-[#aabbcc] text-foreground"])
+end

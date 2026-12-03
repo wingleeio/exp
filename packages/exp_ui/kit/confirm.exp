@@ -177,6 +177,7 @@ end
 export type ConfirmHostProps = {
     service: ConfirmService
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -190,6 +191,7 @@ export fn Host(props: ConfirmHostProps) ! {Ui}
                 alertDialog.Backdrop {},
                 alertDialog.Content {
                     class: props.class,
+                    style: props.style,
                     testId: props.testId,
                     alertDialog.Title { Ui.emitText(opts.title) },
                     if opts.description.len() > 0 then

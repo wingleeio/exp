@@ -371,6 +371,7 @@ export type SegmentedRootProps = {
     disabled: Bool = false
     readOnly: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -405,6 +406,7 @@ export fn Root(
         slot: "segmented-control-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "radiogroup",
         ariaLabel: props.ariaLabel,
         ariaDisabled: ctrl.disabled.get(),
@@ -425,6 +427,7 @@ export type SegmentedItemProps = {
     value: String
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -442,6 +445,7 @@ fn buildSegmentedItemAttrs(
         slot: "segmented-control-item",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "radio",
         ariaLabel: props.ariaLabel,
         ariaChecked: if isChk then "true" else "false" end,
@@ -494,6 +498,7 @@ end
 
 export type SegmentedIndicatorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -519,6 +524,7 @@ fn buildSegmentedIndicatorAttrs(
         slot: "segmented-control-indicator",
         id: "{ctrl.id}-indicator",
         className: props.class,
+        style: props.style,
         ariaHidden: true,
         orientation: bt.orientationName(ctrl.orientation),
         testId: props.testId,

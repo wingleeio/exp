@@ -669,6 +669,7 @@ export type TriggerProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -700,6 +701,7 @@ export fn Trigger(
                 slot: "popover-trigger",
                 id: trigId,
                 className: props.class,
+                style: props.style,
                 role: "button",
                 ariaLabel: props.ariaLabel,
                 ariaControls: core.contentId,
@@ -748,6 +750,7 @@ export type DetachedTriggerProps<p, r> = {
     payload: Option<p> = None
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -779,6 +782,7 @@ export fn DetachedTrigger<p, r>(
                 slot: "popover-trigger",
                 id: trigId,
                 className: props.class,
+                style: props.style,
                 role: "button",
                 ariaLabel: props.ariaLabel,
                 ariaControls: core.contentId,
@@ -823,6 +827,7 @@ end
 export type AnchorProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -839,6 +844,7 @@ export fn Anchor(
             slot: "popover-anchor",
             id: aid,
             className: props.class,
+            style: props.style,
             testId: props.testId,
         }
         kit.emitChildren(attrs, do children() end)
@@ -852,6 +858,7 @@ end
 
 export type ContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     side: Option<bt.Side> = None
     align: Option<bt.Align> = None
@@ -920,6 +927,7 @@ export fn Content(
                 slot: "popover-content",
                 id: core.contentId,
                 className: props.class,
+                style: props.style,
                 role: "dialog",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
@@ -974,6 +982,7 @@ end
 
 export type ArrowProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -993,6 +1002,7 @@ export fn Arrow(props: ArrowProps) ! {Ui, PopoverScope}
                 tag: "div",
                 slot: "popover-arrow",
                 className: props.class,
+                style: props.style,
                 ariaHidden: true,
                 open: core.isOpen(),
                 side: sideStr,
@@ -1019,6 +1029,7 @@ end
 
 export type TitleProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1034,6 +1045,7 @@ export fn Title(
             slot: "popover-title",
             id: core.titleId,
             className: props.class,
+            style: props.style,
             testId: props.testId,
         }
         if kit.hasAgentHook() then
@@ -1061,6 +1073,7 @@ end
 
 export type DescriptionProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1076,6 +1089,7 @@ export fn Description(
             slot: "popover-description",
             id: core.descriptionId,
             className: props.class,
+            style: props.style,
             testId: props.testId,
         }
         kit.emitChildren(attrs, do children() end)
@@ -1091,6 +1105,7 @@ export type CloseProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1110,6 +1125,7 @@ export fn Close(
             slot: "popover-close",
             id: cid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: props.disabled,

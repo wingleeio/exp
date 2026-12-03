@@ -394,6 +394,7 @@ export type OtpRootProps = {
     readOnly: Bool = false
     sensitive: Bool = true
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -493,6 +494,7 @@ export fn Root(
             slot: "otp-input",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "group",
             ariaLabel: props.ariaLabel,
             ariaLabelledBy: match fieldOpt with
@@ -540,6 +542,7 @@ end
 
 export type OtpGroupProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -552,6 +555,7 @@ export fn Group(
         tag: "div",
         slot: "otp-input-group",
         className: props.class,
+        style: props.style,
         role: "group",
         testId: props.testId,
     }
@@ -561,6 +565,7 @@ end
 export type OtpSlotProps = {
     index: Int
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -584,6 +589,7 @@ export fn Slot(props: OtpSlotProps) ! {Ui, OtpScope}
             slot: "otp-input-slot",
             id: sid,
             className: props.class,
+            style: props.style,
             role: "textbox",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -636,6 +642,7 @@ end
 export type OtpSeparatorProps = {
     text: String = "-"
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -645,6 +652,7 @@ export fn Separator(props: OtpSeparatorProps) ! {Ui, OtpScope}
         tag: "span",
         slot: "otp-input-separator",
         className: props.class,
+        style: props.style,
         role: "separator",
         ariaHidden: true,
         testId: props.testId,
@@ -661,6 +669,7 @@ export fn CustomSeparator(
         tag: "span",
         slot: "otp-input-separator",
         className: props.class,
+        style: props.style,
         role: "separator",
         ariaHidden: true,
         testId: props.testId,

@@ -1,0 +1,368 @@
+-- exp/ui/style: Compile-time styling, utility conflict resolution, typed design tokens,
+-- semantic state contracts, portable native style lowering, and opt-in design-system policy.
+-- 100% pure EXP runtime + Odin Wasm32 compile-time macros (packages/exp_ui/style/macros).
+-- Zero compiler-core styling knowledge, zero CVA runtime config trees, zero style effects.
+
+import mg = "./merge"
+import tk = "./tokens"
+import cs = "./css"
+import st = "./states"
+import nv = "./native"
+import pl = "./policy"
+
+-- ============================================================================
+-- Macro Declarations
+-- ============================================================================
+
+#macro(package: "./macros", entry: "style_compile", kind: "attribute", targets: ["fn"], phases: ["syntax", "validate", "specialize"])
+export fn compile()
+end
+
+#macro(package: "./macros", entry: "style_tokens", kind: "attribute", targets: ["struct"], phases: ["syntax", "validate"])
+export fn tokens()
+end
+
+#macro(package: "./macros", entry: "style_validate_module", kind: "validate_module", targets: ["module"], phases: ["validate"])
+export fn validateModule()
+end
+
+#macro(kind: "inert", targets: ["fn", "struct", "enum", "type", "binding", "module"])
+export fn strict()
+end
+
+#macro(kind: "inert", targets: ["fn", "struct", "enum", "type", "binding", "module"])
+export fn policy()
+end
+
+-- ============================================================================
+-- Utility Conflict Resolution (merge.exp)
+-- ============================================================================
+
+export type UtilityConfig = mg.UtilityConfig
+
+export fn defaultUtilityConfig() -> UtilityConfig
+    mg.defaultUtilityConfig()
+end
+
+export fn utilityConfig(customGroups: Map<String, String>) -> UtilityConfig
+    mg.utilityConfig(customGroups)
+end
+
+export fn merge(classes: List<String>) -> String
+    mg.merge(classes)
+end
+
+export fn mergeWith(cfg: UtilityConfig, classes: List<String>) -> String
+    mg.mergeWith(cfg, classes)
+end
+
+export fn raw(classes: String) -> String
+    mg.raw(classes)
+end
+
+export fn classifyUtility(u: String, customGroups: Map<String, String>) -> String
+    mg.classifyUtility(u, customGroups)
+end
+
+-- ============================================================================
+-- Transparent Semantic Token Types & Constructors (tokens.exp)
+-- ============================================================================
+
+export type Color = tk.Color
+export type Length = tk.Length
+export type Shadow = tk.Shadow
+export type FontFamily = tk.FontFamily
+export type FontSize = tk.FontSize
+export type FontWeight = tk.FontWeight
+export type Motion = tk.Motion
+export type Breakpoint = tk.Breakpoint
+export type Radius = tk.Radius
+export type Spacing = tk.Spacing
+export type NativeTheme = tk.NativeTheme
+
+export fn color(s: String) -> Color
+    tk.color(s)
+end
+
+export fn rgb(r: Int, g: Int, b: Int) -> Color
+    tk.rgb(r, g, b)
+end
+
+export fn rgba(r: Int, g: Int, b: Int, a: Float) -> Color
+    tk.rgba(r, g, b, a)
+end
+
+export fn hsl(h: Int, s: Int, l: Int) -> Color
+    tk.hsl(h, s, l)
+end
+
+export fn oklch(l: Float, c: Float, h: Float) -> Color
+    tk.oklch(l, c, h)
+end
+
+export fn px(n: Int) -> Length
+    tk.px(n)
+end
+
+export fn pxf(n: Float) -> Length
+    tk.pxf(n)
+end
+
+export fn rem(n: Float) -> Length
+    tk.rem(n)
+end
+
+export fn em(n: Float) -> Length
+    tk.em(n)
+end
+
+export fn pct(n: Int) -> Length
+    tk.pct(n)
+end
+
+export fn vw(n: Int) -> Length
+    tk.vw(n)
+end
+
+export fn vh(n: Int) -> Length
+    tk.vh(n)
+end
+
+export fn ms(n: Int) -> Motion
+    tk.ms(n)
+end
+
+export fn shadow(s: String) -> Shadow
+    tk.shadow(s)
+end
+
+export fn font(s: String) -> FontFamily
+    tk.font(s)
+end
+
+export fn varRef(tokenName: String) -> String
+    tk.varRef(tokenName)
+end
+
+export fn parsePxValue(lenStr: String) -> Float
+    tk.parsePxValue(lenStr)
+end
+
+export fn emptyNativeTheme() -> NativeTheme
+    tk.emptyNativeTheme()
+end
+
+export fn makeNativeTheme(
+    colors: Map<String, String>,
+    lengthsPx: Map<String, Float>,
+    shadows: Map<String, String>,
+    custom: Map<String, String>,
+) -> NativeTheme
+    tk.makeNativeTheme(colors, lengthsPx, shadows, custom)
+end
+
+-- ============================================================================
+-- CSS Generation & Token Macro Helpers (css.exp)
+-- ============================================================================
+
+export fn camelToKebab(name: String) -> String
+    cs.camelToKebab(name)
+end
+
+export fn cssVarsBlock(selector: String, entries: List<(String, String)>) -> String
+    cs.cssVarsBlock(selector, entries)
+end
+
+export fn inlineVarsStyle(entries: List<(String, String)>) -> String
+    cs.inlineVarsStyle(entries)
+end
+
+export fn tokenUtilityCss(
+    colorTokens: List<String>,
+    lengthTokens: List<String>,
+    shadowTokens: List<String>,
+) -> String
+    cs.tokenUtilityCss(colorTokens, lengthTokens, shadowTokens)
+end
+
+export fn generateUtilityCss(candidates: List<String>, colorTokens: List<String>) -> String
+    cs.generateUtilityCss(candidates, colorTokens)
+end
+
+export fn prefixTokenEntries(prefix: String, entries: List<(String, String)>) -> List<(String, String)>
+    if prefix.len() == 0 then
+        return entries
+    end
+    out: List<(String, String)> = []
+    for entry in entries do
+        (k, v) = entry
+        out = out.push(("{prefix}-{k}", v))
+    end
+    out
+end
+
+export fn extractTokenNames(schema: List<(String, String)>) -> List<String>
+    out: List<String> = []
+    for item in schema do
+        (name, _) = item
+        out = out.push(cs.camelToKebab(name))
+    end
+    out
+end
+
+export fn buildTokenUtilityCss(schema: List<(String, String)>) -> String
+    colorTokens: List<String> = []
+    lengthTokens: List<String> = []
+    shadowTokens: List<String> = []
+    for item in schema do
+        (name, kind) = item
+        if kind == "color" then
+            colorTokens = colorTokens.push(name)
+        else if kind == "length" then
+            lengthTokens = lengthTokens.push(name)
+        else if kind == "shadow" then
+            shadowTokens = shadowTokens.push(name)
+        end
+    end
+    cs.tokenUtilityCss(colorTokens, lengthTokens, shadowTokens)
+end
+
+export fn buildNativeTheme(
+    entries: List<(String, String)>,
+    schema: List<(String, String)>,
+) -> NativeTheme
+    kindMap: Map<String, String> = [:]
+    for s in schema do
+        (name, kind) = s
+        kindMap = kindMap.set(cs.camelToKebab(name), kind)
+    end
+    colors: Map<String, String> = [:]
+    lengthsPx: Map<String, Float> = [:]
+    shadows: Map<String, String> = [:]
+    custom: Map<String, String> = [:]
+    for entry in entries do
+        (rawKey, val) = entry
+        k = cs.camelToKebab(rawKey)
+        kind = kindMap.get(k).unwrapOr("custom")
+        if kind == "color" then
+            colors = colors.set(k, val)
+        else if kind == "length" then
+            lengthsPx = lengthsPx.set(k, tk.parsePxValue(val))
+        else if kind == "shadow" then
+            shadows = shadows.set(k, val)
+        else
+            custom = custom.set(k, val)
+        end
+    end
+    tk.makeNativeTheme(colors, lengthsPx, shadows, custom)
+end
+
+-- ============================================================================
+-- Public Extensible Semantic State Contract (states.exp)
+-- ============================================================================
+
+export type SemanticState = st.SemanticState
+export type StateMapping = st.StateMapping
+
+export stateSelected = st.stateSelected
+export stateChecked = st.stateChecked
+export statePressed = st.statePressed
+export stateHovered = st.stateHovered
+export stateFocused = st.stateFocused
+export stateFocusVisible = st.stateFocusVisible
+export stateDisabled = st.stateDisabled
+export stateOpen = st.stateOpen
+export stateClosed = st.stateClosed
+export stateStarting = st.stateStarting
+export stateEnding = st.stateEnding
+export stateHighlighted = st.stateHighlighted
+export stateInvalid = st.stateInvalid
+export stateReadOnly = st.stateReadOnly
+export stateLoading = st.stateLoading
+
+export fn stateBit(s: SemanticState) -> Int
+    st.stateBit(s)
+end
+
+export fn combineStates(states: List<SemanticState>) -> Int
+    st.combineStates(states)
+end
+
+export fn hasState(mask: Int, bit: Int) -> Bool
+    st.hasState(mask, bit)
+end
+
+export fn defaultStateMappings() -> List<StateMapping>
+    st.defaultStateMappings()
+end
+
+export fn defineState(modifier: String, dataAttr: String, nativeBit: Int) -> StateMapping
+    st.defineState(modifier, dataAttr, nativeBit)
+end
+
+export fn resolveStateModifier(modName: String, custom: List<StateMapping>) -> Option<StateMapping>
+    st.resolveStateModifier(modName, custom)
+end
+
+-- ============================================================================
+-- Portable Native Style Lowering (native.exp)
+-- ============================================================================
+
+export type NativeStateRule = nv.NativeStateRule
+export type NativeStyle = nv.NativeStyle
+export type ResolvedNativeStyle = nv.ResolvedNativeStyle
+
+export fn compileToNative(classes: String) -> NativeStyle
+    nv.compileToNative(classes)
+end
+
+export fn compileToNativeWithStates(classes: String, customStates: List<StateMapping>) -> NativeStyle
+    nv.compileToNativeWithStates(classes, customStates)
+end
+
+export fn resolveNative(base: NativeStyle, activeMask: Int, theme: NativeTheme) -> ResolvedNativeStyle
+    nv.resolveNative(base, activeMask, theme)
+end
+
+-- ============================================================================
+-- Design-System Policy & WCAG Contrast Verification (policy.exp)
+-- ============================================================================
+
+export type DesignPolicy = pl.DesignPolicy
+export type PolicyViolation = pl.PolicyViolation
+
+export fn defaultPolicy() -> DesignPolicy
+    pl.defaultPolicy()
+end
+
+export fn strictPolicy() -> DesignPolicy
+    pl.strictPolicy()
+end
+
+export fn parseHexRgb(hex: String) -> Option<(Int, Int, Int)>
+    pl.parseHexRgb(hex)
+end
+
+export fn relativeLuminance(r: Int, g: Int, b: Int) -> Float
+    pl.relativeLuminance(r, g, b)
+end
+
+export fn contrastRatio(fgHex: String, bgHex: String) -> Float
+    pl.contrastRatio(fgHex, bgHex)
+end
+
+export fn meetsWcagAa(fgHex: String, bgHex: String) -> Bool
+    pl.meetsWcagAa(fgHex, bgHex)
+end
+
+export fn meetsWcagAaLarge(fgHex: String, bgHex: String) -> Bool
+    pl.meetsWcagAaLarge(fgHex, bgHex)
+end
+
+export fn meetsWcagAaa(fgHex: String, bgHex: String) -> Bool
+    pl.meetsWcagAaa(fgHex, bgHex)
+end
+
+export fn checkClasses(policy: DesignPolicy, classes: String) -> List<PolicyViolation>
+    pl.checkClasses(policy, classes)
+end

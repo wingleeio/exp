@@ -1,0 +1,9 @@
+-- feature: p6.macros.compile_time
+-- expect-error: E0078
+-- expect-error: invalid CSS color literal
+
+import style = "exp/ui/style"
+
+export fn badTokenColor() -> style.Color
+    style.color("not-a-color")
+end

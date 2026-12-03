@@ -21,7 +21,7 @@ emit_web_component :: proc(ctx: ^m.Context, ir: ^Ui_Comp_IR, ui_debug: bool) {
 	if ir.uses_reconcile {
 		m.add_hygienic_import(ctx, "m_rec", "exp/ui/reconcile")
 	}
-	if ir.uses_ui_effect {
+	if ir.uses_ui_effect || ir.uses_style_fmt {
 		m.add_hygienic_import(ctx, "m_ui", "exp/ui")
 	}
 	if ui_debug {
@@ -216,10 +216,17 @@ serialize_web_tpl_node :: proc(cb: ^m.Code_Builder, nd: ^Ui_Node, ui_debug: bool
 			m.cb_str(cb, " style=\"")
 			for se in nd.styles {
 				if se.prop.present && se.prop.is_static && len(se.prop.static_val) > 0 {
-					html_escape_into(cb, se.css_name)
-					m.cb_byte(cb, ':')
-					html_escape_into(cb, se.prop.static_val)
-					m.cb_byte(cb, ';')
+					if se.is_css_vars {
+						html_escape_into(cb, se.prop.static_val)
+						if se.prop.static_val[len(se.prop.static_val) - 1] != ';' {
+							m.cb_byte(cb, ';')
+						}
+					} else {
+						html_escape_into(cb, se.css_name)
+						m.cb_byte(cb, ':')
+						html_escape_into(cb, se.prop.static_val)
+						m.cb_byte(cb, ';')
+					}
 				}
 			}
 			m.cb_byte(cb, '"')
@@ -294,8 +301,12 @@ node_needs_web_work :: proc(nd: ^Ui_Node, in_row: bool, ui_debug: bool) -> bool 
 			return true
 		}
 	}
-	if (nd.class_prop.present && !nd.class_prop.is_static) ||
+	if (nd.style_prop.present && len(nd.styles) == 0) ||
+		(nd.class_prop.present && !nd.class_prop.is_static) ||
 		(nd.id_prop.present && !nd.id_prop.is_static) ||
+		(nd.role_prop.present && !nd.role_prop.is_static) ||
+		(nd.aria_prop.present && !nd.aria_prop.is_static) ||
+		(nd.testid_prop.present && !nd.testid_prop.is_static) ||
 		(nd.dataid_prop.present && !nd.dataid_prop.is_static) ||
 		(nd.href_prop.present && !nd.href_prop.is_static) ||
 		(nd.src_prop.present && !nd.src_prop.is_static) ||
@@ -431,6 +442,116 @@ emit_web_el_bindings :: proc(
 	}
 }
 
+emit_web_opt_attr :: proc(
+	wctx: ^Web_Emit_Ctx,
+	cb: ^m.Code_Builder,
+	el_var: string,
+	attr_name: string,
+	p: Ui_Prop,
+	ind: string,
+) {
+	if !p.present || p.is_static {
+		return
+	}
+	ctx := wctx.ctx
+	expr := apply_service_hoists(wctx.ir, p.raw_src, ctx.arena)
+	if p.is_reactive {
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "m_rec.bindAttr(")
+		m.cb_str(cb, el_var)
+		m.cb_str(cb, ", ")
+		m.cb_quoted(cb, attr_name)
+		m.cb_str(cb, ", do ")
+		m.cb_str(cb, expr)
+		m.cb_str(cb, " end)\n")
+		return
+	}
+	av := m.ident_hygienic(ctx, "av")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, av)
+	m.cb_str(cb, " = ")
+	m.cb_str(cb, expr)
+	m.cb_byte(cb, '\n')
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "if ")
+	m.cb_str(cb, av)
+	m.cb_str(cb, ".len() > 0 then m_web.setAttr(")
+	m.cb_str(cb, el_var)
+	m.cb_str(cb, ", ")
+	m.cb_quoted(cb, attr_name)
+	m.cb_str(cb, ", ")
+	m.cb_str(cb, av)
+	m.cb_str(cb, ") end\n")
+	if p.erased_mask != 0 {
+		sc := strings.concatenate(
+			{"m_web.setAttr(", el_var, ", \"", attr_name, "\", ", expr, ")"},
+			ctx.arena,
+		)
+		append(&wctx.sync_actions, Sync_Action{sig_mask = p.erased_mask, code = sc})
+	}
+}
+
+emit_web_css_vars_apply :: proc(
+	ctx: ^m.Context,
+	cb: ^m.Code_Builder,
+	el_var: string,
+	expr: string,
+	ind: string,
+) {
+	cvp := m.ident_hygienic(ctx, "cvp")
+	ci := m.ident_hygienic(ctx, "ci")
+	ck := m.ident_hygienic(ctx, "ck")
+	cv := m.ident_hygienic(ctx, "cv")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "for ")
+	m.cb_str(cb, cvp)
+	m.cb_str(cb, " in (")
+	m.cb_str(cb, expr)
+	m.cb_str(cb, ").split(\";\") do\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "    match ")
+	m.cb_str(cb, cvp)
+	m.cb_str(cb, ".indexOf(\":\") with\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "        Some(")
+	m.cb_str(cb, ci)
+	m.cb_str(cb, ") then\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "            ")
+	m.cb_str(cb, ck)
+	m.cb_str(cb, " = ")
+	m.cb_str(cb, cvp)
+	m.cb_str(cb, ".slice(0, ")
+	m.cb_str(cb, ci)
+	m.cb_str(cb, ").trim()\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "            ")
+	m.cb_str(cb, cv)
+	m.cb_str(cb, " = ")
+	m.cb_str(cb, cvp)
+	m.cb_str(cb, ".slice(")
+	m.cb_str(cb, ci)
+	m.cb_str(cb, " + 1, ")
+	m.cb_str(cb, cvp)
+	m.cb_str(cb, ".len()).trim()\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "            if ")
+	m.cb_str(cb, ck)
+	m.cb_str(cb, ".len() > 0 then m_web.setCssVar(m_web.asEl(")
+	m.cb_str(cb, el_var)
+	m.cb_str(cb, "), ")
+	m.cb_str(cb, ck)
+	m.cb_str(cb, ", ")
+	m.cb_str(cb, cv)
+	m.cb_str(cb, ") end\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "        None then ()\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "    end\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "end\n")
+}
+
 emit_web_dynamic_props :: proc(
 	wctx: ^Web_Emit_Ctx,
 	cb: ^m.Code_Builder,
@@ -476,6 +597,10 @@ emit_web_dynamic_props :: proc(
 			}
 		}
 	}
+	emit_web_opt_attr(wctx, cb, el_var, "id", nd.id_prop, ind)
+	emit_web_opt_attr(wctx, cb, el_var, "role", nd.role_prop, ind)
+	emit_web_opt_attr(wctx, cb, el_var, "aria-label", nd.aria_prop, ind)
+	emit_web_opt_attr(wctx, cb, el_var, "data-testid", nd.testid_prop, ind)
 	if nd.dataid_prop.present && !nd.dataid_prop.is_static {
 		expr := apply_service_hoists(wctx.ir, nd.dataid_prop.raw_src, ctx.arena)
 		m.cb_str(cb, ind)
@@ -521,6 +646,44 @@ emit_web_dynamic_props :: proc(
 			continue
 		}
 		expr := apply_service_hoists(wctx.ir, se.prop.raw_src, ctx.arena)
+		if se.is_css_vars {
+			if len(nd.styles) == 1 {
+				if se.prop.is_reactive {
+					m.cb_str(cb, ind)
+					m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_web.setAttr(")
+					m.cb_str(cb, el_var)
+					m.cb_str(cb, ", \"style\", ")
+					m.cb_str(cb, expr)
+					m.cb_str(cb, ") end)\n")
+				} else {
+					m.cb_str(cb, ind)
+					m.cb_str(cb, "m_web.setAttr(")
+					m.cb_str(cb, el_var)
+					m.cb_str(cb, ", \"style\", ")
+					m.cb_str(cb, expr)
+					m.cb_str(cb, ")\n")
+					if se.prop.erased_mask != 0 {
+						sc := strings.concatenate({"m_web.setAttr(", el_var, ", \"style\", ", expr, ")"}, ctx.arena)
+						append(&wctx.sync_actions, Sync_Action{sig_mask = se.prop.erased_mask, code = sc})
+					}
+				}
+			} else if se.prop.is_reactive {
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "_ = m_ui.createRenderEffect(do\n")
+				emit_web_css_vars_apply(ctx, cb, el_var, expr, strings.concatenate({ind, "    "}, ctx.arena))
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "end)\n")
+			} else {
+				emit_web_css_vars_apply(ctx, cb, el_var, expr, ind)
+				if se.prop.erased_mask != 0 {
+					sc_cb: m.Code_Builder
+					m.code_builder_init(&sc_cb, ctx, 128)
+					emit_web_css_vars_apply(ctx, &sc_cb, el_var, expr, "")
+					append(&wctx.sync_actions, Sync_Action{sig_mask = se.prop.erased_mask, code = strings.trim_space(m.cb_string(&sc_cb))})
+				}
+			}
+			continue
+		}
 		val_str := expr if se.is_string else strings.concatenate({"\"{", expr, "}\""}, ctx.arena)
 		if se.prop.is_reactive {
 			m.cb_str(cb, ind)
@@ -546,6 +709,36 @@ emit_web_dynamic_props :: proc(
 					ctx.arena,
 				)
 				append(&wctx.sync_actions, Sync_Action{sig_mask = se.prop.erased_mask, code = sc})
+			}
+		}
+	}
+	if nd.style_prop.present && len(nd.styles) == 0 {
+		expr := apply_service_hoists(wctx.ir, nd.style_prop.raw_src, ctx.arena)
+		if nd.style_prop.is_reactive {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_web.setAttr(")
+			m.cb_str(cb, el_var)
+			m.cb_str(cb, ", \"style\", m_ui.formatInlineStyle(")
+			m.cb_str(cb, expr)
+			m.cb_str(cb, ")) end)\n")
+		} else {
+			stv := m.ident_hygienic(ctx, "st")
+			m.cb_str(cb, ind)
+			m.cb_str(cb, stv)
+			m.cb_str(cb, " = m_ui.formatInlineStyle(")
+			m.cb_str(cb, expr)
+			m.cb_str(cb, ")\n")
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "if ")
+			m.cb_str(cb, stv)
+			m.cb_str(cb, ".len() > 0 then m_web.setAttr(")
+			m.cb_str(cb, el_var)
+			m.cb_str(cb, ", \"style\", ")
+			m.cb_str(cb, stv)
+			m.cb_str(cb, ") end\n")
+			if nd.style_prop.erased_mask != 0 {
+				sc := strings.concatenate({"m_web.setAttr(", el_var, ", \"style\", m_ui.formatInlineStyle(", expr, "))"}, ctx.arena)
+				append(&wctx.sync_actions, Sync_Action{sig_mask = nd.style_prop.erased_mask, code = sc})
 			}
 		}
 	}

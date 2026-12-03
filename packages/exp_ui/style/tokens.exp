@@ -1,0 +1,144 @@
+-- exp/ui/style/tokens: Transparent semantic token types, typed CSS value constructors,
+-- and portable NativeTheme representation. Zero circular dependencies with exp/ui.
+
+export type Color = String
+export type Length = String
+export type Shadow = String
+export type FontFamily = String
+export type FontSize = String
+export type FontWeight = String
+export type Motion = String
+export type Breakpoint = String
+export type Radius = String
+export type Spacing = String
+
+export struct NativeTheme
+    colors: Map<String, String>
+    lengthsPx: Map<String, Float>
+    shadows: Map<String, String>
+    custom: Map<String, String>
+end
+
+export fn emptyNativeTheme() -> NativeTheme
+    NativeTheme {
+        colors: [:],
+        lengthsPx: [:],
+        shadows: [:],
+        custom: [:],
+    }
+end
+
+export fn makeNativeTheme(
+    colors: Map<String, String>,
+    lengthsPx: Map<String, Float>,
+    shadows: Map<String, String>,
+    custom: Map<String, String>,
+) -> NativeTheme
+    NativeTheme {
+        colors: colors,
+        lengthsPx: lengthsPx,
+        shadows: shadows,
+        custom: custom,
+    }
+end
+
+fn fmtNum(v: Float) -> String
+    s = "{v}"
+    if s.endsWith(".0") then
+        return s.slice(0, s.len() - 2)
+    end
+    s
+end
+
+export fn color(s: String) -> Color
+    s
+end
+
+export fn rgb(r: Int, g: Int, b: Int) -> Color
+    "rgb({r}, {g}, {b})"
+end
+
+export fn rgba(r: Int, g: Int, b: Int, a: Float) -> Color
+    "rgba({r}, {g}, {b}, {fmtNum(a)})"
+end
+
+export fn hsl(h: Int, s: Int, l: Int) -> Color
+    "hsl({h}, {s}%, {l}%)"
+end
+
+export fn oklch(l: Float, c: Float, h: Float) -> Color
+    "oklch({fmtNum(l)} {fmtNum(c)} {fmtNum(h)})"
+end
+
+export fn px(n: Int) -> Length
+    "{n}px"
+end
+
+export fn pxf(n: Float) -> Length
+    "{fmtNum(n)}px"
+end
+
+export fn rem(n: Float) -> Length
+    "{fmtNum(n)}rem"
+end
+
+export fn em(n: Float) -> Length
+    "{fmtNum(n)}em"
+end
+
+export fn pct(n: Int) -> Length
+    "{n}%"
+end
+
+export fn vw(n: Int) -> Length
+    "{n}vw"
+end
+
+export fn vh(n: Int) -> Length
+    "{n}vh"
+end
+
+export fn ms(n: Int) -> Motion
+    "{n}ms"
+end
+
+export fn shadow(s: String) -> Shadow
+    s
+end
+
+export fn font(s: String) -> FontFamily
+    s
+end
+
+export fn varRef(tokenName: String) -> String
+    "var(--{tokenName})"
+end
+
+-- Parse a CSS length token ("6px", "1.5rem", "2em", "0") into a pixel float value.
+export fn parsePxValue(lenStr: String) -> Float
+    s = lenStr.trim()
+    if s.len() == 0 or s == "0" then
+        return 0.0
+    end
+    if s.endsWith("px") then
+        numPart = s.slice(0, s.len() - 2).trim()
+        return numPart.toFloat().unwrapOr(0.0)
+    end
+    if s.endsWith("rem") then
+        numPart = s.slice(0, s.len() - 3).trim()
+        return numPart.toFloat().unwrapOr(0.0) * 16.0
+    end
+    if s.endsWith("em") then
+        numPart = s.slice(0, s.len() - 2).trim()
+        return numPart.toFloat().unwrapOr(0.0) * 16.0
+    end
+    if s.endsWith("pt") then
+        numPart = s.slice(0, s.len() - 2).trim()
+        return numPart.toFloat().unwrapOr(0.0) * (4.0 / 3.0)
+    end
+    if s.endsWith("%") then
+        numPart = s.slice(0, s.len() - 1).trim()
+        return numPart.toFloat().unwrapOr(0.0)
+    end
+    s.toFloat().unwrapOr(0.0)
+end

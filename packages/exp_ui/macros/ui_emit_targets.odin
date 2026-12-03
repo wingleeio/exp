@@ -9,6 +9,9 @@ import m "exp_sdk:exp_macro"
 
 emit_ssr_component :: proc(ctx: ^m.Context, ir: ^Ui_Comp_IR) {
 	m.add_hygienic_import(ctx, "m_ssr", "exp/ui/ssr")
+	if ir.uses_style_fmt {
+		m.add_hygienic_import(ctx, "m_ui", "exp/ui")
+	}
 	cb: m.Code_Builder
 	m.code_builder_init(&cb, ctx, 512)
 	emit_fn_header(&cb, ctx, ir.fv)
@@ -78,15 +81,29 @@ emit_ssr_prop :: proc(
 		m.cb_byte(raw_acc, '"')
 		return
 	}
-	m.cb_byte(raw_acc, ' ')
-	m.cb_str(raw_acc, name)
-	m.cb_str(raw_acc, "=\"")
 	flush_ssr_raw(cb, raw_acc, ind)
+	av := m.ident_hygienic(ctx, "av")
 	m.cb_str(cb, ind)
-	m.cb_str(cb, "m_ssr.writeEscaped(")
+	m.cb_str(cb, av)
+	m.cb_str(cb, " = ")
 	m.cb_str(cb, apply_service_hoists(ir, p.raw_src, ctx.arena))
+	m.cb_byte(cb, '\n')
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "if ")
+	m.cb_str(cb, av)
+	m.cb_str(cb, ".len() > 0 then\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "    m_ssr.writeRaw(\" ")
+	m.cb_str(cb, name)
+	m.cb_str(cb, "=\\\"\")\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "    m_ssr.writeEscaped(")
+	m.cb_str(cb, av)
 	m.cb_str(cb, ")\n")
-	m.cb_byte(raw_acc, '"')
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "    m_ssr.writeRaw(\"\\\"\")\n")
+	m.cb_str(cb, ind)
+	m.cb_str(cb, "end\n")
 }
 
 emit_ssr_node :: proc(
@@ -219,6 +236,25 @@ emit_ssr_node :: proc(
 			if !se.prop.present {
 				continue
 			}
+			if se.is_css_vars {
+				if se.prop.is_static {
+					if len(se.prop.static_val) == 0 {
+						continue
+					}
+					html_escape_into(raw_acc, se.prop.static_val)
+					if se.prop.static_val[len(se.prop.static_val) - 1] != ';' {
+						m.cb_byte(raw_acc, ';')
+					}
+				} else {
+					flush_ssr_raw(cb, raw_acc, ind)
+					expr := apply_service_hoists(ir, se.prop.raw_src, ctx.arena)
+					m.cb_str(cb, ind)
+					m.cb_str(cb, "m_ssr.writeEscaped(")
+					m.cb_str(cb, expr)
+					m.cb_str(cb, ")\n")
+				}
+				continue
+			}
 			if se.prop.is_static {
 				if len(se.prop.static_val) == 0 {
 					continue
@@ -241,6 +277,41 @@ emit_ssr_node :: proc(
 			}
 		}
 		m.cb_byte(raw_acc, '"')
+	} else if nd.style_prop.present {
+		flush_ssr_raw(cb, raw_acc, ind)
+		stv := m.ident_hygienic(ctx, "st")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, stv)
+		m.cb_str(cb, " = m_ui.formatInlineStyle(")
+		m.cb_str(cb, apply_service_hoists(ir, nd.style_prop.raw_src, ctx.arena))
+		m.cb_str(cb, ")\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "if ")
+		m.cb_str(cb, stv)
+		m.cb_str(cb, ".len() > 0 then\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "    m_ssr.writeRaw(\" style=\\\"\")\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "    m_ssr.writeEscaped(")
+		m.cb_str(cb, stv)
+		m.cb_str(cb, ")\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "    m_ssr.writeRaw(\"\\\"\")\n")
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "end\n")
+	}
+	if nd.disabled_prop.present {
+		if nd.disabled_prop.is_static {
+			if nd.disabled_prop.static_val == "true" {
+				m.cb_str(raw_acc, " disabled")
+			}
+		} else {
+			flush_ssr_raw(cb, raw_acc, ind)
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "if ")
+			m.cb_str(cb, apply_service_hoists(ir, nd.disabled_prop.raw_src, ctx.arena))
+			m.cb_str(cb, " then m_ssr.writeRaw(\" disabled\") end\n")
+		}
 	}
 	m.cb_byte(raw_acc, '>')
 	if nd.is_void {
@@ -284,27 +355,41 @@ resolve_aether_style :: proc(ctx: ^m.Context, cls: string) -> string {
 			gap = 4
 		} else if tok == "gap-2" {
 			gap = 8
+		} else if tok == "gap-3" {
+			gap = 12
 		} else if tok == "gap-4" {
 			gap = 16
 		} else if tok == "gap-6" {
 			gap = 24
+		} else if tok == "p-1" {
+			pad = 4
 		} else if tok == "p-2" {
 			pad = 8
+		} else if tok == "p-3" {
+			pad = 12
 		} else if tok == "p-4" {
 			pad = 16
+		} else if tok == "p-6" {
+			pad = 24
 		} else if tok == "items-center" {
 			align_center = true
+		} else if tok == "text-xs" {
+			font_size = 12
+		} else if tok == "text-sm" {
+			font_size = 14
+		} else if tok == "text-base" {
+			font_size = 16
 		} else if tok == "text-lg" {
 			font_size = 18
 		} else if tok == "text-xl" {
 			font_size = 20
-		} else if tok == "font-semibold" || tok == "font-bold" {
+		} else if tok == "font-medium" || tok == "font-semibold" || tok == "font-bold" {
 			bold = true
-		} else if tok == "btn-primary" {
+		} else if tok == "btn-primary" || tok == "bg-primary" {
 			variant = 1
-		} else if tok == "btn-secondary" {
+		} else if tok == "btn-secondary" || tok == "bg-secondary" {
 			variant = 2
-		} else if tok == "btn-danger" {
+		} else if tok == "btn-danger" || tok == "bg-destructive" {
 			variant = 3
 		}
 	}
@@ -330,6 +415,9 @@ resolve_aether_style :: proc(ctx: ^m.Context, cls: string) -> string {
 
 emit_aether_component :: proc(ctx: ^m.Context, ir: ^Ui_Comp_IR) {
 	m.add_hygienic_import(ctx, "m_ae", "exp/ui/aether")
+	if ir.uses_reactive {
+		m.add_hygienic_import(ctx, "m_ui", "exp/ui")
+	}
 	wctx := Web_Emit_Ctx{
 		ctx          = ctx,
 		ir           = ir,
@@ -347,7 +435,11 @@ emit_aether_component :: proc(ctx: ^m.Context, ir: ^Ui_Comp_IR) {
 	for ls in ir.local_sigs {
 		m.cb_str(&cb, "    ")
 		m.cb_str(&cb, ls.name)
-		m.cb_str(&cb, " = Ref.new(")
+		if ls.erased {
+			m.cb_str(&cb, " = Ref.new(")
+		} else {
+			m.cb_str(&cb, " = m_ui.signal(")
+		}
 		m.cb_str(&cb, ls.init_src)
 		m.cb_str(&cb, ")\n")
 	}
@@ -401,6 +493,70 @@ join_aether_text_children :: proc(wctx: ^Web_Emit_Ctx, children: []^Ui_Node) -> 
 		emask |= ch.erased_mask
 	}
 	return m.cb_string(&tcb), emask, true
+}
+
+emit_aether_node_extras :: proc(
+	wctx: ^Web_Emit_Ctx,
+	cb: ^m.Code_Builder,
+	nd: ^Ui_Node,
+	nvar: string,
+	ind: string,
+) {
+	ctx := wctx.ctx
+	if nd.style_prop.present {
+		sexpr := apply_service_hoists(wctx.ir, nd.style_prop.raw_src, ctx.arena)
+		if nd.style_prop.is_reactive {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_ae.setInlineStyle(")
+			m.cb_str(cb, nvar)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, sexpr)
+			m.cb_str(cb, ") end)\n")
+		} else {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "m_ae.setInlineStyle(")
+			m.cb_str(cb, nvar)
+			m.cb_str(cb, ", ")
+			m.cb_str(cb, sexpr)
+			m.cb_str(cb, ")\n")
+			if nd.style_prop.erased_mask != 0 {
+				sc := strings.concatenate({"m_ae.setInlineStyle(", nvar, ", ", sexpr, ")"}, ctx.arena)
+				append(&wctx.sync_actions, Sync_Action{sig_mask = nd.style_prop.erased_mask, code = sc})
+			}
+		}
+	}
+	if nd.disabled_prop.present {
+		if nd.disabled_prop.is_static {
+			if nd.disabled_prop.static_val == "true" {
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "m_ae.setStateMask(")
+				m.cb_str(cb, nvar)
+				m.cb_str(cb, ", 64)\n")
+			}
+		} else {
+			dexpr := apply_service_hoists(wctx.ir, nd.disabled_prop.raw_src, ctx.arena)
+			mexpr := strings.concatenate({"if ", dexpr, " then 64 else 0 end"}, ctx.arena)
+			if nd.disabled_prop.is_reactive {
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_ae.setStateMask(")
+				m.cb_str(cb, nvar)
+				m.cb_str(cb, ", ")
+				m.cb_str(cb, mexpr)
+				m.cb_str(cb, ") end)\n")
+			} else {
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "m_ae.setStateMask(")
+				m.cb_str(cb, nvar)
+				m.cb_str(cb, ", ")
+				m.cb_str(cb, mexpr)
+				m.cb_str(cb, ")\n")
+				if nd.disabled_prop.erased_mask != 0 {
+					sc := strings.concatenate({"m_ae.setStateMask(", nvar, ", ", mexpr, ")"}, ctx.arena)
+					append(&wctx.sync_actions, Sync_Action{sig_mask = nd.disabled_prop.erased_mask, code = sc})
+				}
+			}
+		}
+	}
 }
 
 emit_aether_node :: proc(
@@ -516,13 +672,21 @@ emit_aether_node :: proc(
 	if nd.kind != .Element {
 		return
 	}
+	if nd.class_prop.present && !nd.class_prop.is_static && !nd.class_prop.is_reactive {
+		m.cb_str(cb, ind)
+		m.cb_str(cb, "_ = ")
+		m.cb_str(cb, apply_service_hoists(wctx.ir, nd.class_prop.raw_src, ctx.arena))
+		m.cb_byte(cb, '\n')
+	}
+	needs_extras := nd.style_prop.present ||
+		(nd.disabled_prop.present && (!nd.disabled_prop.is_static || nd.disabled_prop.static_val == "true"))
 	style_s := resolve_aether_style(ctx, nd.class_prop.static_val if nd.class_prop.is_static else "")
 	if nd.tag == "text" || nd.tag == "span" || nd.tag == "h1" || nd.tag == "h2" ||
 		nd.tag == "h3" || nd.tag == "h4" || nd.tag == "h5" || nd.tag == "h6" || nd.tag == "p" {
 		txt_expr, emask, all_text := join_aether_text_children(wctx, nd.children[:])
 		if all_text {
 			m.cb_str(cb, ind)
-			if emask != 0 {
+			if emask != 0 || needs_extras {
 				nvar := m.ident_hygienic(ctx, "an")
 				m.cb_str(cb, nvar)
 				m.cb_str(cb, " = m_ae.allocText(")
@@ -532,8 +696,13 @@ emit_aether_node :: proc(
 				m.cb_str(cb, ", ")
 				m.cb_str(cb, txt_expr)
 				m.cb_str(cb, ")\n")
-				sc := strings.concatenate({"m_ae.setText(", nvar, ", ", txt_expr, ")"}, ctx.arena)
-				append(&wctx.sync_actions, Sync_Action{sig_mask = emask, code = sc})
+				if emask != 0 {
+					sc := strings.concatenate({"m_ae.setText(", nvar, ", ", txt_expr, ")"}, ctx.arena)
+					append(&wctx.sync_actions, Sync_Action{sig_mask = emask, code = sc})
+				}
+				if needs_extras {
+					emit_aether_node_extras(wctx, cb, nd, nvar, ind)
+				}
 			} else {
 				m.cb_str(cb, "_ = m_ae.allocText(")
 				m.cb_str(cb, parent_var)
@@ -549,6 +718,7 @@ emit_aether_node :: proc(
 	if nd.tag == "button" || nd.tag == "a" {
 		lbl := "\"\""
 		tcount := 0
+		has_non_text := false
 		lcb: m.Code_Builder
 		m.code_builder_init(&lcb, ctx, 64)
 		for ch in nd.children {
@@ -564,13 +734,15 @@ emit_aether_node :: proc(
 					m.cb_byte(&lcb, ')')
 				}
 				tcount += 1
+			} else {
+				has_non_text = true
 			}
 		}
 		if tcount > 1 {
 			lbl = m.cb_string(&lcb)
 		}
 		m.cb_str(cb, ind)
-		if nd.onclick_prop.present {
+		if nd.onclick_prop.present || needs_extras || has_non_text {
 			nvar := m.ident_hygienic(ctx, "an")
 			m.cb_str(cb, nvar)
 			m.cb_str(cb, " = m_ae.allocButton(")
@@ -580,16 +752,28 @@ emit_aether_node :: proc(
 			m.cb_str(cb, ", ")
 			m.cb_str(cb, lbl)
 			m.cb_str(cb, ")\n")
-			ev_cb: m.Code_Builder
-			m.code_builder_init(&ev_cb, ctx, 128)
-			m.cb_str(&ev_cb, ind)
-			m.cb_str(&ev_cb, "m_ae.onPress(")
-			m.cb_str(&ev_cb, nvar)
-			m.cb_str(&ev_cb, ", do\n")
-			emit_rewritten_callback_body(wctx, &ev_cb, nd.onclick_prop.ref, strings.concatenate({ind, "    "}, ctx.arena))
-			m.cb_str(&ev_cb, ind)
-			m.cb_str(&ev_cb, "end)\n")
-			append(&wctx.deferred_ev, m.cb_string(&ev_cb))
+			if needs_extras {
+				emit_aether_node_extras(wctx, cb, nd, nvar, ind)
+			}
+			if has_non_text {
+				for ch in nd.children {
+					if ch.kind != .Text {
+						emit_aether_node(wctx, cb, ch, nvar, ind)
+					}
+				}
+			}
+			if nd.onclick_prop.present {
+				ev_cb: m.Code_Builder
+				m.code_builder_init(&ev_cb, ctx, 128)
+				m.cb_str(&ev_cb, ind)
+				m.cb_str(&ev_cb, "m_ae.onPress(")
+				m.cb_str(&ev_cb, nvar)
+				m.cb_str(&ev_cb, ", do\n")
+				emit_rewritten_callback_body(wctx, &ev_cb, nd.onclick_prop.ref, strings.concatenate({ind, "    "}, ctx.arena))
+				m.cb_str(&ev_cb, ind)
+				m.cb_str(&ev_cb, "end)\n")
+				append(&wctx.deferred_ev, m.cb_string(&ev_cb))
+			}
 		} else {
 			m.cb_str(cb, "_ = m_ae.allocButton(")
 			m.cb_str(cb, parent_var)
@@ -602,7 +786,7 @@ emit_aether_node :: proc(
 		return
 	}
 	m.cb_str(cb, ind)
-	if len(nd.children) > 0 {
+	if len(nd.children) > 0 || needs_extras {
 		nvar := m.ident_hygienic(ctx, "an")
 		m.cb_str(cb, nvar)
 		m.cb_str(cb, " = m_ae.allocContainer(")
@@ -610,6 +794,9 @@ emit_aether_node :: proc(
 		m.cb_str(cb, ", ")
 		m.cb_str(cb, style_s)
 		m.cb_str(cb, ")\n")
+		if needs_extras {
+			emit_aether_node_extras(wctx, cb, nd, nvar, ind)
+		}
 		for ch in nd.children {
 			emit_aether_node(wctx, cb, ch, nvar, ind)
 		}
@@ -951,11 +1138,22 @@ emit_headless_node :: proc(
 	if has_single_txt && nd.children[0].text_is_stat {
 		init_txt = nd.children[0].text_static
 	}
-	needs_id := nd.onclick_prop.present || nd.oninput_prop.present ||
+	needs_id := nd.onclick_prop.present || nd.oninput_prop.present || nd.disabled_prop.present ||
 		(nd.class_prop.present && !nd.class_prop.is_static) ||
 		(has_single_txt && !nd.children[0].text_is_stat) ||
 		(len(nd.children) > 0 && !has_single_txt)
 	nid_v := m.ident_hygienic(ctx, "hn") if needs_id else "_"
+	emit_headless_str_arg :: proc(cb: ^m.Code_Builder, ir: ^Ui_Comp_IR, p: Ui_Prop, alloc := context.allocator) {
+		if !p.present {
+			m.cb_str(cb, "\"\"")
+		} else if p.is_static {
+			m.cb_quoted(cb, p.static_val)
+		} else if !p.is_reactive {
+			m.cb_str(cb, apply_service_hoists(ir, p.raw_src, alloc))
+		} else {
+			m.cb_str(cb, "\"\"")
+		}
+	}
 	m.cb_str(cb, ind)
 	m.cb_str(cb, nid_v)
 	m.cb_str(cb, " = m_dbg.allocNodeIn(")
@@ -967,17 +1165,17 @@ emit_headless_node :: proc(
 	m.cb_str(cb, ", ")
 	m.cb_quoted(cb, nd.src_loc)
 	m.cb_str(cb, ", ")
-	m.cb_quoted(cb, nd.role_prop.static_val if nd.role_prop.is_static else "")
+	emit_headless_str_arg(cb, wctx.ir, nd.role_prop, ctx.arena)
 	m.cb_str(cb, ", ")
-	m.cb_quoted(cb, nd.testid_prop.static_val if nd.testid_prop.is_static else "")
+	emit_headless_str_arg(cb, wctx.ir, nd.testid_prop, ctx.arena)
 	m.cb_str(cb, ", ")
-	m.cb_quoted(cb, nd.id_prop.static_val if nd.id_prop.is_static else "")
+	emit_headless_str_arg(cb, wctx.ir, nd.id_prop, ctx.arena)
 	m.cb_str(cb, ", ")
 	m.cb_quoted(cb, nd.class_prop.static_val if nd.class_prop.is_static else "")
 	m.cb_str(cb, ", ")
-	m.cb_quoted(cb, nd.aria_prop.static_val if nd.aria_prop.is_static else "")
+	emit_headless_str_arg(cb, wctx.ir, nd.aria_prop, ctx.arena)
 	m.cb_str(cb, ", ")
-	m.cb_quoted(cb, nd.key_prop.static_val if nd.key_prop.is_static else "")
+	emit_headless_str_arg(cb, wctx.ir, nd.key_prop, ctx.arena)
 	m.cb_str(cb, ", ")
 	m.cb_quoted(cb, init_txt)
 	m.cb_str(cb, ")\n")
@@ -998,6 +1196,112 @@ emit_headless_node :: proc(
 			m.cb_str(cb, ", ")
 			m.cb_str(cb, cexpr)
 			m.cb_str(cb, ")\n")
+			if nd.class_prop.erased_mask != 0 {
+				sc := strings.concatenate({"m_dbg.setNodeClass(", nid_v, ", ", cexpr, ")"}, ctx.arena)
+				append(&wctx.sync_actions, Sync_Action{sig_mask = nd.class_prop.erased_mask, code = sc})
+			}
+		}
+	}
+	if nd.disabled_prop.present {
+		if nd.disabled_prop.is_static {
+			if nd.disabled_prop.static_val == "true" {
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "m_dbg.setNodeDisabled(")
+				m.cb_str(cb, nid_v)
+				m.cb_str(cb, ", true)\n")
+			}
+		} else {
+			dexpr := apply_service_hoists(wctx.ir, nd.disabled_prop.raw_src, ctx.arena)
+			if nd.disabled_prop.is_reactive {
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_dbg.setNodeDisabled(")
+				m.cb_str(cb, nid_v)
+				m.cb_str(cb, ", ")
+				m.cb_str(cb, dexpr)
+				m.cb_str(cb, ") end)\n")
+			} else {
+				m.cb_str(cb, ind)
+				m.cb_str(cb, "m_dbg.setNodeDisabled(")
+				m.cb_str(cb, nid_v)
+				m.cb_str(cb, ", ")
+				m.cb_str(cb, dexpr)
+				m.cb_str(cb, ")\n")
+				if nd.disabled_prop.erased_mask != 0 {
+					sc := strings.concatenate({"m_dbg.setNodeDisabled(", nid_v, ", ", dexpr, ")"}, ctx.arena)
+					append(&wctx.sync_actions, Sync_Action{sig_mask = nd.disabled_prop.erased_mask, code = sc})
+				}
+			}
+		}
+	}
+	for se in nd.styles {
+		if !se.prop.present {
+			continue
+		}
+		val_s := ""
+		if se.prop.is_static {
+			val_s = ui_quote_str(ctx, se.prop.static_val)
+		} else {
+			expr := apply_service_hoists(wctx.ir, se.prop.raw_src, ctx.arena)
+			val_s = expr if se.is_string else strings.concatenate({"\"{", expr, "}\""}, ctx.arena)
+		}
+		if se.prop.is_reactive {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_dbg.recordEvent(\"dom:style\", ")
+			m.cb_quoted(cb, nd.debug_path)
+			m.cb_str(cb, ", ")
+			m.cb_quoted(cb, nd.src_loc)
+			m.cb_str(cb, ", ")
+			m.cb_quoted(cb, se.css_name)
+			m.cb_str(cb, ", \"\", ")
+			m.cb_str(cb, val_s)
+			m.cb_str(cb, ") end)\n")
+		} else {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "m_dbg.recordEvent(\"dom:style\", ")
+			m.cb_quoted(cb, nd.debug_path)
+			m.cb_str(cb, ", ")
+			m.cb_quoted(cb, nd.src_loc)
+			m.cb_str(cb, ", ")
+			m.cb_quoted(cb, se.css_name)
+			m.cb_str(cb, ", \"\", ")
+			m.cb_str(cb, val_s)
+			m.cb_str(cb, ")\n")
+			if se.prop.erased_mask != 0 {
+				sc_cb: m.Code_Builder
+				m.code_builder_init(&sc_cb, ctx, 96)
+				m.cb_str(&sc_cb, "m_dbg.recordEvent(\"dom:style\", ")
+				m.cb_quoted(&sc_cb, nd.debug_path)
+				m.cb_str(&sc_cb, ", ")
+				m.cb_quoted(&sc_cb, nd.src_loc)
+				m.cb_str(&sc_cb, ", ")
+				m.cb_quoted(&sc_cb, se.css_name)
+				m.cb_str(&sc_cb, ", \"\", ")
+				m.cb_str(&sc_cb, val_s)
+				m.cb_byte(&sc_cb, ')')
+				append(&wctx.sync_actions, Sync_Action{sig_mask = se.prop.erased_mask, code = m.cb_string(&sc_cb)})
+			}
+		}
+	}
+	if nd.style_prop.present && len(nd.styles) == 0 {
+		expr := apply_service_hoists(wctx.ir, nd.style_prop.raw_src, ctx.arena)
+		if nd.style_prop.is_reactive {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "_ = m_ui.createRenderEffect(do m_dbg.recordEvent(\"dom:style\", ")
+			m.cb_quoted(cb, nd.debug_path)
+			m.cb_str(cb, ", ")
+			m.cb_quoted(cb, nd.src_loc)
+			m.cb_str(cb, ", \"style\", \"\", m_ui.formatInlineStyle(")
+			m.cb_str(cb, expr)
+			m.cb_str(cb, ")) end)\n")
+		} else {
+			m.cb_str(cb, ind)
+			m.cb_str(cb, "m_dbg.recordEvent(\"dom:style\", ")
+			m.cb_quoted(cb, nd.debug_path)
+			m.cb_str(cb, ", ")
+			m.cb_quoted(cb, nd.src_loc)
+			m.cb_str(cb, ", \"style\", \"\", m_ui.formatInlineStyle(")
+			m.cb_str(cb, expr)
+			m.cb_str(cb, "))\n")
 		}
 	}
 	if has_single_txt && !nd.children[0].text_is_stat {

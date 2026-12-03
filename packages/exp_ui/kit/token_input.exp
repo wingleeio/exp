@@ -493,6 +493,7 @@ export type TokenInputRootProps = {
     disabled: Bool = false
     readOnly: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -563,6 +564,7 @@ export fn Root(
         slot: "token-input",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "group",
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
@@ -578,6 +580,7 @@ end
 export type TokenPartProps = {
     token: TokenItem
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -601,6 +604,7 @@ export fn Token(
             slot: "token-input-token",
             id: tid,
             className: props.class,
+            style: props.style,
             highlighted: hl,
             disabled: ctrl.disabled.get(),
             testId: props.testId,
@@ -632,6 +636,7 @@ end
 export type TokenRemoveProps = {
     tokenId: String
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -649,6 +654,7 @@ export fn TokenRemove(
             slot: "token-input-token-remove",
             id: rid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -679,6 +685,7 @@ end
 export type TokenInputControlProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -714,6 +721,7 @@ export fn Input(props: TokenInputControlProps) ! {Ui, TokenInputScope}
             slot: "token-input-control",
             id: effId,
             className: props.class,
+            style: props.style,
             role: "textbox",
             ariaLabel: props.ariaLabel,
             ariaLabelledBy: match fieldOpt with

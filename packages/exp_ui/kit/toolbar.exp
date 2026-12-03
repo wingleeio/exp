@@ -213,6 +213,7 @@ export type ToolbarRootProps = {
     loopFocus: Bool = true
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     ariaLabelledBy: String = ""
     testId: String = ""
@@ -250,6 +251,7 @@ export fn Root(
                 slot: "toolbar",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: "toolbar",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: props.ariaLabelledBy,
@@ -293,6 +295,7 @@ export type ToolbarButtonProps = {
     disabled: Bool = false
     focusableWhenDisabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     onClick: () -> Unit = kit.noop
@@ -338,6 +341,7 @@ export fn Button(
                 slot: "toolbar-button",
                 id: bid,
                 className: props.class,
+                style: props.style,
                 role: "button",
                 ariaLabel: props.ariaLabel,
                 ariaDisabled: isDis,
@@ -451,6 +455,7 @@ export type ToolbarLinkProps = {
     target: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     onClick: () -> Unit = kit.noop
@@ -496,6 +501,7 @@ export fn Link(
                 slot: "toolbar-link",
                 id: lid,
                 className: props.class,
+                style: props.style,
                 role: "link",
                 ariaLabel: props.ariaLabel,
                 ariaDisabled: isDis,
@@ -603,6 +609,7 @@ end
 
 export type ToolbarSeparatorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -618,6 +625,7 @@ export fn Separator(props: ToolbarSeparatorProps) ! {Ui, ToolbarScope}
             tag: "div",
             slot: "toolbar-separator",
             className: props.class,
+            style: props.style,
             role: "separator",
             orientation: oriStr,
             testId: props.testId,
@@ -635,6 +643,7 @@ export type ToolbarGroupProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -655,6 +664,7 @@ export fn Group(
             slot: "toolbar-group",
             id: props.id,
             className: props.class,
+            style: props.style,
             role: "group",
             ariaLabel: props.ariaLabel,
             ariaDisabled: effDis,

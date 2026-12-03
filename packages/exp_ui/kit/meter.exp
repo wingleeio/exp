@@ -204,6 +204,7 @@ export type MeterRootProps = {
     high: Option<Float> = None
     optimum: Option<Float> = None
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -241,6 +242,7 @@ export fn Root(
             slot: "meter",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "meter",
             ariaLabel: props.ariaLabel,
             testId: props.testId,
@@ -274,6 +276,7 @@ end
 
 export type MeterTrackProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -288,6 +291,7 @@ export fn Track(
             slot: "meter-track",
             id: "{ctrl.id}-track",
             className: props.class,
+            style: props.style,
             testId: props.testId,
             extraAttrs: [("data-optimum", meterOptimumName(ctrl.optimumZone()))],
         }
@@ -310,6 +314,7 @@ end
 
 export type MeterIndicatorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -321,6 +326,7 @@ export fn Indicator(props: MeterIndicatorProps) ! {Ui, MeterScope}
             slot: "meter-indicator",
             id: "{ctrl.id}-indicator",
             className: props.class,
+            style: props.style,
             testId: props.testId,
             extraAttrs: [
                 ("data-percent", "{ctrl.percentage():.1}"),

@@ -14,6 +14,7 @@ export type SeparatorProps = {
     orientation: bt.Orientation = bt.Orientation.Horizontal
     decorative: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -30,6 +31,7 @@ export fn Root(props: SeparatorProps) ! {Ui}
         slot: "separator",
         id: props.id,
         className: props.class,
+        style: props.style,
         role: roleStr,
         ariaLabel: if props.decorative then "" else props.ariaLabel end,
         orientation: oriStr,

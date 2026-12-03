@@ -467,6 +467,7 @@ export type RatingRootProps = {
     readOnly: Bool = false
     required: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     ariaLabelledBy: String = ""
     testId: String = ""
@@ -551,6 +552,7 @@ export fn Root(
                 slot: "rating",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: if isRo then "img" else "radiogroup" end,
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,
@@ -588,6 +590,7 @@ export type RatingItemProps = {
     id: String = ""
     value: Float
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -632,6 +635,7 @@ export fn Item(
                 slot: "rating-item",
                 id: itemId,
                 className: props.class,
+                style: props.style,
                 role: if isRo then "presentation" else "radio" end,
                 ariaLabel: props.ariaLabel,
                 ariaChecked: if isRo then "" else if checked then "true" else "false" end,

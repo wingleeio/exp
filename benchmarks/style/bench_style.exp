@@ -1,0 +1,420 @@
+-- EXP UI Compile-Time Styling Benchmark Suite (Section 24: S1-S4)
+-- Measures:
+--   S1: Static Styled Button Recipe (destructiveIconButton + static buttonStyle calls)
+--   S2: Dynamic Variant Switching (no-override fast path + with-override path, 10,000 ops)
+--   S3: Runtime Dynamic style.merge (unknown override strings, 5,000 ops)
+--   S4: Realistic 200-Component Design System (recipes + variants + overrides + Theme CSS vars + candidates)
+
+import style = "exp/ui/style"
+
+-- ============================================================================
+-- Typed Design System Tokens (#style.tokens)
+-- ============================================================================
+
+#style.tokens
+export struct Theme
+    background: style.Color
+    foreground: style.Color
+    primary: style.Color
+    primaryForeground: style.Color
+    secondary: style.Color
+    secondaryForeground: style.Color
+    destructive: style.Color
+    destructiveForeground: style.Color
+    muted: style.Color
+    mutedForeground: style.Color
+    accent: style.Color
+    accentForeground: style.Color
+    border: style.Color
+    input: style.Color
+    radius: style.Length
+    cardShadow: style.Shadow
+    fontSans: style.FontFamily
+    fastMotion: style.Motion
+end
+
+export fn lightTheme() -> Theme
+    Theme {
+        background: style.color("#ffffff"),
+        foreground: style.color("#0f172a"),
+        primary: style.color("#2563eb"),
+        primaryForeground: style.color("#ffffff"),
+        secondary: style.color("#f1f5f9"),
+        secondaryForeground: style.color("#0f172a"),
+        destructive: style.color("#dc2626"),
+        destructiveForeground: style.color("#ffffff"),
+        muted: style.color("#f8fafc"),
+        mutedForeground: style.color("#475569"),
+        accent: style.color("#e2e8f0"),
+        accentForeground: style.color("#0f172a"),
+        border: style.color("#cbd5e1"),
+        input: style.color("#cbd5e1"),
+        radius: style.px(6),
+        cardShadow: style.shadow("0 1px 3px rgba(0, 0, 0, 0.1)"),
+        fontSans: style.font("Inter, system-ui, sans-serif"),
+        fastMotion: style.ms(150),
+    }
+end
+
+export fn darkTheme() -> Theme
+    Theme {
+        background: style.color("#09090b"),
+        foreground: style.color("#fafafa"),
+        primary: style.color("#60a5fa"),
+        primaryForeground: style.color("#09090b"),
+        secondary: style.color("#27272a"),
+        secondaryForeground: style.color("#fafafa"),
+        destructive: style.color("#dc2626"),
+        destructiveForeground: style.color("#ffffff"),
+        muted: style.color("#18181b"),
+        mutedForeground: style.color("#a1a1aa"),
+        accent: style.color("#27272a"),
+        accentForeground: style.color("#fafafa"),
+        border: style.color("#27272a"),
+        input: style.color("#3f3f46"),
+        radius: style.px(8),
+        cardShadow: style.shadow("0 2px 6px rgba(0, 0, 0, 0.4)"),
+        fontSans: style.font("Inter, system-ui, sans-serif"),
+        fastMotion: style.ms(150),
+    }
+end
+
+-- ============================================================================
+-- Shared Enums & Structs
+-- ============================================================================
+
+export enum ButtonVariant
+    Primary
+    Secondary
+    Ghost
+    Destructive
+end
+
+export enum Size
+    Sm
+    Md
+    Lg
+end
+
+export enum BadgeTone
+    Neutral
+    Info
+    Success
+    Warning
+    Danger
+end
+
+export enum AlertTone
+    Info
+    Success
+    Warning
+    Destructive
+end
+
+export struct ButtonProps
+    variant: ButtonVariant = ButtonVariant.Primary
+    size: Size = Size.Md
+    fullWidth: Bool = false
+    class: String = ""
+end
+
+export struct SegOverrides
+    root: String = ""
+    indicator: String = ""
+    item: String = ""
+end
+
+export struct SegClasses
+    root: String
+    indicator: String
+    item: String
+end
+
+export struct DialogOverrides
+    backdrop: String = ""
+    content: String = ""
+    title: String = ""
+    description: String = ""
+    footer: String = ""
+end
+
+export struct DialogClasses
+    backdrop: String
+    content: String
+    title: String
+    description: String
+    footer: String
+end
+
+-- ============================================================================
+-- S1: Static Styled Button Recipes (#style.compile -> 100% folded string literals)
+-- ============================================================================
+
+#style.compile
+export fn destructiveIconButton() -> String
+    base = "inline-flex items-center justify-center rounded-md text-sm font-medium h-9 px-4 bg-primary text-primary-foreground"
+    destructive = "bg-destructive text-destructive-foreground"
+    icon = "size-9 px-0"
+    style.merge([base, destructive, icon])
+end
+
+#style.compile
+export fn staticPrimarySmButton() -> String
+    base = "inline-flex items-center justify-center gap-2 rounded-md text-sm font-medium transition-colors focus-visible:ring-2"
+    primary = "bg-primary text-primary-foreground hover:bg-primary/90"
+    sm = "h-8 px-3 text-xs"
+    style.merge([base, primary, sm])
+end
+
+#style.compile
+export fn staticGhostSmButton() -> String
+    base = "inline-flex items-center justify-center gap-2 rounded-md text-sm font-medium transition-colors focus-visible:ring-2"
+    ghost = "hover:bg-accent hover:text-accent-foreground"
+    sm = "h-8 px-3 text-xs"
+    compound = "px-2"
+    style.merge([base, ghost, sm, compound])
+end
+
+-- ============================================================================
+-- S2: Dynamic Variant Switching Recipes (#style.compile -> pre-merged fast path)
+-- ============================================================================
+
+#style.compile
+export fn buttonStyle(props: ButtonProps) -> String
+    style.merge([
+        "inline-flex items-center justify-center gap-2 rounded-md text-sm font-medium transition-colors focus-visible:ring-2",
+        match props.variant with
+            ButtonVariant.Primary then "bg-primary text-primary-foreground hover:bg-primary/90"
+            ButtonVariant.Secondary then "bg-secondary text-secondary-foreground hover:bg-secondary/80"
+            ButtonVariant.Ghost then "hover:bg-accent hover:text-accent-foreground"
+            ButtonVariant.Destructive then "bg-destructive text-destructive-foreground hover:bg-destructive/90"
+        end,
+        match props.size with
+            Size.Sm then "h-8 px-3 text-xs"
+            Size.Md then "h-9 px-4"
+            Size.Lg then "h-10 px-6 text-base"
+        end,
+        if props.fullWidth then "w-full" else "" end,
+        props.class,
+    ])
+end
+
+-- ============================================================================
+-- S4 Additional Realistic Design-System Recipes
+-- ============================================================================
+
+#style.compile
+export fn iconButtonStyle(variant: ButtonVariant, extra: String) -> String
+    style.merge([
+        "inline-flex items-center justify-center rounded-md text-sm font-medium h-9 px-4",
+        match variant with
+            ButtonVariant.Primary then "bg-primary text-primary-foreground"
+            ButtonVariant.Secondary then "bg-secondary text-secondary-foreground"
+            ButtonVariant.Ghost then "hover:bg-accent"
+            ButtonVariant.Destructive then "bg-destructive text-destructive-foreground"
+        end,
+        "size-9 px-0",
+        extra,
+    ])
+end
+
+#style.compile
+export fn badgeStyle(tone: BadgeTone, extra: String) -> String
+    style.merge([
+        "inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold transition-colors",
+        match tone with
+            BadgeTone.Neutral then "bg-secondary text-secondary-foreground"
+            BadgeTone.Info then "bg-primary text-primary-foreground"
+            BadgeTone.Success then "bg-accent text-accent-foreground"
+            BadgeTone.Warning then "bg-muted text-foreground"
+            BadgeTone.Danger then "bg-destructive text-destructive-foreground"
+        end,
+        extra,
+    ])
+end
+
+#style.compile
+export fn cardStyle(elevated: Bool, extra: String) -> String
+    style.merge([
+        "flex flex-col gap-4 rounded-xl border border-border bg-background p-6 text-foreground",
+        if elevated then "shadow-card-shadow" else "shadow-none" end,
+        extra,
+    ])
+end
+
+#style.compile
+export fn inputStyle(size: Size, invalid: Bool, extra: String) -> String
+    style.merge([
+        "flex w-full rounded-md border border-input bg-background text-sm text-foreground focus-visible:ring-2",
+        match size with
+            Size.Sm then "h-8 px-2.5 text-xs"
+            Size.Md then "h-9 px-3"
+            Size.Lg then "h-10 px-4 text-base"
+        end,
+        if invalid then "border-destructive ring-destructive" else "" end,
+        extra,
+    ])
+end
+
+#style.compile
+export fn alertStyle(tone: AlertTone, extra: String) -> String
+    style.merge([
+        "relative flex items-start gap-3 rounded-lg border p-4 text-sm",
+        match tone with
+            AlertTone.Info then "border-border bg-background text-foreground"
+            AlertTone.Success then "border-border bg-secondary text-secondary-foreground"
+            AlertTone.Warning then "border-border bg-muted text-foreground"
+            AlertTone.Destructive then "border-destructive bg-destructive text-destructive-foreground"
+        end,
+        extra,
+    ])
+end
+
+#style.compile
+export fn avatarStyle(size: Size, extra: String) -> String
+    style.merge([
+        "relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted font-medium text-muted-foreground",
+        match size with
+            Size.Sm then "size-8 text-xs"
+            Size.Md then "size-10 text-sm"
+            Size.Lg then "size-12 text-base"
+        end,
+        extra,
+    ])
+end
+
+#style.compile
+export fn segmentedStyle(size: Size, overrides: SegOverrides) -> SegClasses
+    itemSize = match size with
+        Size.Sm then "px-2.5 py-1 text-xs"
+        Size.Md then "px-3 py-1.5 text-sm"
+        Size.Lg then "px-4 py-2 text-base"
+    end
+    SegClasses {
+        root: style.merge(["relative inline-flex items-center rounded-lg bg-muted p-1", overrides.root]),
+        indicator: style.merge(["absolute rounded-md bg-background shadow-sm transition-all", overrides.indicator]),
+        item: style.merge([
+            "relative z-10 inline-flex items-center justify-center font-medium text-muted-foreground data-selected:text-foreground",
+            itemSize,
+            overrides.item,
+        ]),
+    }
+end
+
+#style.compile
+export fn dialogStyle(overrides: DialogOverrides) -> DialogClasses
+    DialogClasses {
+        backdrop: style.merge(["fixed inset-0 z-50 bg-black/50 data-starting-style:opacity-0 data-ending-style:opacity-0", overrides.backdrop]),
+        content: style.merge(["relative z-50 w-full max-w-lg rounded-xl bg-background p-6 shadow-lg", overrides.content]),
+        title: style.merge(["text-lg font-semibold text-foreground", overrides.title]),
+        description: style.merge(["text-sm text-muted-foreground", overrides.description]),
+        footer: style.merge(["flex items-center justify-end gap-2 mt-4", overrides.footer]),
+    }
+end
+
+-- ============================================================================
+-- S3: Runtime Dynamic style.merge Entrypoint
+-- ============================================================================
+
+export fn mergeRuntime(classes: List<String>) -> String
+    style.merge(classes)
+end
+
+-- ============================================================================
+-- Helpers for JS Benchmark Harness (Enum constructors + CSS & Candidate Output)
+-- ============================================================================
+
+export fn makeButtonProps(v: Int, s: Int, fw: Bool, cls: String) -> ButtonProps
+    bv = if v == 0 then
+        ButtonVariant.Primary
+    else if v == 1 then
+        ButtonVariant.Secondary
+    else if v == 2 then
+        ButtonVariant.Ghost
+    else
+        ButtonVariant.Destructive
+    end
+    sz = if s == 0 then Size.Sm else if s == 1 then Size.Md else Size.Lg end
+    ButtonProps { variant: bv, size: sz, fullWidth: fw, class: cls }
+end
+
+export fn variantFromInt(v: Int) -> ButtonVariant
+    if v == 0 then
+        ButtonVariant.Primary
+    else if v == 1 then
+        ButtonVariant.Secondary
+    else if v == 2 then
+        ButtonVariant.Ghost
+    else
+        ButtonVariant.Destructive
+    end
+end
+
+export fn sizeFromInt(s: Int) -> Size
+    if s == 0 then Size.Sm else if s == 1 then Size.Md else Size.Lg end
+end
+
+export fn badgeToneFromInt(t: Int) -> BadgeTone
+    if t == 0 then
+        BadgeTone.Neutral
+    else if t == 1 then
+        BadgeTone.Info
+    else if t == 2 then
+        BadgeTone.Success
+    else if t == 3 then
+        BadgeTone.Warning
+    else
+        BadgeTone.Danger
+    end
+end
+
+export fn alertToneFromInt(t: Int) -> AlertTone
+    if t == 0 then
+        AlertTone.Info
+    else if t == 1 then
+        AlertTone.Success
+    else if t == 2 then
+        AlertTone.Warning
+    else
+        AlertTone.Destructive
+    end
+end
+
+export fn makeSegOverrides(r: String, ind: String, it: String) -> SegOverrides
+    SegOverrides { root: r, indicator: ind, item: it }
+end
+
+export fn makeDialogOverrides(bd: String, ct: String, ti: String, de: String, ft: String) -> DialogOverrides
+    DialogOverrides { backdrop: bd, content: ct, title: ti, description: de, footer: ft }
+end
+
+fn appendAll(dst: List<String>, src: List<String>) -> List<String>
+    out = dst
+    for item in src do
+        out = out.push(item)
+    end
+    out
+end
+
+export fn emitDesignSystemCss() -> String
+    lt = lightTheme()
+    dk = darkTheme()
+    cands: List<String> = []
+    cands = appendAll(cands, __destructiveIconButton_candidates())
+    cands = appendAll(cands, __staticPrimarySmButton_candidates())
+    cands = appendAll(cands, __staticGhostSmButton_candidates())
+    cands = appendAll(cands, __buttonStyle_candidates())
+    cands = appendAll(cands, __iconButtonStyle_candidates())
+    cands = appendAll(cands, __badgeStyle_candidates())
+    cands = appendAll(cands, __cardStyle_candidates())
+    cands = appendAll(cands, __inputStyle_candidates())
+    cands = appendAll(cands, __alertStyle_candidates())
+    cands = appendAll(cands, __avatarStyle_candidates())
+    cands = appendAll(cands, __segmentedStyle_candidates())
+    cands = appendAll(cands, __dialogStyle_candidates())
+
+    lt.cssVars(":root") ++ "\n" ++
+        dk.cssVars("[data-theme=\"dark\"]") ++ "\n" ++
+        Theme.utilityCss() ++ "\n" ++
+        style.generateUtilityCss(cands, Theme.tokenNames())
+end

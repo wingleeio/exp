@@ -737,7 +737,133 @@ export type StyleProps = {
     overflow: String = ""
     cursor: String = ""
     pointerEvents: String = ""
+    minWidth: String = ""
+    maxWidth: String = ""
+    minHeight: String = ""
+    maxHeight: String = ""
+    flex: String = ""
+    flexWrap: String = ""
+    flexGrow: String = ""
+    flexShrink: String = ""
+    gridTemplateColumns: String = ""
+    lineHeight: String = ""
+    letterSpacing: String = ""
+    textAlign: String = ""
+    boxShadow: String = ""
+    transition: String = ""
+    zIndex: String = ""
+    aspectRatio: String = ""
+    outline: String = ""
+    whiteSpace: String = ""
+    cssVars: String = ""
 }
+
+export fn isStyleEmpty(s: StyleProps) -> Bool
+    s.display.len() == 0 and
+        s.color.len() == 0 and
+        s.background.len() == 0 and
+        s.padding.len() == 0 and
+        s.margin.len() == 0 and
+        s.gap.len() == 0 and
+        s.width.len() == 0 and
+        s.height.len() == 0 and
+        s.opacity == 1.0 and
+        s.flexDirection.len() == 0 and
+        s.alignItems.len() == 0 and
+        s.justifyContent.len() == 0 and
+        s.fontSize.len() == 0 and
+        s.fontWeight.len() == 0 and
+        s.borderRadius.len() == 0 and
+        s.border.len() == 0 and
+        s.transform.len() == 0 and
+        s.position.len() == 0 and
+        s.top.len() == 0 and
+        s.left.len() == 0 and
+        s.right.len() == 0 and
+        s.bottom.len() == 0 and
+        s.overflow.len() == 0 and
+        s.cursor.len() == 0 and
+        s.pointerEvents.len() == 0 and
+        s.minWidth.len() == 0 and
+        s.maxWidth.len() == 0 and
+        s.minHeight.len() == 0 and
+        s.maxHeight.len() == 0 and
+        s.flex.len() == 0 and
+        s.flexWrap.len() == 0 and
+        s.flexGrow.len() == 0 and
+        s.flexShrink.len() == 0 and
+        s.gridTemplateColumns.len() == 0 and
+        s.lineHeight.len() == 0 and
+        s.letterSpacing.len() == 0 and
+        s.textAlign.len() == 0 and
+        s.boxShadow.len() == 0 and
+        s.transition.len() == 0 and
+        s.zIndex.len() == 0 and
+        s.aspectRatio.len() == 0 and
+        s.outline.len() == 0 and
+        s.whiteSpace.len() == 0 and
+        s.cssVars.len() == 0
+end
+
+-- Pure EXP deterministic inline CSS serializer; zero allocation when all fields are default.
+export fn formatInlineStyle(s: StyleProps) -> String
+    if isStyleEmpty(s) then
+        return ""
+    end
+    parts: List<String> = []
+    if s.display.len() > 0 then parts = parts.push("display:{s.display}") end
+    if s.color.len() > 0 then parts = parts.push("color:{s.color}") end
+    if s.background.len() > 0 then parts = parts.push("background:{s.background}") end
+    if s.padding.len() > 0 then parts = parts.push("padding:{s.padding}") end
+    if s.margin.len() > 0 then parts = parts.push("margin:{s.margin}") end
+    if s.gap.len() > 0 then parts = parts.push("gap:{s.gap}") end
+    if s.width.len() > 0 then parts = parts.push("width:{s.width}") end
+    if s.height.len() > 0 then parts = parts.push("height:{s.height}") end
+    if s.opacity != 1.0 then parts = parts.push("opacity:{s.opacity}") end
+    if s.flexDirection.len() > 0 then parts = parts.push("flex-direction:{s.flexDirection}") end
+    if s.alignItems.len() > 0 then parts = parts.push("align-items:{s.alignItems}") end
+    if s.justifyContent.len() > 0 then parts = parts.push("justify-content:{s.justifyContent}") end
+    if s.fontSize.len() > 0 then parts = parts.push("font-size:{s.fontSize}") end
+    if s.fontWeight.len() > 0 then parts = parts.push("font-weight:{s.fontWeight}") end
+    if s.borderRadius.len() > 0 then parts = parts.push("border-radius:{s.borderRadius}") end
+    if s.border.len() > 0 then parts = parts.push("border:{s.border}") end
+    if s.transform.len() > 0 then parts = parts.push("transform:{s.transform}") end
+    if s.position.len() > 0 then parts = parts.push("position:{s.position}") end
+    if s.top.len() > 0 then parts = parts.push("top:{s.top}") end
+    if s.left.len() > 0 then parts = parts.push("left:{s.left}") end
+    if s.right.len() > 0 then parts = parts.push("right:{s.right}") end
+    if s.bottom.len() > 0 then parts = parts.push("bottom:{s.bottom}") end
+    if s.overflow.len() > 0 then parts = parts.push("overflow:{s.overflow}") end
+    if s.cursor.len() > 0 then parts = parts.push("cursor:{s.cursor}") end
+    if s.pointerEvents.len() > 0 then parts = parts.push("pointer-events:{s.pointerEvents}") end
+    if s.minWidth.len() > 0 then parts = parts.push("min-width:{s.minWidth}") end
+    if s.maxWidth.len() > 0 then parts = parts.push("max-width:{s.maxWidth}") end
+    if s.minHeight.len() > 0 then parts = parts.push("min-height:{s.minHeight}") end
+    if s.maxHeight.len() > 0 then parts = parts.push("max-height:{s.maxHeight}") end
+    if s.flex.len() > 0 then parts = parts.push("flex:{s.flex}") end
+    if s.flexWrap.len() > 0 then parts = parts.push("flex-wrap:{s.flexWrap}") end
+    if s.flexGrow.len() > 0 then parts = parts.push("flex-grow:{s.flexGrow}") end
+    if s.flexShrink.len() > 0 then parts = parts.push("flex-shrink:{s.flexShrink}") end
+    if s.gridTemplateColumns.len() > 0 then
+        parts = parts.push("grid-template-columns:{s.gridTemplateColumns}")
+    end
+    if s.lineHeight.len() > 0 then parts = parts.push("line-height:{s.lineHeight}") end
+    if s.letterSpacing.len() > 0 then parts = parts.push("letter-spacing:{s.letterSpacing}") end
+    if s.textAlign.len() > 0 then parts = parts.push("text-align:{s.textAlign}") end
+    if s.boxShadow.len() > 0 then parts = parts.push("box-shadow:{s.boxShadow}") end
+    if s.transition.len() > 0 then parts = parts.push("transition:{s.transition}") end
+    if s.zIndex.len() > 0 then parts = parts.push("z-index:{s.zIndex}") end
+    if s.aspectRatio.len() > 0 then parts = parts.push("aspect-ratio:{s.aspectRatio}") end
+    if s.outline.len() > 0 then parts = parts.push("outline:{s.outline}") end
+    if s.whiteSpace.len() > 0 then parts = parts.push("white-space:{s.whiteSpace}") end
+    if s.cssVars.len() > 0 then
+        cv = s.cssVars.trim()
+        if cv.len() > 0 then
+            parts = parts.push(cv)
+        end
+    end
+    parts.join(";")
+end
 
 export type ElProps = {
     id: String = ""

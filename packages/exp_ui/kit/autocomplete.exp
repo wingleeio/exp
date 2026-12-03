@@ -616,6 +616,7 @@ end
 export type AutocompleteInputProps = {
     placeholder: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -645,6 +646,7 @@ fn buildAutocompleteInputAttrs(
         slot: "autocomplete-input",
         id: effId,
         className: props.class,
+        style: props.style,
         role: "combobox",
         ariaLabel: props.ariaLabel,
         ariaControls: if isOpen then ctrl.contentId else "" end,
@@ -689,6 +691,7 @@ end
 
 export type AutocompleteContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -701,6 +704,7 @@ fn buildAutocompleteContentAttrs(
         slot: "autocomplete-content",
         id: ctrl.contentId,
         className: props.class,
+        style: props.style,
         role: "listbox",
         open: ctrl.isOpen(),
         startingStyle: ctrl.presence.isStartingStyle(),
@@ -745,6 +749,7 @@ export type AutocompleteItemProps = {
     keywords: List<String> = []
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -759,6 +764,7 @@ fn buildAutocompleteItemAttrs(
         slot: "autocomplete-item",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "option",
         ariaSelected: Some(hl),
         ariaDisabled: props.disabled,
@@ -810,6 +816,7 @@ end
 
 export type AutocompleteEmptyProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -826,6 +833,7 @@ export fn Empty(
         slot: "autocomplete-empty",
         id: "{ctrl.id}-empty",
         className: props.class,
+        style: props.style,
         role: "status",
         testId: props.testId,
     }

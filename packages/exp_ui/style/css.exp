@@ -1,0 +1,440 @@
+-- exp/ui/style/css: Deterministic CSS custom property blocks, inline variable styles,
+-- token utility stylesheets, and candidate utility CSS emission for SSR/tooling interop.
+
+export fn camelToKebab(name: String) -> String
+    bs = name.toBytes()
+    n = bs.len()
+    out: List<Int> = []
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(0)
+        if b == 95 then
+            out = out.push(45)
+        else if b >= 65 and b <= 90 then
+            if i > 0 then
+                prev = bs.get(i - 1).unwrapOr(0)
+                if prev != 45 and prev != 95 then
+                    prevLowerOrDigit = (prev >= 97 and prev <= 122) or (prev >= 48 and prev <= 57)
+                    nextLower = if i + 1 < n then
+                        nx = bs.get(i + 1).unwrapOr(0)
+                        nx >= 97 and nx <= 122
+                    else
+                        false
+                    end
+                    if prevLowerOrDigit or nextLower then
+                        out = out.push(45)
+                    end
+                end
+            end
+            out = out.push(b + 32)
+        else
+            out = out.push(b)
+        end
+        i = i + 1
+    end
+    String.fromBytes(Bytes.new(out))
+end
+
+export fn cssVarsBlock(selector: String, entries: List<(String, String)>) -> String
+    if entries.len() == 0 then
+        return "{selector} \{\}"
+    end
+    lines: List<String> = ["{selector} \{"]
+    for entry in entries do
+        (k, v) = entry
+        kebab = camelToKebab(k)
+        lines = lines.push("  --{kebab}: {v};")
+    end
+    lines = lines.push("\}")
+    lines.join("\n")
+end
+
+export fn inlineVarsStyle(entries: List<(String, String)>) -> String
+    if entries.len() == 0 then
+        return ""
+    end
+    parts: List<String> = []
+    for entry in entries do
+        (k, v) = entry
+        kebab = camelToKebab(k)
+        parts = parts.push("--{kebab}: {v};")
+    end
+    parts.join(" ")
+end
+
+export fn tokenUtilityCss(
+    colorTokens: List<String>,
+    lengthTokens: List<String>,
+    shadowTokens: List<String>,
+) -> String
+    rules: List<String> = []
+    for raw in colorTokens do
+        tok = camelToKebab(raw)
+        rules = rules.push(".bg-{tok} \{ background-color: var(--{tok}); \}")
+        rules = rules.push(".text-{tok} \{ color: var(--{tok}); \}")
+        rules = rules.push(".border-{tok} \{ border-color: var(--{tok}); \}")
+        rules = rules.push(".ring-{tok} \{ --exp-ring-color: var(--{tok}); \}")
+    end
+    for raw in lengthTokens do
+        tok = camelToKebab(raw)
+        if tok == "radius" then
+            rules = rules.push(".rounded-theme \{ border-radius: var(--radius); \}")
+            rules = rules.push(".rounded-radius \{ border-radius: var(--radius); \}")
+        else if tok.contains("radius") then
+            rules = rules.push(".rounded-{tok} \{ border-radius: var(--{tok}); \}")
+        else
+            rules = rules.push(".p-{tok} \{ padding: var(--{tok}); \}")
+            rules = rules.push(".gap-{tok} \{ gap: var(--{tok}); \}")
+        end
+    end
+    for raw in shadowTokens do
+        tok = camelToKebab(raw)
+        rules = rules.push(".shadow-{tok} \{ box-shadow: var(--{tok}); \}")
+    end
+    rules.join("\n")
+end
+
+fn escapeCssSelector(cls: String) -> String
+    bs = cls.toBytes()
+    n = bs.len()
+    out: List<Int> = []
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(0)
+        needsEsc = b == 58 or b == 47 or b == 91 or b == 93 or b == 46 or b == 35 or
+                   b == 33 or b == 37 or b == 44 or b == 40 or b == 41 or b == 61
+        if needsEsc then
+            out = out.push(92)
+        end
+        out = out.push(b)
+        i = i + 1
+    end
+    String.fromBytes(Bytes.new(out))
+end
+
+fn spacingScaleCss(val: String) -> Option<String>
+    if val == "0" then return Some("0px") end
+    if val == "px" then return Some("1px") end
+    if val == "0.5" then return Some("0.125rem") end
+    if val == "1" then return Some("0.25rem") end
+    if val == "1.5" then return Some("0.375rem") end
+    if val == "2" then return Some("0.5rem") end
+    if val == "2.5" then return Some("0.625rem") end
+    if val == "3" then return Some("0.75rem") end
+    if val == "3.5" then return Some("0.875rem") end
+    if val == "4" then return Some("1rem") end
+    if val == "5" then return Some("1.25rem") end
+    if val == "6" then return Some("1.5rem") end
+    if val == "7" then return Some("1.75rem") end
+    if val == "8" then return Some("2rem") end
+    if val == "9" then return Some("2.25rem") end
+    if val == "10" then return Some("2.5rem") end
+    if val == "11" then return Some("2.75rem") end
+    if val == "12" then return Some("3rem") end
+    if val == "14" then return Some("3.5rem") end
+    if val == "16" then return Some("4rem") end
+    if val == "20" then return Some("5rem") end
+    if val == "24" then return Some("6rem") end
+    if val == "full" then return Some("100%") end
+    if val == "auto" then return Some("auto") end
+    if val.startsWith("[") and val.endsWith("]") and val.len() >= 3 then
+        return Some(val.slice(1, val.len() - 1))
+    end
+    match val.toFloat() with
+        Some(f) then
+            remVal = f * 0.25
+            Some("{remVal}rem")
+        None then None
+    end
+end
+
+fn resolveColorCss(val: String, colorSet: Map<String, Bool>) -> String
+    if val.startsWith("[") and val.endsWith("]") and val.len() >= 3 then
+        return val.slice(1, val.len() - 1)
+    end
+    if val == "transparent" or val == "current" or val == "inherit" then
+        return if val == "current" then "currentColor" else val end
+    end
+    if val == "white" then return "#ffffff" end
+    if val == "black" then return "#000000" end
+    baseName = match val.indexOf("/") with
+        Some(idx) then val.slice(0, idx)
+        None then val
+    end
+    if colorSet.contains(baseName) then
+        return "var(--{baseName})"
+    end
+    "var(--{baseName})"
+end
+
+fn utilityDeclCss(u: String, colorSet: Map<String, Bool>) -> Option<String>
+    -- Display & Position
+    if u == "flex" then return Some("display: flex;") end
+    if u == "inline-flex" then return Some("display: inline-flex;") end
+    if u == "grid" then return Some("display: grid;") end
+    if u == "block" then return Some("display: block;") end
+    if u == "inline-block" then return Some("display: inline-block;") end
+    if u == "inline" then return Some("display: inline;") end
+    if u == "hidden" then return Some("display: none;") end
+    if u == "relative" then return Some("position: relative;") end
+    if u == "absolute" then return Some("position: absolute;") end
+    if u == "fixed" then return Some("position: fixed;") end
+    if u == "sticky" then return Some("position: sticky;") end
+    if u == "static" then return Some("position: static;") end
+    -- Flex alignment & direction
+    if u == "flex-row" then return Some("flex-direction: row;") end
+    if u == "flex-col" then return Some("flex-direction: column;") end
+    if u == "items-center" then return Some("align-items: center;") end
+    if u == "items-start" then return Some("align-items: flex-start;") end
+    if u == "items-end" then return Some("align-items: flex-end;") end
+    if u == "items-stretch" then return Some("align-items: stretch;") end
+    if u == "justify-center" then return Some("justify-content: center;") end
+    if u == "justify-start" then return Some("justify-content: flex-start;") end
+    if u == "justify-end" then return Some("justify-content: flex-end;") end
+    if u == "justify-between" then return Some("justify-content: space-between;") end
+    if u == "flex-1" then return Some("flex: 1 1 0%;") end
+    -- Padding & Margin & Gap
+    if u.startsWith("p-") then
+        match spacingScaleCss(u.slice(2, u.len())) with
+            Some(v) then return Some("padding: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("px-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("padding-left: {v}; padding-right: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("py-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("padding-top: {v}; padding-bottom: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("pt-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("padding-top: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("pr-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("padding-right: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("pb-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("padding-bottom: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("pl-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("padding-left: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("m-") then
+        match spacingScaleCss(u.slice(2, u.len())) with
+            Some(v) then return Some("margin: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("mx-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("margin-left: {v}; margin-right: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("my-") then
+        match spacingScaleCss(u.slice(3, u.len())) with
+            Some(v) then return Some("margin-top: {v}; margin-bottom: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("gap-") then
+        match spacingScaleCss(u.slice(4, u.len())) with
+            Some(v) then return Some("gap: {v};")
+            None then ()
+        end
+    end
+    -- Sizing
+    if u.startsWith("w-") then
+        match spacingScaleCss(u.slice(2, u.len())) with
+            Some(v) then return Some("width: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("h-") then
+        match spacingScaleCss(u.slice(2, u.len())) with
+            Some(v) then return Some("height: {v};")
+            None then ()
+        end
+    end
+    if u.startsWith("size-") then
+        match spacingScaleCss(u.slice(5, u.len())) with
+            Some(v) then return Some("width: {v}; height: {v};")
+            None then ()
+        end
+    end
+    if u == "max-w-sm" then return Some("max-width: 24rem;") end
+    if u == "max-w-md" then return Some("max-width: 28rem;") end
+    if u == "max-w-lg" then return Some("max-width: 32rem;") end
+    if u == "max-w-xl" then return Some("max-width: 36rem;") end
+    if u == "inset-0" then return Some("inset: 0px;") end
+    -- Radius
+    if u == "rounded-none" then return Some("border-radius: 0px;") end
+    if u == "rounded-sm" then return Some("border-radius: 0.125rem;") end
+    if u == "rounded" then return Some("border-radius: 0.25rem;") end
+    if u == "rounded-md" then return Some("border-radius: 0.375rem;") end
+    if u == "rounded-lg" then return Some("border-radius: 0.5rem;") end
+    if u == "rounded-xl" then return Some("border-radius: 0.75rem;") end
+    if u == "rounded-full" then return Some("border-radius: 9999px;") end
+    if u == "rounded-theme" then return Some("border-radius: var(--radius);") end
+    -- Typography
+    if u == "text-xs" then return Some("font-size: 0.75rem; line-height: 1rem;") end
+    if u == "text-sm" then return Some("font-size: 0.875rem; line-height: 1.25rem;") end
+    if u == "text-base" then return Some("font-size: 1rem; line-height: 1.5rem;") end
+    if u == "text-lg" then return Some("font-size: 1.125rem; line-height: 1.75rem;") end
+    if u == "text-xl" then return Some("font-size: 1.25rem; line-height: 1.75rem;") end
+    if u == "text-2xl" then return Some("font-size: 1.5rem; line-height: 2rem;") end
+    if u == "text-left" then return Some("text-align: left;") end
+    if u == "text-center" then return Some("text-align: center;") end
+    if u == "text-right" then return Some("text-align: right;") end
+    if u == "font-normal" then return Some("font-weight: 400;") end
+    if u == "font-medium" then return Some("font-weight: 500;") end
+    if u == "font-semibold" then return Some("font-weight: 600;") end
+    if u == "font-bold" then return Some("font-weight: 700;") end
+    -- Border, Ring, Shadow, Opacity, Interactivity
+    if u == "border" then return Some("border-width: 1px;") end
+    if u == "border-0" then return Some("border-width: 0px;") end
+    if u == "border-2" then return Some("border-width: 2px;") end
+    if u == "ring-0" then return Some("--exp-ring-width: 0px;") end
+    if u == "ring-1" then return Some("box-shadow: 0 0 0 1px var(--exp-ring-color, var(--ring));") end
+    if u == "ring-2" then return Some("box-shadow: 0 0 0 2px var(--exp-ring-color, var(--ring));") end
+    if u == "shadow-sm" then return Some("box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);") end
+    if u == "shadow-md" then return Some("box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);") end
+    if u == "shadow-lg" then return Some("box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1);") end
+    if u.startsWith("opacity-") then
+        match u.slice(8, u.len()).toInt() with
+            Some(pct) then
+                op = pct.toFloat() / 100.0
+                return Some("opacity: {op};")
+            None then ()
+        end
+    end
+    if u == "transition-colors" then return Some("transition-property: color, background-color, border-color; transition-duration: 150ms;") end
+    if u == "transition-all" then return Some("transition-property: all; transition-duration: 150ms;") end
+    if u == "cursor-pointer" then return Some("cursor: pointer;") end
+    if u == "pointer-events-none" then return Some("pointer-events: none;") end
+    if u == "select-none" then return Some("user-select: none;") end
+    -- Semantic & arbitrary colors
+    if u.startsWith("bg-") then
+        c = resolveColorCss(u.slice(3, u.len()), colorSet)
+        return Some("background-color: {c};")
+    end
+    if u.startsWith("text-") then
+        c = resolveColorCss(u.slice(5, u.len()), colorSet)
+        return Some("color: {c};")
+    end
+    if u.startsWith("border-") then
+        c = resolveColorCss(u.slice(7, u.len()), colorSet)
+        return Some("border-color: {c};")
+    end
+    None
+end
+
+fn splitCandidateModifiers(tok: String) -> (List<String>, String)
+    bs = tok.toBytes()
+    n = bs.len()
+    mods: List<String> = []
+    depth = 0
+    segStart = 0
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(0)
+        if b == 91 or b == 40 then
+            depth = depth + 1
+        else if (b == 93 or b == 41) and depth > 0 then
+            depth = depth - 1
+        else if b == 58 and depth == 0 then
+            if i > segStart then
+                mods = mods.push(String.fromBytes(bs.slice(segStart, i)))
+            end
+            segStart = i + 1
+        end
+        i = i + 1
+    end
+    base = if segStart > 0 then String.fromBytes(bs.slice(segStart, n)) else tok end
+    (mods, base)
+end
+
+fn modMediaQuery(m: String) -> Option<String>
+    if m == "sm" then return Some("@media (min-width: 640px)") end
+    if m == "md" then return Some("@media (min-width: 768px)") end
+    if m == "lg" then return Some("@media (min-width: 1024px)") end
+    if m == "xl" then return Some("@media (min-width: 1280px)") end
+    if m == "2xl" then return Some("@media (min-width: 1536px)") end
+    None
+end
+
+fn modSelectorSuffix(m: String) -> String
+    if m == "hover" then return ":hover" end
+    if m == "focus" then return ":focus" end
+    if m == "focus-visible" then return ":focus-visible" end
+    if m == "active" then return ":active" end
+    if m == "disabled" then return ":disabled" end
+    if m.startsWith("data-") then return "[{m}]" end
+    if m.startsWith("aria-") then return "[{m}=\"true\"]" end
+    ""
+end
+
+export fn generateUtilityCss(candidates: List<String>, colorTokens: List<String>) -> String
+    colorSet: Map<String, Bool> = [:]
+    for ct in colorTokens do
+        colorSet = colorSet.set(camelToKebab(ct), true)
+    end
+    seen: Map<String, Bool> = [:]
+    rules: List<String> = []
+    for raw in candidates do
+        cand = raw.trim()
+        if cand.len() == 0 or seen.contains(cand) then
+            continue
+        end
+        seen = seen.set(cand, true)
+        (mods, base) = splitCandidateModifiers(cand)
+        imp = false
+        cleanBase = base
+        if cleanBase.startsWith("!") then
+            imp = true
+            cleanBase = cleanBase.slice(1, cleanBase.len())
+        end
+        match utilityDeclCss(cleanBase, colorSet) with
+            Some(decl) then
+                finalDecl = if imp then decl.replace(";", " !important;") else decl end
+                sel = "." ++ escapeCssSelector(cand)
+                prefix = ""
+                media = ""
+                for m in mods do
+                    if m == "dark" then
+                        prefix = "[data-theme=\"dark\"] " ++ prefix
+                    else
+                        match modMediaQuery(m) with
+                            Some(mq) then media = mq
+                            None then sel = sel ++ modSelectorSuffix(m)
+                        end
+                    end
+                end
+                rule = "{prefix}{sel} \{ {finalDecl} \}"
+                if media.len() > 0 then
+                    rules = rules.push("{media} \{ {rule} \}")
+                else
+                    rules = rules.push(rule)
+                end
+            None then ()
+        end
+    end
+    rules.join("\n")
+end

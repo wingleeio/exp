@@ -187,6 +187,7 @@ end
 export type ToastViewportProps = {
     store: ToastStore
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = "Notifications"
     testId: String = ""
 }
@@ -199,6 +200,7 @@ export fn Viewport(props: ToastViewportProps) ! {Ui}
             slot: "toast-viewport",
             id: "exp-toast-viewport",
             className: props.class,
+            style: props.style,
             role: "region",
             ariaLabel: props.ariaLabel,
             testId: props.testId,

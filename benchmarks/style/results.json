@@ -1,0 +1,181 @@
+{
+  "timestamp": "2026-12-03T20:50:42.945Z",
+  "environment": {
+    "nodeVersion": "v24.22.1",
+    "platform": "linux-x64",
+    "cpu": "AMD EPYC",
+    "warmupRounds": 3,
+    "measuredRounds": 9
+  },
+  "compile": {
+    "coldCompileMs": 785.38,
+    "macroInvocations": 39,
+    "macroWasmFuelUsed": 29060399
+  },
+  "sizes": {
+    "js": {
+      "expStaticOnly": {
+        "minifiedBytes": 781,
+        "gzipBytes": 380,
+        "runtimeMergeEliminated": true
+      },
+      "expClientRecipes": {
+        "minifiedBytes": 28570,
+        "gzipBytes": 6913
+      },
+      "expFullWithCssGenerator": {
+        "minifiedBytes": 49591,
+        "gzipBytes": 12190
+      },
+      "handwrittenJs": {
+        "minifiedBytes": 22963,
+        "gzipBytes": 5851
+      },
+      "cvaClsxTwMergeJs": {
+        "minifiedBytes": 22632,
+        "gzipBytes": 5792
+      }
+    },
+    "css": {
+      "designSystemRawBytes": 8144,
+      "designSystemGzipBytes": 1660
+    }
+  },
+  "benchmarks": {
+    "s1": {
+      "opsPerRound": 150000,
+      "checksum": 1690893605,
+      "results": {
+        "exp": {
+          "medianMs": 0.3753,
+          "p95Ms": 0.3926,
+          "nsPerOp": 2.5,
+          "opsPerSec": 399645115,
+          "heapDeltaBytes": 448
+        },
+        "handwritten": {
+          "medianMs": 0.3765,
+          "p95Ms": 0.3869,
+          "nsPerOp": 2.51,
+          "opsPerSec": 398422248,
+          "heapDeltaBytes": 448
+        },
+        "cva_twmerge": {
+          "medianMs": 68.846,
+          "p95Ms": 69.8955,
+          "nsPerOp": 458.97,
+          "opsPerSec": 2178776,
+          "heapDeltaBytes": 57530208
+        }
+      }
+    },
+    "s2a": {
+      "opsPerRound": 10000,
+      "checksum": 2905033944,
+      "results": {
+        "exp": {
+          "medianMs": 0.1446,
+          "p95Ms": 0.2736,
+          "nsPerOp": 14.46,
+          "opsPerSec": 69141470,
+          "heapDeltaBytes": 81056
+        },
+        "handwritten": {
+          "medianMs": 0.0768,
+          "p95Ms": 0.0788,
+          "nsPerOp": 7.68,
+          "opsPerSec": 130235466,
+          "heapDeltaBytes": 464
+        },
+        "cva_twmerge": {
+          "medianMs": 5.3884,
+          "p95Ms": 5.729,
+          "nsPerOp": 538.84,
+          "opsPerSec": 1855848,
+          "heapDeltaBytes": 8204424
+        }
+      }
+    },
+    "s2b": {
+      "opsPerRound": 10000,
+      "checksum": 3721535255,
+      "results": {
+        "exp": {
+          "medianMs": 241.8228,
+          "p95Ms": 243.8609,
+          "nsPerOp": 24182.28,
+          "opsPerSec": 41353,
+          "heapDeltaBytes": 2435752
+        },
+        "handwritten": {
+          "medianMs": 64.165,
+          "p95Ms": 72.1748,
+          "nsPerOp": 6416.5,
+          "opsPerSec": 155848,
+          "heapDeltaBytes": 52826296
+        },
+        "cva_twmerge": {
+          "medianMs": 6.2304,
+          "p95Ms": 7.9741,
+          "nsPerOp": 623.04,
+          "opsPerSec": 1605021,
+          "heapDeltaBytes": 8963304
+        }
+      }
+    },
+    "s3": {
+      "opsPerRound": 5000,
+      "checksum": 360033847,
+      "results": {
+        "exp": {
+          "medianMs": 57.4675,
+          "p95Ms": 61.3834,
+          "nsPerOp": 11493.51,
+          "opsPerSec": 87006,
+          "heapDeltaBytes": 43338848
+        },
+        "handwritten": {
+          "medianMs": 16.9122,
+          "p95Ms": 17.8874,
+          "nsPerOp": 3382.43,
+          "opsPerSec": 295645,
+          "heapDeltaBytes": 16704008
+        },
+        "cva_twmerge": {
+          "medianMs": 19.6917,
+          "p95Ms": 20.3227,
+          "nsPerOp": 3938.34,
+          "opsPerSec": 253914,
+          "heapDeltaBytes": 18713216
+        }
+      }
+    },
+    "s4": {
+      "opsPerRound": 10000,
+      "checksum": 2906595463,
+      "results": {
+        "exp": {
+          "medianMs": 43.9337,
+          "p95Ms": 46.6995,
+          "nsPerOp": 4393.37,
+          "opsPerSec": 227616,
+          "heapDeltaBytes": 35338296
+        },
+        "handwritten": {
+          "medianMs": 12.3021,
+          "p95Ms": 12.7028,
+          "nsPerOp": 1230.21,
+          "opsPerSec": 812870,
+          "heapDeltaBytes": 13116336
+        },
+        "cva_twmerge": {
+          "medianMs": 4.5928,
+          "p95Ms": 5.3015,
+          "nsPerOp": 459.28,
+          "opsPerSec": 2177325,
+          "heapDeltaBytes": 7002880
+        }
+      }
+    }
+  }
+}

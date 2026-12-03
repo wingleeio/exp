@@ -1,0 +1,466 @@
+-- exp/ui/style/policy: Pure-EXP WCAG 2.1 contrast math and design-system policy checks.
+-- Portable across T0, JS, and C99 with zero host dependencies.
+
+import tk = "./tokens"
+
+export struct DesignPolicy
+    forbidArbitrarySpacing: Bool
+    forbidArbitraryTypography: Bool
+    forbidHardcodedColors: Bool
+    forbidArbitraryRadius: Bool
+    forbidArbitraryMotion: Bool
+    minContrastAa: Float
+    approvedColors: List<String>
+    allowRawEscape: Bool
+end
+
+export struct PolicyViolation
+    code: String
+    token: String
+    message: String
+    suggestion: String
+end
+
+export fn defaultPolicy() -> DesignPolicy
+    DesignPolicy {
+        forbidArbitrarySpacing: false,
+        forbidArbitraryTypography: false,
+        forbidHardcodedColors: false,
+        forbidArbitraryRadius: false,
+        forbidArbitraryMotion: false,
+        minContrastAa: 4.5,
+        approvedColors: [],
+        allowRawEscape: true,
+    }
+end
+
+export fn strictPolicy() -> DesignPolicy
+    DesignPolicy {
+        forbidArbitrarySpacing: true,
+        forbidArbitraryTypography: true,
+        forbidHardcodedColors: true,
+        forbidArbitraryRadius: true,
+        forbidArbitraryMotion: true,
+        minContrastAa: 4.5,
+        approvedColors: [],
+        allowRawEscape: true,
+    }
+end
+
+fn hexDigit(b: Int) -> Int
+    if b >= 48 and b <= 57 then
+        b - 48
+    else if b >= 65 and b <= 70 then
+        b - 55
+    else if b >= 97 and b <= 102 then
+        b - 87
+    else
+        -1
+    end
+end
+
+export fn parseHexRgb(hex: String) -> Option<(Int, Int, Int)>
+    s = hex.trim()
+    if not s.startsWith("#") then
+        return None
+    end
+    body = s.slice(1, s.len())
+    bs = body.toBytes()
+    n = bs.len()
+    if n == 3 or n == 4 then
+        d0 = hexDigit(bs.get(0).unwrapOr(-1))
+        d1 = hexDigit(bs.get(1).unwrapOr(-1))
+        d2 = hexDigit(bs.get(2).unwrapOr(-1))
+        if d0 < 0 or d1 < 0 or d2 < 0 then
+            return None
+        end
+        if n == 4 and hexDigit(bs.get(3).unwrapOr(-1)) < 0 then
+            return None
+        end
+        return Some((d0 * 17, d1 * 17, d2 * 17))
+    end
+    if n == 6 or n == 8 then
+        r0 = hexDigit(bs.get(0).unwrapOr(-1))
+        r1 = hexDigit(bs.get(1).unwrapOr(-1))
+        g0 = hexDigit(bs.get(2).unwrapOr(-1))
+        g1 = hexDigit(bs.get(3).unwrapOr(-1))
+        b0 = hexDigit(bs.get(4).unwrapOr(-1))
+        b1 = hexDigit(bs.get(5).unwrapOr(-1))
+        if r0 < 0 or r1 < 0 or g0 < 0 or g1 < 0 or b0 < 0 or b1 < 0 then
+            return None
+        end
+        if n == 8 then
+            a0 = hexDigit(bs.get(6).unwrapOr(-1))
+            a1 = hexDigit(bs.get(7).unwrapOr(-1))
+            if a0 < 0 or a1 < 0 then
+                return None
+            end
+        end
+        return Some((r0 * 16 + r1, g0 * 16 + g1, b0 * 16 + b1))
+    end
+    None
+end
+
+-- Exact x^2.4 = x^2 * (x^2)^(1/5) via Newton's method on fifth root (full IEEE-754 precision).
+fn pow24(x: Float) -> Float
+    if x <= 0.0 then
+        return 0.0
+    end
+    if x >= 1.0 then
+        return 1.0
+    end
+    x2 = x * x
+    y = 1.0
+    i = 0
+    while i < 18 do
+        y2 = y * y
+        y4 = y2 * y2
+        y = (4.0 * y + x2 / y4) / 5.0
+        i = i + 1
+    end
+    x2 * y
+end
+
+fn srgbChannelToLinear(c255: Int) -> Float
+    c = c255.toFloat() / 255.0
+    if c <= 0.03928 then
+        c / 12.92
+    else
+        pow24((c + 0.055) / 1.055)
+    end
+end
+
+export fn relativeLuminance(r: Int, g: Int, b: Int) -> Float
+    lr = srgbChannelToLinear(r)
+    lg = srgbChannelToLinear(g)
+    lb = srgbChannelToLinear(b)
+    0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+end
+
+export fn contrastRatio(fgHex: String, bgHex: String) -> Float
+    match parseHexRgb(fgHex) with
+        None then 0.0
+        Some(fgRgb) then
+            match parseHexRgb(bgHex) with
+                None then 0.0
+                Some(bgRgb) then
+                    (fr, fg, fb) = fgRgb
+                    (br, bg, bb) = bgRgb
+                    lf = relativeLuminance(fr, fg, fb)
+                    lb = relativeLuminance(br, bg, bb)
+                    hi = if lf >= lb then lf else lb end
+                    lo = if lf >= lb then lb else lf end
+                    (hi + 0.05) / (lo + 0.05)
+            end
+    end
+end
+
+export fn meetsWcagAa(fgHex: String, bgHex: String) -> Bool
+    contrastRatio(fgHex, bgHex) >= 4.5
+end
+
+export fn meetsWcagAaLarge(fgHex: String, bgHex: String) -> Bool
+    contrastRatio(fgHex, bgHex) >= 3.0
+end
+
+export fn meetsWcagAaa(fgHex: String, bgHex: String) -> Bool
+    contrastRatio(fgHex, bgHex) >= 7.0
+end
+
+fn splitWs(s: String) -> List<String>
+    bs = s.toBytes()
+    n = bs.len()
+    out: List<String> = []
+    i = 0
+    while i < n do
+        while i < n do
+            b = bs.get(i).unwrapOr(0)
+            if b == 32 or b == 9 or b == 10 or b == 13 then
+                i = i + 1
+            else
+                break
+            end
+        end
+        start = i
+        while i < n do
+            b = bs.get(i).unwrapOr(0)
+            if b == 32 or b == 9 or b == 10 or b == 13 then
+                break
+            else
+                i = i + 1
+            end
+        end
+        if i > start then
+            out = out.push(String.fromBytes(bs.slice(start, i)))
+        end
+    end
+    out
+end
+
+fn stripTokenModifiers(tok: String) -> (String, String)
+    bs = tok.toBytes()
+    n = bs.len()
+    depth = 0
+    lastColon = -1
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(0)
+        if b == 91 or b == 40 then
+            depth = depth + 1
+        else if (b == 93 or b == 41) and depth > 0 then
+            depth = depth - 1
+        else if b == 58 and depth == 0 then
+            lastColon = i
+        end
+        i = i + 1
+    end
+    prefix = if lastColon >= 0 then String.fromBytes(bs.slice(0, lastColon + 1)) else "" end
+    base = if lastColon >= 0 then String.fromBytes(bs.slice(lastColon + 1, n)) else tok end
+    if base.startsWith("!") then
+        prefix = prefix ++ "!"
+        base = base.slice(1, base.len())
+    end
+    if base.startsWith("-") then
+        prefix = prefix ++ "-"
+        base = base.slice(1, base.len())
+    end
+    (prefix, base)
+end
+
+fn isHardcodedColorArb(val: String) -> Bool
+    if not (val.startsWith("[") and val.endsWith("]") and val.len() >= 3) then
+        return false
+    end
+    inner = val.slice(1, val.len() - 1)
+    inner.startsWith("#") or inner.startsWith("rgb(") or inner.startsWith("rgba(") or
+    inner.startsWith("hsl(") or inner.startsWith("hsla(") or inner.startsWith("oklch(") or
+    inner.startsWith("oklab(") or inner.startsWith("color:")
+end
+
+fn nearestSpacingStep(pxVal: Float) -> String
+    steps = [
+        (0.0, "0"), (2.0, "0.5"), (4.0, "1"), (6.0, "1.5"), (8.0, "2"),
+        (10.0, "2.5"), (12.0, "3"), (14.0, "3.5"), (16.0, "4"), (20.0, "5"),
+        (24.0, "6"), (28.0, "7"), (32.0, "8"), (36.0, "9"), (40.0, "10"),
+        (48.0, "12"), (64.0, "16"),
+    ]
+    best = "4"
+    bestDist = 999999.0
+    for st in steps do
+        (v, lbl) = st
+        d = (pxVal - v).abs()
+        if d < bestDist then
+            bestDist = d
+            best = lbl
+        end
+    end
+    best
+end
+
+fn nearestTypographyStep(pxVal: Float) -> String
+    steps = [
+        (12.0, "xs"), (14.0, "sm"), (16.0, "base"), (18.0, "lg"),
+        (20.0, "xl"), (24.0, "2xl"), (30.0, "3xl"), (36.0, "4xl"),
+    ]
+    best = "base"
+    bestDist = 999999.0
+    for st in steps do
+        (v, lbl) = st
+        d = (pxVal - v).abs()
+        if d < bestDist then
+            bestDist = d
+            best = lbl
+        end
+    end
+    best
+end
+
+fn nearestRadiusStep(pxVal: Float) -> String
+    if pxVal <= 1.0 then return "none" end
+    if pxVal <= 3.0 then return "sm" end
+    if pxVal <= 7.0 then return "md" end
+    if pxVal <= 10.0 then return "lg" end
+    if pxVal <= 14.0 then return "xl" end
+    "2xl"
+end
+
+fn nearestMotionStep(msVal: Float) -> String
+    steps = [
+        (75.0, "75"), (100.0, "100"), (150.0, "150"), (200.0, "200"),
+        (300.0, "300"), (500.0, "500"), (700.0, "700"), (1000.0, "1000"),
+    ]
+    best = "150"
+    bestDist = 999999.0
+    for st in steps do
+        (v, lbl) = st
+        d = (msVal - v).abs()
+        if d < bestDist then
+            bestDist = d
+            best = lbl
+        end
+    end
+    best
+end
+
+fn parseMsValue(s: String) -> Float
+    t = s.trim()
+    if t.endsWith("ms") then
+        return t.slice(0, t.len() - 2).toFloat().unwrapOr(150.0)
+    end
+    if t.endsWith("s") then
+        return t.slice(0, t.len() - 1).toFloat().unwrapOr(0.15) * 1000.0
+    end
+    t.toFloat().unwrapOr(150.0)
+end
+
+fn spacingPrefixOf(u: String) -> Option<(String, String)>
+    prefixes = [
+        "gap-x-", "gap-y-", "gap-", "space-x-", "space-y-",
+        "px-", "py-", "pt-", "pr-", "pb-", "pl-", "ps-", "pe-", "p-",
+        "mx-", "my-", "mt-", "mr-", "mb-", "ml-", "ms-", "me-", "m-",
+    ]
+    for p in prefixes do
+        if u.startsWith(p) then
+            return Some((p, u.slice(p.len(), u.len())))
+        end
+    end
+    None
+end
+
+fn colorPrefixOf(u: String) -> Option<(String, String)>
+    prefixes = ["bg-", "text-", "border-", "ring-offset-", "ring-", "outline-", "shadow-", "fill-", "stroke-", "accent-"]
+    for p in prefixes do
+        if u.startsWith(p) then
+            return Some((p, u.slice(p.len(), u.len())))
+        end
+    end
+    None
+end
+
+export fn checkClasses(policy: DesignPolicy, classes: String) -> List<PolicyViolation>
+    violations: List<PolicyViolation> = []
+    for tok in splitWs(classes) do
+        (modPrefix, u) = stripTokenModifiers(tok)
+        -- 1. Arbitrary spacing
+        if policy.forbidArbitrarySpacing then
+            match spacingPrefixOf(u) with
+                Some((pref, val)) if val.startsWith("[") and val.endsWith("]") then
+                    pxVal = tk.parsePxValue(val.slice(1, val.len() - 1))
+                    sug = "{modPrefix}{pref}{nearestSpacingStep(pxVal)}"
+                    violations = violations.push(PolicyViolation {
+                        code: "style/arbitrary-spacing",
+                        token: tok,
+                        message: "arbitrary spacing '{tok}' violates strict design-system scale; use '{sug}' or style.raw(...)",
+                        suggestion: sug,
+                    })
+                    continue
+                _ then ()
+            end
+        end
+        -- 2. Arbitrary typography
+        if policy.forbidArbitraryTypography then
+            if u.startsWith("text-[") and u.endsWith("]") and not isHardcodedColorArb(u.slice(5, u.len())) then
+                inner = u.slice(6, u.len() - 1)
+                pxVal = tk.parsePxValue(inner)
+                sug = "{modPrefix}text-{nearestTypographyStep(pxVal)}"
+                violations = violations.push(PolicyViolation {
+                    code: "style/arbitrary-typography",
+                    token: tok,
+                    message: "arbitrary typography '{tok}' violates strict design-system scale; use '{sug}' or style.raw(...)",
+                    suggestion: sug,
+                })
+                continue
+            end
+            if (u.startsWith("leading-[") or u.startsWith("tracking-[")) and u.endsWith("]") then
+                sug = if u.startsWith("leading-") then "{modPrefix}leading-normal" else "{modPrefix}tracking-normal" end
+                violations = violations.push(PolicyViolation {
+                    code: "style/arbitrary-typography",
+                    token: tok,
+                    message: "arbitrary typography '{tok}' violates strict design-system scale; use '{sug}' or style.raw(...)",
+                    suggestion: sug,
+                })
+                continue
+            end
+        end
+        -- 3. Hardcoded colors
+        if policy.forbidHardcodedColors then
+            match colorPrefixOf(u) with
+                Some((pref, val)) if isHardcodedColorArb(val) then
+                    sugTok = if pref == "text-" then "foreground" else if pref == "border-" then "border" else "primary" end
+                    sug = "{modPrefix}{pref}{sugTok}"
+                    violations = violations.push(PolicyViolation {
+                        code: "style/hardcoded-color",
+                        token: tok,
+                        message: "hardcoded color '{tok}' violates strict semantic token policy; use semantic token like '{sug}' or style.raw(...)",
+                        suggestion: sug,
+                    })
+                    continue
+                Some((pref, val)) if policy.approvedColors.len() > 0 then
+                    baseColor = match val.indexOf("/") with
+                        Some(idx) then val.slice(0, idx)
+                        None then val
+                    end
+                    isNonColor = (pref == "text-" and (baseColor == "xs" or baseColor == "sm" or baseColor == "base" or baseColor == "lg" or baseColor == "xl" or baseColor == "2xl" or baseColor == "left" or baseColor == "center" or baseColor == "right" or baseColor == "wrap" or baseColor == "nowrap")) or
+                                 (pref == "border-" and (baseColor == "0" or baseColor == "2" or baseColor == "4" or baseColor == "solid" or baseColor == "dashed" or baseColor == "none")) or
+                                 (pref == "ring-" and (baseColor == "0" or baseColor == "1" or baseColor == "2" or baseColor == "4" or baseColor == "inset")) or
+                                 (pref == "shadow-" and (baseColor == "none" or baseColor == "sm" or baseColor == "md" or baseColor == "lg" or baseColor == "xl" or baseColor == "2xl"))
+                    if not isNonColor and not policy.approvedColors.contains(baseColor) then
+                        sug = "{modPrefix}{pref}" ++ policy.approvedColors.get(0).unwrapOr("primary")
+                        violations = violations.push(PolicyViolation {
+                            code: "style/hardcoded-color",
+                            token: tok,
+                            message: "unapproved color token '{tok}'; use an approved design-system token like '{sug}'",
+                            suggestion: sug,
+                        })
+                        continue
+                    end
+                _ then ()
+            end
+        end
+        -- 4. Arbitrary radius
+        if policy.forbidArbitraryRadius and u.startsWith("rounded-") and u.endsWith("]") then
+            match u.indexOf("[") with
+                Some(idx) then
+                    pref = u.slice(0, idx)
+                    inner = u.slice(idx + 1, u.len() - 1)
+                    pxVal = tk.parsePxValue(inner)
+                    sug = "{modPrefix}{pref}{nearestRadiusStep(pxVal)}"
+                    violations = violations.push(PolicyViolation {
+                        code: "style/arbitrary-radius",
+                        token: tok,
+                        message: "arbitrary radius '{tok}' violates strict design-system scale; use '{sug}' or style.raw(...)",
+                        suggestion: sug,
+                    })
+                    continue
+                None then ()
+            end
+        end
+        -- 5. Arbitrary motion
+        if policy.forbidArbitraryMotion then
+            if (u.startsWith("duration-[") or u.startsWith("delay-[")) and u.endsWith("]") then
+                pref = if u.startsWith("duration-") then "duration-" else "delay-" end
+                inner = u.slice(pref.len() + 1, u.len() - 1)
+                msVal = parseMsValue(inner)
+                sug = "{modPrefix}{pref}{nearestMotionStep(msVal)}"
+                violations = violations.push(PolicyViolation {
+                    code: "style/arbitrary-motion",
+                    token: tok,
+                    message: "arbitrary motion '{tok}' violates strict design-system scale; use '{sug}' or style.raw(...)",
+                    suggestion: sug,
+                })
+                continue
+            end
+            if u.startsWith("ease-[") and u.endsWith("]") then
+                sug = "{modPrefix}ease-in-out"
+                violations = violations.push(PolicyViolation {
+                    code: "style/arbitrary-motion",
+                    token: tok,
+                    message: "arbitrary easing '{tok}' violates strict design-system scale; use '{sug}' or style.raw(...)",
+                    suggestion: sug,
+                })
+                continue
+            end
+        end
+    end
+    violations
+end

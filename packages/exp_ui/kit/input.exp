@@ -208,6 +208,7 @@ export type InputProps = {
     clearable: Bool = false
     sensitive: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     controller: Option<InputController> = None
@@ -348,6 +349,7 @@ export fn Root(props: InputProps) ! {Ui}
             slot: "input",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "textbox",
             ariaLabel: props.ariaLabel,
             ariaLabelledBy: lblBy,

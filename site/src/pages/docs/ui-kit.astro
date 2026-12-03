@@ -106,12 +106,26 @@ end`;
       </span>
     </div>
 
-    <a
-      href="/llms-ui-kit.txt"
-      class="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--accent-effect)] no-underline transition-opacity hover:opacity-85"
-    >
-      /llms-ui-kit.txt
-    </a>
+    <div class="flex flex-wrap items-center gap-2">
+      <a
+        href="/docs/styling"
+        class="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--ink-primary)] no-underline transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+      >
+        Styling &amp; Design Systems -&gt;
+      </a>
+      <a
+        href="/docs/custom-primitives"
+        class="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--ink-primary)] no-underline transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+      >
+        Custom Primitives SDK -&gt;
+      </a>
+      <a
+        href="/llms-ui-kit.txt"
+        class="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--accent-effect)] no-underline transition-opacity hover:opacity-85"
+      >
+        /llms-ui-kit.txt
+      </a>
+    </div>
   </div>
 
   {/* Featured Interactive Previews Above the Fold */}
@@ -207,6 +221,18 @@ end`;
           <td><code>exp/ui/kit/*</code></td>
           <td><code>ControlledState&lt;T&gt;</code>, <code>ChangeDetails</code>, 58 accessible compound primitives</td>
           <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-pure)]">None (portable)</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]"><a href="/docs/custom-primitives">Custom Primitives</a></td>
+          <td><code>exp/ui/primitive</code></td>
+          <td><code>prim.part</code>, <code>prim.state</code>, <code>prim.disclosure</code>, <code>prim.rovingList</code>, <code>prim.exposeAgent</code></td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-pure)]">None (portable)</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]"><a href="/docs/styling">Styling &amp; Tokens</a></td>
+          <td><code>exp/ui/style</code></td>
+          <td><code>style.merge</code>, <code>#style.compile</code>, <code>#style.tokens</code>, <code>SemanticState</code>, <code>compileToNative</code>, <code>#style.strict</code></td>
+          <td class="whitespace-nowrap font-mono text-[12px] text-[var(--accent-effect)]">Web CSS &amp; Aether</td>
         </tr>
         <tr>
           <td class="whitespace-nowrap font-medium text-[var(--ink-primary)]">Target Handlers</td>

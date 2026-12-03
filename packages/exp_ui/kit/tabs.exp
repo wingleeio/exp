@@ -306,6 +306,7 @@ export type TabsRootProps = {
     keepMounted: Bool = false
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -341,6 +342,7 @@ export fn Root(
         slot: "tabs-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         orientation: bt.orientationName(ctrl.orientation),
         disabled: ctrl.disabled.get(),
         testId: props.testId,
@@ -355,6 +357,7 @@ end
 
 export type TabsListProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -372,6 +375,7 @@ export fn List(
         slot: "tabs-list",
         id: ctrl.listId,
         className: props.class,
+        style: props.style,
         role: "tablist",
         ariaLabel: props.ariaLabel,
         orientation: bt.orientationName(ctrl.orientation),
@@ -388,6 +392,7 @@ export type TabsTriggerProps = {
     value: String
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -406,6 +411,7 @@ fn buildTabsTriggerAttrs(
         slot: "tabs-trigger",
         id: trigId,
         className: props.class,
+        style: props.style,
         role: "tab",
         ariaLabel: props.ariaLabel,
         ariaSelected: Some(isSel),
@@ -460,6 +466,7 @@ end
 
 export type TabsIndicatorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -481,6 +488,7 @@ fn buildTabsIndicatorAttrs(
         slot: "tabs-indicator",
         id: "{ctrl.id}-indicator",
         className: props.class,
+        style: props.style,
         ariaHidden: true,
         orientation: bt.orientationName(ctrl.orientation),
         testId: props.testId,
@@ -509,6 +517,7 @@ export type TabsContentProps = {
     value: String
     keepMounted: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -525,6 +534,7 @@ fn buildTabsContentAttrs(
         slot: "tabs-content",
         id: panelId,
         className: props.class,
+        style: props.style,
         role: "tabpanel",
         ariaLabelledBy: trigId,
         tabIndex: if sel then Some(0) else Some(-1) end,

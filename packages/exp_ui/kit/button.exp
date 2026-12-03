@@ -76,15 +76,16 @@ export fn ButtonController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
     false
 end
 
-export fn ButtonController.partAttrs(
-    self,
+fn buildButtonPartAttrs(
+    ctrl: ButtonController,
     className: String,
+    style: ui.StyleProps,
     ariaLabel: String,
     testId: String,
     buttonType: String,
 ) -> kit.PartAttrs
-    dis = self.disabled.get()
-    ld = self.loading.get()
+    dis = ctrl.disabled.get()
+    ld = ctrl.loading.get()
     effDis = dis or ld
     extra: List<(String, String)> = []
     if buttonType.len() > 0 then
@@ -94,20 +95,32 @@ export fn ButtonController.partAttrs(
         extra = extra.push(("aria-busy", "true"))
         extra = extra.push(("data-loading", ""))
     end
-    ti = if effDis and not self.focusableWhenDisabled then None else Some(0) end
+    ti = if effDis and not ctrl.focusableWhenDisabled then None else Some(0) end
     kit.PartAttrs {
         tag: "button",
         slot: "button",
-        id: self.id,
+        id: ctrl.id,
         className: className,
+        style: style,
         role: "button",
         ariaLabel: ariaLabel,
         ariaDisabled: effDis,
         tabIndex: ti,
         disabled: effDis,
+        loading: ld,
         testId: testId,
         extraAttrs: extra,
     }
+end
+
+export fn ButtonController.partAttrs(
+    self,
+    className: String,
+    ariaLabel: String,
+    testId: String,
+    buttonType: String,
+) -> kit.PartAttrs
+    buildButtonPartAttrs(self, className, {}, ariaLabel, testId, buttonType)
 end
 
 fn performButtonAction(ctrl: ButtonController, req: kit.AgentActionReq) -> kit.AgentActionRes
@@ -165,6 +178,7 @@ export type ButtonProps = {
     disabled: Bool = false
     focusableWhenDisabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     type: String = "button"
@@ -197,7 +211,7 @@ export fn Root(props: ButtonProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
     end
 
     if kit.needsPartTracking() or kit.hasAgentHook() then
-        attrs = ctrl.partAttrs(props.class, props.ariaLabel, props.testId, props.type)
+        attrs = buildButtonPartAttrs(ctrl, props.class, props.style, props.ariaLabel, props.testId, props.type)
         effDis = ctrl.disabled.peek() or ctrl.loading.peek()
         if kit.hasAgentHook() and ctrl.label.len() == 0 then
             captured = Ref.new("")
@@ -217,7 +231,7 @@ export fn Root(props: ButtonProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
                             end),
                             onInput: None,
                             readAttrs: Some(do
-                                ctrl.partAttrs(props.class, props.ariaLabel, props.testId, props.type)
+                                buildButtonPartAttrs(ctrl, props.class, props.style, props.ariaLabel, props.testId, props.type)
                             end),
                             focusable: (not effDis) or ctrl.focusableWhenDisabled,
                             scopeId: "",
@@ -239,7 +253,7 @@ export fn Root(props: ButtonProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
                     end),
                     onInput: None,
                     readAttrs: Some(do
-                        ctrl.partAttrs(props.class, props.ariaLabel, props.testId, props.type)
+                        buildButtonPartAttrs(ctrl, props.class, props.style, props.ariaLabel, props.testId, props.type)
                     end),
                     focusable: (not effDis) or ctrl.focusableWhenDisabled,
                     scopeId: "",

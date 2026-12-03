@@ -515,6 +515,7 @@ export type TriggerProps = {
     id: String = ""
     href: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     onClick: () -> Unit = kit.noop
@@ -543,6 +544,7 @@ export fn Trigger(
                 slot: "hover-card-trigger",
                 id: trigId,
                 className: props.class,
+                style: props.style,
                 role: "link",
                 ariaLabel: props.ariaLabel,
                 tabIndex: Some(0),
@@ -607,6 +609,7 @@ end
 
 export type ContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     side: Option<bt.Side> = None
     align: Option<bt.Align> = None
     sideOffset: Option<Float> = None
@@ -676,6 +679,7 @@ export fn Content(
                 slot: "hover-card-content",
                 id: core.contentId,
                 className: props.class,
+                style: props.style,
                 open: isOpen,
                 startingStyle: core.presence.isStartingStyle(),
                 endingStyle: core.presence.isEndingStyle(),
@@ -708,6 +712,7 @@ end
 
 export type ArrowProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -727,6 +732,7 @@ export fn Arrow(props: ArrowProps) ! {Ui, HoverCardScope}
                 tag: "div",
                 slot: "hover-card-arrow",
                 className: props.class,
+                style: props.style,
                 ariaHidden: true,
                 open: core.isOpen(),
                 side: sideStr,

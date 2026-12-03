@@ -590,6 +590,7 @@ export type WaterfallRootProps = {
     bindSelected: Option<ui.Signal<Option<String>>> = None
     onSelectedChange: (Option<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeOptStr
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -627,6 +628,7 @@ export fn Root(
             slot: "waterfall",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "treegrid",
             ariaLabel: props.ariaLabel,
             testId: props.testId,
@@ -656,6 +658,7 @@ end
 export type WaterfallAxisProps = {
     ticks: Int = 4
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -669,6 +672,7 @@ export fn Axis(props: WaterfallAxisProps) ! {Ui, WaterfallScope}
         slot: "waterfall-axis",
         id: "{ctrl.id}-axis",
         className: props.class,
+        style: props.style,
         role: "row",
         ariaLabel: props.ariaLabel,
         testId: props.testId,
@@ -693,6 +697,7 @@ end
 export type WaterfallRowProps = {
     row: WaterfallRow
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -715,6 +720,7 @@ export fn Row(
             slot: "waterfall-row",
             id: domId,
             className: props.class,
+            style: props.style,
             role: "row",
             ariaExpanded: expOpt,
             ariaSelected: Some(isSel),
@@ -768,6 +774,7 @@ end
 export type WaterfallBarProps = {
     row: WaterfallRow
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -779,6 +786,7 @@ export fn Bar(props: WaterfallBarProps) ! {Ui, WaterfallScope}
         slot: "waterfall-bar",
         id: "{ctrl.id}-bar-{r.span.id}",
         className: props.class,
+        style: props.style,
         role: "gridcell",
         testId: props.testId,
         extraAttrs: [
@@ -795,6 +803,7 @@ end
 
 export type WaterfallDetailProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -807,6 +816,7 @@ export fn Detail(props: WaterfallDetailProps) ! {Ui, WaterfallScope}
         slot: "waterfall-detail",
         id: "{ctrl.id}-detail",
         className: props.class,
+        style: props.style,
         role: "region",
         ariaLabel: props.ariaLabel,
         testId: props.testId,
@@ -829,6 +839,7 @@ export fn CustomDetail(
         slot: "waterfall-detail",
         id: "{ctrl.id}-detail",
         className: props.class,
+        style: props.style,
         role: "region",
         ariaLabel: props.ariaLabel,
         testId: props.testId,

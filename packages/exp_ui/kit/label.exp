@@ -8,6 +8,7 @@ export type LabelProps = {
     id: String = ""
     htmlFor: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -23,6 +24,7 @@ export fn Root(props: LabelProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
             slot: "label",
             id: props.id,
             className: props.class,
+            style: props.style,
             testId: props.testId,
             extraAttrs: extra,
         }

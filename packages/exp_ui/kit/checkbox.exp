@@ -754,6 +754,7 @@ export type CheckboxProps = {
     required: Bool = false
     parent: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     controller: Option<CheckboxController> = None
@@ -898,6 +899,7 @@ export fn Root(props: CheckboxProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
                 slot: "checkbox",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: "checkbox",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,
@@ -990,6 +992,7 @@ end
 export type CheckboxIndicatorProps = {
     keepMounted: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1025,6 +1028,7 @@ export fn Indicator(props: CheckboxIndicatorProps) ! {Ui}
                 tag: "span",
                 slot: "checkbox-indicator",
                 className: props.class,
+                style: props.style,
                 ariaHidden: true,
                 checked: curSt == CheckState.Checked,
                 disabled: isDis,
@@ -1122,6 +1126,7 @@ export type CheckboxGroupProps = {
     readOnly: Bool = false
     required: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     ariaLabelledBy: String = ""
     testId: String = ""
@@ -1195,6 +1200,7 @@ export fn Group(
                 slot: "checkbox-group",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: "group",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,

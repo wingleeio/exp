@@ -122,6 +122,16 @@ fn pickStr(base: String, over: String) -> String
     if over.len() > 0 then over else base end
 end
 
+fn mergeCssVars(base: String, over: String) -> String
+    if over.len() == 0 then return base end
+    if base.len() == 0 then return over end
+    b = base.trim()
+    o = over.trim()
+    if b.len() == 0 then return o end
+    if o.len() == 0 then return b end
+    if b.endsWith(";") then "{b}{o}" else "{b};{o}" end
+end
+
 export fn mergeStyles(base: ui.StyleProps, over: ui.StyleProps) -> ui.StyleProps
     {
         display: pickStr(base.display, over.display),
@@ -149,5 +159,24 @@ export fn mergeStyles(base: ui.StyleProps, over: ui.StyleProps) -> ui.StyleProps
         overflow: pickStr(base.overflow, over.overflow),
         cursor: pickStr(base.cursor, over.cursor),
         pointerEvents: pickStr(base.pointerEvents, over.pointerEvents),
+        minWidth: pickStr(base.minWidth, over.minWidth),
+        maxWidth: pickStr(base.maxWidth, over.maxWidth),
+        minHeight: pickStr(base.minHeight, over.minHeight),
+        maxHeight: pickStr(base.maxHeight, over.maxHeight),
+        flex: pickStr(base.flex, over.flex),
+        flexWrap: pickStr(base.flexWrap, over.flexWrap),
+        flexGrow: pickStr(base.flexGrow, over.flexGrow),
+        flexShrink: pickStr(base.flexShrink, over.flexShrink),
+        gridTemplateColumns: pickStr(base.gridTemplateColumns, over.gridTemplateColumns),
+        lineHeight: pickStr(base.lineHeight, over.lineHeight),
+        letterSpacing: pickStr(base.letterSpacing, over.letterSpacing),
+        textAlign: pickStr(base.textAlign, over.textAlign),
+        boxShadow: pickStr(base.boxShadow, over.boxShadow),
+        transition: pickStr(base.transition, over.transition),
+        zIndex: pickStr(base.zIndex, over.zIndex),
+        aspectRatio: pickStr(base.aspectRatio, over.aspectRatio),
+        outline: pickStr(base.outline, over.outline),
+        whiteSpace: pickStr(base.whiteSpace, over.whiteSpace),
+        cssVars: mergeCssVars(base.cssVars, over.cssVars),
     }
 end

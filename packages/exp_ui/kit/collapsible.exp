@@ -265,6 +265,7 @@ export type CollapsibleRootProps = {
     hiddenUntilFound: Bool = false
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -297,6 +298,7 @@ export fn Root(
         slot: "collapsible-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         open: ctrl.isOpen(),
         disabled: ctrl.disabled.get(),
         testId: props.testId,
@@ -310,6 +312,7 @@ end
 
 export type CollapsibleTriggerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -325,6 +328,7 @@ fn buildCollapsibleTriggerAttrs(
         slot: "collapsible-trigger",
         id: ctrl.triggerId,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaControls: if ctrl.isMounted() then ctrl.contentId else "" end,
@@ -373,6 +377,7 @@ end
 
 export type CollapsibleContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -393,6 +398,7 @@ fn buildCollapsibleContentAttrs(
         slot: "collapsible-content",
         id: ctrl.contentId,
         className: props.class,
+        style: props.style,
         open: isOpen,
         startingStyle: ctrl.presence.isStartingStyle(),
         endingStyle: ctrl.presence.isEndingStyle(),

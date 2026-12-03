@@ -616,6 +616,7 @@ export type CalendarRootProps = {
     isDateDisabled: (di.CalendarDate) -> Bool = alwaysEnabledDate
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -659,6 +660,7 @@ export fn Root(
         slot: "calendar",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "application",
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
@@ -673,6 +675,7 @@ end
 
 export type CalendarContainerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -685,6 +688,7 @@ export fn Header(
         tag: "div",
         slot: "calendar-header",
         className: props.class,
+        style: props.style,
         testId: props.testId,
     }
     kit.emitChildren(attrs, children)
@@ -693,6 +697,7 @@ end
 export type CalendarNavButtonProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -710,6 +715,7 @@ export fn PrevButton(
             slot: "calendar-prev",
             id: bid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -750,6 +756,7 @@ export fn NextButton(
             slot: "calendar-next",
             id: bid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -779,6 +786,7 @@ end
 
 export type CalendarHeadingProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -789,6 +797,7 @@ export fn Heading(props: CalendarHeadingProps) ! {Ui, CalendarScope}
         slot: "calendar-heading",
         id: "{ctrl.id}-heading",
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: [("aria-live", "polite")],
     }
@@ -805,6 +814,7 @@ export fn Grid(
         slot: "calendar-grid",
         id: "{ctrl.id}-grid",
         className: props.class,
+        style: props.style,
         role: "grid",
         ariaLabelledBy: "{ctrl.id}-heading",
         testId: props.testId,
@@ -834,6 +844,7 @@ end
 export type CalendarCellProps = {
     cell: CalendarCell
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -869,6 +880,7 @@ fn emitCalendarCell(
             slot: "calendar-cell",
             id: cid,
             className: props.class,
+            style: props.style,
             role: "gridcell",
             ariaSelected: Some(isSel),
             ariaDisabled: c.disabled,

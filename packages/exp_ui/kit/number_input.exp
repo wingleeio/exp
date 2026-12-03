@@ -586,6 +586,7 @@ export type NumberInputRootProps = {
     disabled: Bool = false
     readOnly: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -660,6 +661,7 @@ export fn Root(
         slot: "number-input",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "group",
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
@@ -675,6 +677,7 @@ end
 export type NumberInputControlProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -744,6 +747,7 @@ export fn Input(props: NumberInputControlProps) ! {Ui, NumberInputScope}
             slot: "number-input-control",
             id: effId,
             className: props.class,
+            style: props.style,
             role: "spinbutton",
             ariaLabel: props.ariaLabel,
             ariaLabelledBy: lblBy,
@@ -777,6 +781,7 @@ end
 export type NumberInputButtonProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -794,6 +799,7 @@ export fn Increment(
             slot: "number-input-increment",
             id: bid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -834,6 +840,7 @@ export fn Decrement(
             slot: "number-input-decrement",
             id: bid,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -864,6 +871,7 @@ end
 export type ScrubberProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -884,6 +892,7 @@ export fn Scrubber(
             slot: "number-input-scrubber",
             id: sid,
             className: props.class,
+            style: props.style,
             ariaLabel: props.ariaLabel,
             disabled: ctrl.disabled.get(),
             testId: props.testId,

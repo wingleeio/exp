@@ -446,6 +446,7 @@ export type ScrollAreaRootProps = {
     hasFocusableContent: Bool = false
     role: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -468,6 +469,7 @@ fn buildScrollAreaRootAttrs(
         slot: "scroll-area-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: extra,
     }
@@ -522,6 +524,7 @@ export type ScrollAreaViewportProps = {
     role: String = ""
     ariaLabel: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -537,6 +540,7 @@ fn buildScrollAreaViewportAttrs(
         slot: "scroll-area-viewport",
         id: ctrl.viewportId,
         className: props.class,
+        style: props.style,
         role: effRole,
         ariaLabel: props.ariaLabel,
         tabIndex: if needsTabStop then Some(0) else None end,
@@ -579,6 +583,7 @@ export type ScrollAreaScrollbarProps = {
     orientation: bt.Orientation = bt.Orientation.Vertical
     trackSize: Float = 0.0
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -610,6 +615,7 @@ export fn Scrollbar(
         slot: "scroll-area-scrollbar",
         id: "{ctrl.id}-scrollbar-{oriStr}",
         className: props.class,
+        style: props.style,
         ariaHidden: true,
         orientation: oriStr,
         testId: props.testId,
@@ -622,6 +628,7 @@ end
 
 export type ScrollAreaThumbProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -643,6 +650,7 @@ fn buildScrollAreaThumbAttrs(
         slot: "scroll-area-thumb",
         id: "{ctrl.id}-thumb-{oriStr}",
         className: props.class,
+        style: props.style,
         ariaHidden: true,
         orientation: oriStr,
         testId: props.testId,
@@ -671,6 +679,7 @@ end
 
 export type ScrollAreaCornerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -684,6 +693,7 @@ export fn Corner(props: ScrollAreaCornerProps) ! {Ui, ScrollAreaScope}
         slot: "scroll-area-corner",
         id: "{ctrl.id}-corner",
         className: props.class,
+        style: props.style,
         ariaHidden: true,
         testId: props.testId,
     }

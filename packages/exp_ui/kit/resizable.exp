@@ -1104,6 +1104,7 @@ export type ResizableRootProps = {
     onLayoutChange: (List<Float>, bt.ChangeDetails<String>) -> Unit = noopLayoutChange
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1141,6 +1142,7 @@ export fn Root(
         slot: "resizable-group",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         ariaLabel: props.ariaLabel,
         orientation: bt.orientationName(ctrl.orientation),
         disabled: ctrl.disabled.get(),
@@ -1168,6 +1170,7 @@ export type ResizablePanelProps = {
     collapsible: Bool = false
     collapsedSize: Float = 0.0
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1189,6 +1192,7 @@ fn buildResizablePanelAttrs(
         slot: "resizable-panel",
         id: props.id,
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: extra,
     }
@@ -1230,6 +1234,7 @@ export type ResizableHandleProps = {
     index: Int = 0
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1258,6 +1263,7 @@ fn buildResizableHandleAttrs(
         slot: "resizable-handle",
         id: handleId,
         className: props.class,
+        style: props.style,
         role: "separator",
         ariaLabel: props.ariaLabel,
         ariaControls: controlsId,

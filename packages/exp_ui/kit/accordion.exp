@@ -441,6 +441,7 @@ export type AccordionRootProps = {
     loop: Bool = true
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -476,6 +477,7 @@ export fn Root(
         slot: "accordion-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
         orientation: "vertical",
@@ -492,6 +494,7 @@ export type AccordionItemProps = {
     value: String
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -511,6 +514,7 @@ export fn Item(
         slot: "accordion-item",
         id: "{ctrl.id}-item-{props.value}",
         className: props.class,
+        style: props.style,
         open: isExp,
         disabled: props.disabled or ctrl.disabled.get(),
         testId: props.testId,
@@ -525,6 +529,7 @@ end
 export type AccordionHeaderProps = {
     level: Int = 3
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -550,6 +555,7 @@ export fn Header(
         tag: tagName,
         slot: "accordion-header",
         className: props.class,
+        style: props.style,
         testId: props.testId,
     }
     kit.emitChildren(attrs, do
@@ -562,6 +568,7 @@ export type AccordionTriggerProps = {
     value: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -582,6 +589,7 @@ fn buildAccordionTriggerAttrs(
         slot: "accordion-trigger",
         id: trigId,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaControls: cid,
@@ -649,6 +657,7 @@ end
 export type AccordionContentProps = {
     value: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -673,6 +682,7 @@ fn buildAccordionContentAttrs(
         slot: "accordion-content",
         id: cid,
         className: props.class,
+        style: props.style,
         role: "region",
         ariaLabelledBy: trigId,
         open: isExp,

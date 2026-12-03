@@ -650,6 +650,7 @@ end
 
 export type SelectTriggerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -705,6 +706,7 @@ export fn Trigger(
                 slot: "select-trigger",
                 id: effTrigId,
                 className: props.class,
+                style: props.style,
                 role: "combobox",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,
@@ -750,6 +752,7 @@ end
 export type SelectValueProps = {
     placeholder: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -765,6 +768,7 @@ export fn Value(props: SelectValueProps) ! {Ui, SelectScope}
             tag: "span",
             slot: "select-value",
             className: props.class,
+            style: props.style,
             testId: props.testId,
         }
         kit.emitPartText(attrs, txt)
@@ -778,6 +782,7 @@ end
 
 export type SelectContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -808,6 +813,7 @@ export fn Content(
                 slot: "select-content",
                 id: ctrl.contentId,
                 className: props.class,
+                style: props.style,
                 role: "listbox",
                 open: ctrl.isOpen(),
                 startingStyle: ctrl.presence.isStartingStyle(),
@@ -843,6 +849,7 @@ end
 export type SelectGroupProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -857,6 +864,7 @@ export fn Group(
             slot: "select-group",
             id: props.id,
             className: props.class,
+            style: props.style,
             role: "group",
             testId: props.testId,
         }
@@ -871,6 +879,7 @@ end
 
 export type SelectGroupLabelProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -884,6 +893,7 @@ export fn GroupLabel(
             tag: "div",
             slot: "select-group-label",
             className: props.class,
+            style: props.style,
             role: "presentation",
             testId: props.testId,
         }
@@ -901,6 +911,7 @@ export type SelectItemProps = {
     label: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -925,6 +936,7 @@ export fn Item(
                 slot: "select-item",
                 id: itemId,
                 className: props.class,
+                style: props.style,
                 role: "option",
                 ariaSelected: Some(sel),
                 ariaDisabled: props.disabled,
@@ -963,6 +975,7 @@ end
 export type SelectItemIndicatorProps = {
     value: String
     class: String = ""
+    style: ui.StyleProps = {}
 }
 
 export fn ItemIndicator(
@@ -978,6 +991,7 @@ export fn ItemIndicator(
             tag: "span",
             slot: "select-item-indicator",
             className: props.class,
+            style: props.style,
             ariaHidden: true,
         }
         kit.emitChildren(attrs, do children() end)

@@ -442,6 +442,7 @@ export type MenubarRootProps = {
     loop: Bool = true
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -475,6 +476,7 @@ export fn Root(
         slot: "menubar-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "menubar",
         ariaLabel: props.ariaLabel,
         orientation: bt.orientationName(ctrl.orientation),
@@ -521,6 +523,7 @@ end
 
 export type MenubarTriggerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     disabled: Bool = false
     testId: String = ""
@@ -540,6 +543,7 @@ fn buildMenubarTriggerAttrs(
         slot: "menubar-trigger",
         id: mCtrl.triggerId,
         className: props.class,
+        style: props.style,
         role: "menuitem",
         ariaLabel: props.ariaLabel,
         ariaControls: mCtrl.contentId,
@@ -596,6 +600,7 @@ end
 
 export type MenubarContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -609,6 +614,7 @@ export fn Content(
     menu.withUiScope(mCtrl, do
         menu.Content({
             class: props.class,
+            style: props.style,
             testId: props.testId,
         }, do
             use handle MenubarMenuScopeHandler(bar, mCtrl, val)
@@ -625,6 +631,7 @@ export type MenubarItemProps = {
     shortcut: String = ""
     onSelect: () -> Unit = kit.noop
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -644,6 +651,7 @@ export fn Item(
             shortcut: props.shortcut,
             onSelect: props.onSelect,
             class: props.class,
+            style: props.style,
             testId: props.testId,
         }, do
             use handle MenubarMenuScopeHandler(bar, mCtrl, val)

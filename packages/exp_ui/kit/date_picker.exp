@@ -519,6 +519,7 @@ export type DatePickerRootProps = {
     placeholder: String = "Select date"
     label: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -607,6 +608,7 @@ export fn Root(
         slot: "date-picker",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         ariaLabel: if props.ariaLabel.len() > 0 then props.ariaLabel else props.label end,
         disabled: ctrl.disabled.get(),
         testId: props.testId,
@@ -620,6 +622,7 @@ end
 
 export type DatePickerInputProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -629,6 +632,7 @@ export fn Input(props: DatePickerInputProps) ! {Ui, DatePickerScope}
     di.Root {
         controller: Some(ctrl.dateInput),
         class: props.class,
+        style: props.style,
         ariaLabel: props.ariaLabel,
         testId: props.testId,
         for seg in di.orderedSegments(ctrl.dateInput.order) do
@@ -639,6 +643,7 @@ end
 
 export type DatePickerTriggerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -655,6 +660,7 @@ export fn Trigger(
             slot: "date-picker-trigger",
             id: ctrl.triggerId,
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaControls: ctrl.contentId,
@@ -695,6 +701,7 @@ end
 
 export type DatePickerContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -721,6 +728,7 @@ export fn CustomContent(
             slot: "date-picker-content",
             id: ctrl.contentId,
             className: props.class,
+            style: props.style,
             role: "dialog",
             ariaLabel: props.ariaLabel,
             open: ctrl.isOpen(),
@@ -767,6 +775,7 @@ end
 
 export type DatePickerClearProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -783,6 +792,7 @@ export fn Clear(
             slot: "date-picker-clear",
             id: "{ctrl.id}-clear",
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,

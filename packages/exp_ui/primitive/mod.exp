@@ -589,6 +589,9 @@ export type PartProps = {
     open: Bool = false
     disabled: Bool = false
     highlighted: Bool = false
+    invalid: Bool = false
+    readOnly: Bool = false
+    loading: Bool = false
     hidden: Bool = false
     hiddenUntilFound: Bool = false
     startingStyle: Bool = false
@@ -607,12 +610,17 @@ export type PartProps = {
     focusable: Option<Bool> = None
     scopeId: String = ""
     testId: String = ""
+    style: ui.StyleProps = {}
+    states: List<(String, Bool)> = []
+    customStates: List<(String, String)> = []
+    stateMask: Int = 0
     attrs: List<(String, String)> = []
     onClick: () -> Unit = noop
     onKeyDown: (KeyEvent) -> Bool = noopKey
     onInput: (String) -> Unit = noopInput
 }
 
+export type VoidPartProps = PartProps
 export type SlotProps = PartProps
 
 fn resolveTag(props: PartProps) -> String
@@ -824,6 +832,19 @@ export fn buildPartAttrs(props: PartProps) -> kit.PartAttrs
         extra = extra.push(pair)
     end
 
+    cStates: List<(String, String)> = []
+    for (stName, active) in props.states do
+        if active and stName.len() > 0 then
+            key = if stName.startsWith("data-") then stName else "data-{stName}" end
+            if not hasAttrKey(props.attrs, key) and not hasAttrKey(extra, key) then
+                cStates = cStates.push((key, ""))
+            end
+        end
+    end
+    for pair in props.customStates do
+        cStates = cStates.push(pair)
+    end
+
     kit.PartAttrs {
         tag: tag,
         slot: slotName,
@@ -848,6 +869,9 @@ export fn buildPartAttrs(props: PartProps) -> kit.PartAttrs
         selected: effSelected,
         highlighted: props.highlighted,
         checked: effChecked,
+        invalid: props.invalid,
+        readOnly: props.readOnly,
+        loading: props.loading,
         startingStyle: props.startingStyle,
         endingStyle: props.endingStyle,
         hidden: useHidden,
@@ -856,6 +880,9 @@ export fn buildPartAttrs(props: PartProps) -> kit.PartAttrs
         orientation: props.orientation,
         presentation: props.presentation,
         testId: props.testId,
+        style: props.style,
+        stateMask: props.stateMask,
+        customStates: cStates,
         extraAttrs: extra,
     }
 end
@@ -918,7 +945,7 @@ export fn part(props: PartProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
     kit.emitPartLazy(buildPartAttrs(props), do buildPartCallbacks(props, None) end, children)
 end
 
-export fn voidPart(props: PartProps) ! {Ui}
+export fn voidPart(props: VoidPartProps) ! {Ui}
     if not kit.needsPartTracking() then
         tag = resolveTag(props)
         Ui.emitOpen(tag, resolveFastClassName(props), props.id)
@@ -962,7 +989,7 @@ export fn livePart(build: () -> PartProps, children: () -> Unit ! {Ui | e}) ! {U
     )
 end
 
-export fn liveVoidPart(build: () -> PartProps) ! {Ui}
+export fn liveVoidPart(build: () -> VoidPartProps) ! {Ui}
     props = build()
     if not kit.needsPartTracking() then
         tag = resolveTag(props)

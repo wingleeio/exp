@@ -839,6 +839,7 @@ end
 export type ComboboxInputProps = {
     placeholder: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -879,6 +880,7 @@ fn buildComboboxInputAttrs(
         slot: "combobox-input",
         id: effId,
         className: props.class,
+        style: props.style,
         role: "combobox",
         ariaLabel: props.ariaLabel,
         ariaLabelledBy: lblBy,
@@ -933,6 +935,7 @@ end
 
 export type ComboboxTriggerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -947,6 +950,7 @@ fn buildComboboxTriggerAttrs(
         slot: "combobox-trigger",
         id: ctrl.triggerId,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaControls: ctrl.contentId,
@@ -995,6 +999,7 @@ end
 
 export type ComboboxClearProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1009,6 +1014,7 @@ fn buildComboboxClearAttrs(
         slot: "combobox-clear",
         id: ctrl.clearId,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaDisabled: isDis,
@@ -1049,6 +1055,7 @@ end
 
 export type ComboboxContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1073,6 +1080,7 @@ fn buildComboboxContentAttrs(
         slot: "combobox-content",
         id: ctrl.contentId,
         className: props.class,
+        style: props.style,
         role: "listbox",
         open: ctrl.isOpen(),
         startingStyle: ctrl.presence.isStartingStyle(),
@@ -1118,6 +1126,7 @@ end
 export type ComboboxGroupProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1131,6 +1140,7 @@ export fn Group(
         slot: "combobox-group",
         id: props.id,
         className: props.class,
+        style: props.style,
         role: "group",
         testId: props.testId,
     }
@@ -1142,6 +1152,7 @@ end
 
 export type ComboboxGroupLabelProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1154,6 +1165,7 @@ export fn GroupLabel(
         tag: "div",
         slot: "combobox-group-label",
         className: props.class,
+        style: props.style,
         role: "presentation",
         testId: props.testId,
     }
@@ -1169,6 +1181,7 @@ export type ComboboxItemProps = {
     keywords: List<String> = []
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1184,6 +1197,7 @@ fn buildComboboxItemAttrs(
         slot: "combobox-item",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "option",
         ariaSelected: Some(sel),
         ariaDisabled: props.disabled,
@@ -1238,6 +1252,7 @@ end
 
 export type ComboboxEmptyProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1254,6 +1269,7 @@ export fn Empty(
         slot: "combobox-empty",
         id: "{ctrl.id}-empty",
         className: props.class,
+        style: props.style,
         role: "status",
         testId: props.testId,
     }

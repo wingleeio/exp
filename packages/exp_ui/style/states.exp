@@ -1,0 +1,336 @@
+-- exp/ui/style/states: Public extensible semantic state contract shared identically
+-- between built-in UI Kit primitives and custom user primitives.
+
+export enum SemanticState
+    Selected
+    Checked
+    Pressed
+    Hovered
+    Focused
+    FocusVisible
+    Disabled
+    Open
+    Closed
+    Starting
+    Ending
+    Highlighted
+    Invalid
+    ReadOnly
+    Loading
+    Custom(name: String)
+end
+
+export stateSelected = 1
+export stateChecked = 2
+export statePressed = 4
+export stateHovered = 8
+export stateFocused = 16
+export stateFocusVisible = 32
+export stateDisabled = 64
+export stateOpen = 128
+export stateClosed = 256
+export stateStarting = 512
+export stateEnding = 1024
+export stateHighlighted = 2048
+export stateInvalid = 4096
+export stateReadOnly = 8192
+export stateLoading = 16384
+
+fn customStateBit(name: String) -> Int
+    bs = name.toBytes()
+    n = bs.len()
+    h = 2166136261
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(0)
+        h = ((h ^ b) * 16777619) & 0x7FFFFFFF
+        i = i + 1
+    end
+    slot = h % 15
+    1 << (15 + slot)
+end
+
+export fn stateBit(s: SemanticState) -> Int
+    match s with
+        SemanticState.Selected then stateSelected
+        SemanticState.Checked then stateChecked
+        SemanticState.Pressed then statePressed
+        SemanticState.Hovered then stateHovered
+        SemanticState.Focused then stateFocused
+        SemanticState.FocusVisible then stateFocusVisible
+        SemanticState.Disabled then stateDisabled
+        SemanticState.Open then stateOpen
+        SemanticState.Closed then stateClosed
+        SemanticState.Starting then stateStarting
+        SemanticState.Ending then stateEnding
+        SemanticState.Highlighted then stateHighlighted
+        SemanticState.Invalid then stateInvalid
+        SemanticState.ReadOnly then stateReadOnly
+        SemanticState.Loading then stateLoading
+        SemanticState.Custom(name) then customStateBit(name)
+    end
+end
+
+export fn combineStates(states: List<SemanticState>) -> Int
+    mask = 0
+    for s in states do
+        mask = mask | stateBit(s)
+    end
+    mask
+end
+
+export fn hasState(mask: Int, bit: Int) -> Bool
+    (mask & bit) == bit and bit != 0
+end
+
+export struct StateMapping
+    modifier: String
+    state: SemanticState
+    webSelector: String
+    dataAttr: String
+    nativeBit: Int
+    portable: Bool
+end
+
+export fn defineState(modifier: String, dataAttr: String, nativeBit: Int) -> StateMapping
+    attr = if dataAttr.startsWith("data-") or dataAttr.startsWith("aria-") then
+        dataAttr
+    else
+        "data-" ++ dataAttr
+    end
+    StateMapping {
+        modifier: modifier,
+        state: SemanticState.Custom(modifier),
+        webSelector: "[{attr}]",
+        dataAttr: attr,
+        nativeBit: nativeBit,
+        portable: true,
+    }
+end
+
+export fn defaultStateMappings() -> List<StateMapping>
+    [
+        StateMapping {
+            modifier: "hover",
+            state: SemanticState.Hovered,
+            webSelector: ":hover",
+            dataAttr: "data-hovered",
+            nativeBit: stateHovered,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "focus",
+            state: SemanticState.Focused,
+            webSelector: ":focus",
+            dataAttr: "data-focused",
+            nativeBit: stateFocused,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "focus-visible",
+            state: SemanticState.FocusVisible,
+            webSelector: ":focus-visible",
+            dataAttr: "data-focus-visible",
+            nativeBit: stateFocusVisible,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "active",
+            state: SemanticState.Pressed,
+            webSelector: ":active",
+            dataAttr: "data-pressed",
+            nativeBit: statePressed,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "disabled",
+            state: SemanticState.Disabled,
+            webSelector: ":disabled",
+            dataAttr: "data-disabled",
+            nativeBit: stateDisabled,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-selected",
+            state: SemanticState.Selected,
+            webSelector: "[data-selected]",
+            dataAttr: "data-selected",
+            nativeBit: stateSelected,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-checked",
+            state: SemanticState.Checked,
+            webSelector: "[data-checked]",
+            dataAttr: "data-checked",
+            nativeBit: stateChecked,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-pressed",
+            state: SemanticState.Pressed,
+            webSelector: "[data-pressed]",
+            dataAttr: "data-pressed",
+            nativeBit: statePressed,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-hovered",
+            state: SemanticState.Hovered,
+            webSelector: "[data-hovered]",
+            dataAttr: "data-hovered",
+            nativeBit: stateHovered,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-focused",
+            state: SemanticState.Focused,
+            webSelector: "[data-focused]",
+            dataAttr: "data-focused",
+            nativeBit: stateFocused,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-focus-visible",
+            state: SemanticState.FocusVisible,
+            webSelector: "[data-focus-visible]",
+            dataAttr: "data-focus-visible",
+            nativeBit: stateFocusVisible,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-disabled",
+            state: SemanticState.Disabled,
+            webSelector: "[data-disabled]",
+            dataAttr: "data-disabled",
+            nativeBit: stateDisabled,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-open",
+            state: SemanticState.Open,
+            webSelector: "[data-open]",
+            dataAttr: "data-open",
+            nativeBit: stateOpen,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-closed",
+            state: SemanticState.Closed,
+            webSelector: "[data-closed]",
+            dataAttr: "data-closed",
+            nativeBit: stateClosed,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-starting-style",
+            state: SemanticState.Starting,
+            webSelector: "[data-starting-style]",
+            dataAttr: "data-starting-style",
+            nativeBit: stateStarting,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-ending-style",
+            state: SemanticState.Ending,
+            webSelector: "[data-ending-style]",
+            dataAttr: "data-ending-style",
+            nativeBit: stateEnding,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-highlighted",
+            state: SemanticState.Highlighted,
+            webSelector: "[data-highlighted]",
+            dataAttr: "data-highlighted",
+            nativeBit: stateHighlighted,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-invalid",
+            state: SemanticState.Invalid,
+            webSelector: "[data-invalid]",
+            dataAttr: "data-invalid",
+            nativeBit: stateInvalid,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-readonly",
+            state: SemanticState.ReadOnly,
+            webSelector: "[data-readonly]",
+            dataAttr: "data-readonly",
+            nativeBit: stateReadOnly,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "data-loading",
+            state: SemanticState.Loading,
+            webSelector: "[data-loading]",
+            dataAttr: "data-loading",
+            nativeBit: stateLoading,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "aria-selected",
+            state: SemanticState.Selected,
+            webSelector: "[aria-selected=\"true\"]",
+            dataAttr: "aria-selected",
+            nativeBit: stateSelected,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "aria-checked",
+            state: SemanticState.Checked,
+            webSelector: "[aria-checked=\"true\"]",
+            dataAttr: "aria-checked",
+            nativeBit: stateChecked,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "aria-disabled",
+            state: SemanticState.Disabled,
+            webSelector: "[aria-disabled=\"true\"]",
+            dataAttr: "aria-disabled",
+            nativeBit: stateDisabled,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "aria-expanded",
+            state: SemanticState.Open,
+            webSelector: "[aria-expanded=\"true\"]",
+            dataAttr: "aria-expanded",
+            nativeBit: stateOpen,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "aria-invalid",
+            state: SemanticState.Invalid,
+            webSelector: "[aria-invalid=\"true\"]",
+            dataAttr: "aria-invalid",
+            nativeBit: stateInvalid,
+            portable: true,
+        },
+        StateMapping {
+            modifier: "aria-pressed",
+            state: SemanticState.Pressed,
+            webSelector: "[aria-pressed=\"true\"]",
+            dataAttr: "aria-pressed",
+            nativeBit: statePressed,
+            portable: true,
+        },
+    ]
+end
+
+export fn resolveStateModifier(modName: String, custom: List<StateMapping>) -> Option<StateMapping>
+    for m in custom do
+        if m.modifier == modName then
+            return Some(m)
+        end
+    end
+    for m in defaultStateMappings() do
+        if m.modifier == modName then
+            return Some(m)
+        end
+    end
+    None
+end

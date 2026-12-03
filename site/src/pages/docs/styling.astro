@@ -1,0 +1,771 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+
+const headings = [
+  { id: "architecture", text: "Architectural separation", depth: 2 as const },
+  { id: "composition", text: "Style composition & conflict resolution", depth: 2 as const },
+  { id: "variants", text: "Typed variants, compounds & recipes", depth: 2 as const },
+  { id: "headless-kit", text: "Styling headless UI Kit & custom primitives", depth: 2 as const },
+  { id: "dynamic-inline", text: "Dynamic & inline typed styling", depth: 2 as const },
+  { id: "tokens-themes", text: "Design tokens & multi-platform themes", depth: 2 as const },
+  { id: "strict-policy", text: "Compile-time enforcement & CSS interop", depth: 2 as const },
+  { id: "performance", text: "Measured performance", depth: 2 as const },
+  { id: "api-reference", text: "API reference", depth: 2 as const },
+];
+
+const mergeBasicsSnippet = String.raw`import style = "exp/ui/style"
+
+-- Order-sensitive semantic merging: later utilities override conflicting earlier ones
+export fn resolveCardClasses(active: Bool, extra: String) -> String
+    style.merge([
+        "flex items-center rounded-lg border border-input p-4 text-sm text-foreground bg-background",
+        if active then "bg-primary text-primary-foreground px-6" else "" end,
+        extra,
+    ])
+end
+
+-- Extend conflict groups with custom design-system utilities via UtilityConfig
+export fn resolveCustomSurface(extra: String) -> String
+    cfg = style.utilityConfig(["elev": "elevation", "brand-pill": "pill"])
+    style.mergeWith(cfg, ["elev-1 brand-pill-sm p-4", extra])
+end
+
+-- Compile-time == runtime parity: #style.compile folds static branches at build time
+#style.compile
+export fn foldedBadge() -> String
+    style.merge(["px-4 text-sm text-primary", "p-2 text-lg"])
+end`;
+
+const variantsSnippet = String.raw`import ui = "exp/ui"
+import style = "exp/ui/style"
+
+export enum ButtonVariant
+    Solid
+    Outline
+    Ghost
+    Destructive
+end
+
+export enum Size
+    Sm
+    Md
+    Lg
+end
+
+export type ButtonStyle = {
+    variant: ButtonVariant = ButtonVariant.Solid
+    size: Size = Size.Md
+    class: String = ""
+}
+
+#style.compile
+export fn buttonStyle(props: ButtonStyle) -> String
+    style.merge([
+        "inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:ring-2",
+        match props.variant with
+            ButtonVariant.Solid then "bg-primary text-primary-foreground hover:bg-primary/90"
+            ButtonVariant.Outline then "border border-input bg-background hover:bg-accent"
+            ButtonVariant.Ghost then "hover:bg-accent hover:text-accent-foreground"
+            ButtonVariant.Destructive then "bg-destructive text-destructive-foreground hover:bg-destructive/90"
+        end,
+        match props.size with
+            Size.Sm then "h-8 px-3 text-xs"
+            Size.Md then "h-9 px-4"
+            Size.Lg then "h-10 px-6 text-base"
+        end,
+        -- Compound variant: ordinary EXP conditional, zero CVA config objects
+        if props.variant == ButtonVariant.Ghost and props.size == Size.Sm then "px-2" else "" end,
+        props.class,
+    ])
+end
+
+-- Recipe composition: specialize base recipes with plain function calls
+#style.compile
+export fn iconButtonStyle(variant: ButtonVariant, extra: String) -> String
+    style.merge([
+        buttonStyle({ variant: variant }),
+        "size-9 px-0",
+        extra,
+    ])
+end
+
+-- Fully static composition folds to one resolved string literal (0 B runtime merge)
+#style.compile
+export fn destructiveIconButton() -> String
+    base = "inline-flex items-center justify-center rounded-md text-sm font-medium h-9 px-4 bg-primary text-primary-foreground"
+    destructive = "bg-destructive text-destructive-foreground"
+    icon = "size-9 px-0"
+    style.merge([base, destructive, icon])
+end
+
+export type ButtonProps = {
+    variant: ButtonVariant = ButtonVariant.Solid
+    size: Size = Size.Md
+    disabled: Bool = false
+    ariaLabel: String = ""
+    class: String = ""
+    onClick: () -> Unit = do () end
+}
+
+-- Reusable design-system component forwarding trailing UI callbacks
+#ui.component
+export fn Button(props: ButtonProps, content: () -> Unit ! {Ui})
+    ui.button {
+        class: buttonStyle({
+            variant: props.variant,
+            size: props.size,
+            class: props.class,
+        }),
+        disabled: props.disabled,
+        ariaLabel: props.ariaLabel,
+        onClick: props.onClick,
+        content()
+    }
+end
+
+#ui.component
+export fn ActionBar(onSave: () -> Unit, onDelete: () -> Unit)
+    ui.hstack {
+        class: "items-center gap-2",
+        Button { variant: ButtonVariant.Solid, onClick: onSave, "Save changes" }
+        Button { variant: ButtonVariant.Ghost, size: Size.Sm, onClick: onDelete, "Dismiss" }
+        ui.button {
+            class: destructiveIconButton(),
+            ariaLabel: "Delete project",
+            onClick: onDelete,
+            ui.icon { name: "trash" }
+        }
+    }
+end`;
+
+const segmentedSnippet = String.raw`import ui = "exp/ui"
+import seg = "exp/ui/kit/segmented_control"
+import style = "exp/ui/style"
+
+export enum SegSize
+    Sm
+    Md
+    Lg
+end
+
+export type SegClasses = {
+    root: String
+    indicator: String
+    item: String
+}
+
+-- Multi-slot styles return an ordinary structural record — zero slot-framework DSL
+#style.compile
+export fn segmentedStyle(size: SegSize) -> SegClasses
+    itemSize = match size with
+        SegSize.Sm then "px-2.5 py-1 text-xs"
+        SegSize.Md then "px-3 py-1.5 text-sm"
+        SegSize.Lg then "px-4 py-2 text-base"
+    end
+    {
+        root: style.merge(["relative inline-flex items-center rounded-lg bg-muted p-1"]),
+        indicator: style.merge(["absolute rounded-md bg-background shadow-sm transition-all"]),
+        item: style.merge([
+            "relative z-10 inline-flex items-center justify-center font-medium text-muted-foreground data-selected:text-foreground",
+            itemSize,
+        ]),
+    }
+end
+
+#ui.component
+export fn RangeSelector()
+    range = ui.signal("7d")
+    s = segmentedStyle(SegSize.Md)
+    seg.Root {
+        bind: Some(range),
+        ariaLabel: "Date range",
+        class: s.root,
+        seg.Indicator { class: s.indicator }
+        seg.Item { value: "24h", class: s.item, "24h" }
+        seg.Item { value: "7d", class: s.item, "7d" }
+        seg.Item { value: "30d", class: s.item, "30d" }
+    }
+end`;
+
+const dialogSnippet = String.raw`import ui = "exp/ui"
+import dialog = "exp/ui/kit/dialog"
+import style = "exp/ui/style"
+
+export type DialogClasses = {
+    backdrop: String
+    content: String
+    title: String
+    description: String
+    footer: String
+    trigger: String
+    cancel: String
+    confirm: String
+}
+
+#style.compile
+export fn dialogStyle() -> DialogClasses
+    {
+        backdrop: style.merge(["fixed inset-0 z-50 bg-black/50 data-starting-style:opacity-0 data-ending-style:opacity-0"]),
+        content: style.merge(["relative z-50 w-full max-w-lg rounded-xl bg-background p-6 shadow-lg"]),
+        title: style.merge(["text-lg font-semibold text-foreground"]),
+        description: style.merge(["text-sm text-muted-foreground mt-1"]),
+        footer: style.merge(["flex items-center justify-end gap-2 mt-6"]),
+        trigger: style.merge(["inline-flex items-center justify-center rounded-md h-9 px-4 text-sm font-medium bg-destructive text-destructive-foreground"]),
+        cancel: style.merge(["inline-flex items-center justify-center rounded-md h-9 px-4 text-sm font-medium border border-input bg-background"]),
+        confirm: style.merge(["inline-flex items-center justify-center rounded-md h-9 px-4 text-sm font-medium bg-destructive text-destructive-foreground"]),
+    }
+end
+
+#ui.component
+export fn DeleteProjectDialog(projectName: String, onConfirm: () -> Unit)
+    s = dialogStyle()
+    dialog.Root {
+        dialog.Trigger { class: s.trigger, "Delete project" }
+        dialog.Backdrop { class: s.backdrop }
+        dialog.Content {
+            class: s.content,
+            dialog.Title { class: s.title, "Delete {projectName}?" }
+            dialog.Description { class: s.description, "This permanently removes deployments and secrets." }
+            ui.div {
+                class: s.footer,
+                dialog.Close { class: s.cancel, "Cancel" }
+                ui.button { class: s.confirm, onClick: onConfirm, "Delete permanently" }
+            }
+        }
+    }
+end`;
+
+const customStatesSnippet = String.raw`import ui = "exp/ui"
+import prim = "exp/ui/primitive"
+import style = "exp/ui/style"
+import states = "exp/ui/style/states"
+
+-- Register a custom semantic state shared across Web ([data-dragging]) and Native Aether (bitmask)
+export fn draggingState() -> style.StateMapping
+    style.defineState("data-dragging", "dragging", 1 << 16)
+end
+
+#style.compile
+export fn sortableTileStyle(extra: String) -> String
+    style.merge([
+        "flex items-center justify-between rounded-lg border border-border bg-background p-3 transition-all",
+        "data-selected:border-primary data-disabled:opacity-50 data-dragging:scale-95",
+        extra,
+    ])
+end
+
+-- Custom exp/ui/primitive component emitting standard & custom states identically to built-in UI Kit
+#ui.component
+export fn SortableTile(label: String, dragging: ui.Signal<Bool>, selected: ui.Signal<Bool>)
+    prim.part {
+        name: "sortable-tile",
+        slot: "item",
+        class: sortableTileStyle(""),
+        selected: selected.get(),
+        states: [("dragging", dragging.get())],
+        label
+    }
+end
+
+-- Native Aether evaluates the exact same state modifiers via bitmasks (zero CSS selector engine)
+export fn resolveTileNative(theme: style.NativeTheme, isDragging: Bool) -> style.ResolvedNativeStyle
+    drag = draggingState()
+    ns = style.compileToNativeWithStates(sortableTileStyle(""), [drag])
+    mask = style.combineStates([states.SemanticState.Selected])
+    activeMask = if isDragging then mask | drag.nativeBit else mask end
+    style.resolveNative(ns, activeMask, theme)
+end`;
+
+const dynamicInlineSnippet = String.raw`import ui = "exp/ui"
+import style = "exp/ui/style"
+
+-- Fine-grained reactive class updates without re-rendering sibling nodes
+#ui.component
+export fn StatusButton(busy: ui.Signal<Bool>, onDeploy: () -> Unit)
+    ui.button {
+        class: style.merge([
+            "inline-flex items-center justify-center rounded-md h-9 px-4 text-sm font-medium transition-colors",
+            if busy.get() then
+                "bg-muted text-muted-foreground opacity-60"
+            else
+                "bg-primary text-primary-foreground hover:bg-primary/90"
+            end,
+        ]),
+        disabled: busy.get(),
+        onClick: onDeploy,
+        if busy.get() then "Deploying..." else "Deploy" end
+    }
+end
+
+-- Typed inline StyleProps: style.px(...) is a transparent String with targeted DOM property writes
+#ui.component
+export fn ProgressMeter(opacity: ui.Signal<Float>, width: ui.Signal<Int>)
+    ui.div {
+        class: "h-2 w-full overflow-hidden rounded-full bg-muted",
+        ui.div {
+            class: "h-full rounded-full bg-primary transition-all",
+            style: {
+                opacity: opacity.get(),
+                width: style.px(width.get()),
+            },
+            ui.span { class: "sr-only", "Upload progress" }
+        }
+    }
+end`;
+
+const tokensThemesSnippet = String.raw`import style = "exp/ui/style"
+
+#style.tokens
+export struct Theme
+    background: style.Color
+    foreground: style.Color
+    primary: style.Color
+    primaryForeground: style.Color
+    muted: style.Color
+    mutedForeground: style.Color
+    border: style.Color
+    radius: style.Length
+    cardShadow: style.Shadow
+    fontSans: style.FontFamily
+    fastMotion: style.Motion
+end
+
+export fn lightTheme() -> Theme
+    Theme {
+        background: style.color("#ffffff"),
+        foreground: style.color("#0f172a"),
+        primary: style.color("#2563eb"),
+        primaryForeground: style.color("#ffffff"),
+        muted: style.color("#f1f5f9"),
+        mutedForeground: style.color("#475569"),
+        border: style.color("#e2e8f0"),
+        radius: style.px(6),
+        cardShadow: style.shadow("0 1px 3px rgba(0, 0, 0, 0.1)"),
+        fontSans: style.font("Inter, system-ui, sans-serif"),
+        fastMotion: style.ms(150),
+    }
+end
+
+export fn darkTheme() -> Theme
+    Theme {
+        background: style.color("#09090b"),
+        foreground: style.color("#fafafa"),
+        primary: style.color("#60a5fa"),
+        primaryForeground: style.color("#09090b"),
+        muted: style.color("#18181b"),
+        mutedForeground: style.color("#a1a1aa"),
+        border: style.color("#27272a"),
+        radius: style.px(8),
+        cardShadow: style.shadow("0 2px 6px rgba(0, 0, 0, 0.4)"),
+        fontSans: style.font("Inter, system-ui, sans-serif"),
+        fastMotion: style.ms(150),
+    }
+end
+
+-- Web CSS variables (:root + dark theme + semantic utility classes) & scoped inline vars
+export fn emitThemeStylesheet() -> String
+    light = lightTheme()
+    dark = darkTheme()
+    light.cssVars(":root")
+        ++ "\n" ++ dark.cssVars("[data-theme=\"dark\"]")
+        ++ "\n" ++ Theme.utilityCss()
+end
+
+export fn scopedDarkVars() -> String
+    dark = darkTheme()
+    dark.inlineVars()
+end
+
+-- Multi-platform native lowering: same utilities + NativeTheme -> resolved Aether layout/paint
+export fn resolveNativeAction(checked: Bool) -> style.ResolvedNativeStyle
+    light = lightTheme()
+    nt = light.nativeTheme()
+    ns = style.compileToNative(
+        "flex items-center gap-4 rounded-theme p-4 bg-muted text-foreground data-checked:bg-primary data-checked:text-primary-foreground",
+    )
+    mask = if checked then style.stateChecked else 0 end
+    style.resolveNative(ns, mask, nt)
+end`;
+
+const strictBadSnippet = String.raw`import style = "exp/ui/style"
+
+#style.strict
+#style.compile
+export fn badCardStyle() -> String
+    style.merge(["flex items-center gap-[13px] text-[17px] bg-[#aabbcc]"])
+end
+
+-- exp check output:
+-- error[E0078]: arbitrary spacing 'gap-[13px]' violates #style.strict design-system scale; use 'gap-3' or style.raw(...)
+-- error[E0078]: arbitrary typography 'text-[17px]' violates #style.strict design-system scale; use 'text-base' or style.raw(...)
+-- error[E0078]: hardcoded color 'bg-[#aabbcc]' violates #style.strict semantic token policy; use semantic token like 'bg-primary' or style.raw(...)`;
+
+const strictGoodAndCssSnippet = String.raw`import style = "exp/ui/style"
+
+-- Opt-in strict enforcement with an explicit, reviewable style.raw(...) escape hatch
+#style.strict
+#style.compile
+export fn heroCardStyle(elevated: Bool) -> String
+    style.merge([
+        "flex items-center gap-4 rounded-lg bg-background p-6 text-base text-foreground",
+        if elevated then "border border-primary shadow-md" else "border border-border" end,
+        style.raw("gap-[13px]"),
+    ])
+end
+
+-- Native portable target validation (--cfg ui=aether) also honors style.raw(...)
+#style.compile(target: "aether")
+export fn portableBackdropCard() -> String
+    style.merge(["flex items-center gap-4 rounded-lg bg-background p-4", style.raw("backdrop-blur-md")])
+end
+
+-- Compile-time AST candidate discovery + deterministic utility CSS generation (zero regex scanning)
+export fn emitHeroUtilityCss(tokenNames: List<String>) -> String
+    candidates = __heroCardStyle_candidates()
+    style.generateUtilityCss(candidates, tokenNames)
+end
+
+-- Pure-EXP WCAG 2.1 contrast math & runtime policy auditing
+export fn verifyBrandContrast() -> Bool
+    ratio = style.contrastRatio("#ffffff", "#2563eb")
+    viols = style.checkClasses(style.strictPolicy(), "flex gap-4 bg-primary text-primary-foreground")
+    ratio >= 4.5 and style.meetsWcagAa("#ffffff", "#2563eb") and viols.len() == 0
+end`;
+---
+
+<DocsLayout
+  title="Styling & Design Systems"
+  description="Compile-time style merging, typed variants, multi-platform design tokens, extensible semantic states, and opt-in design-system enforcement with exp/ui/style."
+  section="UI Kit"
+  headings={headings}
+  wide={true}
+>
+  <div class="not-prose my-5 flex flex-wrap items-center justify-between gap-2 border-y border-[var(--border-hairline)] py-2.5">
+    <div class="flex flex-wrap items-center gap-2">
+      <code class="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-primary)]">
+        import style = "exp/ui/style"
+      </code>
+
+      <span class="inline-flex items-center rounded-lg border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--accent-pure)]">
+        Compile-Time Folding · 0 B CVA Trees
+      </span>
+
+      <span class="inline-flex items-center rounded-lg border border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--accent-effect)]">
+        Web CSS · SSR · Native Aether
+      </span>
+
+      <span class="inline-flex items-center rounded-lg border border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--accent-error)]">
+        #style.strict · WCAG AA
+      </span>
+    </div>
+  </div>
+
+  <p>
+    <code>exp/ui/style</code> brings compile-time utility conflict resolution, typed variant recipes,
+    multi-platform design tokens, extensible semantic state contracts, and opt-in design-system
+    enforcement to EXP UI &mdash; implemented 100% in pure EXP plus sandboxed Odin Wasm32 macros,
+    with zero compiler-core styling knowledge, zero CVA runtime config trees, and zero extra style effects.
+  </p>
+
+  <h2 id="architecture">Architectural separation</h2>
+  <p>
+    Every layer of the EXP UI stack has one focused responsibility. In particular,{" "}
+    <a href="/docs/ui-kit"><code>exp/ui/kit</code></a> remains strictly headless and zero-CSS, while{" "}
+    <code>exp/ui/style</code> layers cleanly on top with zero circular dependencies:
+  </p>
+
+  <div class="not-prose my-5 overflow-x-auto rounded-xl border border-[var(--border-hairline)]">
+    <table class="w-full border-collapse text-left text-[13px]">
+      <thead>
+        <tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11.5px] text-[var(--ink-secondary)]">
+          <th class="px-4 py-2.5">Layer</th>
+          <th class="px-4 py-2.5">Package</th>
+          <th class="px-4 py-2.5">Responsibility</th>
+          <th class="px-4 py-2.5">Styling / Platform</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-[var(--border-hairline)]">
+        <tr>
+          <td class="whitespace-nowrap px-4 py-2.5 font-medium text-[var(--ink-primary)]">1. Reactive Core</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[12px]"><code>exp/ui</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Fine-grained signals, <code>#ui.component</code>, <code>#ui.store</code>, typed <code>StyleProps</code>, 5 compilation targets.</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[11.5px] text-[var(--accent-pure)]">Multi-target core</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap px-4 py-2.5 font-medium text-[var(--ink-primary)]">2. Behaviors</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[12px]"><code>exp/ui/behaviors</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><code>FocusScope</code>, <code>RovingFocus</code>, <code>PresenceMachine</code>, <code>DismissController</code>, and 5 portable host effects.</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[11.5px] text-[var(--accent-pure)]">Zero DOM / CSS</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap px-4 py-2.5 font-medium text-[var(--ink-primary)]">3. Headless Kit</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[12px]"><code>exp/ui/kit</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">58 unstyled, accessible compound primitives exposing ARIA, keyboard interactions, and semantic <code>data-*</code> states.</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[11.5px] text-[var(--accent-pure)]">100% Headless</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap px-4 py-2.5 font-medium text-[var(--ink-primary)]">4. Authoring SDK</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[12px]"><code>exp/ui/primitive</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><code>prim.part</code>, unified <code>prim.state</code>, portable behaviors, and lazy <code>prim.exposeAgent</code> for custom components.</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[11.5px] text-[var(--accent-pure)]">100% Headless</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap px-4 py-2.5 font-medium text-[var(--ink-primary)]">5. Styling Engine</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[12px]"><code>exp/ui/style</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><code>style.merge</code>, <code>#style.compile</code>, <code>#style.tokens</code>, <code>SemanticState</code>, native lowering, and <code>#style.strict</code>.</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[11.5px] text-[var(--accent-effect)]">Web CSS &amp; Aether</td>
+        </tr>
+        <tr>
+          <td class="whitespace-nowrap px-4 py-2.5 font-medium text-[var(--ink-primary)]">6. Design System</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[12px]"><em>Your app / lib</em></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Branded themes, typed component recipes (<code>buttonStyle</code>, <code>dialogStyle</code>), and styled wrappers over kit &amp; custom primitives.</td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[11.5px] text-[var(--ink-muted)]">Plain EXP modules</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <Callout tone="effect" title="Why lists for styles and trailing lambdas for UI trees">
+    Style composition is an <strong>ordered, pure value merge</strong>: passing a <code>List&lt;String&gt;</code>{" "}
+    to <code>style.merge([...])</code> lets <code>#style.compile</code> inspect every branch, fold static
+    overrides at build time, and require zero <code>! &#123;Ui&#125;</code> effect. UI composition is{" "}
+    <strong>effectful tree construction</strong>: mixed-entry brace calls (<code>Button &#123; ..., "Save" &#125;</code>)
+    forward trailing <code>() -&gt; Unit ! &#123;Ui&#125;</code> blocks directly with lexical scope safety.
+  </Callout>
+
+  <h2 id="composition">Style composition &amp; conflict resolution</h2>
+  <p>
+    <code>style.merge(classes: List&lt;String&gt;) -&gt; String</code> resolves utility conflicts semantically
+    in last-wins order rather than concatenating competing classes. The exact same conflict table runs in
+    both the Odin Wasm32 <code>#style.compile</code> macro and the pure-EXP runtime &mdash; guaranteeing
+    strict <strong>compile-time == runtime parity</strong> across every directional hierarchy, modifier,
+    and disambiguation rule.
+  </p>
+
+  <CodeBlock code={mergeBasicsSnippet} lang="exp" title="style.merge, custom UtilityConfig & compile-time folding" />
+
+  <div class="not-prose my-5 overflow-x-auto rounded-xl border border-[var(--border-hairline)]">
+    <table class="w-full border-collapse text-left text-[13px]">
+      <thead>
+        <tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11.5px] text-[var(--ink-secondary)]">
+          <th class="px-4 py-2.5">Input utilities</th>
+          <th class="px-4 py-2.5">Resolved output</th>
+          <th class="px-4 py-2.5">Semantic rule</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-[var(--border-hairline)]">
+        <tr>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>p-4 px-2</code></td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]"><code>p-4 px-2</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Narrower axis (<code>px-*</code>) refines shorthand (<code>p-*</code>) without dropping vertical padding.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>px-4 p-2</code></td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]"><code>p-2</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Broader shorthand (<code>p-*</code>) supersedes narrower axis (<code>px-*</code>, <code>pl-*</code>, <code>pt-*</code>).</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>text-sm text-primary</code></td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]"><code>text-sm text-primary</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Smart <code>text-*</code> disambiguation separates font size from text color, alignment, and wrap.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>bg-primary hover:bg-secondary</code></td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]"><code>bg-primary hover:bg-secondary</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Distinct state/breakpoint modifier scopes never collide with base utilities.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>hover:md:p-4 md:hover:p-2</code></td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]"><code>md:hover:p-2</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Modifier stacks canonicalize before comparison so reordered modifiers still deduplicate.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>w-full max-w-lg</code></td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]"><code>w-full max-w-lg</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Independent sizing groups (<code>w-*</code> vs <code>max-w-*</code>) coexist; <code>w-4 size-8</code> collapses to <code>size-8</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="variants">Typed variants, compounds &amp; recipes</h2>
+  <p>
+    Instead of shipping a runtime CVA (class-variance-authority) configuration tree, design-system
+    recipes in EXP are ordinary functions over <code>enum</code> variants and defaulted record props.
+    Annotating a recipe with <code>#style.compile</code> instructs the macro to fold static branches
+    and partially specialize finite <code>match</code> / <code>if</code> trees at compile time &mdash;
+    emitting plain string literals when no dynamic <code>props.class</code> override is passed.
+  </p>
+
+  <CodeBlock code={variantsSnippet} lang="exp" title="button_style.exp — Typed variants, compound rules, recipes & reusable Button" />
+
+  <h2 id="headless-kit">Styling headless UI Kit &amp; custom primitives</h2>
+  <p>
+    Multi-part components need no special slot-styling DSL: return an ordinary EXP record
+    (<code>&#123; root, indicator, item &#125;</code>) from a <code>#style.compile</code> function and
+    pass each slot class straight to headless <a href="/docs/ui-kit">UI Kit</a> roots and sub-parts.
+  </p>
+
+  <CodeBlock code={segmentedSnippet} lang="exp" title="RangeSelector — Multi-slot segmentedStyle over exp/ui/kit/segmented_control" />
+
+  <p>
+    Presence-animated overlays such as <a href="/docs/ui-kit/dialog">Dialog</a> expose semantic
+    <code>data-starting-style</code> and <code>data-ending-style</code> attributes automatically,
+    so enter/exit transitions stay purely declarative:
+  </p>
+
+  <CodeBlock code={dialogSnippet} lang="exp" title="DeleteProjectDialog — Styling exp/ui/kit/dialog with dialogStyle()" />
+
+  <p>
+    Every built-in UI Kit primitive and every custom component authored with{" "}
+    <a href="/docs/custom-primitives"><code>exp/ui/primitive</code></a> shares the exact same public
+    extensible <code>SemanticState</code> contract (<code>data-selected</code>,{" "}
+    <code>data-checked</code>, <code>data-disabled</code>, <code>data-open</code>,{" "}
+    <code>data-starting-style</code>, and custom states registered via <code>style.defineState</code>):
+  </p>
+
+  <CodeBlock code={customStatesSnippet} lang="exp" title="Extensible SemanticState & style.defineState on a custom primitive" />
+
+  <h2 id="dynamic-inline">Dynamic &amp; inline typed styling</h2>
+  <p>
+    For reactive state changes and continuous geometry (progress bars, split panes, drag transforms),
+    combine fine-grained <code>ui.Signal</code> reads with typed inline <code>StyleProps</code>.
+    Because <code>style.Length</code> and <code>style.Color</code> are transparent aliases over{" "}
+    <code>String</code>, constructors like <code>style.px(width.get())</code> pass directly into{" "}
+    <code>style: &#123; ... &#125;</code> and lower to targeted single-property DOM or Aether updates
+    without re-rendering surrounding elements:
+  </p>
+
+  <CodeBlock code={dynamicInlineSnippet} lang="exp" title="Reactive StatusButton & targeted typed inline styles" />
+
+  <h2 id="tokens-themes">Design tokens &amp; multi-platform themes</h2>
+  <p>
+    Mark a token schema struct with <code>#style.tokens</code> to generate type-safe web and native
+    theme adapters automatically &mdash; including nested token groups, CSS custom properties
+    (<code>cssVars</code> / <code>inlineVars</code>), semantic utility CSS (<code>utilityCss</code>),
+    deterministic token lists (<code>tokenNames</code>), and a zero-CSS <code>NativeTheme</code>
+    consumed by <code>style.compileToNative</code> and <code>style.resolveNative</code> on Aether C99:
+  </p>
+
+  <CodeBlock code={tokensThemesSnippet} lang="exp" title="theme.exp — #style.tokens for Web CSS variables, scoped themes & Native Aether" />
+
+  <Callout tone="pure" title="One styling vocabulary from browser DOM to C99 Aether">
+    When targeting native Aether (<code>--cfg ui=aether</code>), <code>style.compileToNative</code>{" "}
+    lowers portable layout, spacing, typography, radius, color tokens, and semantic state modifiers
+    directly into typed numeric structs and bitmask rules &mdash; zero CSS parser, zero string matching
+    per frame, and compile-time errors if an unescaped web-only utility (such as{" "}
+    <code>backdrop-blur-md</code>) slips into a portable recipe.
+  </Callout>
+
+  <h2 id="strict-policy">Compile-time enforcement &amp; CSS interop</h2>
+  <p>
+    Design systems can opt into compile-time scale and token governance with <code>#style.strict</code>{" "}
+    (per function, struct, or module-wide via <code>#style.policy(module: true)</code>). Off-scale
+    arbitrary spacing, typography, radius, motion, and hardcoded hex colors fail at compile time with{" "}
+    <code>E0078</code>, actionable nearest-scale suggestions, and LSP quick-fixes; token structs also
+    verify WCAG 2.1 AA contrast ratios automatically on <code>foreground</code> /{" "}
+    <code>*Foreground</code> pairs:
+  </p>
+
+  <CodeBlock code={strictBadSnippet} lang="exp" title="Compile-time #style.strict rejection with nearest-scale suggestions (E0078)" />
+
+  <p>
+    When an intentional one-off value is required, wrap it explicitly in <code>style.raw(...)</code> so
+    the exception is visible in code review while preserving full conflict resolution. For CSS bundling,
+    every <code>#style.compile</code> function emits a zero-regex <code>__&lt;fn&gt;_candidates()</code>{" "}
+    extractor that feeds directly into <code>style.generateUtilityCss</code> or external CSS tooling:
+  </p>
+
+  <CodeBlock code={strictGoodAndCssSnippet} lang="exp" title="style.raw(...) escape hatch, AST candidate extraction & WCAG AA auditing" />
+
+  <h2 id="performance">Measured performance</h2>
+  <p>
+    Measured on Node.js v24.22.1 (<code>--expose-gc</code>, 3 warmups + 9 interleaved rounds, exact
+    bit-for-bit output &amp; FNV-1a checksum parity in <code>benchmarks/style/run_style_bench.mjs</code>)
+    against optimized handwritten JS and CVA + clsx + tailwind-merge (500-entry LRU):
+  </p>
+
+  <div class="not-prose my-5 overflow-x-auto rounded-xl border border-[var(--border-hairline)]">
+    <table class="w-full border-collapse text-left text-[13px]">
+      <thead>
+        <tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11.5px] text-[var(--ink-secondary)]">
+          <th class="px-4 py-2.5">Workload</th>
+          <th class="px-4 py-2.5">EXP <code>#style.compile</code></th>
+          <th class="px-4 py-2.5">Handwritten JS</th>
+          <th class="px-4 py-2.5">CVA + twMerge</th>
+          <th class="px-4 py-2.5">Notes</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-[var(--border-hairline)]">
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S1 · Static Button Recipes (150k ops)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.375 ms (2.5 ns/op)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">0.377 ms</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">68.85 ms</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>183× faster</strong> than CVA+twMerge; 1.00× vs handwritten; 448 B heap Δ; 380 B gz static bundle (0 B runtime merger).</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S2a · Dynamic Variants, No Override (10k ops)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.145 ms (14.5 ns/op)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">0.077 ms</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">5.39 ms</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>37.3× faster</strong> than CVA+twMerge; zero-alloc empty-override fast path (81 KB vs 8.2 MB heap Δ).</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S2b / S3 · Unknown Runtime Overrides</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">11.5–24.2 µs/op</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">3.4–6.4 µs/op</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">0.62–3.9 µs/op</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Uncached pure-EXP runtime fallback runs identically across T0, JS, and C99 when inputs are genuinely dynamic.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="api-reference">API reference</h2>
+  <div class="not-prose my-5 overflow-x-auto rounded-xl border border-[var(--border-hairline)]">
+    <table class="w-full border-collapse text-left text-[13px]">
+      <thead>
+        <tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11.5px] text-[var(--ink-secondary)]">
+          <th class="px-4 py-2.5">Category</th>
+          <th class="px-4 py-2.5">Exports</th>
+          <th class="px-4 py-2.5">Purpose</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-[var(--border-hairline)]">
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Macros</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>#style.compile</code>, <code>#style.tokens</code>, <code>#style.strict</code>, <code>#style.policy</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Compile-time merge folding, candidate extraction, token codegen, native subset validation, and strict policy checks.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Composition</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>merge</code>, <code>mergeWith</code>, <code>raw</code>, <code>utilityConfig</code>, <code>defaultUtilityConfig</code>, <code>classifyUtility</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Semantic last-wins utility conflict resolution, custom conflict groups, and explicit policy/target escape hatch.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Typed Values &amp; Tokens</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>Color</code>, <code>Length</code>, <code>Shadow</code>, <code>FontFamily</code>, <code>Motion</code>, <code>color</code>, <code>rgb</code>, <code>rgba</code>, <code>hsl</code>, <code>oklch</code>, <code>px</code>, <code>pxf</code>, <code>rem</code>, <code>em</code>, <code>pct</code>, <code>ms</code>, <code>shadow</code>, <code>font</code>, <code>varRef</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Transparent string-backed CSS constructors compatible with <code>#style.tokens</code> and inline <code>StyleProps</code>.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Generated Theme Methods</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>Theme.cssVars</code>, <code>Theme.inlineVars</code>, <code>Theme.utilityCss</code>, <code>Theme.nativeTheme</code>, <code>Theme.tokenNames</code>, <code>generateUtilityCss</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Emit root/dark/scoped CSS variables, semantic utility stylesheets, AST-driven CSS, and portable <code>NativeTheme</code> maps.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">States &amp; Native Lowering</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>SemanticState</code>, <code>defineState</code>, <code>combineStates</code>, <code>hasState</code>, <code>compileToNative</code>, <code>compileToNativeWithStates</code>, <code>resolveNative</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Extensible state bitmasks and typed Aether/native layout &amp; paint resolution without a CSS engine.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Policy &amp; WCAG Contrast</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>DesignPolicy</code>, <code>strictPolicy</code>, <code>defaultPolicy</code>, <code>checkClasses</code>, <code>contrastRatio</code>, <code>meetsWcagAa</code>, <code>meetsWcagAaa</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Portable design-system linting and exact WCAG 2.1 relative-luminance contrast math.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</DocsLayout>

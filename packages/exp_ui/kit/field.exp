@@ -122,6 +122,7 @@ export type FieldProps = {
     required: Bool = false
     error: Option<String> = None
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -171,6 +172,7 @@ export fn Root(
             slot: "field-root",
             id: ctx.id,
             className: props.class,
+            style: props.style,
             disabled: ctx.disabled.get(),
             testId: props.testId,
             extraAttrs: extra,
@@ -202,6 +204,7 @@ end
 
 export type FieldLabelProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -216,6 +219,7 @@ export fn Label(
         slot: "field-label",
         id: ctx.labelId,
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: [("for", ctx.controlId)],
     }
@@ -238,6 +242,7 @@ end
 
 export type FieldDescriptionProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -252,6 +257,7 @@ export fn Description(
         slot: "field-description",
         id: ctx.descId,
         className: props.class,
+        style: props.style,
         testId: props.testId,
     }
     kit.emitChildren(attrs, children)
@@ -269,6 +275,7 @@ export type FieldInputProps = {
     readOnly: Bool = false
     sensitive: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -410,6 +417,7 @@ export fn Input(props: FieldInputProps) ! {Ui, FieldScope}
             slot: "field-input",
             id: effId,
             className: props.class,
+            style: props.style,
             role: "textbox",
             ariaLabel: props.ariaLabel,
             ariaLabelledBy: lblBy,
@@ -475,6 +483,7 @@ end
 
 export type FieldErrorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
     fallback: String = ""
 }
@@ -494,6 +503,7 @@ export fn Error(props: FieldErrorProps) ! {Ui, FieldScope}
             slot: "field-error",
             id: ctx.errorId,
             className: props.class,
+            style: props.style,
             role: "alert",
             hidden: not vis,
             testId: props.testId,

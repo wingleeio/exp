@@ -192,6 +192,7 @@ export type AvatarRootProps = {
     delayMs: Int = 0
     onStatusChange: (ImageLoadStatus) -> Unit = noopAvatarStatus
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -223,6 +224,7 @@ export fn Root(
             slot: "avatar",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             ariaLabel: props.ariaLabel,
             testId: props.testId,
             extraAttrs: [("data-loading-status", stStr)],
@@ -252,6 +254,7 @@ export type AvatarImageProps = {
     alt: String = ""
     decorative: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -278,6 +281,7 @@ export fn Image(props: AvatarImageProps) ! {Ui, AvatarScope}
             slot: "avatar-image",
             id: "{ctrl.id}-image",
             className: props.class,
+            style: props.style,
             role: if props.decorative then "presentation" else "" end,
             ariaHidden: props.decorative,
             hidden: not ctrl.shouldShowImage(),
@@ -303,6 +307,7 @@ end
 export type AvatarFallbackProps = {
     delayMs: Int = -1
     class: String = ""
+    style: ui.StyleProps = {}
     ariaHidden: Bool = false
     testId: String = ""
 }
@@ -323,6 +328,7 @@ export fn Fallback(
             slot: "avatar-fallback",
             id: "{ctrl.id}-fallback",
             className: props.class,
+            style: props.style,
             ariaHidden: props.ariaHidden,
             hidden: not ctrl.shouldShowFallback(),
             testId: props.testId,

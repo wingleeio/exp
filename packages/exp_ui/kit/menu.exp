@@ -879,6 +879,7 @@ end
 
 export type MenuTriggerProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     disabled: Bool = false
     testId: String = ""
@@ -894,6 +895,7 @@ fn buildMenuTriggerAttrs(
         slot: "menu-trigger",
         id: ctrl.triggerId,
         className: props.class,
+        style: props.style,
         role: "button",
         ariaLabel: props.ariaLabel,
         ariaControls: ctrl.contentId,
@@ -952,6 +954,7 @@ export type MenuContextTriggerProps = {
     x: Float = 0.0
     y: Float = 0.0
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -965,6 +968,7 @@ fn buildMenuContextTriggerAttrs(
         slot: "menu-context-trigger",
         id: "{ctrl.id}-context-trigger",
         className: props.class,
+        style: props.style,
         ariaLabel: props.ariaLabel,
         open: ctrl.isOpen(),
         disabled: ctrl.disabled.get(),
@@ -1009,6 +1013,7 @@ end
 
 export type MenuContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -1030,6 +1035,7 @@ fn buildMenuContentAttrs(
         slot: "menu-content",
         id: ctrl.contentId,
         className: props.class,
+        style: props.style,
         role: "menu",
         ariaLabel: props.ariaLabel,
         ariaLabelledBy: if props.ariaLabel.len() == 0 then ctrl.triggerId else "" end,
@@ -1079,6 +1085,7 @@ end
 export type MenuGroupProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1092,6 +1099,7 @@ export fn Group(
         slot: "menu-group",
         id: props.id,
         className: props.class,
+        style: props.style,
         role: "group",
         testId: props.testId,
     }
@@ -1103,6 +1111,7 @@ end
 
 export type MenuGroupLabelProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1115,6 +1124,7 @@ export fn GroupLabel(
         tag: "div",
         slot: "menu-group-label",
         className: props.class,
+        style: props.style,
         role: "presentation",
         testId: props.testId,
     }
@@ -1132,6 +1142,7 @@ export type MenuItemProps = {
     shortcut: String = ""
     onSelect: () -> Unit = kit.noop
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1151,6 +1162,7 @@ fn buildMenuItemAttrs(
         slot: "menu-item",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "menuitem",
         ariaDisabled: props.disabled,
         highlighted: hl,
@@ -1215,6 +1227,7 @@ export type MenuCheckboxItemProps = {
     disabled: Bool = false
     closeOnSelect: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1231,6 +1244,7 @@ fn buildMenuCheckboxAttrs(
         slot: "menu-checkbox-item",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "menuitemcheckbox",
         ariaChecked: if isChk then "true" else "false" end,
         ariaDisabled: props.disabled,
@@ -1320,6 +1334,7 @@ export type MenuRadioGroupProps = {
     bind: Option<ui.Signal<String>> = None
     onValueChange: (String, bt.ChangeDetails<String>) -> Unit = kit.noopChangeStr
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1361,6 +1376,7 @@ export fn RadioGroup(
         slot: "menu-radio-group",
         id: gid,
         className: props.class,
+        style: props.style,
         role: "group",
         testId: props.testId,
     }
@@ -1376,6 +1392,7 @@ export type MenuRadioItemProps = {
     disabled: Bool = false
     closeOnSelect: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1395,6 +1412,7 @@ fn buildMenuRadioItemAttrs(
         slot: "menu-radio-item",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "menuitemradio",
         ariaChecked: if isChk then "true" else "false" end,
         ariaDisabled: props.disabled,
@@ -1462,6 +1480,7 @@ end
 
 export type MenuSeparatorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1471,6 +1490,7 @@ export fn Separator(props: MenuSeparatorProps) ! {Ui, MenuScope}
         tag: "div",
         slot: "menu-separator",
         className: props.class,
+        style: props.style,
         role: "separator",
         orientation: "horizontal",
         testId: props.testId,
@@ -1533,6 +1553,7 @@ export type MenuSubTriggerProps = {
     label: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1549,6 +1570,7 @@ fn buildMenuSubTriggerAttrs(
         slot: "menu-sub-trigger",
         id: itemId,
         className: props.class,
+        style: props.style,
         role: "menuitem",
         ariaControls: sub.contentId,
         ariaExpanded: Some(isOpen),
@@ -1610,6 +1632,7 @@ end
 
 export type MenuSubContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -1630,6 +1653,7 @@ fn buildMenuSubContentAttrs(
         slot: "menu-sub-content",
         id: sub.contentId,
         className: props.class,
+        style: props.style,
         role: "menu",
         ariaLabelledBy: sub.subTriggerId,
         orientation: "vertical",

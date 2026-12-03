@@ -353,6 +353,27 @@ export enum ConfirmResult
 end
 
 -- ============================================================================
+-- Portable Semantic State Bitmask Constants
+-- Matches exp/ui/style bit definitions without creating a circular import.
+-- ============================================================================
+
+export stateSelected: Int = 1
+export stateChecked: Int = 2
+export statePressed: Int = 4
+export stateHovered: Int = 8
+export stateFocused: Int = 16
+export stateFocusVisible: Int = 32
+export stateDisabled: Int = 64
+export stateOpen: Int = 128
+export stateClosed: Int = 256
+export stateStarting: Int = 512
+export stateEnding: Int = 1024
+export stateHighlighted: Int = 2048
+export stateInvalid: Int = 4096
+export stateReadOnly: Int = 8192
+export stateLoading: Int = 16384
+
+-- ============================================================================
 -- Portable Semantic PartAttrs & emitPart over exp/ui's Ui effect
 -- Never synthesizes fake accessibility labels!
 -- ============================================================================
@@ -376,19 +397,27 @@ export struct PartAttrs
     ariaHidden: Bool = false
     tabIndex: Option<Int> = None
     open: Bool = false
+    closed: Bool = false
     disabled: Bool = false
     pressed: Bool = false
     selected: Bool = false
     highlighted: Bool = false
     checked: Bool = false
+    invalid: Bool = false
+    readOnly: Bool = false
+    loading: Bool = false
     startingStyle: Bool = false
     endingStyle: Bool = false
+    presence: Option<bt.PresencePhase> = None
     hidden: Bool = false
     side: String = ""
     align: String = ""
     orientation: String = ""
     presentation: String = ""
     testId: String = ""
+    style: ui.StyleProps = {}
+    stateMask: Int = 0
+    customStates: List<(String, String)> = []
     extraAttrs: List<(String, String)> = []
 end
 
@@ -412,25 +441,116 @@ export fn defaultPartAttrs(tag: String, slot: String) -> PartAttrs
         ariaHidden: false,
         tabIndex: None,
         open: false,
+        closed: false,
         disabled: false,
         pressed: false,
         selected: false,
         highlighted: false,
         checked: false,
+        invalid: false,
+        readOnly: false,
+        loading: false,
         startingStyle: false,
         endingStyle: false,
+        presence: None,
         hidden: false,
         side: "",
         align: "",
         orientation: "",
         presentation: "",
         testId: "",
+        style: {},
+        stateMask: 0,
+        customStates: [],
         extraAttrs: [],
     }
 end
 
 fn boolStr(b: Bool) -> String
     if b then "true" else "false" end
+end
+
+fn hasPairKey(pairs: List<(String, String)>, key: String) -> Bool
+    for (k, _v) in pairs do
+        if k == key then
+            return true
+        end
+    end
+    false
+end
+
+fn stateMaskFromAttr(k: String, v: String) -> Int
+    if k == "data-selected" then
+        stateSelected
+    else if k == "data-checked" then
+        stateChecked
+    else if k == "data-pressed" then
+        statePressed
+    else if k == "data-hovered" then
+        stateHovered
+    else if k == "data-focused" then
+        stateFocused
+    else if k == "data-focus-visible" then
+        stateFocusVisible
+    else if k == "data-disabled" then
+        stateDisabled
+    else if k == "data-open" then
+        stateOpen
+    else if k == "data-closed" or (k == "data-state" and v == "closed") then
+        stateClosed
+    else if k == "data-starting-style" then
+        stateStarting
+    else if k == "data-ending-style" then
+        stateEnding
+    else if k == "data-highlighted" then
+        stateHighlighted
+    else if k == "data-invalid" or (k == "aria-invalid" and v == "true") then
+        stateInvalid
+    else if k == "data-readonly" or (k == "aria-readonly" and v == "true") then
+        stateReadOnly
+    else if k == "data-loading" or (k == "aria-busy" and v == "true") then
+        stateLoading
+    else
+        0
+    end
+end
+
+-- Automatically derives the portable semantic state bitmask from PartAttrs flags,
+-- presence phase, extraAttrs/customStates, OR'd with explicit attrs.stateMask.
+export fn computeStateMask(attrs: PartAttrs) -> Int
+    mask = attrs.stateMask
+    if attrs.selected then mask = mask | stateSelected end
+    if attrs.checked then mask = mask | stateChecked end
+    if attrs.pressed then mask = mask | statePressed end
+    if attrs.disabled or attrs.ariaDisabled then mask = mask | stateDisabled end
+    if attrs.open then mask = mask | stateOpen end
+    if attrs.closed then mask = mask | stateClosed end
+    if attrs.startingStyle then mask = mask | stateStarting end
+    if attrs.endingStyle then mask = mask | stateEnding end
+    if attrs.highlighted then mask = mask | stateHighlighted end
+    if attrs.invalid then mask = mask | stateInvalid end
+    if attrs.readOnly then mask = mask | stateReadOnly end
+    if attrs.loading then mask = mask | stateLoading end
+    match attrs.presence with
+        Some(bt.PresencePhase.Entering) then mask = mask | stateStarting
+        Some(bt.PresencePhase.Open) then mask = mask | stateOpen
+        Some(bt.PresencePhase.Exiting) then mask = mask | stateEnding
+        Some(bt.PresencePhase.Unmounted) then mask = mask | stateClosed
+        None then ()
+    end
+    for (k, v) in attrs.extraAttrs do
+        bit = stateMaskFromAttr(k, v)
+        if bit != 0 then
+            mask = mask | bit
+        end
+    end
+    for (k, v) in attrs.customStates do
+        bit = stateMaskFromAttr(k, v)
+        if bit != 0 then
+            mask = mask | bit
+        end
+    end
+    mask
 end
 
 export fn partClassName(attrs: PartAttrs) -> String
@@ -444,7 +564,7 @@ export fn partClassName(attrs: PartAttrs) -> String
     parts.join(" ")
 end
 
--- Produces canonical portable attribute pairs (data-slot, ARIA, state flags)
+-- Produces canonical portable attribute pairs (data-slot, ARIA, state flags, inline style, customStates)
 -- without ever fabricating fake aria-label values.
 export fn partSemanticAttrs(attrs: PartAttrs) -> List<(String, String)>
     out: List<(String, String)> = []
@@ -497,6 +617,9 @@ export fn partSemanticAttrs(attrs: PartAttrs) -> List<(String, String)>
     if attrs.open then
         out = out.push(("data-open", ""))
     end
+    if attrs.closed and not hasPairKey(attrs.extraAttrs, "data-closed") then
+        out = out.push(("data-closed", ""))
+    end
     if attrs.disabled then
         out = out.push(("data-disabled", ""))
     end
@@ -512,10 +635,29 @@ export fn partSemanticAttrs(attrs: PartAttrs) -> List<(String, String)>
     if attrs.checked then
         out = out.push(("data-checked", ""))
     end
-    if attrs.startingStyle then
+    if attrs.invalid and not hasPairKey(attrs.extraAttrs, "data-invalid") then
+        out = out.push(("data-invalid", ""))
+    end
+    if attrs.readOnly and not hasPairKey(attrs.extraAttrs, "data-readonly") then
+        out = out.push(("data-readonly", ""))
+    end
+    if attrs.loading and not hasPairKey(attrs.extraAttrs, "data-loading") then
+        out = out.push(("data-loading", ""))
+    end
+    effStarting = attrs.startingStyle or
+        match attrs.presence with
+            Some(bt.PresencePhase.Entering) then true
+            _ then false
+        end
+    effEnding = attrs.endingStyle or
+        match attrs.presence with
+            Some(bt.PresencePhase.Exiting) then true
+            _ then false
+        end
+    if effStarting then
         out = out.push(("data-starting-style", ""))
     end
-    if attrs.endingStyle then
+    if effEnding then
         out = out.push(("data-ending-style", ""))
     end
     if attrs.hidden then
@@ -536,7 +678,28 @@ export fn partSemanticAttrs(attrs: PartAttrs) -> List<(String, String)>
     if attrs.testId.len() > 0 then
         out = out.push(("data-testid", attrs.testId))
     end
-    for pair in attrs.extraAttrs do
+    inlineCss = ui.formatInlineStyle(attrs.style)
+    mergedStyle = false
+    for (k, v) in attrs.extraAttrs do
+        if k == "style" and inlineCss.len() > 0 then
+            mergedStyle = true
+            ev = v.trim()
+            combined = if ev.len() == 0 then
+                inlineCss
+            else if ev.endsWith(";") then
+                "{ev}{inlineCss}"
+            else
+                "{ev};{inlineCss}"
+            end
+            out = out.push(("style", combined))
+        else
+            out = out.push((k, v))
+        end
+    end
+    if inlineCss.len() > 0 and not mergedStyle then
+        out = out.push(("style", inlineCss))
+    end
+    for pair in attrs.customStates do
         out = out.push(pair)
     end
     out

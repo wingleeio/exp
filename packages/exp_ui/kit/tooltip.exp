@@ -666,6 +666,7 @@ export type TriggerProps = {
     id: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     onClick: () -> Unit = kit.noop
@@ -687,6 +688,7 @@ export fn Trigger(
                 slot: "tooltip-trigger",
                 id: trigId,
                 className: props.class,
+                style: props.style,
                 role: "button",
                 ariaLabel: props.ariaLabel,
                 ariaDescribedBy: descBy,
@@ -769,6 +771,7 @@ end
 
 export type ContentProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     side: Option<bt.Side> = None
     align: Option<bt.Align> = None
     sideOffset: Option<Float> = None
@@ -841,6 +844,7 @@ export fn Content(
                 slot: "tooltip-content",
                 id: ctrl.contentId,
                 className: props.class,
+                style: props.style,
                 role: "tooltip",
                 open: isOpen,
                 startingStyle: ctrl.presence.isStartingStyle(),
@@ -897,6 +901,7 @@ end
 
 export type ArrowProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -916,6 +921,7 @@ export fn Arrow(props: ArrowProps) ! {Ui, TooltipScope}
                 tag: "div",
                 slot: "tooltip-arrow",
                 className: props.class,
+                style: props.style,
                 ariaHidden: true,
                 open: ctrl.isOpen(),
                 side: sideStr,

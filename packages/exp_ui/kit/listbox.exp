@@ -421,6 +421,7 @@ export type ListboxRootProps = {
     loop: Bool = true
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -461,6 +462,7 @@ export fn Root(
         slot: "listbox-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "listbox",
         ariaLabel: props.ariaLabel,
         ariaDisabled: ctrl.disabled.get(),
@@ -479,6 +481,7 @@ end
 export type ListboxGroupProps = {
     id: String = ""
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -492,6 +495,7 @@ export fn Group(
         slot: "listbox-group",
         id: props.id,
         className: props.class,
+        style: props.style,
         role: "group",
         testId: props.testId,
     }
@@ -503,6 +507,7 @@ end
 
 export type ListboxGroupLabelProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -515,6 +520,7 @@ export fn GroupLabel(
         tag: "div",
         slot: "listbox-group-label",
         className: props.class,
+        style: props.style,
         role: "presentation",
         testId: props.testId,
     }
@@ -529,6 +535,7 @@ export type ListboxOptionProps = {
     label: String = ""
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -547,6 +554,7 @@ fn buildListboxOptionAttrs(
         slot: "listbox-option",
         id: optId,
         className: props.class,
+        style: props.style,
         role: "option",
         ariaSelected: Some(sel),
         ariaDisabled: isDis,

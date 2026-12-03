@@ -173,6 +173,7 @@ export type ProgressRootProps = {
     min: Float = 0.0
     max: Float = 100.0
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -214,6 +215,7 @@ export fn Root(
             slot: "progress",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "progressbar",
             ariaLabel: props.ariaLabel,
             testId: props.testId,
@@ -242,6 +244,7 @@ end
 
 export type ProgressTrackProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -256,6 +259,7 @@ export fn Track(
             slot: "progress-track",
             id: "{ctrl.id}-track",
             className: props.class,
+            style: props.style,
             testId: props.testId,
             extraAttrs: stateDataAttrs(ctrl.state()),
         }
@@ -278,6 +282,7 @@ end
 
 export type ProgressIndicatorProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -294,6 +299,7 @@ export fn Indicator(props: ProgressIndicatorProps) ! {Ui, ProgressScope}
             slot: "progress-indicator",
             id: "{ctrl.id}-indicator",
             className: props.class,
+            style: props.style,
             testId: props.testId,
             extraAttrs: extra,
         }

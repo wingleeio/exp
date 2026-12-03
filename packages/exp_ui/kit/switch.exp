@@ -224,6 +224,7 @@ export type SwitchProps = {
     readOnly: Bool = false
     required: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
     controller: Option<SwitchController> = None
@@ -331,6 +332,7 @@ export fn Root(props: SwitchProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
                 slot: "switch",
                 id: ctrl.id,
                 className: props.class,
+                style: props.style,
                 role: "switch",
                 ariaLabel: props.ariaLabel,
                 ariaLabelledBy: lblBy,
@@ -399,6 +401,7 @@ end
 
 export type SwitchThumbProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -422,6 +425,7 @@ export fn Thumb(props: SwitchThumbProps) ! {Ui}
                 tag: "span",
                 slot: "switch-thumb",
                 className: props.class,
+                style: props.style,
                 ariaHidden: true,
                 checked: ch,
                 disabled: isDis,

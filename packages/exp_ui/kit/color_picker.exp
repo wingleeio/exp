@@ -624,6 +624,7 @@ export type ColorPickerRootProps = {
     disabled: Bool = false
     readOnly: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -690,6 +691,7 @@ export fn Root(
         slot: "color-picker",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "group",
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
@@ -704,6 +706,7 @@ end
 
 export type ColorAreaProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -721,6 +724,7 @@ export fn Area(
             slot: "color-picker-area",
             id: "{ctrl.id}-area",
             className: props.class,
+            style: props.style,
             role: "application",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -753,6 +757,7 @@ end
 
 export type ColorAreaThumbProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -764,6 +769,7 @@ export fn AreaThumb(props: ColorAreaThumbProps) ! {Ui, ColorPickerScope}
         slot: "color-picker-area-thumb",
         id: "{ctrl.id}-area-thumb",
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: [
             ("data-x-pct", "{roundFToInt(c.s * 100.0)}"),
@@ -775,6 +781,7 @@ end
 
 export type ColorSliderProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -789,6 +796,7 @@ export fn HueSlider(props: ColorSliderProps) ! {Ui, ColorPickerScope}
             slot: "color-picker-hue",
             id: "{ctrl.id}-hue",
             className: props.class,
+            style: props.style,
             role: "slider",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -829,6 +837,7 @@ export fn AlphaSlider(props: ColorSliderProps) ! {Ui, ColorPickerScope}
             slot: "color-picker-alpha",
             id: "{ctrl.id}-alpha",
             className: props.class,
+            style: props.style,
             role: "slider",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -861,6 +870,7 @@ end
 
 export type ColorInputProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -874,6 +884,7 @@ export fn Input(props: ColorInputProps) ! {Ui, ColorPickerScope}
             slot: "color-picker-input",
             id: "{ctrl.id}-input",
             className: props.class,
+            style: props.style,
             role: "textbox",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
@@ -903,6 +914,7 @@ end
 export type ColorSwatchProps = {
     color: String
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -917,6 +929,7 @@ export fn Swatch(props: ColorSwatchProps) ! {Ui, ColorPickerScope}
             slot: "color-picker-swatch",
             id: "{ctrl.id}-swatch-{props.color.replace("#", "")}",
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaPressed: Some(isSel),

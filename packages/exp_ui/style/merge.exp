@@ -1,0 +1,774 @@
+-- exp/ui/style/merge: Pure-EXP Tailwind-compatible utility conflict resolution.
+-- 100% portable across T0, JS, and C99 — identical algorithm to macros/style_merge.odin.
+
+export struct UtilityConfig
+    customGroups: Map<String, String>
+end
+
+export fn defaultUtilityConfig() -> UtilityConfig
+    UtilityConfig { customGroups: [:] }
+end
+
+export fn utilityConfig(customGroups: Map<String, String>) -> UtilityConfig
+    UtilityConfig { customGroups: customGroups }
+end
+
+-- Explicit design-system escape hatch for intentional deviations (identity at runtime).
+export fn raw(classes: String) -> String
+    classes
+end
+
+struct ParsedToken
+    raw: String
+    scope: String
+    util: String
+end
+
+fn isAsciiSpace(b: Int) -> Bool
+    b == 32 or b == 9 or b == 10 or b == 13
+end
+
+fn splitWhitespace(s: String) -> List<String>
+    bs = s.toBytes()
+    n = bs.len()
+    out: List<String> = []
+    i = 0
+    while i < n do
+        while i < n and isAsciiSpace(bs.get(i).unwrapOr(0)) do
+            i = i + 1
+        end
+        start = i
+        while i < n and not isAsciiSpace(bs.get(i).unwrapOr(0)) do
+            i = i + 1
+        end
+        if i > start then
+            out = out.push(String.fromBytes(bs.slice(start, i)))
+        end
+    end
+    out
+end
+
+fn sortUniqueStrings(items: List<String>) -> List<String>
+    n = items.len()
+    if n <= 1 then
+        return items
+    end
+    -- Insertion sort (modifier stack is typically 1-4 entries)
+    sorted: List<String> = []
+    for item in items do
+        inserted = false
+        next: List<String> = []
+        for ex in sorted do
+            if not inserted then
+                if item == ex then
+                    inserted = true
+                else if item < ex then
+                    next = next.push(item)
+                    inserted = true
+                end
+            end
+            next = next.push(ex)
+        end
+        if not inserted then
+            next = next.push(item)
+        end
+        sorted = next
+    end
+    sorted
+end
+
+fn parseToken(rawTok: String) -> ParsedToken
+    bs = rawTok.toBytes()
+    n = bs.len()
+    mods: List<String> = []
+    depth = 0
+    segStart = 0
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(0)
+        if b == 91 or b == 40 then
+            depth = depth + 1
+        else if (b == 93 or b == 41) and depth > 0 then
+            depth = depth - 1
+        else if b == 58 and depth == 0 then
+            if i > segStart then
+                mods = mods.push(String.fromBytes(bs.slice(segStart, i)))
+            end
+            segStart = i + 1
+        end
+        i = i + 1
+    end
+    base = if segStart > 0 then String.fromBytes(bs.slice(segStart, n)) else rawTok end
+    important = false
+    if base.startsWith("!") then
+        important = true
+        base = base.slice(1, base.len())
+    else if base.endsWith("!") and not base.endsWith("]") then
+        important = true
+        base = base.slice(0, base.len() - 1)
+    end
+    if base.startsWith("-") then
+        base = base.slice(1, base.len())
+    end
+    normMods = sortUniqueStrings(mods)
+    modKey = normMods.join(":")
+    scope = if important then modKey ++ "|!" else modKey ++ "|" end
+    ParsedToken { raw: rawTok, scope: scope, util: base }
+end
+
+fn isDigitByte(b: Int) -> Bool
+    b >= 48 and b <= 57
+end
+
+fn isAllDigits(s: String) -> Bool
+    bs = s.toBytes()
+    n = bs.len()
+    if n == 0 then
+        return false
+    end
+    i = 0
+    while i < n do
+        if not isDigitByte(bs.get(i).unwrapOr(0)) then
+            return false
+        end
+        i = i + 1
+    end
+    true
+end
+
+fn isArbitrary(s: String) -> Bool
+    s.startsWith("[") and s.endsWith("]") and s.len() >= 3
+end
+
+fn arbInner(s: String) -> String
+    if isArbitrary(s) then
+        s.slice(1, s.len() - 1)
+    else
+        ""
+    end
+end
+
+fn isArbitraryColor(s: String) -> Bool
+    if not isArbitrary(s) then
+        return false
+    end
+    inner = arbInner(s)
+    if inner.startsWith("#") or inner.startsWith("rgb(") or inner.startsWith("rgba(") or
+       inner.startsWith("hsl(") or inner.startsWith("hsla(") or inner.startsWith("oklch(") or
+       inner.startsWith("oklab(") or inner.startsWith("lab(") or inner.startsWith("lch(") or
+       inner.startsWith("color:") or inner.startsWith("color(") then
+        return true
+    end
+    false
+end
+
+fn isArbitraryLength(s: String) -> Bool
+    if not isArbitrary(s) then
+        return false
+    end
+    inner = arbInner(s)
+    if inner.startsWith("length:") or inner.startsWith("percentage:") or
+       inner.startsWith("calc(") or inner.startsWith("clamp(") or
+       inner.startsWith("min(") or inner.startsWith("max(") then
+        return true
+    end
+    if inner.endsWith("px") or inner.endsWith("rem") or inner.endsWith("em") or
+       inner.endsWith("vw") or inner.endsWith("vh") or inner.endsWith("%") or
+       inner.endsWith("pt") or inner.endsWith("ch") or inner.endsWith("ex") or
+       inner.endsWith("svh") or inner.endsWith("dvh") or inner.endsWith("lvh") or
+       inner.endsWith("cqw") or inner.endsWith("cqh") then
+        return true
+    end
+    inner == "0"
+end
+
+fn isBorderWidthVal(v: String) -> Bool
+    if v == "0" or v == "2" or v == "4" or v == "8" or v == "1" then
+        return true
+    end
+    isArbitraryLength(v)
+end
+
+fn isRingWidthVal(v: String) -> Bool
+    if v == "0" or v == "1" or v == "2" or v == "4" or v == "8" then
+        return true
+    end
+    isArbitraryLength(v)
+end
+
+fn isTextSizeVal(v: String) -> Bool
+    base = match v.indexOf("/") with
+        Some(idx) then v.slice(0, idx)
+        None then v
+    end
+    if base == "xs" or base == "sm" or base == "base" or base == "lg" or base == "xl" or
+       base == "2xl" or base == "3xl" or base == "4xl" or base == "5xl" or
+       base == "6xl" or base == "7xl" or base == "8xl" or base == "9xl" then
+        return true
+    end
+    isArbitraryLength(base)
+end
+
+fn isFontWeightVal(v: String) -> Bool
+    if v == "thin" or v == "extralight" or v == "light" or v == "normal" or
+       v == "medium" or v == "semibold" or v == "bold" or v == "extrabold" or v == "black" then
+        return true
+    end
+    if isArbitrary(v) then
+        inner = arbInner(v)
+        return isAllDigits(inner) or inner.startsWith("number:")
+    end
+    false
+end
+
+fn isFontFamilyVal(v: String) -> Bool
+    if v == "sans" or v == "serif" or v == "mono" or v == "display" or v == "body" then
+        return true
+    end
+    if isArbitrary(v) then
+        inner = arbInner(v)
+        return inner.startsWith("family-name:") or not isAllDigits(inner)
+    end
+    false
+end
+
+fn isShadowSizeVal(v: String) -> Bool
+    if v == "none" or v == "2xs" or v == "xs" or v == "sm" or v == "md" or
+       v == "lg" or v == "xl" or v == "2xl" or v == "inner" then
+        return true
+    end
+    if isArbitrary(v) then
+        return not isArbitraryColor(v)
+    end
+    false
+end
+
+fn isRoundedDir(d: String) -> Bool
+    d == "t" or d == "r" or d == "b" or d == "l" or d == "s" or d == "e" or
+    d == "tl" or d == "tr" or d == "br" or d == "bl" or
+    d == "ss" or d == "se" or d == "ee" or d == "es"
+end
+
+fn lookupCustomGroup(util: String, customGroups: Map<String, String>) -> String
+    match customGroups.get(util) with
+        Some(g) then return "custom:" ++ g
+        None then ()
+    end
+    bestLen = 0
+    bestGroup = ""
+    for entry in customGroups.entries() do
+        (prefix, grp) = entry
+        pLen = prefix.len()
+        if pLen > bestLen and util.startsWith(prefix ++ "-") then
+            bestLen = pLen
+            bestGroup = grp
+        end
+    end
+    if bestLen > 0 then
+        return "custom:" ++ bestGroup
+    end
+    ""
+end
+
+fn classifyTextUtil(rest: String) -> String
+    if rest == "left" or rest == "center" or rest == "right" or rest == "justify" or
+       rest == "start" or rest == "end" then
+        return "text-align"
+    end
+    if rest == "wrap" or rest == "nowrap" or rest == "balance" or rest == "pretty" then
+        return "text-wrap"
+    end
+    if rest == "ellipsis" or rest == "clip" then
+        return "text-overflow"
+    end
+    if isTextSizeVal(rest) then
+        return "font-size"
+    end
+    "text-color"
+end
+
+fn classifyBorderUtil(rest: String) -> String
+    if rest == "solid" or rest == "dashed" or rest == "dotted" or rest == "double" or
+       rest == "hidden" or rest == "none" then
+        return "border-style"
+    end
+    if rest == "collapse" or rest == "separate" then
+        return "border-collapse"
+    end
+    if rest.startsWith("spacing-x-") then
+        return "border-spacing-x"
+    end
+    if rest.startsWith("spacing-y-") then
+        return "border-spacing-y"
+    end
+    if rest.startsWith("spacing-") then
+        return "border-spacing"
+    end
+    if rest == "x" or rest == "y" or rest == "t" or rest == "r" or
+       rest == "b" or rest == "l" or rest == "s" or rest == "e" then
+        return "border-w-" ++ rest
+    end
+    if rest.len() > 2 and rest.slice(1, 2) == "-" then
+        dir = rest.slice(0, 1)
+        if dir == "x" or dir == "y" or dir == "t" or dir == "r" or
+           dir == "b" or dir == "l" or dir == "s" or dir == "e" then
+            val = rest.slice(2, rest.len())
+            if isBorderWidthVal(val) then
+                return "border-w-" ++ dir
+            end
+            return "border-color-" ++ dir
+        end
+    end
+    if isBorderWidthVal(rest) then
+        return "border-w"
+    end
+    "border-color"
+end
+
+fn classifyBgUtil(rest: String) -> String
+    if rest == "fixed" or rest == "local" or rest == "scroll" then
+        return "bg-attachment"
+    end
+    if rest.startsWith("clip-") then
+        return "bg-clip"
+    end
+    if rest.startsWith("origin-") then
+        return "bg-origin"
+    end
+    if rest == "bottom" or rest == "center" or rest == "left" or rest == "left-bottom" or
+       rest == "left-top" or rest == "right" or rest == "right-bottom" or
+       rest == "right-top" or rest == "top" then
+        return "bg-position"
+    end
+    if rest == "repeat" or rest == "no-repeat" or rest == "repeat-x" or
+       rest == "repeat-y" or rest == "repeat-round" or rest == "repeat-space" then
+        return "bg-repeat"
+    end
+    if rest == "auto" or rest == "cover" or rest == "contain" then
+        return "bg-size"
+    end
+    if rest == "none" or rest.startsWith("gradient-to-") or rest.startsWith("linear-") or
+       rest.startsWith("radial-") or rest.startsWith("conic-") or rest.startsWith("[url(") then
+        return "bg-image"
+    end
+    "bg-color"
+end
+
+fn classifyRoundedUtil(rest: String) -> String
+    if isRoundedDir(rest) then
+        return "rounded-" ++ rest
+    end
+    match rest.indexOf("-") with
+        Some(idx) then
+            head = rest.slice(0, idx)
+            if isRoundedDir(head) then
+                return "rounded-" ++ head
+            end
+            "rounded"
+        None then "rounded"
+    end
+end
+
+fn classifyExactUtil(u: String) -> String
+    if u == "block" or u == "inline-block" or u == "inline" or u == "flex" or
+       u == "inline-flex" or u == "table" or u == "inline-table" or u == "table-caption" or
+       u == "table-cell" or u == "table-column" or u == "table-column-group" or
+       u == "table-footer-group" or u == "table-header-group" or u == "table-row-group" or
+       u == "table-row" or u == "flow-root" or u == "grid" or u == "inline-grid" or
+       u == "contents" or u == "list-item" or u == "hidden" then
+        return "display"
+    end
+    if u == "static" or u == "fixed" or u == "absolute" or u == "relative" or u == "sticky" then
+        return "position"
+    end
+    if u == "visible" or u == "invisible" or u == "collapse" then
+        return "visibility"
+    end
+    if u == "isolate" or u == "isolation-auto" then
+        return "isolation"
+    end
+    if u == "box-border" or u == "box-content" then
+        return "box-sizing"
+    end
+    if u == "italic" or u == "not-italic" then
+        return "font-style"
+    end
+    if u == "underline" or u == "overline" or u == "line-through" or u == "no-underline" then
+        return "text-decoration"
+    end
+    if u == "uppercase" or u == "lowercase" or u == "capitalize" or u == "normal-case" then
+        return "text-transform"
+    end
+    if u == "truncate" then
+        return "text-overflow"
+    end
+    if u == "sr-only" or u == "not-sr-only" then
+        return "sr-only"
+    end
+    if u == "rounded" then
+        return "rounded"
+    end
+    if u == "border" then
+        return "border-w"
+    end
+    if u == "ring" then
+        return "ring-w"
+    end
+    if u == "ring-inset" then
+        return "ring-inset"
+    end
+    if u == "outline" or u == "outline-none" or u == "outline-dashed" or
+       u == "outline-dotted" or u == "outline-double" then
+        return "outline-style"
+    end
+    if u == "shadow" then
+        return "shadow"
+    end
+    if u == "transition" then
+        return "transition"
+    end
+    if u == "grow" or u == "flex-grow" then
+        return "grow"
+    end
+    if u == "shrink" or u == "flex-shrink" then
+        return "shrink"
+    end
+    if u == "resize" or u == "resize-none" or u == "resize-y" or u == "resize-x" then
+        return "resize"
+    end
+    if u == "blur" then
+        return "blur"
+    end
+    if u == "backdrop-blur" then
+        return "backdrop-blur"
+    end
+    if u == "normal-nums" or u == "lining-nums" or u == "oldstyle-nums" or
+       u == "proportional-nums" or u == "tabular-nums" then
+        return "fvn"
+    end
+    ""
+end
+
+export fn classifyUtility(u: String, customGroups: Map<String, String>) -> String
+    if customGroups.len() > 0 then
+        cg = lookupCustomGroup(u, customGroups)
+        if cg.len() > 0 then
+            return cg
+        end
+    end
+    ex = classifyExactUtil(u)
+    if ex.len() > 0 then
+        return ex
+    end
+    -- Spacing: padding & margin
+    if u.startsWith("p-") then return "p" end
+    if u.startsWith("px-") then return "px" end
+    if u.startsWith("py-") then return "py" end
+    if u.startsWith("pt-") then return "pt" end
+    if u.startsWith("pr-") then return "pr" end
+    if u.startsWith("pb-") then return "pb" end
+    if u.startsWith("pl-") then return "pl" end
+    if u.startsWith("ps-") then return "ps" end
+    if u.startsWith("pe-") then return "pe" end
+    if u.startsWith("m-") then return "m" end
+    if u.startsWith("mx-") then return "mx" end
+    if u.startsWith("my-") then return "my" end
+    if u.startsWith("mt-") then return "mt" end
+    if u.startsWith("mr-") then return "mr" end
+    if u.startsWith("mb-") then return "mb" end
+    if u.startsWith("ml-") then return "ml" end
+    if u.startsWith("ms-") then return "ms" end
+    if u.startsWith("me-") then return "me" end
+    -- Space between
+    if u == "space-x-reverse" then return "space-x-reverse" end
+    if u == "space-y-reverse" then return "space-y-reverse" end
+    if u.startsWith("space-x-") then return "space-x" end
+    if u.startsWith("space-y-") then return "space-y" end
+    -- Gap
+    if u.startsWith("gap-x-") then return "gap-x" end
+    if u.startsWith("gap-y-") then return "gap-y" end
+    if u.startsWith("gap-") then return "gap" end
+    -- Sizing
+    if u.startsWith("size-") then return "size" end
+    if u.startsWith("w-") then return "w" end
+    if u.startsWith("min-w-") then return "min-w" end
+    if u.startsWith("max-w-") then return "max-w" end
+    if u.startsWith("h-") then return "h" end
+    if u.startsWith("min-h-") then return "min-h" end
+    if u.startsWith("max-h-") then return "max-h" end
+    -- Inset & position offsets
+    if u.startsWith("inset-x-") then return "inset-x" end
+    if u.startsWith("inset-y-") then return "inset-y" end
+    if u.startsWith("inset-") then return "inset" end
+    if u.startsWith("top-") then return "top" end
+    if u.startsWith("right-") then return "right" end
+    if u.startsWith("bottom-") then return "bottom" end
+    if u.startsWith("left-") then return "left" end
+    if u.startsWith("start-") then return "start" end
+    if u.startsWith("end-") then return "end" end
+    if u.startsWith("z-") then return "z" end
+    -- Overflow & overscroll
+    if u.startsWith("overflow-x-") then return "overflow-x" end
+    if u.startsWith("overflow-y-") then return "overflow-y" end
+    if u.startsWith("overflow-") then return "overflow" end
+    if u.startsWith("overscroll-x-") then return "overscroll-x" end
+    if u.startsWith("overscroll-y-") then return "overscroll-y" end
+    if u.startsWith("overscroll-") then return "overscroll" end
+    -- Flex & Grid
+    if u == "flex-row" or u == "flex-row-reverse" or u == "flex-col" or u == "flex-col-reverse" then
+        return "flex-direction"
+    end
+    if u == "flex-wrap" or u == "flex-wrap-reverse" or u == "flex-nowrap" then
+        return "flex-wrap"
+    end
+    if u.startsWith("flex-grow-") or u.startsWith("grow-") then return "grow" end
+    if u.startsWith("flex-shrink-") or u.startsWith("shrink-") then return "shrink" end
+    if u.startsWith("flex-") then return "flex" end
+    if u.startsWith("basis-") then return "basis" end
+    if u.startsWith("order-") then return "order" end
+    if u.startsWith("grid-cols-") then return "grid-cols" end
+    if u.startsWith("grid-rows-") then return "grid-rows" end
+    if u.startsWith("grid-flow-") then return "grid-flow" end
+    if u.startsWith("col-start-") then return "col-start" end
+    if u.startsWith("col-end-") then return "col-end" end
+    if u == "col-auto" or u.startsWith("col-span-") then return "col-span" end
+    if u.startsWith("row-start-") then return "row-start" end
+    if u.startsWith("row-end-") then return "row-end" end
+    if u == "row-auto" or u.startsWith("row-span-") then return "row-span" end
+    if u.startsWith("auto-cols-") then return "auto-cols" end
+    if u.startsWith("auto-rows-") then return "auto-rows" end
+    if u.startsWith("justify-items-") then return "justify-items" end
+    if u.startsWith("justify-self-") then return "justify-self" end
+    if u.startsWith("justify-") then return "justify-content" end
+    if u.startsWith("items-") then return "align-items" end
+    if u.startsWith("self-") then return "align-self" end
+    if u.startsWith("place-content-") then return "place-content" end
+    if u.startsWith("place-items-") then return "place-items" end
+    if u.startsWith("place-self-") then return "place-self" end
+    if u == "content-normal" or u == "content-center" or u == "content-start" or
+       u == "content-end" or u == "content-between" or u == "content-around" or
+       u == "content-evenly" or u == "content-baseline" or u == "content-stretch" then
+        return "align-content"
+    end
+    -- Typography
+    if u.startsWith("text-") then
+        return classifyTextUtil(u.slice(5, u.len()))
+    end
+    if u.startsWith("font-") then
+        rest = u.slice(5, u.len())
+        if isFontWeightVal(rest) then return "font-weight" end
+        if isFontFamilyVal(rest) then return "font-family" end
+        return "font-family"
+    end
+    if u.startsWith("leading-") then return "leading" end
+    if u.startsWith("tracking-") then return "tracking" end
+    if u.startsWith("whitespace-") then return "whitespace" end
+    if u == "break-normal" or u == "break-words" or u == "break-all" or u == "break-keep" then
+        return "word-break"
+    end
+    if u.startsWith("underline-offset-") then return "underline-offset" end
+    if u.startsWith("decoration-") then
+        rest = u.slice(11, u.len())
+        if rest == "solid" or rest == "double" or rest == "dotted" or rest == "dashed" or rest == "wavy" then
+            return "decoration-style"
+        end
+        if rest == "auto" or rest == "from-font" or rest == "0" or rest == "1" or
+           rest == "2" or rest == "4" or rest == "8" or isArbitraryLength(rest) then
+            return "decoration-thickness"
+        end
+        return "decoration-color"
+    end
+    if u.startsWith("align-") then return "vertical-align" end
+    -- Background
+    if u.startsWith("bg-") then
+        return classifyBgUtil(u.slice(3, u.len()))
+    end
+    if u.startsWith("from-") then return "grad-from" end
+    if u.startsWith("via-") then return "grad-via" end
+    if u.startsWith("to-") then return "grad-to" end
+    -- Rounded
+    if u.startsWith("rounded-") then
+        return classifyRoundedUtil(u.slice(8, u.len()))
+    end
+    -- Border
+    if u.startsWith("border-") then
+        return classifyBorderUtil(u.slice(7, u.len()))
+    end
+    -- Ring
+    if u.startsWith("ring-offset-") then
+        rest = u.slice(12, u.len())
+        if isRingWidthVal(rest) then return "ring-offset-w" end
+        return "ring-offset-color"
+    end
+    if u.startsWith("ring-") then
+        rest = u.slice(5, u.len())
+        if isRingWidthVal(rest) then return "ring-w" end
+        return "ring-color"
+    end
+    -- Outline
+    if u.startsWith("outline-offset-") then return "outline-offset" end
+    if u.startsWith("outline-") then
+        rest = u.slice(8, u.len())
+        if isRingWidthVal(rest) then return "outline-w" end
+        return "outline-color"
+    end
+    -- Shadow
+    if u.startsWith("shadow-") then
+        rest = u.slice(7, u.len())
+        if isShadowSizeVal(rest) then return "shadow" end
+        return "shadow-color"
+    end
+    -- Effects, Transitions, Transforms, Interactivity
+    if u.startsWith("opacity-") then return "opacity" end
+    if u.startsWith("transition-") then return "transition" end
+    if u.startsWith("duration-") then return "duration" end
+    if u.startsWith("ease-") then return "ease" end
+    if u.startsWith("delay-") then return "delay" end
+    if u.startsWith("animate-") then return "animate" end
+    if u.startsWith("scale-x-") then return "scale-x" end
+    if u.startsWith("scale-y-") then return "scale-y" end
+    if u.startsWith("scale-") then return "scale" end
+    if u.startsWith("rotate-") then return "rotate" end
+    if u.startsWith("translate-x-") then return "translate-x" end
+    if u.startsWith("translate-y-") then return "translate-y" end
+    if u.startsWith("skew-x-") then return "skew-x" end
+    if u.startsWith("skew-y-") then return "skew-y" end
+    if u.startsWith("origin-") then return "origin" end
+    if u.startsWith("cursor-") then return "cursor" end
+    if u.startsWith("pointer-events-") then return "pointer-events" end
+    if u == "select-none" or u == "select-text" or u == "select-all" or u == "select-auto" then
+        return "user-select"
+    end
+    if u.startsWith("appearance-") then return "appearance" end
+    if u.startsWith("backdrop-blur-") then return "backdrop-blur" end
+    if u.startsWith("blur-") then return "blur" end
+    if u.startsWith("aspect-") then return "aspect" end
+    if u == "object-contain" or u == "object-cover" or u == "object-fill" or
+       u == "object-none" or u == "object-scale-down" then
+        return "object-fit"
+    end
+    if u.startsWith("object-") then return "object-pos" end
+    if u == "divide-x" or u == "divide-x-0" or u == "divide-x-2" or u == "divide-x-4" or u == "divide-x-8" then
+        return "divide-x"
+    end
+    if u == "divide-y" or u == "divide-y-0" or u == "divide-y-2" or u == "divide-y-4" or u == "divide-y-8" then
+        return "divide-y"
+    end
+    if u == "divide-solid" or u == "divide-dashed" or u == "divide-dotted" or
+       u == "divide-double" or u == "divide-none" then
+        return "divide-style"
+    end
+    if u.startsWith("divide-") then return "divide-color" end
+    if u.startsWith("fill-") then return "fill" end
+    if u == "stroke-0" or u == "stroke-1" or u == "stroke-2" then return "stroke-w" end
+    if u.startsWith("stroke-") then return "stroke-color" end
+    if u.startsWith("accent-") then return "accent" end
+    if u.startsWith("caret-") then return "caret" end
+    if u == "scroll-auto" or u == "scroll-smooth" then return "scroll-behavior" end
+    if u.startsWith("will-change-") then return "will-change" end
+    ""
+end
+
+fn overriddenGroups(grp: String) -> List<String>
+    if grp == "p" then
+        return ["p", "px", "py", "pt", "pr", "pb", "pl", "ps", "pe"]
+    end
+    if grp == "px" then return ["px", "pl", "pr"] end
+    if grp == "py" then return ["py", "pt", "pb"] end
+    if grp == "m" then
+        return ["m", "mx", "my", "mt", "mr", "mb", "ml", "ms", "me"]
+    end
+    if grp == "mx" then return ["mx", "ml", "mr"] end
+    if grp == "my" then return ["my", "mt", "mb"] end
+    if grp == "gap" then return ["gap", "gap-x", "gap-y"] end
+    if grp == "size" then return ["size", "w", "h"] end
+    if grp == "inset" then
+        return ["inset", "inset-x", "inset-y", "top", "right", "bottom", "left", "start", "end"]
+    end
+    if grp == "inset-x" then return ["inset-x", "left", "right"] end
+    if grp == "inset-y" then return ["inset-y", "top", "bottom"] end
+    if grp == "overflow" then return ["overflow", "overflow-x", "overflow-y"] end
+    if grp == "overscroll" then return ["overscroll", "overscroll-x", "overscroll-y"] end
+    if grp == "rounded" then
+        return [
+            "rounded", "rounded-t", "rounded-r", "rounded-b", "rounded-l",
+            "rounded-s", "rounded-e", "rounded-tl", "rounded-tr", "rounded-br",
+            "rounded-bl", "rounded-ss", "rounded-se", "rounded-ee", "rounded-es",
+        ]
+    end
+    if grp == "rounded-t" then return ["rounded-t", "rounded-tl", "rounded-tr"] end
+    if grp == "rounded-r" then return ["rounded-r", "rounded-tr", "rounded-br"] end
+    if grp == "rounded-b" then return ["rounded-b", "rounded-bl", "rounded-br"] end
+    if grp == "rounded-l" then return ["rounded-l", "rounded-tl", "rounded-bl"] end
+    if grp == "rounded-s" then return ["rounded-s", "rounded-ss", "rounded-es"] end
+    if grp == "rounded-e" then return ["rounded-e", "rounded-se", "rounded-ee"] end
+    if grp == "border-w" then
+        return [
+            "border-w", "border-w-x", "border-w-y", "border-w-t", "border-w-r",
+            "border-w-b", "border-w-l", "border-w-s", "border-w-e",
+        ]
+    end
+    if grp == "border-w-x" then return ["border-w-x", "border-w-l", "border-w-r"] end
+    if grp == "border-w-y" then return ["border-w-y", "border-w-t", "border-w-b"] end
+    if grp == "border-color" then
+        return [
+            "border-color", "border-color-x", "border-color-y", "border-color-t",
+            "border-color-r", "border-color-b", "border-color-l", "border-color-s",
+            "border-color-e",
+        ]
+    end
+    if grp == "border-color-x" then return ["border-color-x", "border-color-l", "border-color-r"] end
+    if grp == "border-color-y" then return ["border-color-y", "border-color-t", "border-color-b"] end
+    if grp == "border-spacing" then return ["border-spacing", "border-spacing-x", "border-spacing-y"] end
+    if grp == "scale" then return ["scale", "scale-x", "scale-y"] end
+    [grp]
+end
+
+export fn mergeWith(cfg: UtilityConfig, classes: List<String>) -> String
+    tokens: List<String> = []
+    for chunk in classes do
+        if chunk.len() > 0 then
+            parts = splitWhitespace(chunk)
+            for p in parts do
+                tokens = tokens.push(p)
+            end
+        end
+    end
+    n = tokens.len()
+    if n == 0 then
+        return ""
+    end
+    if n == 1 then
+        return tokens.get(0).unwrapOr("")
+    end
+    blocked: Map<String, Bool> = [:]
+    seenCustom: Map<String, Bool> = [:]
+    keptRev: List<String> = []
+    i = n - 1
+    while i >= 0 do
+        rawTok = tokens.get(i).unwrapOr("")
+        pt = parseToken(rawTok)
+        grp = classifyUtility(pt.util, cfg.customGroups)
+        if grp.len() == 0 then
+            -- Unclassified custom class: preserve intact, deduplicating identical raw tokens
+            if not seenCustom.contains(rawTok) then
+                seenCustom = seenCustom.set(rawTok, true)
+                keptRev = keptRev.push(rawTok)
+            end
+        else
+            key = pt.scope ++ grp
+            if not blocked.contains(key) then
+                keptRev = keptRev.push(rawTok)
+                for og in overriddenGroups(grp) do
+                    blocked = blocked.set(pt.scope ++ og, true)
+                end
+            end
+        end
+        i = i - 1
+    end
+    keptRev.reverse().join(" ")
+end
+
+export fn merge(classes: List<String>) -> String
+    mergeWith(defaultUtilityConfig(), classes)
+end

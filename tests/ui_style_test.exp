@@ -1,0 +1,659 @@
+-- Comprehensive test suite for exp/ui/style:
+-- Pure-EXP utility conflict resolution (all Section 13 rows), compile-time vs runtime
+-- merge parity (35+ cases), #style.compile folding & specialization (buttonStyle,
+-- iconButtonStyle, destructiveIconButton, segmentedStyle, dialogStyle), #style.tokens
+-- (flat + nested CSS vars, inline vars, utility CSS, NativeTheme, tokenNames),
+-- SemanticState & custom states, compileToNative + resolveNative, DesignPolicy + WCAG 2.1
+-- contrast math, and #style.strict with explicit style.raw(...) escape hatch.
+
+import style = "exp/ui/style"
+import states = "exp/ui/style/states"
+import policyMod = "exp/ui/style/policy"
+
+-- ============================================================================
+-- Component Style Types & #style.compile Functions
+-- ============================================================================
+
+export enum ButtonVariant
+    Solid
+    Outline
+    Ghost
+    Destructive
+end
+
+export enum ButtonSize
+    Sm
+    Md
+    Lg
+end
+
+export struct ButtonStyleProps
+    variant: ButtonVariant = ButtonVariant.Solid
+    size: ButtonSize = ButtonSize.Md
+    fullWidth: Bool = false
+    class: String = ""
+end
+
+#style.compile
+export fn buttonStyle(props: ButtonStyleProps) -> String
+    style.merge([
+        "inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:ring-2",
+        match props.variant with
+            ButtonVariant.Solid then "bg-primary text-primary-foreground hover:bg-primary/90"
+            ButtonVariant.Outline then "border border-input bg-background hover:bg-accent"
+            ButtonVariant.Ghost then "hover:bg-accent hover:text-accent-foreground"
+            ButtonVariant.Destructive then "bg-destructive text-destructive-foreground hover:bg-destructive/90"
+        end,
+        match props.size with
+            ButtonSize.Sm then "h-8 px-3 text-xs"
+            ButtonSize.Md then "h-9 px-4"
+            ButtonSize.Lg then "h-10 px-6 text-base"
+        end,
+        if props.fullWidth then "w-full" else "" end,
+        props.class,
+    ])
+end
+
+#style.compile
+export fn iconButtonStyle(variant: ButtonVariant, extra: String) -> String
+    style.merge([
+        "inline-flex items-center justify-center rounded-md text-sm font-medium h-9 px-4",
+        match variant with
+            ButtonVariant.Solid then "bg-primary text-primary-foreground"
+            ButtonVariant.Outline then "border border-input bg-background"
+            ButtonVariant.Ghost then "hover:bg-accent"
+            ButtonVariant.Destructive then "bg-destructive text-destructive-foreground"
+        end,
+        "size-9 px-0",
+        extra,
+    ])
+end
+
+#style.compile
+export fn destructiveIconButton() -> String
+    base = "inline-flex items-center justify-center rounded-md text-sm font-medium h-9 px-4 bg-primary text-primary-foreground"
+    destructive = "bg-destructive text-destructive-foreground"
+    icon = "size-9 px-0"
+    style.merge([base, destructive, icon])
+end
+
+export enum SegSize
+    Sm
+    Md
+    Lg
+end
+
+export struct SegOverrides
+    root: String = ""
+    indicator: String = ""
+    item: String = ""
+end
+
+export type SegClasses = {
+    root: String
+    indicator: String
+    item: String
+}
+
+#style.compile
+export fn segmentedStyle(size: SegSize, overrides: SegOverrides) -> SegClasses
+    itemSize = match size with
+        SegSize.Sm then "px-2.5 py-1 text-xs"
+        SegSize.Md then "px-3 py-1.5 text-sm"
+        SegSize.Lg then "px-4 py-2 text-base"
+    end
+    {
+        root: style.merge(["relative inline-flex items-center rounded-lg bg-muted p-1", overrides.root]),
+        indicator: style.merge(["absolute rounded-md bg-background shadow-sm transition-all", overrides.indicator]),
+        item: style.merge(["relative z-10 inline-flex items-center justify-center font-medium text-muted-foreground data-selected:text-foreground", itemSize, overrides.item]),
+    }
+end
+
+export struct DialogOverrides
+    backdrop: String = ""
+    content: String = ""
+    title: String = ""
+    description: String = ""
+    footer: String = ""
+end
+
+export struct DialogClasses
+    backdrop: String
+    content: String
+    title: String
+    description: String
+    footer: String
+end
+
+#style.compile
+export fn dialogStyle(overrides: DialogOverrides) -> DialogClasses
+    DialogClasses {
+        backdrop: style.merge(["fixed inset-0 z-50 bg-black/50 data-starting-style:opacity-0 data-ending-style:opacity-0", overrides.backdrop]),
+        content: style.merge(["relative z-50 w-full max-w-lg rounded-xl bg-background p-6 shadow-lg", overrides.content]),
+        title: style.merge(["text-lg font-semibold text-foreground", overrides.title]),
+        description: style.merge(["text-sm text-muted-foreground", overrides.description]),
+        footer: style.merge(["flex items-center justify-end gap-2 mt-4", overrides.footer]),
+    }
+end
+
+-- Strict function using explicit style.raw(...) escape hatch — must compile cleanly!
+#style.strict
+#style.compile
+export fn strictCardWithEscape() -> String
+    style.merge(["flex items-center gap-4 rounded-lg bg-background p-4", style.raw("gap-[13px]")])
+end
+
+-- Native portable target with explicit style.raw(...) escape hatch for web-only blur — must compile cleanly!
+#style.compile(target: "aether")
+export fn aetherCardWithEscape() -> String
+    style.merge(["flex items-center gap-4 rounded-lg bg-background p-4", style.raw("backdrop-blur-md")])
+end
+
+-- ============================================================================
+-- Compile-Time vs Runtime Merge Parity Helpers (35+ Cases)
+-- ============================================================================
+
+#style.compile fn ct_01() -> String style.merge(["p-4", "p-2"]) end
+#style.compile fn ct_02() -> String style.merge(["p-4", "px-2"]) end
+#style.compile fn ct_03() -> String style.merge(["px-4", "p-2"]) end
+#style.compile fn ct_04() -> String style.merge(["px-4", "pl-2"]) end
+#style.compile fn ct_05() -> String style.merge(["pl-2", "px-4"]) end
+#style.compile fn ct_06() -> String style.merge(["py-4", "pt-1", "py-2"]) end
+#style.compile fn ct_07() -> String style.merge(["m-4", "mx-2", "ml-1"]) end
+#style.compile fn ct_08() -> String style.merge(["ml-2", "mx-4", "m-1"]) end
+#style.compile fn ct_09() -> String style.merge(["-m-4", "m-2"]) end
+#style.compile fn ct_10() -> String style.merge(["rounded-lg", "rounded-t-none"]) end
+#style.compile fn ct_11() -> String style.merge(["rounded-t-lg", "rounded-sm"]) end
+#style.compile fn ct_12() -> String style.merge(["rounded-tl-lg", "rounded-t-md"]) end
+#style.compile fn ct_13() -> String style.merge(["inset-0", "top-2"]) end
+#style.compile fn ct_14() -> String style.merge(["top-2", "inset-y-4", "inset-0"]) end
+#style.compile fn ct_15() -> String style.merge(["gap-4", "gap-x-2"]) end
+#style.compile fn ct_16() -> String style.merge(["gap-x-4", "gap-2"]) end
+#style.compile fn ct_17() -> String style.merge(["overflow-hidden", "overflow-x-auto"]) end
+#style.compile fn ct_18() -> String style.merge(["overflow-x-auto", "overflow-hidden"]) end
+#style.compile fn ct_19() -> String style.merge(["w-4", "size-8"]) end
+#style.compile fn ct_20() -> String style.merge(["size-8", "w-4"]) end
+#style.compile fn ct_21() -> String style.merge(["border border-input", "border-2"]) end
+#style.compile fn ct_22() -> String style.merge(["border-solid", "border-dashed", "border-primary"]) end
+#style.compile fn ct_23() -> String style.merge(["ring ring-primary ring-offset-2", "ring-2 ring-destructive"]) end
+#style.compile fn ct_24() -> String style.merge(["outline outline-2 outline-primary", "outline-none outline-offset-4"]) end
+#style.compile fn ct_25() -> String style.merge(["shadow-sm shadow-primary", "shadow-lg"]) end
+#style.compile fn ct_26() -> String style.merge(["text-sm", "text-lg"]) end
+#style.compile fn ct_27() -> String style.merge(["text-sm", "text-primary"]) end
+#style.compile fn ct_28() -> String style.merge(["text-[17px]", "text-lg"]) end
+#style.compile fn ct_29() -> String style.merge(["text-[#fff]", "text-primary"]) end
+#style.compile fn ct_30() -> String style.merge(["text-left text-wrap", "text-center text-nowrap"]) end
+#style.compile fn ct_31() -> String style.merge(["bg-primary hover:bg-secondary", "bg-destructive"]) end
+#style.compile fn ct_32() -> String style.merge(["hover:md:p-4", "md:hover:p-2"]) end
+#style.compile fn ct_33() -> String style.merge(["p-4 md:p-8 w-full max-w-lg", "flex inline-flex block hidden static relative"]) end
+#style.compile fn ct_34() -> String style.merge(["font-sans font-medium", "font-semibold"]) end
+#style.compile fn ct_35() -> String style.merge(["gap-[13px] bg-[#123] transition-[opacity,scale]", "gap-4 bg-primary transition-colors"]) end
+#style.compile fn ct_36() -> String style.merge(["!p-4", "p-2"]) end
+#style.compile fn ct_37() -> String style.merge(["!p-4", "!p-2"]) end
+#style.compile fn ct_38() -> String style.merge(["my-custom-card prose p-4", "p-2"]) end
+
+-- ============================================================================
+-- #style.tokens Flat & Nested Token Structs
+-- ============================================================================
+
+#style.tokens
+export struct AccentTokens
+    accent: style.Color
+    accentForeground: style.Color
+end
+
+#style.tokens
+export struct Theme
+    background: style.Color
+    foreground: style.Color
+    primary: style.Color
+    primaryForeground: style.Color
+    secondary: style.Color
+    secondaryForeground: style.Color
+    muted: style.Color
+    mutedForeground: style.Color
+    border: style.Color
+    radius: style.Length
+    cardShadow: style.Shadow
+    fontSans: style.FontFamily
+    fastMotion: style.Motion
+    brand: AccentTokens
+end
+
+fn makeLightTheme() -> Theme
+    Theme {
+        background: style.color("#ffffff"),
+        foreground: style.color("#0f172a"),
+        primary: style.color("#2563eb"),
+        primaryForeground: style.color("#ffffff"),
+        secondary: style.color("#f1f5f9"),
+        secondaryForeground: style.color("#0f172a"),
+        muted: style.color("#f8fafc"),
+        mutedForeground: style.color("#475569"),
+        border: style.color("#e2e8f0"),
+        radius: style.px(6),
+        cardShadow: style.shadow("0 1px 3px rgba(0, 0, 0, 0.1)"),
+        fontSans: style.font("Inter, system-ui, sans-serif"),
+        fastMotion: style.ms(150),
+        brand: AccentTokens {
+            accent: style.color("#0f766e"),
+            accentForeground: style.color("#ffffff"),
+        },
+    }
+end
+
+fn makeDarkTheme() -> Theme
+    Theme {
+        background: style.color("#09090b"),
+        foreground: style.color("#fafafa"),
+        primary: style.color("#60a5fa"),
+        primaryForeground: style.color("#09090b"),
+        secondary: style.color("#27272a"),
+        secondaryForeground: style.color("#fafafa"),
+        muted: style.color("#18181b"),
+        mutedForeground: style.color("#a1a1aa"),
+        border: style.color("#27272a"),
+        radius: style.px(8),
+        cardShadow: style.shadow("0 2px 6px rgba(0, 0, 0, 0.4)"),
+        fontSans: style.font("Inter, system-ui, sans-serif"),
+        fastMotion: style.ms(150),
+        brand: AccentTokens {
+            accent: style.color("#2dd4bf"),
+            accentForeground: style.color("#09090b"),
+        },
+    }
+end
+
+-- ============================================================================
+-- Tests
+-- ============================================================================
+
+test("Section 13: complete utility conflict resolution table") do
+    -- Padding directional hierarchy
+    assertEq(style.merge(["p-4", "p-2"]), "p-2")
+    assertEq(style.merge(["p-4", "px-2"]), "p-4 px-2")
+    assertEq(style.merge(["px-4", "p-2"]), "p-2")
+    assertEq(style.merge(["px-4", "pl-2"]), "px-4 pl-2")
+    assertEq(style.merge(["pl-2", "px-4"]), "px-4")
+    assertEq(style.merge(["py-4", "pt-1", "py-2"]), "py-2")
+    assertEq(style.merge(["ps-2", "pe-4", "p-6"]), "p-6")
+
+    -- Margin directional hierarchy & negatives
+    assertEq(style.merge(["m-4", "mx-2", "ml-1"]), "m-4 mx-2 ml-1")
+    assertEq(style.merge(["ml-2", "mx-4", "m-1"]), "m-1")
+    assertEq(style.merge(["-m-4", "m-2"]), "m-2")
+    assertEq(style.merge(["m-4", "-m-2"]), "-m-2")
+
+    -- Rounded directional hierarchy
+    assertEq(style.merge(["rounded-lg", "rounded-t-none"]), "rounded-lg rounded-t-none")
+    assertEq(style.merge(["rounded-t-lg", "rounded-sm"]), "rounded-sm")
+    assertEq(style.merge(["rounded-tl-lg", "rounded-t-md"]), "rounded-t-md")
+    assertEq(style.merge(["rounded-s-md", "rounded-e-md", "rounded-full"]), "rounded-full")
+
+    -- Inset, gap, overflow, size vs w/h
+    assertEq(style.merge(["inset-0", "top-2"]), "inset-0 top-2")
+    assertEq(style.merge(["top-2", "inset-y-4", "inset-0"]), "inset-0")
+    assertEq(style.merge(["gap-4", "gap-x-2"]), "gap-4 gap-x-2")
+    assertEq(style.merge(["gap-x-4", "gap-2"]), "gap-2")
+    assertEq(style.merge(["overflow-hidden", "overflow-x-auto"]), "overflow-hidden overflow-x-auto")
+    assertEq(style.merge(["overflow-x-auto", "overflow-hidden"]), "overflow-hidden")
+    assertEq(style.merge(["w-4", "size-8"]), "size-8")
+    assertEq(style.merge(["size-8", "w-4"]), "size-8 w-4")
+
+    -- Border, ring, outline, shadow disambiguation
+    assertEq(style.merge(["border border-input", "border-2"]), "border-input border-2")
+    assertEq(style.merge(["border-solid border-dashed border-primary"]), "border-dashed border-primary")
+    assertEq(style.merge(["ring ring-primary ring-offset-2", "ring-2 ring-destructive"]), "ring-offset-2 ring-2 ring-destructive")
+    assertEq(style.merge(["outline outline-2 outline-primary", "outline-none outline-offset-4"]), "outline-2 outline-primary outline-none outline-offset-4")
+    assertEq(style.merge(["shadow-sm shadow-primary", "shadow-lg"]), "shadow-primary shadow-lg")
+
+    -- Smart text-* & font-* disambiguation
+    assertEq(style.merge(["text-sm", "text-lg"]), "text-lg")
+    assertEq(style.merge(["text-sm", "text-primary"]), "text-sm text-primary")
+    assertEq(style.merge(["text-[17px]", "text-lg"]), "text-lg")
+    assertEq(style.merge(["text-[#fff]", "text-primary"]), "text-primary")
+    assertEq(style.merge(["text-left text-wrap", "text-center text-nowrap"]), "text-center text-nowrap")
+    assertEq(style.merge(["font-medium", "font-semibold"]), "font-semibold")
+    assertEq(style.merge(["font-sans", "font-semibold"]), "font-sans font-semibold")
+
+    -- Modifiers, canonical modifier order, layout, arbitrary values, important, custom classes
+    assertEq(style.merge(["bg-primary", "bg-secondary"]), "bg-secondary")
+    assertEq(style.merge(["bg-primary", "hover:bg-secondary"]), "bg-primary hover:bg-secondary")
+    assertEq(style.merge(["hover:bg-primary", "hover:bg-secondary"]), "hover:bg-secondary")
+    assertEq(style.merge(["hover:md:p-4", "md:hover:p-2"]), "md:hover:p-2")
+    assertEq(style.merge(["dark:hover:bg-primary", "hover:dark:bg-secondary"]), "hover:dark:bg-secondary")
+    assertEq(style.merge(["p-4", "md:p-8"]), "p-4 md:p-8")
+    assertEq(style.merge(["w-full", "max-w-lg"]), "w-full max-w-lg")
+    assertEq(style.merge(["flex", "inline-flex"]), "inline-flex")
+    assertEq(style.merge(["block", "hidden"]), "hidden")
+    assertEq(style.merge(["static", "relative"]), "relative")
+    assertEq(style.merge(["gap-[13px]", "gap-4"]), "gap-4")
+    assertEq(style.merge(["bg-[#123]", "bg-primary"]), "bg-primary")
+    assertEq(style.merge(["transition-[opacity,scale]", "transition-colors"]), "transition-colors")
+    assertEq(style.merge(["!p-4", "p-2"]), "!p-4 p-2")
+    assertEq(style.merge(["!p-4", "!p-2"]), "!p-2")
+    assertEq(style.merge(["my-custom-card prose", "p-4", "p-2"]), "my-custom-card prose p-2")
+end
+
+test("mergeWith: custom utility conflict groups") do
+    cfg = style.utilityConfig(["elev": "elevation", "brand-pill": "pill"])
+    assertEq(style.mergeWith(cfg, ["elev-1", "my-card", "elev-3"]), "my-card elev-3")
+    assertEq(style.mergeWith(cfg, ["brand-pill-sm", "brand-pill-lg"]), "brand-pill-lg")
+    assertEq(style.mergeWith(cfg, ["elev-1", "hover:elev-2"]), "elev-1 hover:elev-2")
+end
+
+test("Compile-time vs runtime merge parity across 38 cases") do
+    assertEq(ct_01(), style.merge(["p-4", "p-2"]))
+    assertEq(ct_02(), style.merge(["p-4", "px-2"]))
+    assertEq(ct_03(), style.merge(["px-4", "p-2"]))
+    assertEq(ct_04(), style.merge(["px-4", "pl-2"]))
+    assertEq(ct_05(), style.merge(["pl-2", "px-4"]))
+    assertEq(ct_06(), style.merge(["py-4", "pt-1", "py-2"]))
+    assertEq(ct_07(), style.merge(["m-4", "mx-2", "ml-1"]))
+    assertEq(ct_08(), style.merge(["ml-2", "mx-4", "m-1"]))
+    assertEq(ct_09(), style.merge(["-m-4", "m-2"]))
+    assertEq(ct_10(), style.merge(["rounded-lg", "rounded-t-none"]))
+    assertEq(ct_11(), style.merge(["rounded-t-lg", "rounded-sm"]))
+    assertEq(ct_12(), style.merge(["rounded-tl-lg", "rounded-t-md"]))
+    assertEq(ct_13(), style.merge(["inset-0", "top-2"]))
+    assertEq(ct_14(), style.merge(["top-2", "inset-y-4", "inset-0"]))
+    assertEq(ct_15(), style.merge(["gap-4", "gap-x-2"]))
+    assertEq(ct_16(), style.merge(["gap-x-4", "gap-2"]))
+    assertEq(ct_17(), style.merge(["overflow-hidden", "overflow-x-auto"]))
+    assertEq(ct_18(), style.merge(["overflow-x-auto", "overflow-hidden"]))
+    assertEq(ct_19(), style.merge(["w-4", "size-8"]))
+    assertEq(ct_20(), style.merge(["size-8", "w-4"]))
+    assertEq(ct_21(), style.merge(["border border-input", "border-2"]))
+    assertEq(ct_22(), style.merge(["border-solid", "border-dashed", "border-primary"]))
+    assertEq(ct_23(), style.merge(["ring ring-primary ring-offset-2", "ring-2 ring-destructive"]))
+    assertEq(ct_24(), style.merge(["outline outline-2 outline-primary", "outline-none outline-offset-4"]))
+    assertEq(ct_25(), style.merge(["shadow-sm shadow-primary", "shadow-lg"]))
+    assertEq(ct_26(), style.merge(["text-sm", "text-lg"]))
+    assertEq(ct_27(), style.merge(["text-sm", "text-primary"]))
+    assertEq(ct_28(), style.merge(["text-[17px]", "text-lg"]))
+    assertEq(ct_29(), style.merge(["text-[#fff]", "text-primary"]))
+    assertEq(ct_30(), style.merge(["text-left text-wrap", "text-center text-nowrap"]))
+    assertEq(ct_31(), style.merge(["bg-primary hover:bg-secondary", "bg-destructive"]))
+    assertEq(ct_32(), style.merge(["hover:md:p-4", "md:hover:p-2"]))
+    assertEq(ct_33(), style.merge(["p-4 md:p-8 w-full max-w-lg", "flex inline-flex block hidden static relative"]))
+    assertEq(ct_34(), style.merge(["font-sans font-medium", "font-semibold"]))
+    assertEq(ct_35(), style.merge(["gap-[13px] bg-[#123] transition-[opacity,scale]", "gap-4 bg-primary transition-colors"]))
+    assertEq(ct_36(), style.merge(["!p-4", "p-2"]))
+    assertEq(ct_37(), style.merge(["!p-4", "!p-2"]))
+    assertEq(ct_38(), style.merge(["my-custom-card prose p-4", "p-2"]))
+end
+
+test("#style.compile: buttonStyle, iconButtonStyle, destructiveIconButton, segmentedStyle, dialogStyle") do
+    -- buttonStyle: Small Solid resolves text-sm -> text-xs at compile time
+    smSolid = buttonStyle(ButtonStyleProps {
+        variant: ButtonVariant.Solid,
+        size: ButtonSize.Sm,
+        fullWidth: false,
+        class: "",
+    })
+    assert(not smSolid.contains("text-sm"))
+    assert(smSolid.contains("text-xs"))
+    assert(smSolid.contains("bg-primary"))
+    assert(smSolid.contains("h-8"))
+    assert(smSolid.contains("px-3"))
+
+    -- buttonStyle with fullWidth & dynamic class override (px-4 overridden by px-8, bg-primary by bg-secondary)
+    lgOver = buttonStyle(ButtonStyleProps {
+        variant: ButtonVariant.Solid,
+        size: ButtonSize.Lg,
+        fullWidth: true,
+        class: "px-8 bg-secondary",
+    })
+    assert(lgOver.contains("w-full"))
+    assert(lgOver.contains("px-8"))
+    assert(not lgOver.contains("px-6"))
+    assert(lgOver.contains("bg-secondary"))
+    assert(not lgOver.contains("bg-primary "))
+
+    -- iconButtonStyle: size-9 overrides h-9, px-0 overrides px-4
+    ic = iconButtonStyle(ButtonVariant.Outline, "")
+    assert(ic.contains("size-9"))
+    assert(not ic.contains("h-9"))
+    assert(ic.contains("px-0"))
+    assert(not ic.contains("px-4"))
+    assert(ic.contains("border-input"))
+
+    -- destructiveIconButton: 100% folded static literal
+    dib = destructiveIconButton()
+    assertEq(
+        dib,
+        "inline-flex items-center justify-center rounded-md text-sm font-medium bg-destructive text-destructive-foreground size-9 px-0",
+    )
+
+    -- segmentedStyle multi-slot record
+    seg = segmentedStyle(SegSize.Lg, SegOverrides { root: "p-2", indicator: "", item: "font-bold" })
+    assert(seg.root.contains("p-2"))
+    assert(not seg.root.contains("p-1"))
+    assert(seg.indicator.contains("shadow-sm"))
+    assert(seg.item.contains("px-4"))
+    assert(seg.item.contains("text-base"))
+    assert(seg.item.contains("font-bold"))
+    assert(not seg.item.contains("font-medium"))
+
+    -- dialogStyle multi-slot struct
+    dlg = dialogStyle(DialogOverrides { content: "max-w-xl p-8" })
+    assert(dlg.backdrop.contains("fixed"))
+    assert(dlg.content.contains("max-w-xl"))
+    assert(not dlg.content.contains("max-w-lg"))
+    assert(dlg.content.contains("p-8"))
+    assert(not dlg.content.contains("p-6"))
+    assert(dlg.title.contains("font-semibold"))
+    assert(dlg.footer.contains("gap-2"))
+
+    -- Strict function with style.raw(...) escape hatch
+    esc = strictCardWithEscape()
+    assertEq(esc, "flex items-center rounded-lg bg-background p-4 gap-[13px]")
+
+    -- Native portable target with style.raw(...) escape hatch
+    aesc = aetherCardWithEscape()
+    assertEq(aesc, "flex items-center gap-4 rounded-lg bg-background p-4 backdrop-blur-md")
+
+    -- Static candidate extraction functions
+    btnCands = __buttonStyle_candidates()
+    assert(btnCands.contains("inline-flex"))
+    assert(btnCands.contains("bg-destructive"))
+    assert(btnCands.contains("w-full"))
+    segCands = __segmentedStyle_candidates()
+    assert(segCands.contains("data-selected:text-foreground"))
+    assert(segCands.contains("px-2.5"))
+    dibCands = __destructiveIconButton_candidates()
+    assert(dibCands.contains("size-9"))
+end
+
+test("#style.tokens: typed units, light/dark/scoped CSS vars, utilityCss, nativeTheme, tokenNames") do
+    -- Typed constructors & transparent String compatibility
+    assertEq(style.px(6), "6px")
+    assertEq(style.pxf(12.5), "12.5px")
+    assertEq(style.rem(1.5), "1.5rem")
+    assertEq(style.em(2.0), "2em")
+    assertEq(style.pct(50), "50%")
+    assertEq(style.vw(100), "100vw")
+    assertEq(style.vh(100), "100vh")
+    assertEq(style.ms(200), "200ms")
+    assertEq(style.rgb(37, 99, 235), "rgb(37, 99, 235)")
+    assertEq(style.rgba(0, 0, 0, 0.5), "rgba(0, 0, 0, 0.5)")
+    assertEq(style.hsl(220, 90, 56), "hsl(220, 90%, 56%)")
+    assertEq(style.oklch(0.55, 0.22, 260.0), "oklch(0.55 0.22 260)")
+    assertEq(style.varRef("primary"), "var(--primary)")
+    assertEq(style.camelToKebab("primaryForeground"), "primary-foreground")
+    assertEq(style.parsePxValue("6px"), 6.0)
+    assertEq(style.parsePxValue("1.5rem"), 24.0)
+
+    -- Works directly in inline style records (transparent String!)
+    inlineRec = { opacity: 0.8, width: style.px(120) }
+    assertEq(inlineRec.width, "120px")
+
+    light = makeLightTheme()
+    dark = makeDarkTheme()
+
+    rootCss = light.cssVars(":root")
+    assert(rootCss.startsWith(":root \{"))
+    assert(rootCss.contains("--primary: #2563eb;"))
+    assert(rootCss.contains("--primary-foreground: #ffffff;"))
+    assert(rootCss.contains("--radius: 6px;"))
+    assert(rootCss.contains("--brand-accent: #0f766e;"))
+    assert(rootCss.contains("--brand-accent-foreground: #ffffff;"))
+
+    darkCss = dark.cssVars("[data-theme=\"dark\"]")
+    assert(darkCss.startsWith("[data-theme=\"dark\"] \{"))
+    assert(darkCss.contains("--primary: #60a5fa;"))
+    assert(darkCss.contains("--radius: 8px;"))
+
+    scopedInline = light.inlineVars()
+    assert(scopedInline.contains("--primary: #2563eb;"))
+    assert(scopedInline.contains("--brand-accent: #0f766e;"))
+
+    utilCss = Theme.utilityCss()
+    assert(utilCss.contains(".bg-primary \{ background-color: var(--primary); \}"))
+    assert(utilCss.contains(".text-primary-foreground \{ color: var(--primary-foreground); \}"))
+    assert(utilCss.contains(".border-border \{ border-color: var(--border); \}"))
+    assert(utilCss.contains(".rounded-theme \{ border-radius: var(--radius); \}"))
+    assert(utilCss.contains(".shadow-card-shadow \{ box-shadow: var(--card-shadow); \}"))
+    assert(utilCss.contains(".bg-brand-accent \{ background-color: var(--brand-accent); \}"))
+
+    names = Theme.tokenNames()
+    assert(names.contains("primary"))
+    assert(names.contains("primary-foreground"))
+    assert(names.contains("radius"))
+    assert(names.contains("brand-accent"))
+
+    -- Deterministic utility CSS emission from discovered candidates
+    genCss = style.generateUtilityCss(__buttonStyle_candidates(), names)
+    assert(genCss.contains("display: inline-flex;"))
+    assert(genCss.contains("background-color: var(--primary);"))
+    assert(genCss.contains(":hover"))
+
+    -- NativeTheme representation
+    nt = light.nativeTheme()
+    assertEq(nt.colors.get("primary"), Some("#2563eb"))
+    assertEq(nt.colors.get("primary-foreground"), Some("#ffffff"))
+    assertEq(nt.colors.get("brand-accent"), Some("#0f766e"))
+    assertEq(nt.lengthsPx.get("radius"), Some(6.0))
+    assertEq(nt.shadows.get("card-shadow"), Some("0 1px 3px rgba(0, 0, 0, 0.1)"))
+end
+
+test("SemanticState: bitmasks, combining, and custom user states") do
+    assertEq(style.stateSelected, 1)
+    assertEq(style.stateChecked, 2)
+    assertEq(style.stateDisabled, 64)
+    assertEq(style.stateLoading, 16384)
+
+    mask = style.combineStates([states.SemanticState.Selected, states.SemanticState.Hovered, states.SemanticState.Disabled])
+    assertEq(mask, 1 | 8 | 64)
+    assert(style.hasState(mask, style.stateSelected))
+    assert(style.hasState(mask, style.stateHovered))
+    assert(not style.hasState(mask, style.stateChecked))
+
+    -- Custom user primitive state mapping
+    dragState = style.defineState("data-dragging", "dragging", 1 << 16)
+    assertEq(dragState.webSelector, "[data-dragging]")
+    assertEq(dragState.nativeBit, 65536)
+    assert(dragState.portable)
+
+    resolvedCustom = style.resolveStateModifier("data-dragging", [dragState])
+    assert(resolvedCustom.isSome())
+    assertEq(resolvedCustom.unwrap().nativeBit, 65536)
+
+    resolvedBuiltIn = style.resolveStateModifier("data-checked", [dragState])
+    assert(resolvedBuiltIn.isSome())
+    assertEq(resolvedBuiltIn.unwrap().nativeBit, style.stateChecked)
+end
+
+test("Native lowering: compileToNative & resolveNative across states and custom states") do
+    light = makeLightTheme()
+    nt = light.nativeTheme()
+
+    ns = style.compileToNative("flex items-center gap-4 rounded-lg p-6 bg-secondary text-secondary-foreground data-checked:bg-primary data-checked:text-primary-foreground data-disabled:opacity-50")
+    assertEq(ns.display, "flex")
+    assertEq(ns.alignItems, "center")
+    assertEq(ns.gapPx, 16.0)
+    assertEq(ns.radiusPx, 8.0)
+    assertEq(ns.padTopPx, 24.0)
+    assertEq(ns.padLeftPx, 24.0)
+    assertEq(ns.unsupported.len(), 0)
+    assertEq(ns.stateRules.len(), 2)
+
+    -- Default (mask = 0)
+    rDefault = style.resolveNative(ns, 0, nt)
+    assertEq(rDefault.bgColor, Some("#f1f5f9"))
+    assertEq(rDefault.fgColor, Some("#0f172a"))
+    assertEq(rDefault.opacity, 1.0)
+
+    -- Checked state active
+    rChecked = style.resolveNative(ns, style.stateChecked, nt)
+    assertEq(rChecked.bgColor, Some("#2563eb"))
+    assertEq(rChecked.fgColor, Some("#ffffff"))
+    assertEq(rChecked.opacity, 1.0)
+
+    -- Checked + Disabled states active simultaneously
+    rBoth = style.resolveNative(ns, style.stateChecked | style.stateDisabled, nt)
+    assertEq(rBoth.bgColor, Some("#2563eb"))
+    assertEq(rBoth.opacity, 0.5)
+
+    -- Theme radius token + fraction width + custom user state + unsupported CSS-only detection
+    dragMap = style.defineState("data-dragging", "dragging", 1 << 16)
+    nsCustom = style.compileToNativeWithStates("w-1/2 rounded-theme data-dragging:scale-95 backdrop-blur-md", [dragMap])
+    assertEq(nsCustom.widthPct, Some(50.0))
+    assertEq(nsCustom.unsupported.len(), 1)
+    assertEq(nsCustom.unsupported.get(0), Some("backdrop-blur-md"))
+    rDrag = style.resolveNative(nsCustom, 1 << 16, nt)
+    assertEq(rDrag.radiusPx, 6.0)
+    assertEq(rDrag.scale, 0.95)
+end
+
+test("DesignPolicy & WCAG 2.1 contrast ratio verification") do
+    -- Hex parsing
+    assertEq(style.parseHexRgb("#fff"), Some((255, 255, 255)))
+    assertEq(style.parseHexRgb("#2563eb"), Some((37, 99, 235)))
+    assertEq(style.parseHexRgb("#11223380"), Some((17, 34, 51)))
+    assertEq(style.parseHexRgb("not-a-color"), None)
+
+    -- Exact WCAG 2.1 contrast ratios
+    bw = style.contrastRatio("#ffffff", "#000000")
+    assert((bw - 21.0).abs() < 0.01)
+    same = style.contrastRatio("#ffffff", "#ffffff")
+    assert((same - 1.0).abs() < 0.001)
+    assert(style.meetsWcagAa("#ffffff", "#2563eb"))
+    assert(not style.meetsWcagAa("#ffffff", "#93c5fd"))
+    assert(style.meetsWcagAaa("#ffffff", "#0f172a"))
+
+    -- Strict policy violations + actionable scale suggestions
+    sp = style.strictPolicy()
+    viols = style.checkClasses(sp, "flex items-center gap-[13px] text-[17px] bg-[#aabbcc] rounded-[7px] duration-[137ms]")
+    assertEq(viols.len(), 5)
+    assertEq(viols.get(0).unwrap().code, "style/arbitrary-spacing")
+    assertEq(viols.get(0).unwrap().suggestion, "gap-3")
+    assertEq(viols.get(1).unwrap().code, "style/arbitrary-typography")
+    assertEq(viols.get(1).unwrap().suggestion, "text-base")
+    assertEq(viols.get(2).unwrap().code, "style/hardcoded-color")
+    assertEq(viols.get(2).unwrap().suggestion, "bg-primary")
+    assertEq(viols.get(3).unwrap().code, "style/arbitrary-radius")
+    assertEq(viols.get(3).unwrap().suggestion, "rounded-md")
+    assertEq(viols.get(4).unwrap().code, "style/arbitrary-motion")
+    assertEq(viols.get(4).unwrap().suggestion, "duration-150")
+
+    -- Default policy allows arbitrary classes without errors
+    dp = style.defaultPolicy()
+    assertEq(style.checkClasses(dp, "gap-[13px] text-[17px] bg-[#aabbcc]").len(), 0)
+
+    -- Approved color allowlist policy
+    brandPolicy = policyMod.DesignPolicy {
+        forbidArbitrarySpacing: false,
+        forbidArbitraryTypography: false,
+        forbidHardcodedColors: true,
+        forbidArbitraryRadius: false,
+        forbidArbitraryMotion: false,
+        minContrastAa: 4.5,
+        approvedColors: ["primary", "secondary", "background", "foreground"],
+        allowRawEscape: true,
+    }
+    assertEq(style.checkClasses(brandPolicy, "bg-primary text-foreground").len(), 0)
+    unapproved = style.checkClasses(brandPolicy, "bg-pink-500")
+    assertEq(unapproved.len(), 1)
+    assertEq(unapproved.get(0).unwrap().code, "style/hardcoded-color")
+end

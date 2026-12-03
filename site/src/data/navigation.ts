@@ -244,6 +244,12 @@ export const UI_KIT_SIDEBAR: NavGroup[] = [
         badge: "SDK",
       },
       {
+        title: "Styling & Design Systems",
+        href: "/docs/styling",
+        description: "Compile-time style merging, typed variants, multi-platform tokens, semantic states, and #style.strict.",
+        badge: "Style",
+      },
+      {
         title: "Behaviors & Targets",
         href: "/docs/ui-kit#targets",
         description: "Portable FocusHost, OverlayHost, AnnouncerHost, MediaHost, and TimerHost across all 4 targets.",
@@ -274,7 +280,9 @@ export function inferDocsDomain(pathname: string): DocsDomain {
     normalized === "/docs/exp-ui" ||
     normalized.startsWith("/docs/exp-ui/") ||
     normalized === "/docs/custom-primitives" ||
-    normalized.startsWith("/docs/custom-primitives/")
+    normalized.startsWith("/docs/custom-primitives/") ||
+    normalized === "/docs/styling" ||
+    normalized.startsWith("/docs/styling/")
   ) {
     return "ui-kit";
   }

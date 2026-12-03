@@ -168,6 +168,7 @@ export type ImageRootProps = {
     height: Option<Int> = None
     onStatusChange: (ImageLoadStatus) -> Unit = noopImageStatus
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -203,6 +204,7 @@ fn buildImageRootAttrs(ctrl: ImageController, props: ImageRootProps) -> kit.Part
         slot: "image-root",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         testId: props.testId,
         extraAttrs: extra,
     }
@@ -310,6 +312,7 @@ end
 
 export type ImageFallbackProps = {
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -325,6 +328,7 @@ export fn Fallback(
             slot: "image-fallback",
             id: "{ctrl.id}-fallback",
             className: props.class,
+            style: props.style,
             hidden: st == ImageLoadStatus.Loaded,
             testId: props.testId,
             extraAttrs: [("data-loading-status", imageLoadStatusName(st))],

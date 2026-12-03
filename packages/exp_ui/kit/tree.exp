@@ -653,6 +653,7 @@ export type TreeRootProps = {
     onSelectedChange: (List<String>, bt.ChangeDetails<String>) -> Unit = kit.noopChangeListStr
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -695,6 +696,7 @@ export fn Root(
         slot: "tree",
         id: ctrl.id,
         className: props.class,
+        style: props.style,
         role: "tree",
         ariaLabel: props.ariaLabel,
         disabled: ctrl.disabled.get(),
@@ -711,6 +713,7 @@ end
 export type TreeItemProps = {
     item: VisibleTreeItem
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -737,6 +740,7 @@ fn emitTreeItem(
             slot: "tree-item",
             id: domId,
             className: props.class,
+            style: props.style,
             role: "treeitem",
             ariaExpanded: isExp,
             ariaSelected: Some(isSel),
@@ -794,6 +798,7 @@ export type TreeBranchProps = {
     level: Int = 1
     disabled: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -811,6 +816,7 @@ export fn Branch(
             slot: "tree-branch",
             id: ctrl.itemDomId(props.nodeId),
             className: props.class,
+            style: props.style,
             role: "treeitem",
             ariaExpanded: Some(isExp),
             ariaSelected: Some(isSel),
@@ -844,6 +850,7 @@ end
 export type TreeBranchTriggerProps = {
     nodeId: String
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -861,6 +868,7 @@ export fn BranchTrigger(
             slot: "tree-branch-trigger",
             id: "{ctrl.id}-trigger-{props.nodeId}",
             className: props.class,
+            style: props.style,
             role: "button",
             ariaLabel: props.ariaLabel,
             ariaExpanded: Some(isExp),
@@ -893,6 +901,7 @@ end
 export type TreeBranchContentProps = {
     nodeId: String
     class: String = ""
+    style: ui.StyleProps = {}
     testId: String = ""
 }
 
@@ -909,6 +918,7 @@ export fn BranchContent(
         slot: "tree-branch-content",
         id: "{ctrl.id}-group-{props.nodeId}",
         className: props.class,
+        style: props.style,
         role: "group",
         open: true,
         testId: props.testId,

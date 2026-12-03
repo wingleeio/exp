@@ -535,6 +535,7 @@ export type TimeInputRootProps = {
     disabled: Bool = false
     readOnly: Bool = false
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -619,6 +620,7 @@ export fn Root(
             slot: "time-input",
             id: ctrl.id,
             className: props.class,
+            style: props.style,
             role: "group",
             ariaLabel: props.ariaLabel,
             ariaLabelledBy: match fieldOpt with
@@ -657,6 +659,7 @@ end
 export type TimeSegmentProps = {
     segment: TimeSegment
     class: String = ""
+    style: ui.StyleProps = {}
     ariaLabel: String = ""
     testId: String = ""
 }
@@ -709,6 +712,7 @@ export fn Segment(props: TimeSegmentProps) ! {Ui, TimeInputScope}
             slot: "time-input-segment",
             id: sid,
             className: props.class,
+            style: props.style,
             role: "spinbutton",
             ariaLabel: props.ariaLabel,
             ariaDisabled: isDis,
