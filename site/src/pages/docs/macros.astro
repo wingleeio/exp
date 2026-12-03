@@ -1,0 +1,196 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+import {
+  JSON_MACRO_EXP_SOURCE,
+  JSON_MACRO_ODIN_SOURCE,
+  MACRO_BUDGET_ROWS,
+} from "../../data/exp-ui-examples";
+
+const headings = [
+  { id: "architecture", text: "Pure-Odin Wasm32 sandboxed macro host", depth: 2 as const },
+  { id: "phases", text: "Three deterministic expansion phases", depth: 2 as const },
+  { id: "json-example", text: "Non-UI example: #json.derive in Odin", depth: 2 as const },
+  { id: "security", text: "Capabilities, lockfile integrity & caching", depth: 2 as const },
+  { id: "cli", text: "Macro CLI commands", depth: 2 as const },
+  { id: "budgets", text: "Verified macro budgets (M1-M12)", depth: 2 as const },
+];
+
+const macroDeclSnippet = `-- packages/exp_json/mod.exp
+#macro(package: "./macros", entry: "json_derive", kind: "attribute", targets: ["struct"], phases: ["syntax"])
+export fn derive()
+end
+
+-- packages/exp_ui/mod.exp
+#macro(package: "./macros", entry: "ui_store", kind: "attribute", targets: ["struct"], phases: ["syntax"])
+export fn store()
+end
+
+#macro(package: "./macros", entry: "ui_component", kind: "attribute", targets: ["fn"], phases: ["validate", "specialize"])
+export fn component()
+end`;
+
+const lockfileSnippet = `# exp.toml — explicit opt-in capability grants per macro package
+[macros.capabilities]
+"packages/exp_ui/macros" = { read_files = ["tokens.json"], env = [] }
+
+# exp.macros.lock — pinned SHA-256 artifact integrity (E0080 on mismatch)
+[[macro_package]]
+path = "packages/exp_ui/macros/macros.wasm"
+sha256 = "8564a705282fba1aba8c58d0ad5c488fe9582d70ec3d3b72379dfb5fde33b83c"`;
+
+const macroCliSnippet = `# Compile an Odin macro package to sandboxed Wasm32 (zero external runtime needed)
+exp macro build packages/exp_ui/macros
+
+# Inspect exact expanded Exp code for any target config
+exp expand tests/ui/apps/counter_app.exp --cfg ui=web
+exp expand tests/ui/apps/counter_app.exp --cfg ui=aether
+
+# Apply machine-applicable macro fix-its (e.g. missing alt / ariaLabel)
+exp fix tests/ui/apps/a11y_bad.exp --cfg ui=web --write
+
+# Measure Wasm fuel, invocations, cache hits, and emitted bytes
+exp stats tests/ui/apps/counter_app.exp --cfg ui=web
+
+# Run in --safe mode (denies all optional filesystem/env capabilities)
+exp build app.exp --cfg ui=web --safe`;
+---
+
+<DocsLayout
+  title="Compile-Time Macros (Odin)"
+  description="General-purpose, deterministic compile-time macros authored in Odin, executed inside a pure-Odin Wasm32 sandbox with typed AST/semantic queries, capability security, and span-insensitive caching."
+  section="Tooling & Backends"
+  headings={headings}
+  wide={true}
+>
+  <Callout tone="effect" title="Zero Native Plugin ABI, Zero Runtime Tax">
+    <p>
+      Exp macros are authored in Odin against the versioned <code>sdk/odin/exp_macro</code> SDK,
+      compiled once to portable <code>wasm32</code>, and executed inside a fuel-metered pure-Odin
+      Wasm32 interpreter embedded directly in the <code>2.82 MB</code> stripped compiler binary.
+      Modules without macros execute <strong>0 Wasm instructions</strong>, and emitted JS/C99
+      contains <strong>0 bytes</strong> of macro host code.
+    </p>
+  </Callout>
+
+  <h2 id="architecture">Pure-Odin Wasm32 sandboxed macro host</h2>
+  <p>
+    Unlike native dynamic-library compiler plugins that break across OS/CPU/compiler versions or
+    execute arbitrary syscalls during builds, every Exp macro runs in a deterministic Wasm32
+    sandbox (<code>src/wasm_vm/</code> + <code>src/macro_host/</code>):
+  </p>
+  <ul>
+    <li>
+      <strong>Zero external dependencies:</strong> Pure Odin decoder and interpreter with bounded
+      linear memory, deterministic fuel metering (<code>E0075</code> on exhaustion), and trap
+      isolation (<code>E0077</code>).
+    </li>
+    <li>
+      <strong>Read-only semantic queries:</strong> Phase 2 &amp; 3 macros query inferred types,
+      effect rows, escape modes, and local mutability from Exp's real <code>sema</code> pass via
+      the binary ABI (<code>sema_node_type</code>, <code>sema_fn_effects</code>,{" "}
+      <code>sema_local_info</code>).
+    </li>
+    <li>
+      <strong>Hygienic imports &amp; identifiers:</strong> Macros generate collision-free
+      identifiers (<code>m.ident_hygienic</code>) and attach hidden module imports
+      (<code>m.add_hygienic_import</code>) that the driver automatically loads, checks, and links.
+    </li>
+  </ul>
+
+  <h2 id="phases">Three deterministic expansion phases</h2>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Phase</th>
+          <th>When it runs</th>
+          <th>Capabilities</th>
+          <th>Example</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>syntax</code> (Phase 1)</td>
+          <td>After parsing, before type/effect inference</td>
+          <td>Inspect AST, generate/transform structs, functions, effects, handlers, and signatures</td>
+          <td><code>#json.derive</code>, <code>#ui.store</code></td>
+        </tr>
+        <tr>
+          <td><code>validate</code> (Phase 2B)</td>
+          <td>After Hindley-Milner + effect inference</td>
+          <td>Inspect resolved types, effects, and escape modes; emit diagnostics &amp; <code>exp fix</code> edits</td>
+          <td><code>#ui.component</code> a11y (<code>E0078</code>) &amp; keyed-loop (<code>W0011</code>) checks</td>
+        </tr>
+        <tr>
+          <td><code>specialize</code> (Phase 3)</td>
+          <td>After validation, before Core IR lowering</td>
+          <td>Replace function bodies with target-specialized Exp (using <code>--cfg</code> flags); signatures stay frozen</td>
+          <td><code>#ui.component</code> Web DOM / SSR / C99 Aether / Headless lowering</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <CodeBlock code={macroDeclSnippet} lang="exp" title="Declaring macros with #macro(...)" />
+
+  <h2 id="json-example">Non-UI example: #json.derive in Odin</h2>
+  <p>
+    The macro system is completely general-purpose. <code>packages/exp_json</code> demonstrates a
+    compile-time JSON serializer authored in Odin that derives zero-reflection{" "}
+    <code>Type.toJson(self)</code> methods and runs identically on T0, JS, and native C99:
+  </p>
+
+  <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+    <CodeBlock code={JSON_MACRO_EXP_SOURCE} lang="exp" title="Application usage (Exp)" />
+    <CodeBlock code={JSON_MACRO_ODIN_SOURCE} lang="c" title="packages/exp_json/macros/json_macros.odin" />
+  </div>
+
+  <h2 id="security">Capabilities, lockfile integrity &amp; caching</h2>
+  <p>
+    Macros default to pure computation with zero filesystem, environment, clock, or network access.
+    Optional workspace-relative reads require explicit grants in <code>exp.toml</code>, and
+    <code>exp.macros.lock</code> pins SHA-256 digests so tampered artifacts fail fast with{" "}
+    <code>E0080</code>. Both in-memory span-insensitive caching (whitespace/comment edits hit cache)
+    and disk-backed <code>.exp-build-cache</code> v2 include every macro <code>.wasm</code> digest,
+    <code>--cfg</code> hash, and capability read dependency.
+  </p>
+
+  <CodeBlock code={lockfileSnippet} lang="text" title="exp.toml capability policy & exp.macros.lock" />
+
+  <h2 id="cli">Macro CLI commands</h2>
+  <CodeBlock code={macroCliSnippet} lang="bash" title="Building, inspecting, fixing, and profiling macros" />
+
+  <h2 id="budgets">Verified macro budgets (M1&ndash;M12)</h2>
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Budget</th>
+          <th>Metric</th>
+          <th>Measured</th>
+          <th>Target</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          MACRO_BUDGET_ROWS.map((row) => (
+            <tr>
+              <td><code>{row.id}</code></td>
+              <td>{row.metric}</td>
+              <td class="font-mono text-[12px] text-[var(--accent-pure)]">{row.measured}</td>
+              <td class="font-mono text-[12px]">{row.budget}</td>
+              <td>
+                <span class="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-pure)]">
+                  {row.status}
+                </span>
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+</DocsLayout>

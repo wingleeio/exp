@@ -12,7 +12,8 @@ export interface NavGroup {
 
 export const TOP_NAV = [
   { label: "Docs", href: "/docs/getting-started" },
-  { label: "Web Platform", href: "/docs/web-platform" },
+  { label: "EXP UI", href: "/docs/exp-ui" },
+  { label: "Macros", href: "/docs/macros" },
   { label: "Playground", href: "/playground" },
   { label: "Benchmarks", href: "/docs/benchmarks" },
 ];
@@ -27,10 +28,16 @@ export const DOCS_SIDEBAR: NavGroup[] = [
         description: "Build the Odin compiler, compile your first module, and inspect emitted ES2022+ JS and .d.ts.",
       },
       {
+        title: "EXP UI Framework",
+        href: "/docs/exp-ui",
+        description: "Multi-target UI macros (Web DOM, SSR, C99 Aether, Headless AI), #ui.store services, and 1.026x Chromium DOM.",
+        badge: "1.026x",
+      },
+      {
         title: "Web Platform & Reactive DOM",
         href: "/docs/web-platform",
-        description: "1,200 Web IDL host types, 12,530 zero-overhead externs, fine-grained signals, and 0.973x Chromium DOM.",
-        badge: "0.973x",
+        description: "1,200 Web IDL host types, 12,530 zero-overhead externs, fine-grained signals, and 15/15 cross-browser suite.",
+        badge: "15/15",
       },
       {
         title: "Exp vs Effect v4",
@@ -84,9 +91,15 @@ export const DOCS_SIDEBAR: NavGroup[] = [
         description: "Zero-overhead #extern bindings, Promise bridging, exception boundaries, ESM, Source Maps, and .d.mts.",
       },
       {
+        title: "Compile-Time Macros (Odin)",
+        href: "/docs/macros",
+        description: "Sandboxed pure-Odin Wasm32 macro host, 3-phase expansion, Odin Macro SDK, and lockfile capability security.",
+        badge: "Odin",
+      },
+      {
         title: "CLI, LSP & MCP Toolchain",
         href: "/docs/toolchain",
-        description: "exp build, check, sig, diff, fmt, fix, test, lsp, mcp, and all 70 diagnostic codes (E0001 to W0010).",
+        description: "exp build, check, macro build, expand, sig, diff, fmt, fix, test, lsp, mcp, and all 81 diagnostic codes.",
       },
       {
         title: "Benchmarks & Budgets",

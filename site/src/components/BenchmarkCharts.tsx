@@ -7,7 +7,8 @@ import {
 } from "../data/benchmarks";
 
 const FRAMEWORK_COLORS: Record<WebFrameworkResult["id"], string> = {
-  exp: "var(--chart-exp)",
+  exp_ui: "var(--chart-exp)",
+  exp: "var(--chart-exp-ui)",
   vanilla: "var(--chart-vanilla)",
   solid: "var(--chart-solid)",
   svelte: "var(--chart-svelte)",
@@ -15,8 +16,9 @@ const FRAMEWORK_COLORS: Record<WebFrameworkResult["id"], string> = {
 };
 
 const FRAMEWORK_ORDER: WebFrameworkResult["id"][] = [
-  "exp",
+  "exp_ui",
   "vanilla",
+  "exp",
   "solid",
   "svelte",
   "effect_ui",
@@ -128,7 +130,7 @@ export function WebDomComparisonChart() {
           <>
             {/* Desktop / Tablet SVG */}
             <svg
-              viewBox={`0 0 ${W} 214`}
+              viewBox={`0 0 ${W} 248`}
               className="hidden h-auto w-full sm:block"
               role="img"
               aria-labelledby="dom-geomean-title dom-geomean-desc"
@@ -153,14 +155,14 @@ export function WebDomComparisonChart() {
                       x1={x}
                       y1={6}
                       x2={x}
-                      y2={182}
+                      y2={216}
                       stroke={isBaseline ? "var(--border-strong)" : "var(--chart-grid)"}
                       strokeDasharray={isBaseline ? "4 3" : undefined}
                       strokeWidth={isBaseline ? 1.25 : 1}
                     />
                     <text
                       x={x}
-                      y={202}
+                      y={236}
                       textAnchor={tickAnchor(idx, geoTicks.length)}
                       fill={isBaseline ? "var(--ink-secondary)" : "var(--ink-muted)"}
                       fontSize="10.5"
@@ -177,7 +179,7 @@ export function WebDomComparisonChart() {
                 const barH = 20;
                 const midY = y + barH / 2;
                 const barW = Math.min(geoTrackW, (fw.geoMeanVsVanilla / geoMax) * geoTrackW);
-                const isExp = fw.id === "exp";
+                const isExp = fw.id === "exp_ui" || fw.id === "exp";
                 const isVanilla = fw.id === "vanilla";
                 return (
                   <g key={fw.id}>
@@ -234,7 +236,7 @@ export function WebDomComparisonChart() {
 
             {/* Mobile stacked-label SVG */}
             <svg
-              viewBox={`0 0 ${MW} 244`}
+              viewBox={`0 0 ${MW} 286`}
               className="block h-auto w-full sm:hidden"
               role="img"
               aria-labelledby="dom-geomean-mobile-title dom-geomean-mobile-desc"
@@ -272,7 +274,7 @@ export function WebDomComparisonChart() {
                     })}
                     <text
                       x={x}
-                      y={234}
+                      y={276}
                       textAnchor={tickAnchor(idx, arr.length)}
                       fill={isBaseline ? "var(--ink-secondary)" : "var(--ink-muted)"}
                       fontSize="10"
@@ -288,7 +290,7 @@ export function WebDomComparisonChart() {
                 const y = 4 + idx * 42;
                 const barY = y + 17;
                 const barW = Math.min(MW, (fw.geoMeanVsVanilla / geoMax) * MW);
-                const isExp = fw.id === "exp";
+                const isExp = fw.id === "exp_ui" || fw.id === "exp";
                 const isVanilla = fw.id === "vanilla";
                 return (
                   <g key={fw.id}>
@@ -351,7 +353,7 @@ export function WebDomComparisonChart() {
 
             {/* Desktop / Tablet SVG */}
             <svg
-              viewBox={`0 0 ${W} 488`}
+              viewBox={`0 0 ${W} 572`}
               className="hidden h-auto w-full sm:block"
               role="img"
               aria-labelledby="dom-ops-title dom-ops-desc"
@@ -359,12 +361,13 @@ export function WebDomComparisonChart() {
               <title id="dom-ops-title">Key Chromium DOM Operations Comparison in Milliseconds</title>
               <desc id="dom-ops-desc">
                 Grouped horizontal bar chart normalized per operation showing median milliseconds
-                for Exp, Vanilla JS, SolidJS {WEB_BENCH_ENV.solidJs}, Svelte {WEB_BENCH_ENV.svelte},
-                and Effect UI {WEB_BENCH_ENV.effectUi} across 6 DOM operations.
+                for Exp UI, Vanilla JS, Exp, SolidJS {WEB_BENCH_ENV.solidJs}, Svelte{" "}
+                {WEB_BENCH_ENV.svelte}, and Effect UI {WEB_BENCH_ENV.effectUi} across 6 DOM
+                operations.
               </desc>
 
               {ops.map((op, opIdx) => {
-                const groupY = 6 + opIdx * 82;
+                const groupY = 6 + opIdx * 96;
                 const vals = frameworks.map((fw) => fw.metrics[op.key]);
                 const maxVal = Math.max(...vals, 0.1);
                 return (
@@ -380,7 +383,7 @@ export function WebDomComparisonChart() {
                     )}
                     <text
                       x={0}
-                      y={groupY + 32}
+                      y={groupY + 38}
                       dy="0.35em"
                       textAnchor="start"
                       fill="var(--ink-primary)"
@@ -396,7 +399,7 @@ export function WebDomComparisonChart() {
                       const barY = groupY + fIdx * 13.5;
                       const barH = 9;
                       const w = (v / maxVal) * opsTrackW;
-                      const isExp = fw.id === "exp";
+                      const isExp = fw.id === "exp_ui" || fw.id === "exp";
                       return (
                         <g key={fw.id}>
                           <rect
@@ -437,7 +440,7 @@ export function WebDomComparisonChart() {
 
             {/* Mobile stacked-group SVG */}
             <svg
-              viewBox={`0 0 ${MW} 584`}
+              viewBox={`0 0 ${MW} 668`}
               className="block h-auto w-full sm:hidden"
               role="img"
               aria-labelledby="dom-ops-mobile-title dom-ops-mobile-desc"
@@ -450,7 +453,7 @@ export function WebDomComparisonChart() {
               </desc>
 
               {ops.map((op, opIdx) => {
-                const groupY = 6 + opIdx * 97;
+                const groupY = 6 + opIdx * 111;
                 const vals = frameworks.map((fw) => fw.metrics[op.key]);
                 const maxVal = Math.max(...vals, 0.1);
                 const barTrackW = 276;
@@ -482,7 +485,7 @@ export function WebDomComparisonChart() {
                       const barY = groupY + 19 + fIdx * 13.5;
                       const barH = 8.5;
                       const w = (v / maxVal) * barTrackW;
-                      const isExp = fw.id === "exp";
+                      const isExp = fw.id === "exp_ui" || fw.id === "exp";
                       return (
                         <g key={fw.id}>
                           <rect
@@ -535,38 +538,46 @@ export function ReactiveDiamondChart() {
     WebFrameworkResult["id"],
     WebFrameworkResult
   >;
+  const expUiMs = byId.exp_ui.metrics.diamond10k_ms;
   const expMs = byId.exp.metrics.diamond10k_ms;
   const solidMs = byId.solid.metrics.diamond10k_ms;
   const effectUiMs = byId.effect_ui.metrics.diamond10k_ms;
   const svelteMs = byId.svelte.metrics.diamond10k_ms;
   const rows = [
     {
+      id: "exp_ui" as const,
+      label: "Exp UI Signals",
+      ms: expUiMs,
+      valueText: `${expUiMs.toFixed(2)} ms`,
+      ratioText: "(1.00x)",
+    },
+    {
       id: "exp" as const,
-      label: "Exp Signals",
+      label: "Exp (manual)",
       ms: expMs,
       valueText: `${expMs.toFixed(2)} ms`,
-      ratioText: "(1.00x)",
+      ratioText: `(${(expMs / expUiMs).toFixed(2)}x)`,
     },
     {
       id: "solid" as const,
       label: `SolidJS ${WEB_BENCH_ENV.solidJs}`,
       ms: solidMs,
       valueText: `${solidMs.toFixed(2)} ms`,
-      ratioText: `(${(solidMs / expMs).toFixed(2)}x)`,
+      ratioText: `(${(solidMs / expUiMs).toFixed(2)}x)`,
     },
     {
       id: "effect_ui" as const,
       label: `Effect UI ${WEB_BENCH_ENV.effectUi}`,
       ms: effectUiMs,
       valueText: `${effectUiMs.toFixed(2)} ms`,
-      ratioText: `(${(effectUiMs / expMs).toFixed(2)}x)`,
+      ratioText: `(${(effectUiMs / expUiMs).toFixed(2)}x)`,
     },
     {
       id: "svelte" as const,
       label: `Svelte ${WEB_BENCH_ENV.svelte}`,
       ms: svelteMs,
       valueText: `${svelteMs.toFixed(2)} ms`,
-      ratioText: `(${(svelteMs / expMs).toFixed(2)}x)`,
+      ratioText: `(${(svelteMs / expUiMs).toFixed(2)}x)`,
     },
   ];
 
@@ -575,8 +586,8 @@ export function ReactiveDiamondChart() {
   const trackX = 120;
   const trackW = 680;
   const valueEndX = 874; // ms column right edge (strictly outside trackRight = 800)
-  const maxMs = 40;
-  const ticks = [0, 10, 20, 30, 40];
+  const maxMs = 75;
+  const ticks = [0, 15, 30, 45, 60, 75];
 
   const MW = 340;
 
@@ -587,22 +598,22 @@ export function ReactiveDiamondChart() {
           Reactive Diamond Fan-Out (10,000 Glitch-Free Updates)
         </div>
         <div className="mt-0.5 font-mono text-[11px] leading-[1.45] text-[var(--ink-muted)]">
-          Push-pull dependency propagation (Exp Signals vs SolidJS, Effect Reactivity Atom, and Svelte 5 runes) · lower is faster
+          Push-pull dependency propagation (Exp UI Signals vs Exp, SolidJS, Effect Reactivity Atom, and Svelte 5 runes) · lower is faster
         </div>
       </div>
       <div className="px-4 py-4 sm:px-5 sm:py-5">
         {/* Desktop / Tablet SVG */}
         <svg
-          viewBox={`0 0 ${W} 180`}
+          viewBox={`0 0 ${W} 214`}
           className="hidden h-auto w-full sm:block"
           role="img"
           aria-labelledby="diamond-title diamond-desc"
         >
           <title id="diamond-title">Reactive Diamond Fan-Out Benchmark (10,000 updates)</title>
           <desc id="diamond-desc">
-            Exp completes 10,000 glitch-free diamond signal updates in {expMs.toFixed(2)} ms,
-            SolidJS {WEB_BENCH_ENV.solidJs} in {solidMs.toFixed(2)} ms, Effect UI{" "}
-            {WEB_BENCH_ENV.effectUi} in {effectUiMs.toFixed(2)} ms, and Svelte{" "}
+            Exp UI completes 10,000 glitch-free diamond signal updates in {expUiMs.toFixed(2)} ms,
+            Exp in {expMs.toFixed(2)} ms, SolidJS {WEB_BENCH_ENV.solidJs} in {solidMs.toFixed(2)}{" "}
+            ms, Effect UI {WEB_BENCH_ENV.effectUi} in {effectUiMs.toFixed(2)} ms, and Svelte{" "}
             {WEB_BENCH_ENV.svelte} in {svelteMs.toFixed(2)} ms.
           </desc>
 
@@ -610,10 +621,10 @@ export function ReactiveDiamondChart() {
             const x = trackX + (tick / maxMs) * trackW;
             return (
               <g key={tick}>
-                <line x1={x} y1={6} x2={x} y2={148} stroke="var(--chart-grid)" />
+                <line x1={x} y1={6} x2={x} y2={182} stroke="var(--chart-grid)" />
                 <text
                   x={x}
-                  y={168}
+                  y={202}
                   textAnchor={tickAnchor(idx, ticks.length)}
                   fill="var(--ink-muted)"
                   fontSize="10.5"
@@ -630,7 +641,7 @@ export function ReactiveDiamondChart() {
             const barH = 20;
             const midY = y + barH / 2;
             const w = Math.min(trackW, (r.ms / maxMs) * trackW);
-            const isExp = r.id === "exp";
+            const isExp = r.id === "exp_ui" || r.id === "exp";
             return (
               <g key={r.id}>
                 <text
@@ -692,7 +703,7 @@ export function ReactiveDiamondChart() {
 
         {/* Mobile stacked-label SVG */}
         <svg
-          viewBox={`0 0 ${MW} 202`}
+          viewBox={`0 0 ${MW} 244`}
           className="block h-auto w-full sm:hidden"
           role="img"
           aria-labelledby="diamond-mobile-title diamond-mobile-desc"
@@ -701,9 +712,9 @@ export function ReactiveDiamondChart() {
             Reactive Diamond Fan-Out Benchmark (10,000 updates)
           </title>
           <desc id="diamond-mobile-desc">
-            Exp completes 10,000 glitch-free diamond signal updates in {expMs.toFixed(2)} ms,
-            SolidJS {WEB_BENCH_ENV.solidJs} in {solidMs.toFixed(2)} ms, Effect UI{" "}
-            {WEB_BENCH_ENV.effectUi} in {effectUiMs.toFixed(2)} ms, and Svelte{" "}
+            Exp UI completes 10,000 glitch-free diamond signal updates in {expUiMs.toFixed(2)} ms,
+            Exp in {expMs.toFixed(2)} ms, SolidJS {WEB_BENCH_ENV.solidJs} in {solidMs.toFixed(2)}{" "}
+            ms, Effect UI {WEB_BENCH_ENV.effectUi} in {effectUiMs.toFixed(2)} ms, and Svelte{" "}
             {WEB_BENCH_ENV.svelte} in {svelteMs.toFixed(2)} ms.
           </desc>
 
@@ -726,7 +737,7 @@ export function ReactiveDiamondChart() {
                 })}
                 <text
                   x={x}
-                  y={192}
+                  y={234}
                   textAnchor={tickAnchor(idx, ticks.length)}
                   fill="var(--ink-muted)"
                   fontSize="10"
@@ -742,7 +753,7 @@ export function ReactiveDiamondChart() {
             const y = 4 + idx * 42;
             const barY = y + 17;
             const w = Math.min(MW, (r.ms / maxMs) * MW);
-            const isExp = r.id === "exp";
+            const isExp = r.id === "exp_ui" || r.id === "exp";
             return (
               <g key={r.id}>
                 <text
@@ -802,8 +813,8 @@ export function MemoryAndBundleCharts() {
   const gzipTicks = [0, 25, 50, 75, 100];
 
   const W = 470;
-  const trackX = 76;
-  const trackW = 322; // trackRight = 398; right-aligned values occupy ~415..468
+  const trackX = 86;
+  const trackW = 312; // trackRight = 398; right-aligned values occupy ~415..468
   const valueEndX = W - 2;
 
   return (
@@ -821,7 +832,7 @@ export function MemoryAndBundleCharts() {
           </div>
           <div className="px-4 py-4 sm:px-5 sm:py-5">
             <svg
-              viewBox={`0 0 ${W} 206`}
+              viewBox={`0 0 ${W} 239`}
               className="block h-auto w-full"
               role="img"
               aria-labelledby="heap-delta-title heap-delta-desc"
@@ -838,10 +849,10 @@ export function MemoryAndBundleCharts() {
                 const x = trackX + (tick / maxHeapDelta) * trackW;
                 return (
                   <g key={tick}>
-                    <line x1={x} y1={6} x2={x} y2={177} stroke="var(--chart-grid)" />
+                    <line x1={x} y1={6} x2={x} y2={210} stroke="var(--chart-grid)" />
                     <text
                       x={x}
-                      y={196}
+                      y={229}
                       textAnchor={tickAnchor(idx, heapTicks.length)}
                       fill="var(--ink-muted)"
                       fontSize="10"
@@ -859,7 +870,7 @@ export function MemoryAndBundleCharts() {
                 const midY = y + barH / 2;
                 const val = fw.metrics.heap_delta_1k_mb;
                 const w = Math.min(trackW, (val / maxHeapDelta) * trackW);
-                const isExp = fw.id === "exp";
+                const isExp = fw.id === "exp_ui" || fw.id === "exp";
                 return (
                   <g key={fw.id}>
                     <text
@@ -921,7 +932,7 @@ export function MemoryAndBundleCharts() {
           </div>
           <div className="px-4 py-4 sm:px-5 sm:py-5">
             <svg
-              viewBox={`0 0 ${W} 206`}
+              viewBox={`0 0 ${W} 239`}
               className="block h-auto w-full"
               role="img"
               aria-labelledby="bundle-gz-title bundle-gz-desc"
@@ -938,10 +949,10 @@ export function MemoryAndBundleCharts() {
                 const x = trackX + (tick / maxGzipKb) * trackW;
                 return (
                   <g key={tick}>
-                    <line x1={x} y1={6} x2={x} y2={177} stroke="var(--chart-grid)" />
+                    <line x1={x} y1={6} x2={x} y2={210} stroke="var(--chart-grid)" />
                     <text
                       x={x}
-                      y={196}
+                      y={229}
                       textAnchor={tickAnchor(idx, gzipTicks.length)}
                       fill="var(--ink-muted)"
                       fontSize="10"
@@ -959,7 +970,7 @@ export function MemoryAndBundleCharts() {
                 const midY = y + barH / 2;
                 const kb = fw.gzipBytes / 1000;
                 const w = Math.min(trackW, (kb / maxGzipKb) * trackW);
-                const isExp = fw.id === "exp";
+                const isExp = fw.id === "exp_ui" || fw.id === "exp";
                 return (
                   <g key={fw.id}>
                     <text

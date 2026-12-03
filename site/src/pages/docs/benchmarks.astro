@@ -48,7 +48,7 @@ const headings = [
 
   <Callout
     tone="pure"
-    title={`${VERIFIED_COUNTS.compilerBenchmarksPassing}/${VERIFIED_COUNTS.compilerBenchmarksTotal} Compiler Budgets · ${VERIFIED_COUNTS.browserTestsPassing}/${VERIFIED_COUNTS.browserTestsTotal} Browser Tests · 0.973x Chromium DOM`}
+    title={`${VERIFIED_COUNTS.compilerBenchmarksPassing}/${VERIFIED_COUNTS.compilerBenchmarksTotal} Compiler Budgets · ${VERIFIED_COUNTS.browserTestsPassing}/${VERIFIED_COUNTS.browserTestsTotal} Browser Tests · 1.026x EXP UI Chromium DOM`}
   >
     <p>
       Pure modules emit <strong>0 B</strong> of JS runtime (<code>B2</code>) and run at{" "}
@@ -83,8 +83,9 @@ const headings = [
       <thead>
         <tr>
           <th>Web Benchmark Metric</th>
-          <th>Exp</th>
+          <th>Exp UI</th>
           <th>Vanilla JS</th>
+          <th>Exp (manual)</th>
           <th>SolidJS {WEB_BENCH_ENV.solidJs}</th>
           <th>Svelte {WEB_BENCH_ENV.svelte}</th>
           <th>Effect UI {WEB_BENCH_ENV.effectUi}</th>
@@ -94,7 +95,7 @@ const headings = [
         <tr>
           <td class="font-semibold text-[var(--ink-primary)]">GeoMean vs Vanilla JS</td>
           {WEB_BENCH_FRAMEWORKS.map((f) => (
-            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+            <td class={`font-mono tabular-nums ${f.id === "exp_ui" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
               {f.geoMeanVsVanilla.toFixed(3)}x
             </td>
           ))}

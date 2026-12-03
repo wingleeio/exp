@@ -1,0 +1,173 @@
+-- Keyed O(1) Selector + Delegated Click + O(N log N) LIS Reconciler demo.
+-- Author writes ordinary `for row in rows.get() do` and `selectedId.get() == row.id`;
+-- #ui.component lowers it to a hoisted <template>, O(1) Selector<Int>, and ONE click listener.
+
+import dom = "web/dom"
+import ui = "exp/ui"
+import wdom = "exp/ui/web_dom"
+
+export struct BenchTask
+    id: Int
+    label: ui.Signal<String>
+end
+
+fn makeTask(id: Int, name: String) -> BenchTask
+    BenchTask { id: id, label: ui.signal(name) }
+end
+
+fn makeInitialTasks() -> List<BenchTask>
+    names = [
+        "Hoist static <template> HTML",
+        "Erase non-escaping local signals",
+        "Lower sig.get() == row.id to O(1) Selector",
+        "Compile loop clicks to single delegated listener",
+        "Reconcile swaps with O(N log N) LIS moves",
+        "Verify a11y alt & ariaLabel at Phase 2B",
+        "Emit 0 B debug runtime in production builds",
+        "Emit C99 arena scene graph for ui=aether",
+        "Stream request-isolated SSR HTML rope",
+        "Pin macro SHA-256 in exp.macros.lock",
+    ]
+    out: List<BenchTask> = []
+    i = 0
+    for nm in names do
+        i = i + 1
+        out = out.push(makeTask(i, nm))
+    end
+    out
+end
+
+#ui.component
+fn SelectorBench(rowsSig: ui.Signal<List<BenchTask>>, selectedId: ui.Signal<Int>, nextId: Ref<Int>)
+    ui.div {
+        class: "eui-sel-app",
+        children: do
+            ui.div {
+                class: "eui-btn-row eui-sel-bar",
+                children: do
+                    ui.button {
+                        class: "eui-btn eui-btn-primary",
+                        id: "eui-sel-swap",
+                        onClick: do
+                            cur = rowsSig.peek()
+                            n = cur.len()
+                            if n >= 2 then
+                                first = cur[0]
+                                last = cur[n - 1]
+                                next: List<BenchTask> = []
+                                for i in 0..n do
+                                    if i == 0 then
+                                        next = next.push(last)
+                                    else if i == n - 1 then
+                                        next = next.push(first)
+                                    else
+                                        next = next.push(cur[i])
+                                    end
+                                end
+                                rowsSig.setForce(next)
+                            end
+                        end,
+                        children: => "Swap 1st <-> Last"
+                    }
+                    ui.button {
+                        class: "eui-btn",
+                        id: "eui-sel-rev",
+                        onClick: do
+                            cur = rowsSig.peek()
+                            n = cur.len()
+                            next: List<BenchTask> = []
+                            i = n - 1
+                            while i >= 0 do
+                                next = next.push(cur[i])
+                                i = i - 1
+                            end
+                            rowsSig.setForce(next)
+                        end,
+                        children: => "Reverse"
+                    }
+                    ui.button {
+                        class: "eui-btn",
+                        id: "eui-sel-upd",
+                        onClick: do
+                            cur = rowsSig.peek()
+                            ui.batch(do
+                                i = 0
+                                while i < cur.len() do
+                                    r = cur[i]
+                                    r.label.set("{r.label.peek()} !")
+                                    i = i + 3
+                                end
+                            end)
+                        end,
+                        children: => "Patch every 3rd"
+                    }
+                    ui.button {
+                        class: "eui-btn",
+                        id: "eui-sel-add",
+                        onClick: do
+                            id = nextId.get()
+                            nextId.set(id + 1)
+                            cur = rowsSig.peek()
+                            rowsSig.setForce(cur.push(makeTask(id, "Keyed row #{id}")))
+                        end,
+                        children: => "+ Row"
+                    }
+                end
+            }
+            ui.div {
+                id: "eui-sel-list",
+                class: "eui-sel-list",
+                children: do
+                    for row in rowsSig.get() do
+                        isSelected = selectedId.get() == row.id
+                        ui.div {
+                            key: "{row.id}",
+                            dataId: "{row.id}",
+                            class: if isSelected then "eui-sel-row is-selected" else "eui-sel-row" end,
+                            children: do
+                                ui.span {
+                                    class: "eui-sel-id",
+                                    children: => "#{row.id}"
+                                }
+                                ui.a {
+                                    class: "eui-sel-lbl",
+                                    onClick: => selectedId.set(row.id),
+                                    children: => row.label.get()
+                                }
+                                ui.button {
+                                    class: "eui-sel-del",
+                                    ariaLabel: "Remove row",
+                                    onClick: do
+                                        cur = rowsSig.peek()
+                                        next: List<BenchTask> = []
+                                        for r in cur do
+                                            if r.id != row.id then
+                                                next = next.push(r)
+                                            end
+                                        end
+                                        rowsSig.setForce(next)
+                                    end,
+                                    children: => "x"
+                                }
+                            end
+                        }
+                    end
+                end
+            }
+        end
+    }
+end
+
+export fn mountSelectorDemo(root: dom.Element) -> () -> Unit
+    rowsSig = ui.signal(makeInitialTasks())
+    selectedId = ui.signal(1)
+    nextId = Ref.new(11)
+    dispRef: Ref<() -> Unit> = Ref.new(do () end)
+    ui.createRoot(do |disp: () -> Unit|
+        _ = wdom.mount(root, do
+            SelectorBench(rowsSig, selectedId, nextId)
+        end)
+        dispRef.set(disp)
+    end)
+    dispRef.get()
+end

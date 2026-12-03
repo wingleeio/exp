@@ -2,6 +2,7 @@
 import BaseLayout from "../layouts/BaseLayout.astro";
 import CodeBlock from "../components/CodeBlock.astro";
 import { HeroShowcase, type HeroShowcaseItem } from "../components/HeroShowcase";
+import { LiveExpUiShowcase } from "../components/LiveExpUiShowcase";
 import { LiveWebDemo } from "../components/LiveWebDemo";
 import {
   WebDomComparisonChart,
@@ -89,10 +90,16 @@ const loadOrGuest = (id: number) =>
             Open Playground
           </a>
           <a
-            href="/docs/web-platform"
+            href="/docs/exp-ui"
+            class="inline-flex h-10 items-center justify-center rounded-lg px-3 text-[14px] font-medium text-[var(--accent-pure)] transition-opacity hover:opacity-85"
+          >
+            EXP UI Framework -&gt;
+          </a>
+          <a
+            href="/docs/macros"
             class="inline-flex h-10 items-center justify-center rounded-lg px-3 text-[14px] font-medium text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)]"
           >
-            Web Platform Guide -&gt;
+            Odin Macros -&gt;
           </a>
         </div>
       </div>
@@ -164,35 +171,65 @@ const loadOrGuest = (id: number) =>
     </div>
   </section>
 
-  {/* 3. Live Exp-Compiled Browser DOM Demo */}
+  {/* 3. Live EXP UI Multi-Target Framework Examples */}
   <section class="border-b border-[var(--border-hairline)]">
     <div class="mx-auto max-w-[1360px] px-4 py-16 sm:px-6 sm:py-20">
       <div class="flex flex-wrap items-end justify-between gap-4 mb-8">
         <div class="max-w-2xl">
           <div class="font-mono text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-pure)]">
-            Zero-Overhead Web Platform
+            EXP UI · Odin-Macro Multi-Target Framework
           </div>
           <h2 class="mt-2 text-[clamp(1.6rem,3vw,2.15rem)] font-semibold tracking-[-0.03em] text-[var(--ink-primary)]">
-            Real browser DOM driven by compiled Exp.
+            Declarative UI in ordinary Exp. Zero abstraction tax.
           </h2>
           <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
-            The task queue below is written in Exp using <code class="font-mono text-[0.88em]">stdlib/web/</code>
-            ({VERIFIED_COUNTS.webModules} acyclic modules generated from {VERIFIED_COUNTS.webSpecs}{" "}
-            W3C/WHATWG/Khronos/WICG specs), <code class="font-mono text-[0.88em]">mut</code> struct
-            fields, fine-grained signals, and an O(N log N) LIS keyed reconciler. Every DOM call
-            compiles 1:1 to native JavaScript with 0 virtual DOM nodes.
+            Built entirely as an external package (<code class="font-mono text-[0.88em]">packages/exp_ui</code>)
+            on top of record-based calls, standalone <code class="font-mono text-[0.88em]">do ... end</code>{" "}
+            blocks, algebraic effects, and sandboxed Odin Wasm32 macros. Try all three live compiled
+            demos below: erased-signal Counter across 4 targets, <code class="font-mono text-[0.88em]">#ui.store</code>{" "}
+            services with the live <code class="font-mono text-[0.88em]">window.__EXP_UI__</code> AI
+            inspector, and an O(1) keyed <code class="font-mono text-[0.88em]">Selector</code> verified
+            by a live <code class="font-mono text-[0.88em]">MutationObserver</code>.
           </p>
         </div>
 
-        <a
-          href="/docs/web-platform"
-          class="font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline shrink-0"
-        >
-          Explore 1,200 Web IDL bindings -&gt;
-        </a>
+        <div class="flex flex-wrap items-center gap-4 shrink-0">
+          <a
+            href="/docs/exp-ui"
+            class="font-mono text-[12.5px] text-[var(--accent-pure)] hover:underline"
+          >
+            EXP UI Guide -&gt;
+          </a>
+          <a
+            href="/docs/macros"
+            class="font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline"
+          >
+            Odin Macro System -&gt;
+          </a>
+        </div>
       </div>
 
-      <LiveWebDemo client:visible />
+      <LiveExpUiShowcase client:visible />
+
+      <div class="mt-10 pt-10 border-t border-[var(--border-hairline)]">
+        <div class="flex flex-wrap items-end justify-between gap-4 mb-5">
+          <div>
+            <div class="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-muted)]">
+              Low-Level Web IDL Binding Demo
+            </div>
+            <p class="mt-1 text-[14px] text-[var(--ink-secondary)]">
+              Direct <code class="font-mono text-[0.88em]">stdlib/web/</code> DOM bindings ({VERIFIED_COUNTS.webModules} acyclic modules from {VERIFIED_COUNTS.webSpecs} W3C/WHATWG specs) driving a keyed task queue with 0 VDOM.
+            </p>
+          </div>
+          <a
+            href="/docs/web-platform"
+            class="font-mono text-[12.5px] text-[var(--accent-effect)] hover:underline shrink-0"
+          >
+            Explore 1,200 Web IDL bindings -&gt;
+          </a>
+        </div>
+        <LiveWebDemo client:visible />
+      </div>
     </div>
   </section>
 
@@ -208,17 +245,18 @@ const loadOrGuest = (id: number) =>
             Measured against Vanilla JS, SolidJS 1.9, Svelte 5, and Effect UI 4.2.
           </h2>
           <p class="mt-3 text-[15px] leading-[1.65] text-[var(--ink-secondary)]">
-            All five apps run identical strict DOM correctness oracles in Chromium 159 across a
-            10-round balanced Latin square with COOP/COEP 5 us timing and CDP HeapProfiler GC before
-            every op. Exp scores a <strong class="text-[var(--ink-primary)]">0.973x</strong>{" "}
-            DOM geometric mean against optimized Vanilla JS (ahead of Svelte 5 at 0.993x, SolidJS
-            at 1.013x, and Effect UI at 1.043x),{" "}
-            <strong class="text-[var(--ink-primary)]">2.80 ms</strong> on 10,000 glitch-free
-            reactive diamond updates (2.6x faster than SolidJS, 3.2x faster than Effect UI, 12.9x
+            All six apps run identical strict DOM correctness oracles in Chromium 159 across a
+            12-round balanced Latin square with COOP/COEP 5 us timing and CDP HeapProfiler GC before
+            every op. Declarative <strong class="text-[var(--ink-primary)]">Exp UI</strong> scores{" "}
+            <strong class="text-[var(--ink-primary)]">1.026x</strong> DOM geometric mean vs
+            optimized Vanilla JS (ahead of manual Exp at 1.067x, SolidJS at 1.133x, Svelte 5 at
+            1.201x, and Effect UI at 1.223x),{" "}
+            <strong class="text-[var(--ink-primary)]">3.56 ms</strong> on 10,000 glitch-free
+            reactive diamond updates (3.4x faster than SolidJS, 4.3x faster than Effect UI, 18.2x
             faster than Svelte 5),{" "}
-            <strong class="text-[var(--ink-primary)]">+0.82 MB</strong> heap delta at 1k rows,
-            and a <strong class="text-[var(--ink-primary)]">6.3 KB</strong> gzipped production
-            bundle (13.8x smaller than Effect UI, 4.2x smaller than Svelte 5).
+            <strong class="text-[var(--ink-primary)]">+0.77 MB</strong> heap delta at 1k rows,
+            and a <strong class="text-[var(--ink-primary)]">6.6 KB</strong> gzipped production
+            bundle (13.2x smaller than Effect UI, 4.0x smaller than Svelte 5).
           </p>
         </div>
         <a

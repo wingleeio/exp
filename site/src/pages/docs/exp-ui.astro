@@ -1,0 +1,279 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+import { LiveExpUiShowcase } from "../../components/LiveExpUiShowcase";
+import {
+  WebDomComparisonChart,
+  ReactiveDiamondChart,
+  MemoryAndBundleCharts,
+} from "../../components/BenchmarkCharts";
+import {
+  A11Y_DIAGNOSTICS_OUTPUT,
+  A11Y_SOURCE,
+  CART_STORE_SOURCE,
+  COUNTER_SOURCE,
+  MACRO_BUDGET_ROWS,
+} from "../../data/exp-ui-examples";
+import { WEB_BENCH_ENV, WEB_BENCH_FRAMEWORKS } from "../../data/benchmarks";
+
+const headings = [
+  { id: "live-examples", text: "Live compiled EXP UI examples", depth: 2 as const },
+  { id: "first-class-syntax", text: "First-class EXP syntax, zero JSX", depth: 2 as const },
+  { id: "signals-in-services", text: "Signals in Services (#ui.store)", depth: 2 as const },
+  { id: "multi-target", text: "One source, five compilation targets", depth: 2 as const },
+  { id: "ai-debugging", text: "AI debugging & headless navigation", depth: 2 as const },
+  { id: "compile-time-a11y", text: "Compile-time accessibility & exp fix", depth: 2 as const },
+  { id: "benchmarks", text: "Head-to-head Chromium benchmarks", depth: 2 as const },
+];
+
+const targetCliSnippet = `# 1. Web DOM production (0 B debug, erased non-escaping signals)
+exp build counter_app.exp --cfg ui=web --out-dir dist/web
+
+# 2. Web DOM + AI Debug Inspector (exposes window.__EXP_UI__ + data-exp-path/src)
+exp build counter_app.exp --cfg ui=web --cfg ui_debug=true --out-dir dist/debug
+
+# 3. Request-isolated SSR (0 DOM, 0 signals, 0 closures — 1.64M pages/sec)
+exp build counter_app.exp --cfg ui=ssr --out-dir dist/ssr
+
+# 4. Native C99 Aether scene graph (0 HTML, 0 CSS, 0 JS — compiles with cc -std=c99 -O2)
+exp build counter_app.exp --target=c --cfg ui=aether --out-dir dist/aether
+
+# 5. Headless AI TestHost directly on T0 interpreter (0 browser needed)
+exp eval counter_test.exp --cfg ui=headless`;
+
+const headlessTestSnippet = `import dbg = "exp/ui/debug"
+import app = "./counter_app"
+
+export fn main()
+    host = dbg.mountHeadless(do app.Counter(10) end)
+
+    -- Composable semantic locators (byTestId, byRole, byText, byPath, .inside, .and, .not)
+    incBtn = host.byRole("button").and(host.byTestId("btn-inc"))
+    display = host.byTestId("counter-display")
+
+    assert(display.text() == "Count: 10")
+    _ = host.click(incBtn)
+    _ = host.click(incBtn)
+    assert(display.text() == "Count: 12")
+
+    -- Chronological event log + deterministic semantic tree + JSON snapshot
+    print(host.tree())
+    print(host.formatLog())
+end`;
+
+const expUiBench = WEB_BENCH_FRAMEWORKS.find((f) => f.id === "exp_ui")!;
+---
+
+<DocsLayout
+  title="EXP UI Framework"
+  description="Zero-abstraction-tax, multi-target UI framework built as an external package (packages/exp_ui) on top of Exp's first-class syntax, algebraic effects, and Odin compile-time macros."
+  section="Guide"
+  headings={headings}
+  wide={true}
+>
+  <Callout tone="pure" title="External Package, Zero Compiler Hardcoding">
+    <p>
+      <code>exp/ui</code> lives entirely outside the compiler core in{" "}
+      <code>packages/exp_ui/</code>, built exclusively on the public Odin Macro SDK and standard
+      Exp algebraic effects. In Chromium {WEB_BENCH_ENV.chromium} (12 balanced Latin-square
+      rounds), declarative <code>#ui.component</code> apps score{" "}
+      <strong>{expUiBench.geoMeanVsVanilla.toFixed(3)}x DOM GeoMean</strong> vs optimized Vanilla
+      JS &mdash; outpacing hand-written Exp (1.067x), SolidJS {WEB_BENCH_ENV.solidJs} (1.133x),
+      Svelte {WEB_BENCH_ENV.svelte} (1.201x), and Effect UI {WEB_BENCH_ENV.effectUi} (1.223x)
+      &mdash; with <strong>{expUiBench.metrics.diamond10k_ms.toFixed(2)} ms</strong> 10k reactive
+      diamond, <strong>+{expUiBench.metrics.heap_delta_1k_mb.toFixed(2)} MB</strong> heap delta at
+      1k rows, and a <strong>{(expUiBench.gzipBytes / 1024).toFixed(2)} KB</strong> gzipped bundle.
+    </p>
+  </Callout>
+
+  <h2 id="live-examples">Live compiled EXP UI examples</h2>
+  <p>
+    Every widget below is compiled directly from <code>site/src/demos/*.exp</code> by{" "}
+    <code>exp build --cfg ui=web</code> (and <code>--cfg ui_debug=true</code> for the AI
+    inspector tab) and mounted live in your browser. Switch tabs to try the erased-signal Counter
+    with 4-target compiler output inspection, the live <code>#ui.store</code> +{" "}
+    <code>window.__EXP_UI__</code> inspector, and the O(1) keyed <code>Selector</code> with a
+    real <code>MutationObserver</code> counter.
+  </p>
+
+  <div class="my-6">
+    <LiveExpUiShowcase client:load />
+  </div>
+
+  <h2 id="first-class-syntax">First-class EXP syntax, zero JSX</h2>
+  <p>
+    EXP UI does not invent a custom template dialect or JSX syntax. Components use two
+    general-purpose Exp language features that work identically for ordinary functions, builders,
+    and libraries:
+  </p>
+  <ul>
+    <li>
+      <strong>Record-based function calls:</strong>{" "}
+      <code>ui.button &#123; class: "btn-primary", onClick: ... &#125;</code> is standard syntax
+      sugar for <code>ui.button(&#123; class: "btn-primary", onClick: ... &#125;)</code> with
+      generic field defaults on <code>ElProps&lt;c&gt;</code>.
+    </li>
+    <li>
+      <strong>Standalone multiline <code>do ... end</code> blocks:</strong>{" "}
+      <code>children: do ... end</code> and <code>onClick: do ... end</code> are explicit
+      first-class anonymous functions alongside single-expression{" "}
+      <code>=&gt;</code> lambdas, preserving Exp's escape-mode and lexical effect capture rules.
+    </li>
+    <li>
+      <strong>Ordinary control flow:</strong> Conditional branches and lists use regular Exp{" "}
+      <code>if / then / else</code> and <code>for row in rows.get() do</code> &mdash; never
+      wrapper components like <code>&lt;Show&gt;</code> or <code>&lt;For&gt;</code>.
+    </li>
+  </ul>
+
+  <CodeBlock code={COUNTER_SOURCE} lang="exp" title="tests/ui/apps/counter_app.exp" />
+
+  <h2 id="signals-in-services">Signals in Services (#ui.store)</h2>
+  <p>
+    Shared state in EXP UI needs no React Context, no <code>WeakMap</code> provider tree, and no
+    global singletons. A <code>#ui.store</code> struct expands in Phase 1 into a standard Exp
+    algebraic <code>effect</code>, paired with <code>Live*</code> (interactive client) and{" "}
+    <code>Static*</code> (request-isolated SSR) handlers. Components simply call{" "}
+    <code>CartStore.items().get()</code> or <code>ThemeService.mode().get()</code>: Exp's type
+    checker infers the exact required service row (<code>! &#123;ThemeService, CartStore&#125;</code>),
+    and the Phase 3 macro hoists service reads once into direct reactive subscriptions.
+  </p>
+
+  <CodeBlock code={CART_STORE_SOURCE} lang="exp" title="Signals in Services — #ui.store + effect" />
+
+  <h2 id="multi-target">One source, five compilation targets</h2>
+  <p>
+    Because <code>#ui.component</code> lowers the same typed UI IR differently per{" "}
+    <code>--cfg ui=&lt;target&gt;</code> flag, one application compiles cleanly into five
+    target-specialized implementations with zero runtime abstraction tax:
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Target flag</th>
+          <th>Emitted representation</th>
+          <th>Verified characteristics</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>--cfg ui=web</code></td>
+          <td>Hoisted <code>&lt;template&gt;</code>, <code>cloneNode(true)</code>, <code>firstChild</code>/<code>nextSibling</code>, O(1) <code>Selector</code>, delegated clicks, LIS reconciler</td>
+          <td>Counter 800 B gz (0 B reactive/debug), BenchTable 6,572 B gz, 1.026x DOM GeoMean</td>
+        </tr>
+        <tr>
+          <td><code>--cfg ui=web --cfg ui_debug=true</code></td>
+          <td>Web DOM + deterministic <code>data-exp-path</code> / <code>data-exp-src</code> + <code>window.__EXP_UI__</code> bridge</td>
+          <td>Live semantic tree, signal snapshot, chronological log, programmatic locators</td>
+        </tr>
+        <tr>
+          <td><code>--cfg ui=ssr</code></td>
+          <td>Request-isolated rope string concatenation (<code>writeRaw</code> / fast-path <code>writeEscaped</code>)</td>
+          <td>529 B gz Counter, 0 DOM/signals/closures, 1.64M pages/sec in Node</td>
+        </tr>
+        <tr>
+          <td><code>--target=c --cfg ui=aether</code></td>
+          <td>Compile-time class-to-<code>AetherLayoutStyle</code> struct resolution + C99 arena scene calls</td>
+          <td>0 HTML/CSS/DOM/JS strings; compiles to native ELF with <code>cc -std=c99 -O2</code></td>
+        </tr>
+        <tr>
+          <td><code>--cfg ui=headless</code></td>
+          <td>In-memory <code>TestHost</code> virtual tree + composable <code>Locator</code> + <code>UiInspector</code></td>
+          <td>Runs directly on <code>exp eval</code> (T0), Node, or C99 with zero browser dependency</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <CodeBlock code={targetCliSnippet} lang="bash" title="Compiling one component across all 5 targets" />
+
+  <h2 id="ai-debugging">AI debugging &amp; headless navigation</h2>
+  <p>
+    Inspired by Effect UI's agent-first ergonomics, EXP UI makes every rendered component
+    deterministically inspectable and navigable by AI coding agents and test suites &mdash; while
+    compiling down to <strong>0 bytes</strong> when <code>ui_debug=false</code> (the default):
+  </p>
+  <ul>
+    <li>
+      <strong>Deterministic paths &amp; source provenance:</strong> Every element receives a stable
+      hierarchical path (<code>CartPanel/div#0/button#5</code>) and exact source coordinates
+      (<code>cart_store_app.exp:72:13</code>) via <code>data-exp-path</code> and{" "}
+      <code>data-exp-src</code>.
+    </li>
+    <li>
+      <strong>Chronological inspector log:</strong> <code>UiInspector</code> records ordered
+      sequence-numbered events (<code>event:click</code>, <code>dom:text</code>,{" "}
+      <code>dom:class</code>) queryable via <code>log()</code> and incremental{" "}
+      <code>since(seq)</code>.
+    </li>
+    <li>
+      <strong>Composable locators:</strong> Query nodes semantically in headless tests or via{" "}
+      <code>window.__EXP_UI__</code> using <code>byPath</code>, <code>byTestId</code>,{" "}
+      <code>byRole</code>, <code>byText</code>, <code>byTag</code>, <code>.inside(...)</code>,{" "}
+      <code>.and(...)</code>, and <code>.not(...)</code>.
+    </li>
+  </ul>
+
+  <CodeBlock code={headlessTestSnippet} lang="exp" title="Headless AI TestHost (runs on T0 via exp eval)" />
+
+  <h2 id="compile-time-a11y">Compile-time accessibility &amp; exp fix</h2>
+  <p>
+    During Phase 2B semantic validation, <code>#ui.component</code> checks accessibility invariants
+    and reactive list keys using resolved types, emitting structured diagnostics with
+    machine-applicable edits applied automatically by <code>exp fix --write</code>:
+  </p>
+
+  <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+    <CodeBlock code={A11Y_SOURCE} lang="exp" title="tests/ui/apps/a11y_bad.exp" />
+    <CodeBlock code={A11Y_DIAGNOSTICS_OUTPUT} lang="bash" title="exp check & exp fix output" />
+  </div>
+
+  <h2 id="benchmarks">Head-to-head Chromium benchmarks</h2>
+  <p>
+    The charts below show the verified 12-round balanced Latin-square Chromium{" "}
+    {WEB_BENCH_ENV.chromium} results comparing declarative <strong>Exp UI</strong> (
+    <code>benchmarks/web/apps/exp_ui_bench.exp</code>) directly against Optimized Vanilla JS,
+    hand-written low-level Exp, SolidJS {WEB_BENCH_ENV.solidJs}, Svelte {WEB_BENCH_ENV.svelte}{" "}
+    runes, and Effect UI {WEB_BENCH_ENV.effectUi}:
+  </p>
+
+  <div class="my-6 space-y-5">
+    <WebDomComparisonChart client:visible />
+    <ReactiveDiamondChart client:visible />
+    <MemoryAndBundleCharts client:visible />
+  </div>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Budget</th>
+          <th>Metric</th>
+          <th>Measured</th>
+          <th>Target</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          MACRO_BUDGET_ROWS.map((row) => (
+            <tr>
+              <td><code>{row.id}</code></td>
+              <td>{row.metric}</td>
+              <td class="font-mono text-[12px] text-[var(--accent-pure)]">{row.measured}</td>
+              <td class="font-mono text-[12px]">{row.budget}</td>
+              <td>
+                <span class="rounded border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-pure)]">
+                  {row.status}
+                </span>
+              </td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+</DocsLayout>

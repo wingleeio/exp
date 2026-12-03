@@ -1,0 +1,127 @@
+-- Signals in Services (#ui.store + custom #ui.reactive algebraic effect) + Live AI Debug Inspector.
+-- Compiled with --cfg ui=web --cfg ui_debug=true to drive the live window.__EXP_UI__ panel.
+
+import dom = "web/dom"
+import ui = "exp/ui"
+import wdom = "exp/ui/web_dom"
+
+export struct CartItem
+    sku: String
+    priceCents: Int
+    qty: Int
+end
+
+#ui.store
+export struct CartStore
+    items: List<CartItem> = []
+end
+
+export effect ThemeService
+    #ui.reactive
+    mode() -> ui.ReadSignal<String>
+    toggle() -> Unit
+end
+
+export handler LiveTheme(initial: String): ThemeService
+    current = ui.signal(initial)
+    fn mode() => current.readOnly()
+    fn toggle() => current.update(m => if m == "midnight" then "paper" else "midnight" end)
+end
+
+export fn liveTheme(initial: String) -> Handler<ThemeService>
+    LiveTheme(initial)
+end
+
+export fn cartTotalCents() -> Int ! {CartStore}
+    total = 0
+    for it in CartStore.items().get() do
+        total = total + it.priceCents * it.qty
+    end
+    total
+end
+
+#ui.component
+export fn CartPanel()
+    ui.div {
+        class: "eui-cart-card eui-theme-{ThemeService.mode().get()}",
+        testId: "cart-panel",
+        children: do
+            ui.div {
+                class: "eui-cart-top",
+                children: do
+                    ui.span {
+                        class: "eui-cart-title",
+                        testId: "cart-title",
+                        children: => "Checkout Service"
+                    }
+                    ui.span {
+                        class: "eui-pill",
+                        testId: "cart-theme-badge",
+                        children: => "theme: {ThemeService.mode().get()}"
+                    }
+                end
+            }
+            ui.div {
+                class: "eui-cart-stats",
+                children: do
+                    ui.span {
+                        class: "eui-stat-chip",
+                        testId: "cart-count",
+                        children: => "{CartStore.items().get().len()} items"
+                    }
+                    ui.span {
+                        class: "eui-stat-chip eui-stat-accent",
+                        testId: "cart-total",
+                        children: => "Total: {cartTotalCents()} cents"
+                    }
+                end
+            }
+            ui.div {
+                class: "eui-btn-row",
+                children: do
+                    ui.button {
+                        class: "eui-btn eui-btn-primary",
+                        testId: "btn-add",
+                        onClick: do
+                            cur = CartStore.items().peek()
+                            n = cur.len() + 1
+                            next = CartItem { sku: "item-{n}", priceCents: 450 + n * 150, qty: 1 }
+                            CartStore.setItems(cur.push(next))
+                        end,
+                        children: => "+ Add Item"
+                    }
+                    ui.button {
+                        class: "eui-btn",
+                        testId: "btn-theme",
+                        onClick: => ThemeService.toggle(),
+                        children: => "Toggle Theme"
+                    }
+                    ui.button {
+                        class: "eui-btn eui-btn-danger",
+                        testId: "btn-clear",
+                        onClick: do
+                            CartStore.setItems([])
+                        end,
+                        children: => "Clear"
+                    }
+                end
+            }
+        end
+    }
+end
+
+export fn mountCart(root: dom.Element) -> () -> Unit
+    initItems = [
+        CartItem { sku: "compiler-sdk", priceCents: 1200, qty: 2 },
+        CartItem { sku: "wasm-host", priceCents: 600, qty: 1 },
+    ]
+    dispRef: Ref<() -> Unit> = Ref.new(do () end)
+    ui.createRoot(do |disp: () -> Unit|
+        use handle liveTheme("midnight"), liveCartStore(initItems)
+        _ = wdom.mount(root, do
+            CartPanel()
+        end)
+        dispRef.set(disp)
+    end)
+    dispRef.get()
+end

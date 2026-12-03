@@ -513,6 +513,46 @@ export fn main()
 end`,
   },
   {
+    id: "record-call-do",
+    label: "Record Calls & Standalone do",
+    category: "First-Class Syntax / UI-Ready",
+    tagline: "Record-based function calls, standalone multiline do ... end closures, generic defaults, and symmetric patterns.",
+    tierLabel: "Tier 0",
+    code: `-- First-class Exp syntax powering EXP UI — works with any ordinary function!
+
+export type ButtonProps = {
+    label: String
+    variant: String = "primary"
+    disabled: Bool = false
+    onClick: () -> String
+}
+
+export fn Button(props: ButtonProps) -> String
+    state = if props.disabled then "disabled" else props.onClick() end
+    "[{props.variant}] {props.label} -> {state}"
+end
+
+export struct Point
+    x: Int
+    y: Int
+end
+
+export fn main()
+    clicks = Ref.new(0)
+    -- Record-based call + standalone multiline do ... end closure:
+    rendered = Button {
+        label: "Save Profile",
+        onClick: do
+            clicks.set(clicks.get() + 1)
+            "saved #{clicks.get()}"
+        end
+    }
+    -- Symmetric named struct destructuring:
+    Point { x, y } = Point { x: 12, y: 30 }
+    print("{rendered} @ ({x}, {y})")
+end`,
+  },
+  {
     id: "foreign-autofix",
     label: "Foreign JS/TS Idiom Auto-Fix",
     category: "Toolchain / exp fix (W0010)",

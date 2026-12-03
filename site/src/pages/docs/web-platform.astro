@@ -72,15 +72,16 @@ end`;
 >
   <Callout tone="pure" title="Verified Chromium & Cross-Browser Results">
     <p>
-      In Chromium {WEB_BENCH_ENV.chromium} (10-round balanced Latin square, COOP/COEP 5 us clock,
-      CDP HeapProfiler GC before every op, full Blink layout + paint), Exp's 100%-Exp reactive DOM
-      framework scores a <strong>0.973x DOM geometric mean</strong> against optimized Vanilla JS
-      (1.000x), Svelte {WEB_BENCH_ENV.svelte} runes (0.993x), SolidJS {WEB_BENCH_ENV.solidJs}{" "}
-      (1.013x), and Effect UI {WEB_BENCH_ENV.effectUi} (1.043x), completes{" "}
-      <strong>10,000 glitch-free reactive diamond updates in 2.80 ms</strong> (2.6x faster than
-      SolidJS, 3.2x faster than Effect UI, 12.9x faster than Svelte 5), adds{" "}
-      <strong>+0.82 MB</strong> heap at 1,000 rows, ships in <strong>6.3 KB gzipped</strong> (13.8x
-      smaller than Effect UI, 4.2x smaller than Svelte 5), and passes{" "}
+      In Chromium {WEB_BENCH_ENV.chromium} (12-round balanced Latin square, COOP/COEP 5 us clock,
+      CDP HeapProfiler GC before every op, full Blink layout + paint), declarative{" "}
+      <a href="/docs/exp-ui"><strong>Exp UI</strong></a> scores{" "}
+      <strong>1.026x DOM geometric mean</strong> vs optimized Vanilla JS (1.000x), ahead of manual
+      Exp (1.067x), SolidJS {WEB_BENCH_ENV.solidJs} (1.133x), Svelte {WEB_BENCH_ENV.svelte} runes
+      (1.201x), and Effect UI {WEB_BENCH_ENV.effectUi} (1.223x), completes{" "}
+      <strong>10,000 glitch-free reactive diamond updates in 3.56 ms</strong> (3.4x faster than
+      SolidJS, 4.3x faster than Effect UI, 18.2x faster than Svelte 5), adds{" "}
+      <strong>+0.77 MB</strong> heap at 1,000 rows, ships in <strong>6.6 KB gzipped</strong> (13.2x
+      smaller than Effect UI, 4.0x smaller than Svelte 5), and passes{" "}
       <strong>15/15 cross-browser Playwright tests</strong> across Chromium, Firefox, and WebKit.
     </p>
   </Callout>
@@ -209,8 +210,9 @@ end`;
       <thead>
         <tr>
           <th>Metric</th>
-          <th>Exp</th>
+          <th>Exp UI</th>
           <th>Vanilla JS</th>
+          <th>Exp (manual)</th>
           <th>SolidJS {WEB_BENCH_ENV.solidJs}</th>
           <th>Svelte {WEB_BENCH_ENV.svelte}</th>
           <th>Effect UI {WEB_BENCH_ENV.effectUi}</th>
@@ -220,7 +222,7 @@ end`;
         <tr>
           <td class="font-semibold text-[var(--ink-primary)]">GeoMean vs Vanilla JS</td>
           {WEB_BENCH_FRAMEWORKS.map((f) => (
-            <td class={`font-mono tabular-nums ${f.id === "exp" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
+            <td class={`font-mono tabular-nums ${f.id === "exp_ui" ? "font-semibold text-[var(--accent-pure)]" : ""}`}>
               {f.geoMeanVsVanilla.toFixed(3)}x
             </td>
           ))}

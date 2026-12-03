@@ -1,0 +1,61 @@
+-- Single-source EXP UI Counter demo (compiles to Web DOM, SSR, C99 Aether, and Headless AI).
+-- In production Web builds, `count` is escape-proven local and erased to a direct Ref + text write (0 B reactive runtime).
+
+import dom = "web/dom"
+import ui = "exp/ui"
+import wdom = "exp/ui/web_dom"
+
+#ui.component
+export fn Counter(initial: Int)
+    count = ui.signal(initial)
+    ui.div {
+        class: "eui-counter-card",
+        testId: "counter-root",
+        children: do
+            ui.div {
+                class: "eui-counter-readout",
+                children: do
+                    ui.span {
+                        class: "eui-counter-label",
+                        children: => "COUNT"
+                    }
+                    ui.text {
+                        class: "eui-counter-val",
+                        testId: "counter-display",
+                        children: => "{count.get()}"
+                    }
+                end
+            }
+            ui.div {
+                class: "eui-btn-row",
+                children: do
+                    ui.button {
+                        class: "eui-btn",
+                        testId: "btn-dec",
+                        onClick: => count.update(n => n - 1),
+                        children: => "-1"
+                    }
+                    ui.button {
+                        class: "eui-btn",
+                        testId: "btn-reset",
+                        onClick: => count.set(initial),
+                        children: => "Reset"
+                    }
+                    ui.button {
+                        class: "eui-btn eui-btn-primary",
+                        testId: "btn-inc",
+                        onClick: => count.update(n => n + 1),
+                        children: => "+1"
+                    }
+                end
+            }
+        end
+    }
+end
+
+export fn mountCounter(root: dom.Element, init: Int) -> () -> Unit
+    h = wdom.mount(root, do
+        Counter(init)
+    end)
+    h.disposeFn
+end
