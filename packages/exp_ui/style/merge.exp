@@ -1,5 +1,10 @@
--- exp/ui/style/merge: Pure-EXP Tailwind-compatible utility conflict resolution.
--- 100% portable across T0, JS, and C99 — identical algorithm to macros/style_merge.odin.
+-- exp/ui/style/merge: Tailwind-compatible utility conflict resolution.
+-- Pure-EXP reference implementation runs on T0 VM and C99 (100% portable).
+-- On --target=js (m.target_emit_js(ctx) == true), #im.targetFast specializes
+-- `merge` and `merge2` to a zero-allocation integer-group JS fast engine with
+-- 100% bit-for-bit parity with merge.exp and macros/style_merge.odin.
+
+import im = "./internal_macros"
 
 export struct UtilityConfig
     customGroups: Map<String, String>
@@ -18,6 +23,10 @@ export fn raw(classes: String) -> String
     classes
 end
 
+-- ============================================================================
+-- Portable Pure-EXP Engine (T0 VM, C99, and mergeWith with customGroups)
+-- ============================================================================
+
 struct ParsedToken
     raw: String
     scope: String
@@ -29,20 +38,17 @@ fn isAsciiSpace(b: Int) -> Bool
 end
 
 fn splitWhitespace(s: String) -> List<String>
-    bs = s.toBytes()
-    n = bs.len()
+    -- Fast path: avoid toBytes()/fromBytes() allocation via native String.split
+    norm = if s.contains("\t") or s.contains("\n") or s.contains("\r") then
+        s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    else
+        s
+    end
+    rawParts = norm.split(" ")
     out: List<String> = []
-    i = 0
-    while i < n do
-        while i < n and isAsciiSpace(bs.get(i).unwrapOr(0)) do
-            i = i + 1
-        end
-        start = i
-        while i < n and not isAsciiSpace(bs.get(i).unwrapOr(0)) do
-            i = i + 1
-        end
-        if i > start then
-            out = out.push(String.fromBytes(bs.slice(start, i)))
+    for p in rawParts do
+        if p.len() > 0 then
+            out = out.push(p)
         end
     end
     out
@@ -78,27 +84,62 @@ fn sortUniqueStrings(items: List<String>) -> List<String>
 end
 
 fn parseToken(rawTok: String) -> ParsedToken
-    bs = rawTok.toBytes()
-    n = bs.len()
-    mods: List<String> = []
-    depth = 0
-    segStart = 0
-    i = 0
-    while i < n do
-        b = bs.get(i).unwrapOr(0)
-        if b == 91 or b == 40 then
-            depth = depth + 1
-        else if (b == 93 or b == 41) and depth > 0 then
-            depth = depth - 1
-        else if b == 58 and depth == 0 then
-            if i > segStart then
-                mods = mods.push(String.fromBytes(bs.slice(segStart, i)))
-            end
-            segStart = i + 1
+    -- Fast path: 90%+ of tokens contain no ':' modifier separator
+    if not rawTok.contains(":") then
+        base = rawTok
+        important = false
+        if base.startsWith("!") then
+            important = true
+            base = base.slice(1, base.len())
+        else if base.endsWith("!") and not base.endsWith("]") then
+            important = true
+            base = base.slice(0, base.len() - 1)
         end
-        i = i + 1
+        if base.startsWith("-") then
+            base = base.slice(1, base.len())
+        end
+        scope = if important then "|!" else "|" end
+        return ParsedToken { raw: rawTok, scope: scope, util: base }
     end
-    base = if segStart > 0 then String.fromBytes(bs.slice(segStart, n)) else rawTok end
+    -- Common modifier path: ':' present without brackets/parens (e.g. hover:md:p-4)
+    mods: List<String> = []
+    base = rawTok
+    if not rawTok.contains("[") and not rawTok.contains("(") then
+        segs = rawTok.split(":")
+        sn = segs.len()
+        if sn > 1 then
+            i = 0
+            while i < sn - 1 do
+                seg = segs.get(i).unwrapOr("")
+                if seg.len() > 0 then
+                    mods = mods.push(seg)
+                end
+                i = i + 1
+            end
+            base = segs.get(sn - 1).unwrapOr("")
+        end
+    else
+        bs = rawTok.toBytes()
+        n = bs.len()
+        depth = 0
+        segStart = 0
+        i = 0
+        while i < n do
+            b = bs.get(i).unwrapOr(0)
+            if b == 91 or b == 40 then
+                depth = depth + 1
+            else if (b == 93 or b == 41) and depth > 0 then
+                depth = depth - 1
+            else if b == 58 and depth == 0 then
+                if i > segStart then
+                    mods = mods.push(String.fromBytes(bs.slice(segStart, i)))
+                end
+                segStart = i + 1
+            end
+            i = i + 1
+        end
+        base = if segStart > 0 then String.fromBytes(bs.slice(segStart, n)) else rawTok end
+    end
     important = false
     if base.startsWith("!") then
         important = true
@@ -369,86 +410,6 @@ fn classifyRoundedUtil(rest: String) -> String
     end
 end
 
-fn classifyExactUtil(u: String) -> String
-    if u == "block" or u == "inline-block" or u == "inline" or u == "flex" or
-       u == "inline-flex" or u == "table" or u == "inline-table" or u == "table-caption" or
-       u == "table-cell" or u == "table-column" or u == "table-column-group" or
-       u == "table-footer-group" or u == "table-header-group" or u == "table-row-group" or
-       u == "table-row" or u == "flow-root" or u == "grid" or u == "inline-grid" or
-       u == "contents" or u == "list-item" or u == "hidden" then
-        return "display"
-    end
-    if u == "static" or u == "fixed" or u == "absolute" or u == "relative" or u == "sticky" then
-        return "position"
-    end
-    if u == "visible" or u == "invisible" or u == "collapse" then
-        return "visibility"
-    end
-    if u == "isolate" or u == "isolation-auto" then
-        return "isolation"
-    end
-    if u == "box-border" or u == "box-content" then
-        return "box-sizing"
-    end
-    if u == "italic" or u == "not-italic" then
-        return "font-style"
-    end
-    if u == "underline" or u == "overline" or u == "line-through" or u == "no-underline" then
-        return "text-decoration"
-    end
-    if u == "uppercase" or u == "lowercase" or u == "capitalize" or u == "normal-case" then
-        return "text-transform"
-    end
-    if u == "truncate" then
-        return "text-overflow"
-    end
-    if u == "sr-only" or u == "not-sr-only" then
-        return "sr-only"
-    end
-    if u == "rounded" then
-        return "rounded"
-    end
-    if u == "border" then
-        return "border-w"
-    end
-    if u == "ring" then
-        return "ring-w"
-    end
-    if u == "ring-inset" then
-        return "ring-inset"
-    end
-    if u == "outline" or u == "outline-none" or u == "outline-dashed" or
-       u == "outline-dotted" or u == "outline-double" then
-        return "outline-style"
-    end
-    if u == "shadow" then
-        return "shadow"
-    end
-    if u == "transition" then
-        return "transition"
-    end
-    if u == "grow" or u == "flex-grow" then
-        return "grow"
-    end
-    if u == "shrink" or u == "flex-shrink" then
-        return "shrink"
-    end
-    if u == "resize" or u == "resize-none" or u == "resize-y" or u == "resize-x" then
-        return "resize"
-    end
-    if u == "blur" then
-        return "blur"
-    end
-    if u == "backdrop-blur" then
-        return "backdrop-blur"
-    end
-    if u == "normal-nums" or u == "lining-nums" or u == "oldstyle-nums" or
-       u == "proportional-nums" or u == "tabular-nums" then
-        return "fvn"
-    end
-    ""
-end
-
 export fn classifyUtility(u: String, customGroups: Map<String, String>) -> String
     if customGroups.len() > 0 then
         cg = lookupCustomGroup(u, customGroups)
@@ -456,272 +417,337 @@ export fn classifyUtility(u: String, customGroups: Map<String, String>) -> Strin
             return cg
         end
     end
-    ex = classifyExactUtil(u)
-    if ex.len() > 0 then
-        return ex
+    if u.len() == 0 then
+        return ""
     end
-    -- Spacing: padding & margin
-    if u.startsWith("p-") then return "p" end
-    if u.startsWith("px-") then return "px" end
-    if u.startsWith("py-") then return "py" end
-    if u.startsWith("pt-") then return "pt" end
-    if u.startsWith("pr-") then return "pr" end
-    if u.startsWith("pb-") then return "pb" end
-    if u.startsWith("pl-") then return "pl" end
-    if u.startsWith("ps-") then return "ps" end
-    if u.startsWith("pe-") then return "pe" end
-    if u.startsWith("m-") then return "m" end
-    if u.startsWith("mx-") then return "mx" end
-    if u.startsWith("my-") then return "my" end
-    if u.startsWith("mt-") then return "mt" end
-    if u.startsWith("mr-") then return "mr" end
-    if u.startsWith("mb-") then return "mb" end
-    if u.startsWith("ml-") then return "ml" end
-    if u.startsWith("ms-") then return "ms" end
-    if u.startsWith("me-") then return "me" end
-    -- Space between
-    if u == "space-x-reverse" then return "space-x-reverse" end
-    if u == "space-y-reverse" then return "space-y-reverse" end
-    if u.startsWith("space-x-") then return "space-x" end
-    if u.startsWith("space-y-") then return "space-y" end
-    -- Gap
-    if u.startsWith("gap-x-") then return "gap-x" end
-    if u.startsWith("gap-y-") then return "gap-y" end
-    if u.startsWith("gap-") then return "gap" end
-    -- Sizing
-    if u.startsWith("size-") then return "size" end
-    if u.startsWith("w-") then return "w" end
-    if u.startsWith("min-w-") then return "min-w" end
-    if u.startsWith("max-w-") then return "max-w" end
-    if u.startsWith("h-") then return "h" end
-    if u.startsWith("min-h-") then return "min-h" end
-    if u.startsWith("max-h-") then return "max-h" end
-    -- Inset & position offsets
-    if u.startsWith("inset-x-") then return "inset-x" end
-    if u.startsWith("inset-y-") then return "inset-y" end
-    if u.startsWith("inset-") then return "inset" end
-    if u.startsWith("top-") then return "top" end
-    if u.startsWith("right-") then return "right" end
-    if u.startsWith("bottom-") then return "bottom" end
-    if u.startsWith("left-") then return "left" end
-    if u.startsWith("start-") then return "start" end
-    if u.startsWith("end-") then return "end" end
-    if u.startsWith("z-") then return "z" end
-    -- Overflow & overscroll
-    if u.startsWith("overflow-x-") then return "overflow-x" end
-    if u.startsWith("overflow-y-") then return "overflow-y" end
-    if u.startsWith("overflow-") then return "overflow" end
-    if u.startsWith("overscroll-x-") then return "overscroll-x" end
-    if u.startsWith("overscroll-y-") then return "overscroll-y" end
-    if u.startsWith("overscroll-") then return "overscroll" end
-    -- Flex & Grid
-    if u == "flex-row" or u == "flex-row-reverse" or u == "flex-col" or u == "flex-col-reverse" then
-        return "flex-direction"
+    match u.slice(0, 1) with
+        "a" then
+            if u == "absolute" then return "position" end
+            if u.startsWith("auto-cols-") then return "auto-cols" end
+            if u.startsWith("auto-rows-") then return "auto-rows" end
+            if u.startsWith("align-") then return "vertical-align" end
+            if u.startsWith("animate-") then return "animate" end
+            if u.startsWith("appearance-") then return "appearance" end
+            if u.startsWith("aspect-") then return "aspect" end
+            if u.startsWith("accent-") then return "accent" end
+            ""
+        "b" then
+            if u == "block" then return "display" end
+            if u == "border" then return "border-w" end
+            if u.startsWith("bg-") then return classifyBgUtil(u.slice(3, u.len())) end
+            if u.startsWith("border-") then return classifyBorderUtil(u.slice(7, u.len())) end
+            if u == "box-border" or u == "box-content" then return "box-sizing" end
+            if u == "blur" or u.startsWith("blur-") then return "blur" end
+            if u == "backdrop-blur" or u.startsWith("backdrop-blur-") then return "backdrop-blur" end
+            if u.startsWith("bottom-") then return "bottom" end
+            if u.startsWith("basis-") then return "basis" end
+            if u == "break-normal" or u == "break-words" or u == "break-all" or u == "break-keep" then
+                return "word-break"
+            end
+            ""
+        "c" then
+            if u == "contents" then return "display" end
+            if u == "collapse" then return "visibility" end
+            if u == "capitalize" then return "text-transform" end
+            if u.startsWith("cursor-") then return "cursor" end
+            if u.startsWith("col-start-") then return "col-start" end
+            if u.startsWith("col-end-") then return "col-end" end
+            if u == "col-auto" or u.startsWith("col-span-") then return "col-span" end
+            if u == "content-normal" or u == "content-center" or u == "content-start" or
+               u == "content-end" or u == "content-between" or u == "content-around" or
+               u == "content-evenly" or u == "content-baseline" or u == "content-stretch" then
+                return "align-content"
+            end
+            if u.startsWith("caret-") then return "caret" end
+            ""
+        "d" then
+            if u.startsWith("duration-") then return "duration" end
+            if u.startsWith("delay-") then return "delay" end
+            if u.startsWith("decoration-") then
+                rest = u.slice(11, u.len())
+                if rest == "solid" or rest == "double" or rest == "dotted" or rest == "dashed" or rest == "wavy" then
+                    return "decoration-style"
+                end
+                if rest == "auto" or rest == "from-font" or rest == "0" or rest == "1" or
+                   rest == "2" or rest == "4" or rest == "8" or isArbitraryLength(rest) then
+                    return "decoration-thickness"
+                end
+                return "decoration-color"
+            end
+            if u == "divide-x" or u == "divide-x-0" or u == "divide-x-2" or u == "divide-x-4" or u == "divide-x-8" then
+                return "divide-x"
+            end
+            if u == "divide-y" or u == "divide-y-0" or u == "divide-y-2" or u == "divide-y-4" or u == "divide-y-8" then
+                return "divide-y"
+            end
+            if u == "divide-solid" or u == "divide-dashed" or u == "divide-dotted" or
+               u == "divide-double" or u == "divide-none" then
+                return "divide-style"
+            end
+            if u.startsWith("divide-") then return "divide-color" end
+            ""
+        "e" then
+            if u.startsWith("end-") then return "end" end
+            if u.startsWith("ease-") then return "ease" end
+            ""
+        "f" then
+            if u == "flex" or u == "flow-root" then return "display" end
+            if u == "fixed" then return "position" end
+            if u.startsWith("font-") then
+                rest = u.slice(5, u.len())
+                if isFontWeightVal(rest) then return "font-weight" end
+                if isFontFamilyVal(rest) then return "font-family" end
+                return "font-family"
+            end
+            if u == "flex-row" or u == "flex-row-reverse" or u == "flex-col" or u == "flex-col-reverse" then
+                return "flex-direction"
+            end
+            if u == "flex-wrap" or u == "flex-wrap-reverse" or u == "flex-nowrap" then
+                return "flex-wrap"
+            end
+            if u == "flex-grow" or u.startsWith("flex-grow-") then return "grow" end
+            if u == "flex-shrink" or u.startsWith("flex-shrink-") then return "shrink" end
+            if u.startsWith("flex-") then return "flex" end
+            if u.startsWith("from-") then return "grad-from" end
+            if u.startsWith("fill-") then return "fill" end
+            ""
+        "g" then
+            if u == "grid" then return "display" end
+            if u == "grow" or u.startsWith("grow-") then return "grow" end
+            if u.startsWith("gap-x-") then return "gap-x" end
+            if u.startsWith("gap-y-") then return "gap-y" end
+            if u.startsWith("gap-") then return "gap" end
+            if u.startsWith("grid-cols-") then return "grid-cols" end
+            if u.startsWith("grid-rows-") then return "grid-rows" end
+            if u.startsWith("grid-flow-") then return "grid-flow" end
+            ""
+        "h" then
+            if u == "hidden" then return "display" end
+            if u.startsWith("h-") then return "h" end
+            ""
+        "i" then
+            if u == "inline-flex" or u == "inline-block" or u == "inline" or u == "inline-table" or u == "inline-grid" then
+                return "display"
+            end
+            if u.startsWith("items-") then return "align-items" end
+            if u.startsWith("inset-x-") then return "inset-x" end
+            if u.startsWith("inset-y-") then return "inset-y" end
+            if u.startsWith("inset-") then return "inset" end
+            if u == "invisible" then return "visibility" end
+            if u == "isolate" or u == "isolation-auto" then return "isolation" end
+            if u == "italic" then return "font-style" end
+            ""
+        "j" then
+            if u.startsWith("justify-items-") then return "justify-items" end
+            if u.startsWith("justify-self-") then return "justify-self" end
+            if u.startsWith("justify-") then return "justify-content" end
+            ""
+        "l" then
+            if u.startsWith("leading-") then return "leading" end
+            if u.startsWith("left-") then return "left" end
+            if u == "list-item" then return "display" end
+            if u == "line-through" then return "text-decoration" end
+            if u == "lowercase" then return "text-transform" end
+            if u == "lining-nums" then return "fvn" end
+            ""
+        "m" then
+            if u.startsWith("m-") then return "m" end
+            if u.startsWith("mx-") then return "mx" end
+            if u.startsWith("my-") then return "my" end
+            if u.startsWith("mt-") then return "mt" end
+            if u.startsWith("mr-") then return "mr" end
+            if u.startsWith("mb-") then return "mb" end
+            if u.startsWith("ml-") then return "ml" end
+            if u.startsWith("ms-") then return "ms" end
+            if u.startsWith("me-") then return "me" end
+            if u.startsWith("max-w-") then return "max-w" end
+            if u.startsWith("min-w-") then return "min-w" end
+            if u.startsWith("max-h-") then return "max-h" end
+            if u.startsWith("min-h-") then return "min-h" end
+            ""
+        "n" then
+            if u == "not-italic" then return "font-style" end
+            if u == "no-underline" then return "text-decoration" end
+            if u == "normal-case" then return "text-transform" end
+            if u == "not-sr-only" then return "sr-only" end
+            if u == "normal-nums" then return "fvn" end
+            ""
+        "o" then
+            if u.startsWith("opacity-") then return "opacity" end
+            if u.startsWith("overflow-x-") then return "overflow-x" end
+            if u.startsWith("overflow-y-") then return "overflow-y" end
+            if u.startsWith("overflow-") then return "overflow" end
+            if u == "outline" or u == "outline-none" or u == "outline-dashed" or
+               u == "outline-dotted" or u == "outline-double" then
+                return "outline-style"
+            end
+            if u.startsWith("outline-offset-") then return "outline-offset" end
+            if u.startsWith("outline-") then
+                rest = u.slice(8, u.len())
+                if isRingWidthVal(rest) then return "outline-w" end
+                return "outline-color"
+            end
+            if u.startsWith("overscroll-x-") then return "overscroll-x" end
+            if u.startsWith("overscroll-y-") then return "overscroll-y" end
+            if u.startsWith("overscroll-") then return "overscroll" end
+            if u.startsWith("order-") then return "order" end
+            if u.startsWith("origin-") then return "origin" end
+            if u == "object-contain" or u == "object-cover" or u == "object-fill" or
+               u == "object-none" or u == "object-scale-down" then
+                return "object-fit"
+            end
+            if u.startsWith("object-") then return "object-pos" end
+            if u == "overline" then return "text-decoration" end
+            if u == "oldstyle-nums" then return "fvn" end
+            ""
+        "p" then
+            if u.startsWith("px-") then return "px" end
+            if u.startsWith("py-") then return "py" end
+            if u.startsWith("p-") then return "p" end
+            if u.startsWith("pt-") then return "pt" end
+            if u.startsWith("pr-") then return "pr" end
+            if u.startsWith("pb-") then return "pb" end
+            if u.startsWith("pl-") then return "pl" end
+            if u.startsWith("ps-") then return "ps" end
+            if u.startsWith("pe-") then return "pe" end
+            if u.startsWith("pointer-events-") then return "pointer-events" end
+            if u.startsWith("place-content-") then return "place-content" end
+            if u.startsWith("place-items-") then return "place-items" end
+            if u.startsWith("place-self-") then return "place-self" end
+            if u == "proportional-nums" then return "fvn" end
+            ""
+        "r" then
+            if u == "rounded" then return "rounded" end
+            if u.startsWith("rounded-") then return classifyRoundedUtil(u.slice(8, u.len())) end
+            if u == "relative" then return "position" end
+            if u == "ring" then return "ring-w" end
+            if u == "ring-inset" then return "ring-inset" end
+            if u.startsWith("ring-offset-") then
+                rest = u.slice(12, u.len())
+                if isRingWidthVal(rest) then return "ring-offset-w" end
+                return "ring-offset-color"
+            end
+            if u.startsWith("ring-") then
+                rest = u.slice(5, u.len())
+                if isRingWidthVal(rest) then return "ring-w" end
+                return "ring-color"
+            end
+            if u.startsWith("right-") then return "right" end
+            if u.startsWith("rotate-") then return "rotate" end
+            if u == "resize" or u == "resize-none" or u == "resize-y" or u == "resize-x" then return "resize" end
+            if u.startsWith("row-start-") then return "row-start" end
+            if u.startsWith("row-end-") then return "row-end" end
+            if u == "row-auto" or u.startsWith("row-span-") then return "row-span" end
+            ""
+        "s" then
+            if u == "shadow" then return "shadow" end
+            if u.startsWith("shadow-") then
+                rest = u.slice(7, u.len())
+                if isShadowSizeVal(rest) then return "shadow" end
+                return "shadow-color"
+            end
+            if u.startsWith("size-") then return "size" end
+            if u == "static" or u == "sticky" then return "position" end
+            if u == "sr-only" then return "sr-only" end
+            if u == "shrink" or u.startsWith("shrink-") then return "shrink" end
+            if u == "space-x-reverse" then return "space-x-reverse" end
+            if u == "space-y-reverse" then return "space-y-reverse" end
+            if u.startsWith("space-x-") then return "space-x" end
+            if u.startsWith("space-y-") then return "space-y" end
+            if u.startsWith("start-") then return "start" end
+            if u.startsWith("self-") then return "align-self" end
+            if u.startsWith("scale-x-") then return "scale-x" end
+            if u.startsWith("scale-y-") then return "scale-y" end
+            if u.startsWith("scale-") then return "scale" end
+            if u.startsWith("skew-x-") then return "skew-x" end
+            if u.startsWith("skew-y-") then return "skew-y" end
+            if u == "select-none" or u == "select-text" or u == "select-all" or u == "select-auto" then
+                return "user-select"
+            end
+            if u == "stroke-0" or u == "stroke-1" or u == "stroke-2" then return "stroke-w" end
+            if u.startsWith("stroke-") then return "stroke-color" end
+            if u == "scroll-auto" or u == "scroll-smooth" then return "scroll-behavior" end
+            ""
+        "t" then
+            if u.startsWith("text-") then return classifyTextUtil(u.slice(5, u.len())) end
+            if u == "transition" or u.startsWith("transition-") then return "transition" end
+            if u.startsWith("tracking-") then return "tracking" end
+            if u.startsWith("top-") then return "top" end
+            if u.startsWith("to-") then return "grad-to" end
+            if u.startsWith("translate-x-") then return "translate-x" end
+            if u.startsWith("translate-y-") then return "translate-y" end
+            if u == "truncate" then return "text-overflow" end
+            if u == "tabular-nums" then return "fvn" end
+            if u == "table" or u == "table-caption" or u == "table-cell" or u == "table-column" or
+               u == "table-column-group" or u == "table-footer-group" or u == "table-header-group" or
+               u == "table-row-group" or u == "table-row" then
+                return "display"
+            end
+            ""
+        "u" then
+            if u == "underline" then return "text-decoration" end
+            if u == "uppercase" then return "text-transform" end
+            if u.startsWith("underline-offset-") then return "underline-offset" end
+            ""
+        "v" then
+            if u == "visible" then return "visibility" end
+            if u.startsWith("via-") then return "grad-via" end
+            ""
+        "w" then
+            if u.startsWith("w-") then return "w" end
+            if u.startsWith("whitespace-") then return "whitespace" end
+            if u.startsWith("will-change-") then return "will-change" end
+            ""
+        "z" then
+            if u.startsWith("z-") then return "z" end
+            ""
+        _ then ""
     end
-    if u == "flex-wrap" or u == "flex-wrap-reverse" or u == "flex-nowrap" then
-        return "flex-wrap"
-    end
-    if u.startsWith("flex-grow-") or u.startsWith("grow-") then return "grow" end
-    if u.startsWith("flex-shrink-") or u.startsWith("shrink-") then return "shrink" end
-    if u.startsWith("flex-") then return "flex" end
-    if u.startsWith("basis-") then return "basis" end
-    if u.startsWith("order-") then return "order" end
-    if u.startsWith("grid-cols-") then return "grid-cols" end
-    if u.startsWith("grid-rows-") then return "grid-rows" end
-    if u.startsWith("grid-flow-") then return "grid-flow" end
-    if u.startsWith("col-start-") then return "col-start" end
-    if u.startsWith("col-end-") then return "col-end" end
-    if u == "col-auto" or u.startsWith("col-span-") then return "col-span" end
-    if u.startsWith("row-start-") then return "row-start" end
-    if u.startsWith("row-end-") then return "row-end" end
-    if u == "row-auto" or u.startsWith("row-span-") then return "row-span" end
-    if u.startsWith("auto-cols-") then return "auto-cols" end
-    if u.startsWith("auto-rows-") then return "auto-rows" end
-    if u.startsWith("justify-items-") then return "justify-items" end
-    if u.startsWith("justify-self-") then return "justify-self" end
-    if u.startsWith("justify-") then return "justify-content" end
-    if u.startsWith("items-") then return "align-items" end
-    if u.startsWith("self-") then return "align-self" end
-    if u.startsWith("place-content-") then return "place-content" end
-    if u.startsWith("place-items-") then return "place-items" end
-    if u.startsWith("place-self-") then return "place-self" end
-    if u == "content-normal" or u == "content-center" or u == "content-start" or
-       u == "content-end" or u == "content-between" or u == "content-around" or
-       u == "content-evenly" or u == "content-baseline" or u == "content-stretch" then
-        return "align-content"
-    end
-    -- Typography
-    if u.startsWith("text-") then
-        return classifyTextUtil(u.slice(5, u.len()))
-    end
-    if u.startsWith("font-") then
-        rest = u.slice(5, u.len())
-        if isFontWeightVal(rest) then return "font-weight" end
-        if isFontFamilyVal(rest) then return "font-family" end
-        return "font-family"
-    end
-    if u.startsWith("leading-") then return "leading" end
-    if u.startsWith("tracking-") then return "tracking" end
-    if u.startsWith("whitespace-") then return "whitespace" end
-    if u == "break-normal" or u == "break-words" or u == "break-all" or u == "break-keep" then
-        return "word-break"
-    end
-    if u.startsWith("underline-offset-") then return "underline-offset" end
-    if u.startsWith("decoration-") then
-        rest = u.slice(11, u.len())
-        if rest == "solid" or rest == "double" or rest == "dotted" or rest == "dashed" or rest == "wavy" then
-            return "decoration-style"
-        end
-        if rest == "auto" or rest == "from-font" or rest == "0" or rest == "1" or
-           rest == "2" or rest == "4" or rest == "8" or isArbitraryLength(rest) then
-            return "decoration-thickness"
-        end
-        return "decoration-color"
-    end
-    if u.startsWith("align-") then return "vertical-align" end
-    -- Background
-    if u.startsWith("bg-") then
-        return classifyBgUtil(u.slice(3, u.len()))
-    end
-    if u.startsWith("from-") then return "grad-from" end
-    if u.startsWith("via-") then return "grad-via" end
-    if u.startsWith("to-") then return "grad-to" end
-    -- Rounded
-    if u.startsWith("rounded-") then
-        return classifyRoundedUtil(u.slice(8, u.len()))
-    end
-    -- Border
-    if u.startsWith("border-") then
-        return classifyBorderUtil(u.slice(7, u.len()))
-    end
-    -- Ring
-    if u.startsWith("ring-offset-") then
-        rest = u.slice(12, u.len())
-        if isRingWidthVal(rest) then return "ring-offset-w" end
-        return "ring-offset-color"
-    end
-    if u.startsWith("ring-") then
-        rest = u.slice(5, u.len())
-        if isRingWidthVal(rest) then return "ring-w" end
-        return "ring-color"
-    end
-    -- Outline
-    if u.startsWith("outline-offset-") then return "outline-offset" end
-    if u.startsWith("outline-") then
-        rest = u.slice(8, u.len())
-        if isRingWidthVal(rest) then return "outline-w" end
-        return "outline-color"
-    end
-    -- Shadow
-    if u.startsWith("shadow-") then
-        rest = u.slice(7, u.len())
-        if isShadowSizeVal(rest) then return "shadow" end
-        return "shadow-color"
-    end
-    -- Effects, Transitions, Transforms, Interactivity
-    if u.startsWith("opacity-") then return "opacity" end
-    if u.startsWith("transition-") then return "transition" end
-    if u.startsWith("duration-") then return "duration" end
-    if u.startsWith("ease-") then return "ease" end
-    if u.startsWith("delay-") then return "delay" end
-    if u.startsWith("animate-") then return "animate" end
-    if u.startsWith("scale-x-") then return "scale-x" end
-    if u.startsWith("scale-y-") then return "scale-y" end
-    if u.startsWith("scale-") then return "scale" end
-    if u.startsWith("rotate-") then return "rotate" end
-    if u.startsWith("translate-x-") then return "translate-x" end
-    if u.startsWith("translate-y-") then return "translate-y" end
-    if u.startsWith("skew-x-") then return "skew-x" end
-    if u.startsWith("skew-y-") then return "skew-y" end
-    if u.startsWith("origin-") then return "origin" end
-    if u.startsWith("cursor-") then return "cursor" end
-    if u.startsWith("pointer-events-") then return "pointer-events" end
-    if u == "select-none" or u == "select-text" or u == "select-all" or u == "select-auto" then
-        return "user-select"
-    end
-    if u.startsWith("appearance-") then return "appearance" end
-    if u.startsWith("backdrop-blur-") then return "backdrop-blur" end
-    if u.startsWith("blur-") then return "blur" end
-    if u.startsWith("aspect-") then return "aspect" end
-    if u == "object-contain" or u == "object-cover" or u == "object-fill" or
-       u == "object-none" or u == "object-scale-down" then
-        return "object-fit"
-    end
-    if u.startsWith("object-") then return "object-pos" end
-    if u == "divide-x" or u == "divide-x-0" or u == "divide-x-2" or u == "divide-x-4" or u == "divide-x-8" then
-        return "divide-x"
-    end
-    if u == "divide-y" or u == "divide-y-0" or u == "divide-y-2" or u == "divide-y-4" or u == "divide-y-8" then
-        return "divide-y"
-    end
-    if u == "divide-solid" or u == "divide-dashed" or u == "divide-dotted" or
-       u == "divide-double" or u == "divide-none" then
-        return "divide-style"
-    end
-    if u.startsWith("divide-") then return "divide-color" end
-    if u.startsWith("fill-") then return "fill" end
-    if u == "stroke-0" or u == "stroke-1" or u == "stroke-2" then return "stroke-w" end
-    if u.startsWith("stroke-") then return "stroke-color" end
-    if u.startsWith("accent-") then return "accent" end
-    if u.startsWith("caret-") then return "caret" end
-    if u == "scroll-auto" or u == "scroll-smooth" then return "scroll-behavior" end
-    if u.startsWith("will-change-") then return "will-change" end
-    ""
 end
 
 fn overriddenGroups(grp: String) -> List<String>
-    if grp == "p" then
-        return ["p", "px", "py", "pt", "pr", "pb", "pl", "ps", "pe"]
-    end
-    if grp == "px" then return ["px", "pl", "pr"] end
-    if grp == "py" then return ["py", "pt", "pb"] end
-    if grp == "m" then
-        return ["m", "mx", "my", "mt", "mr", "mb", "ml", "ms", "me"]
-    end
-    if grp == "mx" then return ["mx", "ml", "mr"] end
-    if grp == "my" then return ["my", "mt", "mb"] end
-    if grp == "gap" then return ["gap", "gap-x", "gap-y"] end
-    if grp == "size" then return ["size", "w", "h"] end
-    if grp == "inset" then
-        return ["inset", "inset-x", "inset-y", "top", "right", "bottom", "left", "start", "end"]
-    end
-    if grp == "inset-x" then return ["inset-x", "left", "right"] end
-    if grp == "inset-y" then return ["inset-y", "top", "bottom"] end
-    if grp == "overflow" then return ["overflow", "overflow-x", "overflow-y"] end
-    if grp == "overscroll" then return ["overscroll", "overscroll-x", "overscroll-y"] end
-    if grp == "rounded" then
-        return [
+    match grp with
+        "p" then ["p", "px", "py", "pt", "pr", "pb", "pl", "ps", "pe"]
+        "px" then ["px", "pl", "pr"]
+        "py" then ["py", "pt", "pb"]
+        "m" then ["m", "mx", "my", "mt", "mr", "mb", "ml", "ms", "me"]
+        "mx" then ["mx", "ml", "mr"]
+        "my" then ["my", "mt", "mb"]
+        "gap" then ["gap", "gap-x", "gap-y"]
+        "size" then ["size", "w", "h"]
+        "inset" then ["inset", "inset-x", "inset-y", "top", "right", "bottom", "left", "start", "end"]
+        "inset-x" then ["inset-x", "left", "right"]
+        "inset-y" then ["inset-y", "top", "bottom"]
+        "overflow" then ["overflow", "overflow-x", "overflow-y"]
+        "overscroll" then ["overscroll", "overscroll-x", "overscroll-y"]
+        "rounded" then [
             "rounded", "rounded-t", "rounded-r", "rounded-b", "rounded-l",
             "rounded-s", "rounded-e", "rounded-tl", "rounded-tr", "rounded-br",
             "rounded-bl", "rounded-ss", "rounded-se", "rounded-ee", "rounded-es",
         ]
-    end
-    if grp == "rounded-t" then return ["rounded-t", "rounded-tl", "rounded-tr"] end
-    if grp == "rounded-r" then return ["rounded-r", "rounded-tr", "rounded-br"] end
-    if grp == "rounded-b" then return ["rounded-b", "rounded-bl", "rounded-br"] end
-    if grp == "rounded-l" then return ["rounded-l", "rounded-tl", "rounded-bl"] end
-    if grp == "rounded-s" then return ["rounded-s", "rounded-ss", "rounded-es"] end
-    if grp == "rounded-e" then return ["rounded-e", "rounded-se", "rounded-ee"] end
-    if grp == "border-w" then
-        return [
+        "rounded-t" then ["rounded-t", "rounded-tl", "rounded-tr"]
+        "rounded-r" then ["rounded-r", "rounded-tr", "rounded-br"]
+        "rounded-b" then ["rounded-b", "rounded-bl", "rounded-br"]
+        "rounded-l" then ["rounded-l", "rounded-tl", "rounded-bl"]
+        "rounded-s" then ["rounded-s", "rounded-ss", "rounded-es"]
+        "rounded-e" then ["rounded-e", "rounded-se", "rounded-ee"]
+        "border-w" then [
             "border-w", "border-w-x", "border-w-y", "border-w-t", "border-w-r",
             "border-w-b", "border-w-l", "border-w-s", "border-w-e",
         ]
-    end
-    if grp == "border-w-x" then return ["border-w-x", "border-w-l", "border-w-r"] end
-    if grp == "border-w-y" then return ["border-w-y", "border-w-t", "border-w-b"] end
-    if grp == "border-color" then
-        return [
+        "border-w-x" then ["border-w-x", "border-w-l", "border-w-r"]
+        "border-w-y" then ["border-w-y", "border-w-t", "border-w-b"]
+        "border-color" then [
             "border-color", "border-color-x", "border-color-y", "border-color-t",
             "border-color-r", "border-color-b", "border-color-l", "border-color-s",
             "border-color-e",
         ]
+        "border-color-x" then ["border-color-x", "border-color-l", "border-color-r"]
+        "border-color-y" then ["border-color-y", "border-color-t", "border-color-b"]
+        "border-spacing" then ["border-spacing", "border-spacing-x", "border-spacing-y"]
+        "scale" then ["scale", "scale-x", "scale-y"]
+        _ then [grp]
     end
-    if grp == "border-color-x" then return ["border-color-x", "border-color-l", "border-color-r"] end
-    if grp == "border-color-y" then return ["border-color-y", "border-color-t", "border-color-b"] end
-    if grp == "border-spacing" then return ["border-spacing", "border-spacing-x", "border-spacing-y"] end
-    if grp == "scale" then return ["scale", "scale-x", "scale-y"] end
-    [grp]
 end
 
 export fn mergeWith(cfg: UtilityConfig, classes: List<String>) -> String
@@ -769,6 +795,1164 @@ export fn mergeWith(cfg: UtilityConfig, classes: List<String>) -> String
     keptRev.reverse().join(" ")
 end
 
+-- ============================================================================
+-- Target-Specialized JS Fast Conflict Engine (Strictly JS-only via #im.targetFast)
+-- Never invoked on T0 or --target=c; zero top-level #extern initializers;
+-- 100% tree-shaken to 0 B when unused (e.g. static-only #style.compile bundles).
+-- ============================================================================
+
+#extern(js, type: "Int32Array")
+type JsI32Arr
+
+#extern(js, type: "Map")
+type JsMap<k, v>
+
+#extern(js, type: "Array")
+type JsArr<t>
+
+#extern(js, new: "Int32Array", raw: true)
+fn jsNewI32Arr(n: Int) -> JsI32Arr
+end
+
+#extern(js, index_get: true, raw: true, range: "i32")
+fn jsI32Get(a: JsI32Arr, i: Int) -> Int
+end
+
+#extern(js, index_set: true, raw: true)
+fn jsI32Set(a: JsI32Arr, i: Int, v: Int)
+end
+
+#extern(js, method: "fill", raw: true)
+fn jsI32Fill(a: JsI32Arr, v: Int) -> JsI32Arr
+end
+
+#extern(js, new: "Map", raw: true)
+fn jsNewMap<k, v>() -> JsMap<k, v>
+end
+
+#extern(js, get: "size", raw: true, range: "u32")
+fn jsMapSize<k, v>(mp: JsMap<k, v>) -> Int
+end
+
+#extern(js, method: "get", raw: true)
+fn jsMapGet<k, v>(mp: JsMap<k, v>, key: k) -> Option<v>
+end
+
+#extern(js, method: "set", raw: true)
+fn jsMapSet<k, v>(mp: JsMap<k, v>, key: k, val: v) -> JsMap<k, v>
+end
+
+#extern(js, method: "clear", raw: true)
+fn jsMapClear<k, v>(mp: JsMap<k, v>)
+end
+
+#extern(js, new: "Array", raw: true)
+fn jsNewArr<t>() -> JsArr<t>
+end
+
+#extern(js, index_get: true, raw: true)
+fn jsArrGet<t>(a: JsArr<t>, i: Int) -> t
+end
+
+#extern(js, index_set: true, raw: true)
+fn jsArrSet<t>(a: JsArr<t>, i: Int, v: t)
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+fn jsListLen<t>(xs: List<t>) -> Int
+end
+
+#extern(js, index_get: true, raw: true)
+fn jsListAt<t>(xs: List<t>, i: Int) -> t
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+fn jsStrLen(s: String) -> Int
+end
+
+#extern(js, method: "charCodeAt", raw: true, range: "u32")
+fn jsCharAt(s: String, i: Int) -> Int
+end
+
+#extern(js, method: "slice", raw: true)
+fn jsStrSlice(s: String, start: Int, endIdx: Int) -> String
+end
+
+#extern(js, method: "slice", raw: true)
+fn jsStrSliceFrom(s: String, start: Int) -> String
+end
+
+#extern(js, method: "indexOf", raw: true, range: "i32")
+fn jsStrIndexOf(s: String, sub: String) -> Int
+end
+
+#extern(js, method: "startsWith", raw: true)
+fn jsStrStartsWith(s: String, sub: String) -> Bool
+end
+
+#extern(js, method: "endsWith", raw: true)
+fn jsStrEndsWith(s: String, sub: String) -> Bool
+end
+
+struct JsModTokInfo
+    gid: Int
+    scope: String
+    isBase: Bool
+    isImpOnly: Bool
+end
+
+struct JsMergeState
+    ints: JsI32Arr
+    seenBase: JsI32Arr
+    seenImp: JsI32Arr
+    modSeen: JsMap<String, JsI32Arr>
+    tokCache: JsMap<String, Int>
+    modTokCache: JsMap<String, JsModTokInfo>
+    cache2: JsMap<String, JsMap<String, String>>
+    outBuf: JsArr<String>
+    customBuf: JsArr<String>
+    modBuf: JsArr<String>
+end
+
+jsMergeStateRef: Ref<Option<JsMergeState>> = Ref.new(None)
+
+fn getJsMergeState() -> JsMergeState
+    match jsMergeStateRef.get() with
+        Some(st) then st
+        None then
+            st = JsMergeState {
+                ints: jsNewI32Arr(4),
+                seenBase: jsNewI32Arr(256),
+                seenImp: jsNewI32Arr(256),
+                modSeen: jsNewMap(),
+                tokCache: jsNewMap(),
+                modTokCache: jsNewMap(),
+                cache2: jsNewMap(),
+                outBuf: jsNewArr(),
+                customBuf: jsNewArr(),
+                modBuf: jsNewArr(),
+            }
+            jsMergeStateRef.set(Some(st))
+            st
+    end
+end
+
+fn jsIsAllDigits(s: String) -> Bool
+    n = jsStrLen(s)
+    if n == 0 then
+        return false
+    end
+    i = 0
+    while i < n do
+        c = jsCharAt(s, i)
+        if c < 48 or c > 57 then
+            return false
+        end
+        i = i + 1
+    end
+    true
+end
+
+fn jsIsArbitrary(s: String) -> Bool
+    n = jsStrLen(s)
+    n >= 3 and jsCharAt(s, 0) == 91 and jsCharAt(s, n - 1) == 93
+end
+
+fn jsIsArbitraryColor(s: String) -> Bool
+    if not jsIsArbitrary(s) then
+        return false
+    end
+    inner = jsStrSlice(s, 1, jsStrLen(s) - 1)
+    c0 = jsCharAt(inner, 0)
+    if c0 == 35 then return true end
+    if c0 == 114 then return jsStrStartsWith(inner, "rgb(") or jsStrStartsWith(inner, "rgba(") end
+    if c0 == 104 then return jsStrStartsWith(inner, "hsl(") or jsStrStartsWith(inner, "hsla(") end
+    if c0 == 111 then return jsStrStartsWith(inner, "oklch(") or jsStrStartsWith(inner, "oklab(") end
+    if c0 == 108 then return jsStrStartsWith(inner, "lab(") or jsStrStartsWith(inner, "lch(") end
+    if c0 == 99 then return jsStrStartsWith(inner, "color:") or jsStrStartsWith(inner, "color(") end
+    false
+end
+
+fn jsIsArbitraryLength(s: String) -> Bool
+    if not jsIsArbitrary(s) then
+        return false
+    end
+    inner = jsStrSlice(s, 1, jsStrLen(s) - 1)
+    if inner == "0" then
+        return true
+    end
+    if jsStrStartsWith(inner, "length:") or jsStrStartsWith(inner, "percentage:") or
+       jsStrStartsWith(inner, "calc(") or jsStrStartsWith(inner, "clamp(") or
+       jsStrStartsWith(inner, "min(") or jsStrStartsWith(inner, "max(") then
+        return true
+    end
+    jsStrEndsWith(inner, "px") or jsStrEndsWith(inner, "rem") or jsStrEndsWith(inner, "em") or
+    jsStrEndsWith(inner, "vw") or jsStrEndsWith(inner, "vh") or jsStrEndsWith(inner, "%") or
+    jsStrEndsWith(inner, "pt") or jsStrEndsWith(inner, "ch") or jsStrEndsWith(inner, "ex") or
+    jsStrEndsWith(inner, "svh") or jsStrEndsWith(inner, "dvh") or jsStrEndsWith(inner, "lvh") or
+    jsStrEndsWith(inner, "cqw") or jsStrEndsWith(inner, "cqh")
+end
+
+fn jsIsWidthVal(v: String) -> Bool
+    if jsStrLen(v) == 1 then
+        c = jsCharAt(v, 0)
+        return c == 48 or c == 49 or c == 50 or c == 52 or c == 56
+    end
+    jsIsArbitraryLength(v)
+end
+
+fn jsIsTextSizeVal(v: String) -> Bool
+    slash = jsStrIndexOf(v, "/")
+    base = if slash >= 0 then jsStrSlice(v, 0, slash) else v end
+    if base == "xs" or base == "sm" or base == "base" or base == "lg" or base == "xl" or
+       base == "2xl" or base == "3xl" or base == "4xl" or base == "5xl" or
+       base == "6xl" or base == "7xl" or base == "8xl" or base == "9xl" then
+        return true
+    end
+    jsIsArbitraryLength(base)
+end
+
+fn jsIsFontWeightVal(v: String) -> Bool
+    if v == "thin" or v == "extralight" or v == "light" or v == "normal" or
+       v == "medium" or v == "semibold" or v == "bold" or v == "extrabold" or v == "black" then
+        return true
+    end
+    if jsIsArbitrary(v) then
+        inner = jsStrSlice(v, 1, jsStrLen(v) - 1)
+        return jsIsAllDigits(inner) or jsStrStartsWith(inner, "number:")
+    end
+    false
+end
+
+fn jsIsShadowSizeVal(v: String) -> Bool
+    if v == "none" or v == "2xs" or v == "xs" or v == "sm" or v == "md" or
+       v == "lg" or v == "xl" or v == "2xl" or v == "inner" then
+        return true
+    end
+    if jsIsArbitrary(v) then
+        return not jsIsArbitraryColor(v)
+    end
+    false
+end
+
+fn jsClassifyText(rest: String) -> Int
+    if rest == "left" or rest == "center" or rest == "right" or rest == "justify" or
+       rest == "start" or rest == "end" then
+        return 127
+    end
+    if rest == "wrap" or rest == "nowrap" or rest == "balance" or rest == "pretty" then
+        return 128
+    end
+    if rest == "ellipsis" or rest == "clip" then
+        return 98
+    end
+    if jsIsTextSizeVal(rest) then
+        return 129
+    end
+    130
+end
+
+fn jsClassifyBg(rest: String) -> Int
+    if rest == "fixed" or rest == "local" or rest == "scroll" then return 143 end
+    if jsStrStartsWith(rest, "clip-") then return 144 end
+    if jsStrStartsWith(rest, "origin-") then return 145 end
+    if rest == "bottom" or rest == "center" or rest == "left" or rest == "left-bottom" or
+       rest == "left-top" or rest == "right" or rest == "right-bottom" or
+       rest == "right-top" or rest == "top" then
+        return 146
+    end
+    if rest == "repeat" or rest == "no-repeat" or rest == "repeat-x" or
+       rest == "repeat-y" or rest == "repeat-round" or rest == "repeat-space" then
+        return 147
+    end
+    if rest == "auto" or rest == "cover" or rest == "contain" then return 148 end
+    if rest == "none" or jsStrStartsWith(rest, "gradient-to-") or jsStrStartsWith(rest, "linear-") or
+       jsStrStartsWith(rest, "radial-") or jsStrStartsWith(rest, "conic-") or jsStrStartsWith(rest, "[url(") then
+        return 149
+    end
+    150
+end
+
+fn jsRoundedDirGid(d: String) -> Int
+    dlen = jsStrLen(d)
+    if dlen == 1 then
+        match jsCharAt(d, 0) with
+            116 then 50 -- t
+            114 then 51 -- r
+            98 then 52  -- b
+            108 then 53 -- l
+            115 then 54 -- s
+            101 then 55 -- e
+            _ then 0
+        end
+    else if dlen == 2 then
+        if d == "tl" then 56
+        else if d == "tr" then 57
+        else if d == "br" then 58
+        else if d == "bl" then 59
+        else if d == "ss" then 60
+        else if d == "se" then 61
+        else if d == "ee" then 62
+        else if d == "es" then 63
+        else 0
+        end
+    else
+        0
+    end
+end
+
+fn jsClassifyRounded(rest: String) -> Int
+    g = jsRoundedDirGid(rest)
+    if g > 0 then
+        return g
+    end
+    dash = jsStrIndexOf(rest, "-")
+    if dash == 1 or dash == 2 then
+        g2 = jsRoundedDirGid(jsStrSlice(rest, 0, dash))
+        if g2 > 0 then
+            return g2
+        end
+    end
+    49
+end
+
+fn jsBorderDirIdx(ch: Int) -> Int
+    match ch with
+        120 then 1 -- x
+        121 then 2 -- y
+        116 then 3 -- t
+        114 then 4 -- r
+        98 then 5  -- b
+        108 then 6 -- l
+        115 then 7 -- s
+        101 then 8 -- e
+        _ then 0
+    end
+end
+
+fn jsClassifyBorder(rest: String) -> Int
+    if rest == "solid" or rest == "dashed" or rest == "dotted" or rest == "double" or
+       rest == "hidden" or rest == "none" then
+        return 82
+    end
+    if rest == "collapse" or rest == "separate" then
+        return 83
+    end
+    rlen = jsStrLen(rest)
+    if rlen == 1 then
+        di = jsBorderDirIdx(jsCharAt(rest, 0))
+        if di > 0 then
+            return 64 + di
+        end
+        return if jsIsWidthVal(rest) then 64 else 73 end
+    end
+    if jsCharAt(rest, 0) == 115 and jsStrStartsWith(rest, "spacing-") then
+        if jsStrStartsWith(rest, "spacing-x-") then return 85 end
+        if jsStrStartsWith(rest, "spacing-y-") then return 86 end
+        return 84
+    end
+    if rlen > 2 and jsCharAt(rest, 1) == 45 then
+        di = jsBorderDirIdx(jsCharAt(rest, 0))
+        if di > 0 then
+            val = jsStrSliceFrom(rest, 2)
+            return if jsIsWidthVal(val) then 64 + di else 73 + di end
+        end
+    end
+    if jsIsWidthVal(rest) then 64 else 73 end
+end
+
+-- First-char switch classifier: returns integer conflict group ID (0 = custom/unknown, 1..197 = exact group)
+fn jsClassifyUtil(u: String) -> Int
+    ulen = jsStrLen(u)
+    if ulen == 0 then
+        return 0
+    end
+    c0 = jsCharAt(u, 0)
+    match c0 with
+        97 then -- 'a'
+            if u == "absolute" then return 91 end
+            if jsStrStartsWith(u, "align-") then return 141 end
+            if jsStrStartsWith(u, "animate-") then return 170 end
+            if jsStrStartsWith(u, "aspect-") then return 183 end
+            if jsStrStartsWith(u, "accent-") then return 193 end
+            if jsStrStartsWith(u, "appearance-") then return 180 end
+            if jsStrStartsWith(u, "auto-cols-") then return 116 end
+            if jsStrStartsWith(u, "auto-rows-") then return 117 end
+            0
+        98 then -- 'b'
+            if ulen >= 3 and jsCharAt(u, 1) == 103 and jsCharAt(u, 2) == 45 then
+                return jsClassifyBg(jsStrSliceFrom(u, 3))
+            end
+            if u == "border" then return 64 end
+            if jsStrStartsWith(u, "border-") then
+                return jsClassifyBorder(jsStrSliceFrom(u, 7))
+            end
+            if u == "block" then return 90 end
+            if jsStrStartsWith(u, "bottom-") then return 38 end
+            if jsStrStartsWith(u, "basis-") then return 105 end
+            if u == "blur" or jsStrStartsWith(u, "blur-") then return 181 end
+            if u == "backdrop-blur" or jsStrStartsWith(u, "backdrop-blur-") then return 182 end
+            if u == "box-border" or u == "box-content" then return 94 end
+            if u == "break-normal" or u == "break-words" or u == "break-all" or u == "break-keep" then
+                return 136
+            end
+            0
+        99 then -- 'c'
+            if jsStrStartsWith(u, "cursor-") then return 177 end
+            if jsStrStartsWith(u, "col-span-") or u == "col-auto" then return 112 end
+            if jsStrStartsWith(u, "col-start-") then return 110 end
+            if jsStrStartsWith(u, "col-end-") then return 111 end
+            if u == "contents" then return 90 end
+            if u == "collapse" then return 92 end
+            if u == "capitalize" then return 97 end
+            if jsStrStartsWith(u, "caret-") then return 194 end
+            if u == "content-normal" or u == "content-center" or u == "content-start" or
+               u == "content-end" or u == "content-between" or u == "content-around" or
+               u == "content-evenly" or u == "content-baseline" or u == "content-stretch" then
+                return 126
+            end
+            0
+        100 then -- 'd'
+            if ulen < 2 then return 0 end
+            c1 = jsCharAt(u, 1)
+            if c1 == 117 then -- 'u': duration-
+                return if jsStrStartsWith(u, "duration-") then 167 else 0 end
+            end
+            if c1 == 101 then -- 'e': delay-, decoration-
+                if jsStrStartsWith(u, "delay-") then return 169 end
+                if jsStrStartsWith(u, "decoration-") then
+                    rest = jsStrSliceFrom(u, 11)
+                    if rest == "solid" or rest == "double" or rest == "dotted" or rest == "dashed" or rest == "wavy" then
+                        return 138
+                    end
+                    if rest == "auto" or rest == "from-font" or jsIsWidthVal(rest) then
+                        return 139
+                    end
+                    return 140
+                end
+                return 0
+            end
+            if c1 == 105 then -- 'i': divide-*
+                if u == "divide-x" or u == "divide-x-0" or u == "divide-x-2" or u == "divide-x-4" or u == "divide-x-8" then
+                    return 186
+                end
+                if u == "divide-y" or u == "divide-y-0" or u == "divide-y-2" or u == "divide-y-4" or u == "divide-y-8" then
+                    return 187
+                end
+                if u == "divide-solid" or u == "divide-dashed" or u == "divide-dotted" or
+                   u == "divide-double" or u == "divide-none" then
+                    return 188
+                end
+                if jsStrStartsWith(u, "divide-") then return 189 end
+            end
+            0
+        101 then -- 'e'
+            if jsStrStartsWith(u, "end-") then return 41 end
+            if jsStrStartsWith(u, "ease-") then return 168 end
+            0
+        102 then -- 'f'
+            if u == "flex" or u == "flow-root" then return 90 end
+            if u == "fixed" then return 91 end
+            if jsStrStartsWith(u, "font-") then
+                return if jsIsFontWeightVal(jsStrSliceFrom(u, 5)) then 131 else 132 end
+            end
+            if jsStrStartsWith(u, "flex-") then
+                if u == "flex-row" or u == "flex-row-reverse" or u == "flex-col" or u == "flex-col-reverse" then
+                    return 100
+                end
+                if u == "flex-wrap" or u == "flex-wrap-reverse" or u == "flex-nowrap" then
+                    return 101
+                end
+                if u == "flex-grow" or jsStrStartsWith(u, "flex-grow-") then return 102 end
+                if u == "flex-shrink" or jsStrStartsWith(u, "flex-shrink-") then return 103 end
+                return 104
+            end
+            if jsStrStartsWith(u, "from-") then return 151 end
+            if jsStrStartsWith(u, "fill-") then return 190 end
+            0
+        103 then -- 'g'
+            if jsStrStartsWith(u, "gap-") then
+                if jsStrStartsWith(u, "gap-x-") then return 24 end
+                if jsStrStartsWith(u, "gap-y-") then return 25 end
+                return 23
+            end
+            if u == "grid" then return 90 end
+            if jsStrStartsWith(u, "grid-cols-") then return 107 end
+            if jsStrStartsWith(u, "grid-rows-") then return 108 end
+            if jsStrStartsWith(u, "grid-flow-") then return 109 end
+            if u == "grow" or jsStrStartsWith(u, "grow-") then return 102 end
+            0
+        104 then -- 'h'
+            if ulen >= 2 and jsCharAt(u, 1) == 45 then return 30 end
+            if u == "hidden" then return 90 end
+            0
+        105 then -- 'i'
+            if jsStrStartsWith(u, "items-") then return 121 end
+            if u == "inline-flex" or u == "inline" or u == "inline-block" or
+               u == "inline-grid" or u == "inline-table" then
+                return 90
+            end
+            if jsStrStartsWith(u, "inset-") then
+                if jsStrStartsWith(u, "inset-x-") then return 34 end
+                if jsStrStartsWith(u, "inset-y-") then return 35 end
+                return 33
+            end
+            if u == "invisible" then return 92 end
+            if u == "italic" then return 95 end
+            if u == "isolate" or u == "isolation-auto" then return 93 end
+            0
+        106 then -- 'j'
+            if jsStrStartsWith(u, "justify-") then
+                if jsStrStartsWith(u, "justify-items-") then return 118 end
+                if jsStrStartsWith(u, "justify-self-") then return 119 end
+                return 120
+            end
+            0
+        108 then -- 'l'
+            if jsStrStartsWith(u, "leading-") then return 133 end
+            if jsStrStartsWith(u, "left-") then return 39 end
+            if u == "line-through" then return 96 end
+            if u == "lowercase" then return 97 end
+            if u == "list-item" then return 90 end
+            if u == "lining-nums" then return 142 end
+            0
+        109 then -- 'm'
+            if ulen >= 2 then
+                c1 = jsCharAt(u, 1)
+                if c1 == 45 then return 10 end -- m-
+                if ulen >= 3 and jsCharAt(u, 2) == 45 then
+                    match c1 with
+                        120 then return 11 -- mx-
+                        121 then return 12 -- my-
+                        116 then return 13 -- mt-
+                        114 then return 14 -- mr-
+                        98 then return 15  -- mb-
+                        108 then return 16 -- ml-
+                        115 then return 17 -- ms-
+                        101 then return 18 -- me-
+                        _ then ()
+                    end
+                end
+                if jsStrStartsWith(u, "max-w-") then return 29 end
+                if jsStrStartsWith(u, "min-w-") then return 28 end
+                if jsStrStartsWith(u, "max-h-") then return 32 end
+                if jsStrStartsWith(u, "min-h-") then return 31 end
+            end
+            0
+        110 then -- 'n'
+            if u == "not-italic" then return 95 end
+            if u == "no-underline" then return 96 end
+            if u == "normal-case" then return 97 end
+            if u == "not-sr-only" then return 99 end
+            if u == "normal-nums" then return 142 end
+            0
+        111 then -- 'o'
+            if jsStrStartsWith(u, "overflow-") then
+                if jsStrStartsWith(u, "overflow-x-") then return 44 end
+                if jsStrStartsWith(u, "overflow-y-") then return 45 end
+                return 43
+            end
+            if jsStrStartsWith(u, "opacity-") then return 165 end
+            if u == "outline" or u == "outline-none" or u == "outline-dashed" or
+               u == "outline-dotted" or u == "outline-double" then
+                return 159
+            end
+            if jsStrStartsWith(u, "outline-offset-") then return 160 end
+            if jsStrStartsWith(u, "outline-") then
+                return if jsIsWidthVal(jsStrSliceFrom(u, 8)) then 161 else 162 end
+            end
+            if jsStrStartsWith(u, "overscroll-") then
+                if jsStrStartsWith(u, "overscroll-x-") then return 47 end
+                if jsStrStartsWith(u, "overscroll-y-") then return 48 end
+                return 46
+            end
+            if jsStrStartsWith(u, "order-") then return 106 end
+            if jsStrStartsWith(u, "origin-") then return 176 end
+            if u == "object-contain" or u == "object-cover" or u == "object-fill" or
+               u == "object-none" or u == "object-scale-down" then
+                return 184
+            end
+            if jsStrStartsWith(u, "object-") then return 185 end
+            if u == "overline" then return 96 end
+            if u == "oldstyle-nums" then return 142 end
+            0
+        112 then -- 'p'
+            if ulen >= 2 then
+                c1 = jsCharAt(u, 1)
+                if c1 == 45 then return 1 end -- p-
+                if ulen >= 3 and jsCharAt(u, 2) == 45 then
+                    match c1 with
+                        120 then return 2 -- px-
+                        121 then return 3 -- py-
+                        116 then return 4 -- pt-
+                        114 then return 5 -- pr-
+                        98 then return 6  -- pb-
+                        108 then return 7 -- pl-
+                        115 then return 8 -- ps-
+                        101 then return 9 -- pe-
+                        _ then ()
+                    end
+                end
+                if jsStrStartsWith(u, "pointer-events-") then return 178 end
+                if jsStrStartsWith(u, "place-content-") then return 123 end
+                if jsStrStartsWith(u, "place-items-") then return 124 end
+                if jsStrStartsWith(u, "place-self-") then return 125 end
+                if u == "proportional-nums" then return 142 end
+            end
+            0
+        114 then -- 'r'
+            if u == "rounded" then return 49 end
+            if jsStrStartsWith(u, "rounded-") then
+                return jsClassifyRounded(jsStrSliceFrom(u, 8))
+            end
+            if u == "relative" then return 91 end
+            if u == "ring" then return 154 end
+            if u == "ring-inset" then return 158 end
+            if jsStrStartsWith(u, "ring-offset-") then
+                return if jsIsWidthVal(jsStrSliceFrom(u, 12)) then 156 else 157 end
+            end
+            if jsStrStartsWith(u, "ring-") then
+                return if jsIsWidthVal(jsStrSliceFrom(u, 5)) then 154 else 155 end
+            end
+            if jsStrStartsWith(u, "right-") then return 37 end
+            if jsStrStartsWith(u, "rotate-") then return 171 end
+            if jsStrStartsWith(u, "row-span-") or u == "row-auto" then return 115 end
+            if jsStrStartsWith(u, "row-start-") then return 113 end
+            if jsStrStartsWith(u, "row-end-") then return 114 end
+            if u == "resize" or u == "resize-none" or u == "resize-y" or u == "resize-x" then
+                return 197
+            end
+            0
+        115 then -- 's'
+            if u == "shadow" then return 163 end
+            if jsStrStartsWith(u, "shadow-") then
+                return if jsIsShadowSizeVal(jsStrSliceFrom(u, 7)) then 163 else 164 end
+            end
+            if jsStrStartsWith(u, "size-") then return 26 end
+            if u == "shrink" or jsStrStartsWith(u, "shrink-") then return 103 end
+            if u == "static" or u == "sticky" then return 91 end
+            if u == "sr-only" then return 99 end
+            if jsStrStartsWith(u, "self-") then return 122 end
+            if jsStrStartsWith(u, "scale-") then
+                if jsStrStartsWith(u, "scale-x-") then return 88 end
+                if jsStrStartsWith(u, "scale-y-") then return 89 end
+                return 87
+            end
+            if u == "space-x-reverse" then return 19 end
+            if u == "space-y-reverse" then return 20 end
+            if jsStrStartsWith(u, "space-x-") then return 21 end
+            if jsStrStartsWith(u, "space-y-") then return 22 end
+            if jsStrStartsWith(u, "start-") then return 40 end
+            if u == "select-none" or u == "select-text" or u == "select-all" or u == "select-auto" then
+                return 179
+            end
+            if jsStrStartsWith(u, "skew-x-") then return 174 end
+            if jsStrStartsWith(u, "skew-y-") then return 175 end
+            if u == "stroke-0" or u == "stroke-1" or u == "stroke-2" then return 191 end
+            if jsStrStartsWith(u, "stroke-") then return 192 end
+            if u == "scroll-auto" or u == "scroll-smooth" then return 195 end
+            0
+        116 then -- 't'
+            if jsStrStartsWith(u, "text-") then
+                return jsClassifyText(jsStrSliceFrom(u, 5))
+            end
+            if u == "transition" or jsStrStartsWith(u, "transition-") then return 166 end
+            if jsStrStartsWith(u, "top-") then return 36 end
+            if jsStrStartsWith(u, "tracking-") then return 134 end
+            if jsStrStartsWith(u, "translate-x-") then return 172 end
+            if jsStrStartsWith(u, "translate-y-") then return 173 end
+            if jsStrStartsWith(u, "to-") then return 153 end
+            if u == "truncate" then return 98 end
+            if u == "tabular-nums" then return 142 end
+            if u == "table" or u == "table-caption" or u == "table-cell" or u == "table-column" or
+               u == "table-column-group" or u == "table-footer-group" or u == "table-header-group" or
+               u == "table-row-group" or u == "table-row" then
+                return 90
+            end
+            0
+        117 then -- 'u'
+            if u == "underline" then return 96 end
+            if u == "uppercase" then return 97 end
+            if jsStrStartsWith(u, "underline-offset-") then return 137 end
+            0
+        118 then -- 'v'
+            if u == "visible" then return 92 end
+            if jsStrStartsWith(u, "via-") then return 152 end
+            0
+        119 then -- 'w'
+            if ulen >= 2 and jsCharAt(u, 1) == 45 then return 27 end
+            if jsStrStartsWith(u, "whitespace-") then return 135 end
+            if jsStrStartsWith(u, "will-change-") then return 196 end
+            0
+        122 then -- 'z'
+            if ulen >= 2 and jsCharAt(u, 1) == 45 then return 42 end
+            0
+        _ then 0
+    end
+end
+
+fn jsMarkOverrides(seen: JsI32Arr, gid: Int, gen: Int)
+    jsI32Set(seen, gid, gen)
+    if gid <= 87 then
+        match gid with
+            1 then -- p
+                jsI32Set(seen, 2, gen)
+                jsI32Set(seen, 3, gen)
+                jsI32Set(seen, 4, gen)
+                jsI32Set(seen, 5, gen)
+                jsI32Set(seen, 6, gen)
+                jsI32Set(seen, 7, gen)
+                jsI32Set(seen, 8, gen)
+                jsI32Set(seen, 9, gen)
+            2 then -- px
+                jsI32Set(seen, 5, gen)
+                jsI32Set(seen, 7, gen)
+            3 then -- py
+                jsI32Set(seen, 4, gen)
+                jsI32Set(seen, 6, gen)
+            10 then -- m
+                jsI32Set(seen, 11, gen)
+                jsI32Set(seen, 12, gen)
+                jsI32Set(seen, 13, gen)
+                jsI32Set(seen, 14, gen)
+                jsI32Set(seen, 15, gen)
+                jsI32Set(seen, 16, gen)
+                jsI32Set(seen, 17, gen)
+                jsI32Set(seen, 18, gen)
+            11 then -- mx
+                jsI32Set(seen, 14, gen)
+                jsI32Set(seen, 16, gen)
+            12 then -- my
+                jsI32Set(seen, 13, gen)
+                jsI32Set(seen, 15, gen)
+            23 then -- gap
+                jsI32Set(seen, 24, gen)
+                jsI32Set(seen, 25, gen)
+            26 then -- size
+                jsI32Set(seen, 27, gen)
+                jsI32Set(seen, 30, gen)
+            33 then -- inset
+                jsI32Set(seen, 34, gen)
+                jsI32Set(seen, 35, gen)
+                jsI32Set(seen, 36, gen)
+                jsI32Set(seen, 37, gen)
+                jsI32Set(seen, 38, gen)
+                jsI32Set(seen, 39, gen)
+                jsI32Set(seen, 40, gen)
+                jsI32Set(seen, 41, gen)
+            34 then -- inset-x
+                jsI32Set(seen, 37, gen)
+                jsI32Set(seen, 39, gen)
+            35 then -- inset-y
+                jsI32Set(seen, 36, gen)
+                jsI32Set(seen, 38, gen)
+            43 then -- overflow
+                jsI32Set(seen, 44, gen)
+                jsI32Set(seen, 45, gen)
+            46 then -- overscroll
+                jsI32Set(seen, 47, gen)
+                jsI32Set(seen, 48, gen)
+            49 then -- rounded
+                jsI32Set(seen, 50, gen)
+                jsI32Set(seen, 51, gen)
+                jsI32Set(seen, 52, gen)
+                jsI32Set(seen, 53, gen)
+                jsI32Set(seen, 54, gen)
+                jsI32Set(seen, 55, gen)
+                jsI32Set(seen, 56, gen)
+                jsI32Set(seen, 57, gen)
+                jsI32Set(seen, 58, gen)
+                jsI32Set(seen, 59, gen)
+                jsI32Set(seen, 60, gen)
+                jsI32Set(seen, 61, gen)
+                jsI32Set(seen, 62, gen)
+                jsI32Set(seen, 63, gen)
+            50 then -- rounded-t
+                jsI32Set(seen, 56, gen)
+                jsI32Set(seen, 57, gen)
+            51 then -- rounded-r
+                jsI32Set(seen, 57, gen)
+                jsI32Set(seen, 58, gen)
+            52 then -- rounded-b
+                jsI32Set(seen, 58, gen)
+                jsI32Set(seen, 59, gen)
+            53 then -- rounded-l
+                jsI32Set(seen, 56, gen)
+                jsI32Set(seen, 59, gen)
+            54 then -- rounded-s
+                jsI32Set(seen, 60, gen)
+                jsI32Set(seen, 63, gen)
+            55 then -- rounded-e
+                jsI32Set(seen, 61, gen)
+                jsI32Set(seen, 62, gen)
+            64 then -- border-w
+                jsI32Set(seen, 65, gen)
+                jsI32Set(seen, 66, gen)
+                jsI32Set(seen, 67, gen)
+                jsI32Set(seen, 68, gen)
+                jsI32Set(seen, 69, gen)
+                jsI32Set(seen, 70, gen)
+                jsI32Set(seen, 71, gen)
+                jsI32Set(seen, 72, gen)
+            65 then -- border-w-x
+                jsI32Set(seen, 68, gen)
+                jsI32Set(seen, 70, gen)
+            66 then -- border-w-y
+                jsI32Set(seen, 67, gen)
+                jsI32Set(seen, 69, gen)
+            73 then -- border-color
+                jsI32Set(seen, 74, gen)
+                jsI32Set(seen, 75, gen)
+                jsI32Set(seen, 76, gen)
+                jsI32Set(seen, 77, gen)
+                jsI32Set(seen, 78, gen)
+                jsI32Set(seen, 79, gen)
+                jsI32Set(seen, 80, gen)
+                jsI32Set(seen, 81, gen)
+            74 then -- border-color-x
+                jsI32Set(seen, 77, gen)
+                jsI32Set(seen, 79, gen)
+            75 then -- border-color-y
+                jsI32Set(seen, 76, gen)
+                jsI32Set(seen, 78, gen)
+            84 then -- border-spacing
+                jsI32Set(seen, 85, gen)
+                jsI32Set(seen, 86, gen)
+            87 then -- scale
+                jsI32Set(seen, 88, gen)
+                jsI32Set(seen, 89, gen)
+            _ then ()
+        end
+    end
+end
+
+fn jsPushCustomTok(st: JsMergeState, rawTok: String)
+    clen = jsI32Get(st.ints, 2)
+    i = 0
+    while i < clen do
+        if jsArrGet(st.customBuf, i) == rawTok then
+            return ()
+        end
+        i = i + 1
+    end
+    jsArrSet(st.customBuf, clen, rawTok)
+    jsI32Set(st.ints, 2, clen + 1)
+    outLen = jsI32Get(st.ints, 1)
+    jsArrSet(st.outBuf, outLen, rawTok)
+    jsI32Set(st.ints, 1, outLen + 1)
+end
+
+fn jsParseAndClassifyModTok(st: JsMergeState, rawTok: String) -> JsModTokInfo
+    n = jsStrLen(rawTok)
+    depth = 0
+    segStart = 0
+    modCount = 0
+    i = 0
+    while i < n do
+        c = jsCharAt(rawTok, i)
+        if c == 91 or c == 40 then
+            depth = depth + 1
+        else if (c == 93 or c == 41) and depth > 0 then
+            depth = depth - 1
+        else if c == 58 and depth == 0 then
+            if i > segStart then
+                jsArrSet(st.modBuf, modCount, jsStrSlice(rawTok, segStart, i))
+                modCount = modCount + 1
+            end
+            segStart = i + 1
+        end
+        i = i + 1
+    end
+    base = if segStart > 0 then jsStrSliceFrom(rawTok, segStart) else rawTok end
+    important = false
+    blen = jsStrLen(base)
+    if blen > 0 and jsCharAt(base, 0) == 33 then
+        important = true
+        base = jsStrSliceFrom(base, 1)
+        blen = blen - 1
+    else if blen > 0 and jsCharAt(base, blen - 1) == 33 then
+        important = true
+        base = jsStrSlice(base, 0, blen - 1)
+        blen = blen - 1
+    end
+    if blen > 0 and jsCharAt(base, 0) == 45 then
+        base = jsStrSliceFrom(base, 1)
+    end
+    gid = jsClassifyUtil(base)
+    if gid == 0 then
+        return JsModTokInfo { gid: 0, scope: "", isBase: true, isImpOnly: false }
+    end
+    if modCount == 0 then
+        return JsModTokInfo { gid: gid, scope: "", isBase: not important, isImpOnly: important }
+    end
+    if modCount == 1 then
+        m0 = jsArrGet(st.modBuf, 0)
+        sc = if important then m0 ++ " !" else m0 end
+        return JsModTokInfo { gid: gid, scope: sc, isBase: false, isImpOnly: false }
+    end
+    if modCount == 2 then
+        m0 = jsArrGet(st.modBuf, 0)
+        m1 = jsArrGet(st.modBuf, 1)
+        mk = if m0 == m1 then
+            m0
+        else if m0 < m1 then
+            m0 ++ ":" ++ m1
+        else
+            m1 ++ ":" ++ m0
+        end
+        sc = if important then mk ++ " !" else mk end
+        return JsModTokInfo { gid: gid, scope: sc, isBase: false, isImpOnly: false }
+    end
+    -- 3+ modifiers: in-place insertion sort on reusable modBuf
+    k = 1
+    while k < modCount do
+        key = jsArrGet(st.modBuf, k)
+        j = k - 1
+        while j >= 0 do
+            cur = jsArrGet(st.modBuf, j)
+            if cur > key then
+                jsArrSet(st.modBuf, j + 1, cur)
+                j = j - 1
+            else
+                break
+            end
+        end
+        jsArrSet(st.modBuf, j + 1, key)
+        k = k + 1
+    end
+    prev = jsArrGet(st.modBuf, 0)
+    mk = prev
+    k = 1
+    while k < modCount do
+        cur = jsArrGet(st.modBuf, k)
+        if cur != prev then
+            mk = mk ++ ":" ++ cur
+            prev = cur
+        end
+        k = k + 1
+    end
+    sc = if important then mk ++ " !" else mk end
+    JsModTokInfo { gid: gid, scope: sc, isBase: false, isImpOnly: false }
+end
+
+fn jsAcceptPlainTok(st: JsMergeState, rawTok: String, gen: Int)
+    gid = match jsMapGet(st.tokCache, rawTok) with
+        Some(g) then g
+        None then
+            util = if jsCharAt(rawTok, 0) == 45 then jsStrSliceFrom(rawTok, 1) else rawTok end
+            g = jsClassifyUtil(util)
+            if g > 0 then
+                if jsMapSize(st.tokCache) >= 1024 then
+                    jsMapClear(st.tokCache)
+                end
+                _ = jsMapSet(st.tokCache, rawTok, g)
+            end
+            g
+    end
+    if gid == 0 then
+        jsPushCustomTok(st, rawTok)
+        return ()
+    end
+    if jsI32Get(st.seenBase, gid) != gen then
+        jsMarkOverrides(st.seenBase, gid, gen)
+        outLen = jsI32Get(st.ints, 1)
+        jsArrSet(st.outBuf, outLen, rawTok)
+        jsI32Set(st.ints, 1, outLen + 1)
+    end
+end
+
+fn jsAcceptModTok(st: JsMergeState, rawTok: String, gen: Int)
+    info = match jsMapGet(st.modTokCache, rawTok) with
+        Some(mi) then mi
+        None then
+            mi = jsParseAndClassifyModTok(st, rawTok)
+            if mi.gid > 0 then
+                if jsMapSize(st.modTokCache) >= 512 then
+                    jsMapClear(st.modTokCache)
+                end
+                _ = jsMapSet(st.modTokCache, rawTok, mi)
+            end
+            mi
+    end
+    if info.gid == 0 then
+        jsPushCustomTok(st, rawTok)
+        return ()
+    end
+    seen = if info.isBase then
+        st.seenBase
+    else if info.isImpOnly then
+        st.seenImp
+    else
+        match jsMapGet(st.modSeen, info.scope) with
+            Some(arr) then arr
+            None then
+                if jsMapSize(st.modSeen) >= 64 then
+                    jsMapClear(st.modSeen)
+                end
+                arr = jsNewI32Arr(256)
+                _ = jsMapSet(st.modSeen, info.scope, arr)
+                arr
+        end
+    end
+    if jsI32Get(seen, info.gid) != gen then
+        jsMarkOverrides(seen, info.gid, gen)
+        outLen = jsI32Get(st.ints, 1)
+        jsArrSet(st.outBuf, outLen, rawTok)
+        jsI32Set(st.ints, 1, outLen + 1)
+    end
+end
+
+fn jsBeginMerge(st: JsMergeState) -> Int
+    gen = jsI32Get(st.ints, 0) + 1
+    if gen > 1000000000 then
+        _ = jsI32Fill(st.seenBase, 0)
+        _ = jsI32Fill(st.seenImp, 0)
+        jsMapClear(st.modSeen)
+        gen = 1
+    end
+    jsI32Set(st.ints, 0, gen)
+    jsI32Set(st.ints, 1, 0)
+    jsI32Set(st.ints, 2, 0)
+    gen
+end
+
+fn jsScanChunkRev(st: JsMergeState, s: String, gen: Int)
+    slen = jsStrLen(s)
+    if slen == 0 then
+        return ()
+    end
+    pos = slen - 1
+    while pos >= 0 do
+        while pos >= 0 do
+            c = jsCharAt(s, pos)
+            if c <= 32 and (c == 32 or c == 9 or c == 10 or c == 13) then
+                pos = pos - 1
+            else
+                break
+            end
+        end
+        if pos < 0 then
+            break
+        end
+        tokEnd = pos + 1
+        hasMod = false
+        while pos >= 0 do
+            c = jsCharAt(s, pos)
+            if c <= 32 and (c == 32 or c == 9 or c == 10 or c == 13) then
+                break
+            end
+            if c == 58 or c == 33 then
+                hasMod = true
+            end
+            pos = pos - 1
+        end
+        tokStart = pos + 1
+        rawTok = if tokStart == 0 and tokEnd == slen then s else jsStrSlice(s, tokStart, tokEnd) end
+        if not hasMod then
+            jsAcceptPlainTok(st, rawTok, gen)
+        else
+            jsAcceptModTok(st, rawTok, gen)
+        end
+    end
+end
+
+fn jsFinishMerge(st: JsMergeState) -> String
+    outLen = jsI32Get(st.ints, 1)
+    if outLen == 0 then
+        return ""
+    end
+    if outLen == 1 then
+        return jsArrGet(st.outBuf, 0)
+    end
+    res = jsArrGet(st.outBuf, outLen - 1)
+    i = outLen - 2
+    while i >= 0 do
+        res = res ++ " " ++ jsArrGet(st.outBuf, i)
+        i = i - 1
+    end
+    res
+end
+
+fn jsSolveTwo(st: JsMergeState, base: String, extra: String) -> String
+    gen = jsBeginMerge(st)
+    jsScanChunkRev(st, extra, gen)
+    jsScanChunkRev(st, base, gen)
+    jsFinishMerge(st)
+end
+
+fn mergeJsFast(classes: List<String>) -> String
+    n = jsListLen(classes)
+    if n == 0 then
+        return ""
+    end
+    st = getJsMergeState()
+    gen = jsBeginMerge(st)
+    k = n - 1
+    while k >= 0 do
+        jsScanChunkRev(st, jsListAt(classes, k), gen)
+        k = k - 1
+    end
+    jsFinishMerge(st)
+end
+
+fn merge2JsFast(base: String, extra: String) -> String
+    if jsStrLen(base) == 0 and jsStrLen(extra) == 0 then
+        return ""
+    end
+    st = getJsMergeState()
+    match jsMapGet(st.cache2, base) with
+        Some(inner) then
+            match jsMapGet(inner, extra) with
+                Some(hit) then return hit
+                None then
+                    res = jsSolveTwo(st, base, extra)
+                    cnt = jsI32Get(st.ints, 3)
+                    if cnt >= 512 then
+                        jsMapClear(st.cache2)
+                        fresh: JsMap<String, String> = jsNewMap()
+                        _ = jsMapSet(fresh, extra, res)
+                        _ = jsMapSet(st.cache2, base, fresh)
+                        jsI32Set(st.ints, 3, 1)
+                    else
+                        _ = jsMapSet(inner, extra, res)
+                        jsI32Set(st.ints, 3, cnt + 1)
+                    end
+                    return res
+            end
+        None then
+            res = jsSolveTwo(st, base, extra)
+            cnt = jsI32Get(st.ints, 3)
+            if cnt >= 512 then
+                jsMapClear(st.cache2)
+                cnt = 0
+            end
+            inner: JsMap<String, String> = jsNewMap()
+            _ = jsMapSet(inner, extra, res)
+            _ = jsMapSet(st.cache2, base, inner)
+            jsI32Set(st.ints, 3, cnt + 1)
+            return res
+    end
+end
+
+-- ============================================================================
+-- Public Entrypoints (Pure EXP on T0/C99; specialized to JS Fast Engine on JS)
+-- ============================================================================
+
+#im.targetFast
 export fn merge(classes: List<String>) -> String
     mergeWith(defaultUtilityConfig(), classes)
+end
+
+#im.targetFast
+export fn merge2(base: String, extra: String) -> String
+    if base.len() == 0 and extra.len() == 0 then
+        return ""
+    end
+    if extra.len() == 0 then
+        return mergeWith(defaultUtilityConfig(), [base])
+    end
+    if base.len() == 0 then
+        return mergeWith(defaultUtilityConfig(), [extra])
+    end
+    mergeWith(defaultUtilityConfig(), [base, extra])
 end

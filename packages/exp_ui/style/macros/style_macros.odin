@@ -25,6 +25,32 @@ entry_style_validate_module :: proc "contextless" (req_ptr, req_len, out_len_ptr
 	return m.wasm_dispatch_entry(req_ptr, req_len, out_len_ptr, handle_style_validate_module)
 }
 
+@(export, link_name = "style_target_fast")
+entry_style_target_fast :: proc "contextless" (req_ptr, req_len, out_len_ptr: u32) -> u32 {
+	return m.wasm_dispatch_entry(req_ptr, req_len, out_len_ptr, handle_style_target_fast)
+}
+
+handle_style_target_fast :: proc(ctx: ^m.Context) {
+	if ctx.phase != .Specialize || !m.target_emit_js(ctx) {
+		return
+	}
+	fv, ok := m.ast_fn_decl(ctx, ctx.target_node)
+	if !ok {
+		return
+	}
+	if fv.name == "merge" {
+		m.set_replacement(
+			ctx,
+			"export fn merge(classes: List<String>) -> String\n    mergeJsFast(classes)\nend\n",
+		)
+	} else if fv.name == "merge2" {
+		m.set_replacement(
+			ctx,
+			"export fn merge2(base: String, extra: String) -> String\n    merge2JsFast(base, extra)\nend\n",
+		)
+	}
+}
+
 // ============================================================================
 // Shared Macro Helpers
 // ============================================================================
@@ -96,6 +122,10 @@ camel_to_kebab :: proc(name: string, alloc := context.allocator) -> string {
 
 is_style_merge_callee :: proc(name: string) -> bool {
 	return name == "merge" || strings.has_suffix(name, ".merge")
+}
+
+is_style_merge2_callee :: proc(name: string) -> bool {
+	return name == "merge2" || strings.has_suffix(name, ".merge2")
 }
 
 is_style_raw_callee :: proc(name: string) -> bool {

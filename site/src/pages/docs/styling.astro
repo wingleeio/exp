@@ -701,24 +701,38 @@ end`;
       <tbody class="divide-y divide-[var(--border-hairline)]">
         <tr>
           <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S1 · Static Button Recipes (150k ops)</td>
-          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.375 ms (2.5 ns/op)</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]">0.377 ms</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]">68.85 ms</td>
-          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>183× faster</strong> than CVA+twMerge; 1.00× vs handwritten; 448 B heap Δ; 380 B gz static bundle (0 B runtime merger).</td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.669 ms (4.5 ns/op)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">0.675 ms</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">133.248 ms</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>199.3× faster</strong> than CVA+twMerge (1.01× vs handwritten); 448 B heap Δ; 380 B gz static bundle (0 B runtime merger).</td>
         </tr>
         <tr>
           <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S2a · Dynamic Variants, No Override (10k ops)</td>
-          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.145 ms (14.5 ns/op)</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]">0.077 ms</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]">5.39 ms</td>
-          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>37.3× faster</strong> than CVA+twMerge; zero-alloc empty-override fast path (81 KB vs 8.2 MB heap Δ).</td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.096 ms (9.6 ns/op)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">0.099 ms</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">9.688 ms</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>101.5× faster</strong> than CVA+twMerge (1.03× vs handwritten); hoisted lookup table + empty-override fast path (464 B vs 8.1 MB heap Δ).</td>
         </tr>
         <tr>
-          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S2b / S3 · Unknown Runtime Overrides</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]">11.5–24.2 µs/op</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]">3.4–6.4 µs/op</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]">0.62–3.9 µs/op</td>
-          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Uncached pure-EXP runtime fallback runs identically across T0, JS, and C99 when inputs are genuinely dynamic.</td>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S2b · Dynamic Variants, With Override (10k ops)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.549 ms (55.0 ns/op)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">117.163 ms</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">10.847 ms</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>19.7× faster</strong> than CVA+twMerge (<strong>213.2× faster</strong> than handwritten); zero-concat 2-level bounded <code>style.merge2</code> cache (79.6 KB vs 8.9–52.8 MB heap Δ).</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S3 · Runtime Dynamic <code>style.merge</code> — 5k Unique Unknown Overrides</td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">5.797 ms (1.16 µs/op)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">36.019 ms</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">39.085 ms</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>6.74× faster</strong> than CVA+twMerge (<strong>6.21× faster</strong> than handwritten) with 0% full-string cache hits; generation-stamped integer conflict engine (3.75 MB vs 16.7–18.7 MB heap Δ).</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">S4 · 200-Component Design System (50×200 = 10k ops)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px] text-[var(--accent-pure)]">0.309 ms (30.9 ns/op)</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">24.477 ms</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]">8.566 ms</td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]"><strong>27.8× faster</strong> than CVA+twMerge (<strong>79.3× faster</strong> than handwritten); 189.6 KB vs 7.0–13.1 MB heap Δ; client bundle 6,489 B gz.</td>
         </tr>
       </tbody>
     </table>
@@ -742,7 +756,7 @@ end`;
         </tr>
         <tr>
           <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Composition</td>
-          <td class="px-4 py-2.5 font-mono text-[12px]"><code>merge</code>, <code>mergeWith</code>, <code>raw</code>, <code>utilityConfig</code>, <code>defaultUtilityConfig</code>, <code>classifyUtility</code></td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>merge</code>, <code>merge2</code>, <code>mergeWith</code>, <code>raw</code>, <code>utilityConfig</code>, <code>defaultUtilityConfig</code>, <code>classifyUtility</code></td>
           <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Semantic last-wins utility conflict resolution, custom conflict groups, and explicit policy/target escape hatch.</td>
         </tr>
         <tr>

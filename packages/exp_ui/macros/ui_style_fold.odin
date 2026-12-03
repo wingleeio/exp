@@ -747,6 +747,11 @@ ui_is_style_merge_callee :: proc(name: string) -> bool {
 }
 
 @(private = "file")
+ui_is_style_merge2_callee :: proc(name: string) -> bool {
+	return name == "merge2" || strings.has_suffix(name, ".merge2")
+}
+
+@(private = "file")
 ui_is_style_raw_callee :: proc(name: string) -> bool {
 	return name == "raw" || strings.has_suffix(name, ".raw")
 }
@@ -811,11 +816,12 @@ ui_extract_static_class_str :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> (val: s
 			}
 		}
 	case .Call:
-		if cv, cok := m.ast_call(ctx, u); cok && len(cv.args) == 1 {
-			if ui_is_style_raw_callee(cv.callee_name) {
+		if cv, cok := m.ast_call(ctx, u); cok {
+			if len(cv.args) == 1 && ui_is_style_raw_callee(cv.callee_name) {
 				return ui_extract_static_class_str(ctx, cv.args[0].value)
 			}
-			if ui_is_style_merge_callee(cv.callee_name) {
+			if (len(cv.args) == 1 && ui_is_style_merge_callee(cv.callee_name)) ||
+				(len(cv.args) == 2 && ui_is_style_merge2_callee(cv.callee_name)) {
 				fr := try_fold_style_merge_call(ctx, u)
 				if fr.matched && fr.all_static {
 					return fr.static_val, true
@@ -832,7 +838,12 @@ try_fold_style_merge_call :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> Ui_Style_
 		return {}
 	}
 	cv, ok := m.ast_call(ctx, u)
-	if !ok || len(cv.args) != 1 || !ui_is_style_merge_callee(cv.callee_name) {
+	if !ok {
+		return {}
+	}
+	is_m1 := len(cv.args) == 1 && ui_is_style_merge_callee(cv.callee_name)
+	is_m2 := len(cv.args) == 2 && ui_is_style_merge2_callee(cv.callee_name)
+	if !is_m1 && !is_m2 {
 		return {}
 	}
 	// Safety check: only fold calls returning String when semantic type is known
@@ -841,11 +852,19 @@ try_fold_style_merge_call :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> Ui_Style_
 			return {}
 		}
 	}
-	arg := ui_unwrap_paren(ctx, cv.args[0].value)
-	if !m.ast_valid(ctx, arg) || m.ast_kind(ctx, arg) != .List_Lit {
-		return {}
+	elems: []m.Node_Ref
+	if is_m2 {
+		pair := make([]m.Node_Ref, 2, ctx.arena)
+		pair[0] = cv.args[0].value
+		pair[1] = cv.args[1].value
+		elems = pair
+	} else {
+		arg := ui_unwrap_paren(ctx, cv.args[0].value)
+		if !m.ast_valid(ctx, arg) || m.ast_kind(ctx, arg) != .List_Lit {
+			return {}
+		}
+		elems = m.ast_children(ctx, arg)
 	}
-	elems := m.ast_children(ctx, arg)
 
 	coal := make([dynamic]Fold_List_Item, 0, len(elems), ctx.arena)
 	any_changed := false
@@ -903,24 +922,39 @@ try_fold_style_merge_call :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> Ui_Style_
 		}
 	}
 
-	// Emit reduced style.merge([...]) with pre-merged static runs
+	// Emit reduced style.merge2(a, b) or style.merge([...]) with pre-merged static runs
 	ch := m.ast_children(ctx, u)
 	callee_src := strings.trim_space(m.ast_node_source(ctx, ch[0])) if len(ch) >= 1 else cv.callee_name
 	cb: m.Code_Builder
 	m.code_builder_init(&cb, ctx, 128)
-	m.cb_str(&cb, callee_src)
-	m.cb_str(&cb, "([")
-	for it, i in coal {
-		if i > 0 {
-			m.cb_str(&cb, ", ")
+	if is_m2 && len(coal) == 2 {
+		m.cb_str(&cb, callee_src)
+		m.cb_byte(&cb, '(')
+		if coal[0].is_static { m.cb_quoted(&cb, coal[0].text) } else { m.cb_str(&cb, coal[0].text) }
+		m.cb_str(&cb, ", ")
+		if coal[1].is_static { m.cb_quoted(&cb, coal[1].text) } else { m.cb_str(&cb, coal[1].text) }
+		m.cb_byte(&cb, ')')
+	} else if is_m2 && len(coal) == 1 {
+		// One side was empty static "": keep normalizing the dynamic side via merge2("", dyn)
+		m.cb_str(&cb, callee_src)
+		m.cb_str(&cb, "(\"\", ")
+		m.cb_str(&cb, coal[0].text)
+		m.cb_byte(&cb, ')')
+	} else {
+		m.cb_str(&cb, callee_src)
+		m.cb_str(&cb, "([")
+		for it, i in coal {
+			if i > 0 {
+				m.cb_str(&cb, ", ")
+			}
+			if it.is_static {
+				m.cb_quoted(&cb, it.text)
+			} else {
+				m.cb_str(&cb, it.text)
+			}
 		}
-		if it.is_static {
-			m.cb_quoted(&cb, it.text)
-		} else {
-			m.cb_str(&cb, it.text)
-		}
+		m.cb_str(&cb, "])")
 	}
-	m.cb_str(&cb, "])")
 	return Ui_Style_Fold_Result{
 		matched       = true,
 		changed       = true,

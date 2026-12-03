@@ -193,6 +193,84 @@ end
 #style.compile fn ct_38() -> String style.merge(["my-custom-card prose p-4", "p-2"]) end
 
 -- ============================================================================
+-- Cross-Recipe #style.compile Inlining & style.merge2 Folding Recipes
+-- ============================================================================
+
+export type RecButtonStyle = {
+    variant: ButtonVariant = ButtonVariant.Solid
+    size: ButtonSize = ButtonSize.Md
+    fullWidth: Bool = false
+    class: String = ""
+}
+
+#style.compile
+export fn recButtonStyle(props: RecButtonStyle) -> String
+    style.merge([
+        "inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:ring-2",
+        match props.variant with
+            ButtonVariant.Solid then "bg-primary text-primary-foreground hover:bg-primary/90"
+            ButtonVariant.Outline then "border border-input bg-background hover:bg-accent"
+            ButtonVariant.Ghost then "hover:bg-accent hover:text-accent-foreground"
+            ButtonVariant.Destructive then "bg-destructive text-destructive-foreground hover:bg-destructive/90"
+        end,
+        match props.size with
+            ButtonSize.Sm then "h-8 px-3 text-xs"
+            ButtonSize.Md then "h-9 px-4"
+            ButtonSize.Lg then "h-10 px-6 text-base"
+        end,
+        if props.fullWidth then "w-full" else "" end,
+        props.class,
+    ])
+end
+
+#style.compile
+export fn crDestructiveIconButton() -> String
+    style.merge([
+        buttonStyle(ButtonStyleProps {
+            variant: ButtonVariant.Destructive,
+            size: ButtonSize.Sm,
+            fullWidth: false,
+            class: "",
+        }),
+        "size-9 px-0",
+    ])
+end
+
+#style.compile
+export fn crDestructiveIconBrace() -> String
+    style.merge([
+        recButtonStyle {
+            variant: ButtonVariant.Destructive,
+            size: ButtonSize.Sm,
+            fullWidth: false,
+            class: "",
+        },
+        "size-9 px-0",
+    ])
+end
+
+#style.compile
+export fn crIconButtonProps(props: ButtonStyleProps) -> String
+    style.merge([buttonStyle(props), "size-9 px-0"])
+end
+
+#style.compile
+export fn crDialogWithButton() -> DialogClasses
+    DialogClasses {
+        backdrop: style.merge(["fixed inset-0 z-50 bg-black/50"]),
+        content: style.merge(["relative z-50 w-full max-w-lg rounded-xl bg-background p-6"]),
+        title: style.merge(["text-lg font-semibold text-foreground"]),
+        description: style.merge(["text-sm text-muted-foreground"]),
+        footer: recButtonStyle {},
+    }
+end
+
+#style.compile
+export fn crMerge2Static() -> String
+    style.merge2("p-4 bg-primary text-sm", "px-2 bg-destructive")
+end
+
+-- ============================================================================
 -- #style.tokens Flat & Nested Token Structs
 -- ============================================================================
 
@@ -656,4 +734,128 @@ test("DesignPolicy & WCAG 2.1 contrast ratio verification") do
     unapproved = style.checkClasses(brandPolicy, "bg-pink-500")
     assertEq(unapproved.len(), 1)
     assertEq(unapproved.get(0).unwrap().code, "style/hardcoded-color")
+end
+
+test("style.merge2: exact 1-for-1 parity with style.merge across all 38+ conflict cases") do
+    pairs: List<(String, String)> = [
+        ("p-4", "p-2"),
+        ("p-4", "px-2"),
+        ("px-4", "p-2"),
+        ("px-4", "pl-2"),
+        ("pl-2", "px-4"),
+        ("py-4 pt-1", "py-2"),
+        ("m-4 mx-2", "ml-1"),
+        ("ml-2 mx-4", "m-1"),
+        ("-m-4", "m-2"),
+        ("rounded-lg", "rounded-t-none"),
+        ("rounded-t-lg", "rounded-sm"),
+        ("rounded-tl-lg", "rounded-t-md"),
+        ("inset-0", "top-2"),
+        ("top-2 inset-y-4", "inset-0"),
+        ("gap-4", "gap-x-2"),
+        ("gap-x-4", "gap-2"),
+        ("overflow-hidden", "overflow-x-auto"),
+        ("overflow-x-auto", "overflow-hidden"),
+        ("w-4", "size-8"),
+        ("size-8", "w-4"),
+        ("border border-input", "border-2"),
+        ("border-solid border-dashed", "border-primary"),
+        ("ring ring-primary ring-offset-2", "ring-2 ring-destructive"),
+        ("outline outline-2 outline-primary", "outline-none outline-offset-4"),
+        ("shadow-sm shadow-primary", "shadow-lg"),
+        ("text-sm", "text-lg"),
+        ("text-sm", "text-primary"),
+        ("text-[17px]", "text-lg"),
+        ("text-[#fff]", "text-primary"),
+        ("text-left text-wrap", "text-center text-nowrap"),
+        ("bg-primary hover:bg-secondary", "bg-destructive"),
+        ("hover:md:p-4", "md:hover:p-2"),
+        ("p-4 md:p-8 w-full max-w-lg", "flex inline-flex block hidden static relative"),
+        ("font-sans font-medium", "font-semibold"),
+        ("gap-[13px] bg-[#123] transition-[opacity,scale]", "gap-4 bg-primary transition-colors"),
+        ("!p-4", "p-2"),
+        ("!p-4", "!p-2"),
+        ("my-custom-card prose p-4", "p-2"),
+        -- Additional edge cases: empty strings, whitespace, trailing !, arbitrary colons, duplicate customs
+        ("", ""),
+        ("p-4 p-2", ""),
+        ("", "p-4 p-2"),
+        ("  p-4   bg-primary  ", "  px-2   bg-destructive  "),
+        ("p-4!", "p-2!"),
+        ("hover:focus:dark:p-4", "dark:hover:focus:p-2"),
+        ("text-[length:14px] bg-[color:red]", "text-lg bg-primary"),
+        ("custom-a custom-b p-4", "custom-a p-2 custom-c"),
+        ("border-t-2 border-t-red-500", "border-t-4 border-x-2"),
+        ("scale-50 scale-x-75", "scale-100"),
+    ]
+    for pair in pairs do
+        (a, b) = pair
+        assertEq(style.merge2(a, b), style.merge([a, b]))
+    end
+    assertEq(crMerge2Static(), style.merge(["p-4 bg-primary text-sm", "px-2 bg-destructive"]))
+end
+
+test("Cross-recipe #style.compile inlining: static, brace-record, props forwarding & defaulted slots") do
+    expectedStatic = style.merge([
+        buttonStyle(ButtonStyleProps {
+            variant: ButtonVariant.Destructive,
+            size: ButtonSize.Sm,
+            fullWidth: false,
+            class: "",
+        }),
+        "size-9 px-0",
+    ])
+    assertEq(crDestructiveIconButton(), expectedStatic)
+    assertEq(crDestructiveIconBrace(), expectedStatic)
+
+    -- Dynamic props forwarding (with and without class override)
+    p1 = ButtonStyleProps { variant: ButtonVariant.Outline, size: ButtonSize.Lg, fullWidth: true, class: "" }
+    assertEq(crIconButtonProps(p1), style.merge([buttonStyle(p1), "size-9 px-0"]))
+
+    p2 = ButtonStyleProps { variant: ButtonVariant.Ghost, size: ButtonSize.Sm, fullWidth: false, class: "rounded-full" }
+    assertEq(crIconButtonProps(p2), style.merge([buttonStyle(p2), "size-9 px-0"]))
+
+    -- Defaulted brace-record call inside multi-slot recipe
+    dlg = crDialogWithButton()
+    assertEq(dlg.footer, buttonStyle(ButtonStyleProps {}))
+end
+
+test("style.merge2: bounded cache eviction safety across > 600 distinct overrides") do
+    base1 = "inline-flex items-center px-4 py-2 bg-primary text-sm rounded-md"
+    base2 = "flex flex-col p-6 gap-4 bg-background border border-input"
+    i = 0
+    while i < 650 do
+        m = i % 3
+        b1 = i % 2 == 0
+        ov = if m == 0 then
+            "px-8 bg-destructive dyn-evict-{i}"
+        else if m == 1 then
+            "rounded-full text-lg hover:bg-accent dyn-evict-{i}"
+        else
+            "!p-4 dyn-evict-{i}"
+        end
+        b = if b1 then base1 else base2 end
+        expected = if b1 then
+            match m with
+                0 then "inline-flex items-center py-2 text-sm rounded-md px-8 bg-destructive dyn-evict-{i}"
+                1 then "inline-flex items-center px-4 py-2 bg-primary rounded-full text-lg hover:bg-accent dyn-evict-{i}"
+                _ then "inline-flex items-center px-4 py-2 bg-primary text-sm rounded-md !p-4 dyn-evict-{i}"
+            end
+        else
+            match m with
+                0 then "flex flex-col p-6 gap-4 border border-input px-8 bg-destructive dyn-evict-{i}"
+                1 then "flex flex-col p-6 gap-4 bg-background border border-input rounded-full text-lg hover:bg-accent dyn-evict-{i}"
+                _ then "flex flex-col p-6 gap-4 bg-background border border-input !p-4 dyn-evict-{i}"
+            end
+        end
+        got = style.merge2(b, ov)
+        assertEq(got, expected)
+        if i < 6 or i == 511 or i == 512 or i == 513 or i >= 645 then
+            assertEq(got, style.merge([b, ov]))
+        end
+        i = i + 1
+    end
+    -- Re-verify repeated hits still return exact results after cache wrap-around
+    assertEq(style.merge2(base1, "px-8 bg-destructive"), style.merge([base1, "px-8 bg-destructive"]))
+    assertEq(style.merge2(base2, "p-4 border-2"), style.merge([base2, "p-4 border-2"]))
 end

@@ -1,0 +1,7 @@
+-- Internal target-specialization macro for exp/ui/style/merge.
+-- Not exported from exp/ui/style; redirects merge/merge2 to the JS fast engine
+-- strictly when m.target_emit_js(ctx) is true (never on T0 or C99).
+
+#macro(package: "./macros", entry: "style_target_fast", kind: "attribute", targets: ["fn"], phases: ["specialize"])
+export fn targetFast()
+end

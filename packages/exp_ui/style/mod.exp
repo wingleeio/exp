@@ -34,6 +34,10 @@ end
 export fn policy()
 end
 
+#macro(kind: "inert", targets: ["type", "struct"])
+export fn __recipeMeta(spec: String)
+end
+
 -- ============================================================================
 -- Utility Conflict Resolution (merge.exp)
 -- ============================================================================
@@ -52,6 +56,10 @@ export fn merge(classes: List<String>) -> String
     mg.merge(classes)
 end
 
+export fn merge2(base: String, extra: String) -> String
+    mg.merge2(base, extra)
+end
+
 export fn mergeWith(cfg: UtilityConfig, classes: List<String>) -> String
     mg.mergeWith(cfg, classes)
 end
@@ -62,6 +70,16 @@ end
 
 export fn classifyUtility(u: String, customGroups: Map<String, String>) -> String
     mg.classifyUtility(u, customGroups)
+end
+
+-- Internal JS-only zero-overhead primitives used exclusively by #style.compile
+-- when m.target_emit_js(ctx) is true (never invoked on T0 or --target=c).
+#extern(js, index_get: true, raw: true)
+export fn __jsTblAt(tbl: List<String>, idx: Int) -> String
+end
+
+#extern(js, identity: true, raw: true, range: "i32")
+export fn __jsEnumTag<t>(v: t) -> Int
 end
 
 -- ============================================================================
