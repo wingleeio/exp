@@ -69,6 +69,27 @@ Static_Handler_View :: struct {
 	is_inline:    bool,
 }
 
+Attr_Info :: struct {
+	name:     string,
+	raw_args: string,
+}
+
+Field_Info :: struct {
+	name:        string,
+	type_name:   string,
+	has_default: bool,
+	is_mut:      bool,
+	attrs:       []Attr_Info,
+}
+
+Type_Info_View :: struct {
+	type_name: string,
+	kind:      string,
+	base_type: string,
+	attrs:     []Attr_Info,
+	fields:    []Field_Info,
+}
+
 sema_node_type :: proc(ctx: ^Context, node: Node_Ref) -> (Type_View, bool) {
 	if ctx.phase == .Syntax || !ast_valid(ctx, node) {
 		return {}, false
@@ -234,4 +255,60 @@ sema_static_handler :: proc(ctx: ^Context, effect_name: string) -> (Static_Handl
 	sv.is_static = (flags & 1) != 0
 	sv.is_inline = (flags & 2) != 0
 	return sv, r.ok
+}
+
+@(private = "file")
+rd_attr_info_slice :: proc(ctx: ^Context, r: ^Wire_Reader) -> []Attr_Info {
+	cnt := rd_u32(r)
+	if cnt == 0 || !r.ok {
+		return nil
+	}
+	out := make([]Attr_Info, int(cnt), ctx.arena)
+	for i := u32(0); i < cnt && r.ok; i += 1 {
+		out[i] = Attr_Info{
+			name     = rd_str(r),
+			raw_args = rd_str(r),
+		}
+	}
+	return out
+}
+
+sema_type_info :: proc(ctx: ^Context, type_name: string) -> (Type_Info_View, bool) {
+	if ctx.phase == .Syntax || len(type_name) == 0 {
+		return {}, false
+	}
+	w: Wire_Writer
+	wire_writer_init(&w, ctx.arena)
+	wr_u8(&w, u8(Sema_Query_Kind.Type_Info))
+	wr_str(&w, type_name)
+	st, payload := host_call_sema(ctx, w.buf[:])
+	if st != .Ok || len(payload) == 0 {
+		return {}, false
+	}
+	r := Wire_Reader{bytes = payload, pos = 0, ok = true}
+	tv := Type_Info_View{
+		type_name = rd_str(&r),
+		kind      = rd_str(&r),
+		base_type = rd_str(&r),
+		attrs     = rd_attr_info_slice(ctx, &r),
+	}
+	fcnt := rd_u32(&r)
+	if fcnt > 0 && r.ok {
+		fields := make([]Field_Info, int(fcnt), ctx.arena)
+		for i := u32(0); i < fcnt && r.ok; i += 1 {
+			fname := rd_str(&r)
+			ftname := rd_str(&r)
+			flags := rd_u8(&r)
+			fattrs := rd_attr_info_slice(ctx, &r)
+			fields[i] = Field_Info{
+				name        = fname,
+				type_name   = ftname,
+				has_default = (flags & 1) != 0,
+				is_mut      = (flags & 2) != 0,
+				attrs       = fattrs,
+			}
+		}
+		tv.fields = fields
+	}
+	return tv, r.ok
 }

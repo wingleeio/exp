@@ -1,0 +1,638 @@
+-- exp/ui/kit/radio: 100% portable RadioGroup, Item, and Indicator primitives.
+-- Lexical RadioGroupScope, single tab stop with RovingFocus where arrow keys
+-- move both focus AND selection (skipping disabled radios), role="radiogroup" /
+-- role="radio", FieldScope integration, details.cancel(), and AgentBridge action
+-- ("setValue"). Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import kit = "./common"
+import field = "./field"
+
+export enum RadioReason
+    Click
+    Keyboard
+    Programmatic
+    Agent
+end
+
+export fn radioReasonName(reason: RadioReason) -> String
+    match reason with
+        RadioReason.Click then "click"
+        RadioReason.Keyboard then "keyboard"
+        RadioReason.Programmatic then "programmatic"
+        RadioReason.Agent then "agent"
+    end
+end
+
+export struct RadioItemEntry
+    value: String
+    id: String
+    label: String
+    disabled: Bool
+end
+
+export type RadioGroupConfig = {
+    id: String = ""
+    name: String = ""
+    defaultValue: Option<String> = None
+    value: Option<ui.Signal<Option<String>>> = None
+    controlledValue: Option<() -> Option<String>> = None
+    onValueChange: Option<(Option<String>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Vertical
+    dir: bt.Direction = bt.Direction.Ltr
+    loopFocus: Bool = true
+    disabled: Bool = false
+    readOnly: Bool = false
+    required: Bool = false
+    label: String = ""
+}
+
+export struct RadioGroupController
+    id: String
+    name: String
+    state: kit.ControlledOption<String>
+    roving: bf.RovingFocus
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    required: ui.Signal<Bool>
+    mut items: List<RadioItemEntry>
+    mut label: String
+end
+
+export fn radioGroupController(cfg: RadioGroupConfig) -> RadioGroupController
+    gid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("radio-group") end
+    st = kit.controlledOption(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    rf = bf.createRovingFocus(cfg.orientation, cfg.dir, cfg.loopFocus, [])
+    RadioGroupController {
+        id: gid,
+        name: cfg.name,
+        state: st,
+        roving: rf,
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        required: ui.signal(cfg.required),
+        items: [],
+        label: cfg.label,
+    }
+end
+
+fn findRadioByValue(items: List<RadioItemEntry>, val: String) -> Option<RadioItemEntry>
+    for it in items do
+        if it.value == val then
+            return Some(it)
+        end
+    end
+    None
+end
+
+fn findRadioById(items: List<RadioItemEntry>, itemId: String) -> Option<RadioItemEntry>
+    for it in items do
+        if it.id == itemId then
+            return Some(it)
+        end
+    end
+    None
+end
+
+export fn RadioGroupController.value(self) -> Option<String>
+    self.state.get()
+end
+
+export fn RadioGroupController.peekValue(self) -> Option<String>
+    self.state.peek()
+end
+
+export fn RadioGroupController.isChecked(self, val: String) -> Bool
+    match self.state.get() with
+        Some(cur) then cur == val
+        None then false
+    end
+end
+
+export fn RadioGroupController.registerItem(
+    self,
+    val: String,
+    itemId: String,
+    label: String,
+    disabled: Bool,
+)
+    effDis = disabled or self.disabled.peek()
+    next: List<RadioItemEntry> = []
+    found = false
+    for it in self.items do
+        if it.value == val then
+            next = next.push(RadioItemEntry {
+                value: val,
+                id: itemId,
+                label: label,
+                disabled: disabled,
+            })
+            found = true
+        else
+            next = next.push(it)
+        end
+    end
+    if not found then
+        next = next.push(RadioItemEntry {
+            value: val,
+            id: itemId,
+            label: label,
+            disabled: disabled,
+        })
+    end
+    self.items = next
+
+    rfItems: List<bf.RovingItem> = []
+    for it in next do
+        rfItems = rfItems.push(bf.rovingItem(it.id, it.disabled or self.disabled.peek()))
+    end
+    self.roving.setItems(rfItems)
+
+    if not effDis then
+        match self.state.peek() with
+            Some(selVal) then
+                if selVal == val then
+                    _ = self.roving.setActive(itemId)
+                end
+            None then ()
+        end
+    end
+end
+
+export fn RadioGroupController.setValue(
+    self,
+    val: String,
+    reason: RadioReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    entryOpt = findRadioByValue(self.items, val)
+    match entryOpt with
+        Some(entry) then
+            if entry.disabled then
+                return false
+            end
+        None then
+            if self.items.len() > 0 then
+                return false
+            end
+    end
+    ok = self.state.request(Some(val), radioReasonName(reason), source)
+    if not ok then
+        return false
+    end
+    match findRadioByValue(self.items, val) with
+        Some(entry) then _ = self.roving.setActive(entry.id)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "valueChange", val)
+    true
+end
+
+fn radioArrowDelta(dir: bt.Direction, key: String) -> Int
+    if key == "ArrowDown" then
+        1
+    else if key == "ArrowUp" then
+        -1
+    else if key == "ArrowRight" then
+        if dir == bt.Direction.Rtl then -1 else 1 end
+    else if key == "ArrowLeft" then
+        if dir == bt.Direction.Rtl then 1 else -1 end
+    else
+        0
+    end
+end
+
+export fn RadioGroupController.handleKeyDown(
+    self,
+    currentItemId: String,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost}
+    if self.disabled.peek() or ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == " " then
+        ev.preventDefault()
+        return match findRadioById(self.items, currentItemId) with
+            Some(entry) then self.setValue(entry.value, RadioReason.Keyboard, bt.InputSource.Keyboard)
+            None then false
+        end
+    end
+    _ = self.roving.setActive(currentItemId)
+    prevActive = self.roving.activeId.peek()
+    targetIdOpt = if ev.key == "Home" then
+        ev.preventDefault()
+        self.roving.firstEnabled()
+    else if ev.key == "End" then
+        ev.preventDefault()
+        self.roving.lastEnabled()
+    else
+        delta = radioArrowDelta(self.roving.dir, ev.key)
+        if delta == 0 then
+            return false
+        end
+        ev.preventDefault()
+        self.roving.move(delta)
+    end
+    match targetIdOpt with
+        None then false
+        Some(nextId) then
+            match findRadioById(self.items, nextId) with
+                None then false
+                Some(entry) then
+                    if self.readOnly.peek() then
+                        _ = self.roving.setActive(nextId)
+                        _ = FocusHost.focusById(nextId)
+                        return true
+                    end
+                    if self.setValue(entry.value, RadioReason.Keyboard, bt.InputSource.Keyboard) then
+                        _ = FocusHost.focusById(nextId)
+                        true
+                    else
+                        -- Restore roving active if details.cancel() rejected selection
+                        match prevActive with
+                            Some(pid) then _ = self.roving.setActive(pid)
+                            None then ()
+                        end
+                        false
+                    end
+            end
+    end
+end
+
+export effect RadioGroupScope
+    group() -> RadioGroupController
+end
+
+handler RadioGroupScopeHandler(ctrl: RadioGroupController): RadioGroupScope
+    fn group() => ctrl
+end
+
+export fn scope(ctrl: RadioGroupController) -> Handler<RadioGroupScope>
+    RadioGroupScopeHandler(ctrl)
+end
+
+struct RadioItemIndicatorCtx
+    isChecked: () -> Bool
+    isDisabled: () -> Bool
+end
+
+struct RadioItemStack
+    mut stack: List<RadioItemIndicatorCtx>
+end
+
+radioIndStack = RadioItemStack { stack: [] }
+
+fn currentRadioItemCtx() -> Option<RadioItemIndicatorCtx>
+    n = radioIndStack.stack.len()
+    if n == 0 then None else radioIndStack.stack.get(n - 1) end
+end
+
+fn pushRadioItemCtx(ctx: RadioItemIndicatorCtx)
+    radioIndStack.stack = radioIndStack.stack.push(ctx)
+end
+
+fn popRadioItemCtx()
+    n = radioIndStack.stack.len()
+    if n > 0 then
+        radioIndStack.stack = radioIndStack.stack.slice(0, n - 1)
+    end
+end
+
+fn handleRadioKeyWithActiveHost(
+    ctrl: RadioGroupController,
+    itemId: String,
+    ev: bt.KeyEvent,
+) -> Bool
+    use handle kit.activeFocusHost()
+    ctrl.handleKeyDown(itemId, ev)
+end
+
+fn performRadioGroupAction(ctrl: RadioGroupController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("radio group is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("radio group is readOnly")
+    end
+    if req.action == "setValue" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("setValue requires radio value")
+        end
+        match findRadioByValue(ctrl.items, target) with
+            Some(entry) then
+                if entry.disabled then
+                    return kit.agentError("radio item is disabled: {target}")
+                end
+            None then
+                if ctrl.items.len() > 0 then
+                    return kit.agentError("unknown radio value: {target}")
+                end
+        end
+        if not ctrl.setValue(target, RadioReason.Agent, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(target)
+    end
+    kit.agentError("unknown radio-group action: {req.action}")
+end
+
+fn registerRadioGroupAgent(ctrl: RadioGroupController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "radio-group",
+        label: ctrl.label,
+        role: "radiogroup",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            val = match ctrl.peekValue() with
+                Some(v) then v
+                None then ""
+            end
+            [
+                "value": val,
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+                "orientation": bt.orientationName(ctrl.roving.orientation),
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setValue", description: "Select a radio option value", paramNames: ["value"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performRadioGroupAction(ctrl, req)
+        end,
+    })
+end
+
+export type RadioGroupProps<c> = {
+    id: String = ""
+    name: String = ""
+    defaultValue: Option<String> = None
+    value: Option<ui.Signal<Option<String>>> = None
+    controlledValue: Option<() -> Option<String>> = None
+    onValueChange: Option<(Option<String>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Vertical
+    dir: bt.Direction = bt.Direction.Ltr
+    loopFocus: Bool = true
+    disabled: Bool = false
+    readOnly: Bool = false
+    required: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    ariaLabelledBy: String = ""
+    ariaDescribedBy: String = ""
+    testId: String = ""
+    controller: Option<RadioGroupController> = None
+    children: (Handler<RadioGroupScope>) -> c ! e
+}
+
+export fn Group<c>(props: RadioGroupProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then fc.labelText
+            None then ""
+        end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then
+                existing.disabled.set(true)
+            end
+            if existing.label.len() == 0 and effLabel.len() > 0 then
+                existing.label = effLabel
+            end
+            existing
+        None then
+            radioGroupController {
+                id: props.id,
+                name: props.name,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                orientation: props.orientation,
+                dir: props.dir,
+                loopFocus: props.loopFocus,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                required: props.required,
+                label: effLabel,
+            }
+    end
+
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or match fieldOpt with
+            Some(fc) then fc.disabled.get()
+            None then false
+        end
+        lblBy = if props.ariaLabelledBy.len() > 0 then
+            props.ariaLabelledBy
+        else
+            match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end
+        end
+        descBy = if props.ariaDescribedBy.len() > 0 then
+            props.ariaDescribedBy
+        else
+            match fieldOpt with
+                Some(fc) then fc.describedBy()
+                None then ""
+            end
+        end
+        oriStr = bt.orientationName(ctrl.roving.orientation)
+        extra: List<(String, String)> = [
+            ("aria-orientation", oriStr),
+            ("dir", bt.directionName(ctrl.roving.dir)),
+        ]
+        if ctrl.required.get() then
+            extra = extra.push(("aria-required", "true"))
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("aria-readonly", "true"))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "radio-group",
+            id: ctrl.id,
+            className: props.class,
+            role: "radiogroup",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaDisabled: isDis,
+            disabled: isDis,
+            orientation: oriStr,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+
+    scopeH = RadioGroupScopeHandler(ctrl)
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerRadioGroupAgent(ctrl)
+    res
+end
+
+export type RadioItemProps<c> = {
+    id: String = ""
+    value: String
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Item<c>(props: RadioItemProps<c>) -> c ! {Ui, RadioGroupScope | e}
+    ctrl = RadioGroupScope.group()
+    itemId = if props.id.len() > 0 then props.id else "{ctrl.id}-radio-{props.value}" end
+    effDis = props.disabled or ctrl.disabled.peek()
+    ctrl.registerItem(props.value, itemId, props.ariaLabel, props.disabled)
+
+    readChecked = do
+        ctrl.isChecked(props.value)
+    end
+    readDis = do
+        props.disabled or ctrl.disabled.get()
+    end
+
+    buildAttrs = do
+        ch = readChecked()
+        isDis = readDis()
+        ti = if isDis then None else Some(ctrl.roving.tabIndexFor(itemId)) end
+        extra: List<(String, String)> = [("type", "button"), ("data-value", props.value)]
+        if not ch then
+            extra = extra.push(("data-unchecked", ""))
+        end
+        kit.PartAttrs {
+            tag: "button",
+            slot: "radio-item",
+            id: itemId,
+            className: props.class,
+            role: "radio",
+            ariaLabel: props.ariaLabel,
+            ariaChecked: if ch then "true" else "false" end,
+            ariaDisabled: isDis,
+            tabIndex: ti,
+            disabled: isDis,
+            checked: ch,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not (props.disabled or ctrl.disabled.peek()) then
+                _ = ctrl.setValue(props.value, RadioReason.Click, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleRadioKeyWithActiveHost(ctrl, itemId, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not effDis,
+        scopeId: ctrl.id,
+    }
+
+    pushRadioItemCtx(RadioItemIndicatorCtx {
+        isChecked: readChecked,
+        isDisabled: readDis,
+    })
+    defer do
+        popRadioItemCtx()
+    end
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type RadioIndicatorProps<c> = {
+    keepMounted: Bool = false
+    class: String = ""
+    testId: String = ""
+    children: Option<() -> c ! e> = None
+}
+
+export fn Indicator<c>(props: RadioIndicatorProps<c>) ! {Ui | e}
+    ctxOpt = currentRadioItemCtx()
+    ch = match ctxOpt with
+        Some(ctx) then
+            rd = ctx.isChecked
+            rd()
+        None then false
+    end
+    if not ch and not props.keepMounted then
+        return ()
+    end
+    buildAttrs = do
+        curCh = match ctxOpt with
+            Some(ctx) then
+                rd = ctx.isChecked
+                rd()
+            None then false
+        end
+        isDis = match ctxOpt with
+            Some(ctx) then
+                rd = ctx.isDisabled
+                rd()
+            None then false
+        end
+        kit.PartAttrs {
+            tag: "span",
+            slot: "radio-indicator",
+            className: props.class,
+            ariaHidden: true,
+            checked: curCh,
+            disabled: isDis,
+            hidden: not curCh,
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    match props.children with
+        Some(renderChildren) then
+            _ = kit.emitInteractivePart(buildAttrs(), cbs, renderChildren)
+        None then
+            kit.emitInteractiveVoid(buildAttrs(), cbs)
+    end
+end

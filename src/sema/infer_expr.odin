@@ -860,7 +860,6 @@ infer_record_lit :: proc(s: ^Sema, node: base.Node_Id, expected: base.Type_Id) -
 	return rec
 }
 
-@(private = "file")
 parse_tuple_index :: proc(txt: string) -> (u32, bool) {
 	if len(txt) == 0 || txt[0] < '0' || txt[0] > '9' {
 		return 0, false

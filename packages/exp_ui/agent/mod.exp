@@ -1,0 +1,510 @@
+-- exp/ui/agent: 100% portable Semantic Agent Bridge (zero browser/DOM imports!).
+-- Hooks into exp/ui/kit/common's optional AgentHook slot (0 bytes when not imported).
+-- Enforces AgentPolicy authorization, disabled guards, validation, details.cancel(),
+-- and strict privacy masking ("[REDACTED]") for all sensitive: Bool primitives.
+
+import bt = "../behaviors/types"
+import kit = "../kit/common"
+
+export struct AgentPolicy
+    allow: (kit.AgentActionReq) -> Bool
+end
+
+export fn allowAllPolicy() -> AgentPolicy
+    AgentPolicy {
+        allow: do |_req: kit.AgentActionReq| true end,
+    }
+end
+
+export fn denyAllPolicy() -> AgentPolicy
+    AgentPolicy {
+        allow: do |_req: kit.AgentActionReq| false end,
+    }
+end
+
+export fn customPolicy(allow: (kit.AgentActionReq) -> Bool) -> AgentPolicy
+    AgentPolicy { allow: allow }
+end
+
+export type AgentStep = {
+    ref: String = ""
+    label: String = ""
+    action: String
+    args: List<String> = []
+}
+
+export struct AgentEventRecord
+    seq: Int
+    nodeId: String
+    eventName: String
+    detail: String
+end
+
+export struct AgentTraceEvent
+    seq: Int
+    ref: String
+    component: String
+    label: String
+    action: String
+    ok: Bool
+    denied: Bool
+    cancelled: Bool
+    error: String
+    before: Map<String, String>
+    after: Map<String, String>
+    value: String
+end
+
+export struct AgentBatchResult
+    ok: Bool
+    completed: Int
+    stoppedAt: Option<Int>
+    results: List<AgentTraceEvent>
+    error: String
+end
+
+export struct AgentBridge
+    mut policy: AgentPolicy
+    mut nodes: List<kit.PrimitiveNodeInfo>
+    mut trace: List<AgentTraceEvent>
+    mut events: List<AgentEventRecord>
+    mut nextSeq: Int
+    mut attached: Bool
+end
+
+export fn createAgentBridge(policy: AgentPolicy) -> AgentBridge
+    AgentBridge {
+        policy: policy,
+        nodes: [],
+        trace: [],
+        events: [],
+        nextSeq: 1,
+        attached: false,
+    }
+end
+
+export fn defaultAgentBridge() -> AgentBridge
+    createAgentBridge(allowAllPolicy())
+end
+
+export fn AgentBridge.setPolicy(self, policy: AgentPolicy)
+    self.policy = policy
+end
+
+export fn AgentBridge.registerNode(self, info: kit.PrimitiveNodeInfo)
+    next: List<kit.PrimitiveNodeInfo> = []
+    replaced = false
+    for existing in self.nodes do
+        if existing.id == info.id then
+            next = next.push(info)
+            replaced = true
+        else
+            next = next.push(existing)
+        end
+    end
+    if not replaced then
+        next = next.push(info)
+    end
+    self.nodes = next
+end
+
+export fn AgentBridge.unregisterNode(self, id: String)
+    next: List<kit.PrimitiveNodeInfo> = []
+    for existing in self.nodes do
+        if existing.id != id then
+            next = next.push(existing)
+        end
+    end
+    self.nodes = next
+end
+
+export fn AgentBridge.recordHookEvent(self, nodeId: String, eventName: String, detail: String)
+    s = self.nextSeq
+    self.nextSeq = s + 1
+    -- Defense in depth: mask event detail if originating node is sensitive
+    safeDetail = match self.findNodeByRef(nodeId) with
+        Some(n) then kit.redactValue(n.sensitive, detail)
+        None then detail
+    end
+    self.events = self.events.push(AgentEventRecord {
+        seq: s,
+        nodeId: nodeId,
+        eventName: eventName,
+        detail: safeDetail,
+    })
+end
+
+export fn AgentBridge.attach(self)
+    self.attached = true
+    kit.setAgentHook(Some(kit.AgentHook {
+        onRegister: do |info: kit.PrimitiveNodeInfo|
+            self.registerNode(info)
+        end,
+        onUnregister: do |id: String|
+            self.unregisterNode(id)
+        end,
+        onEvent: do |nid: String, evName: String, detail: String|
+            self.recordHookEvent(nid, evName, detail)
+        end,
+    }))
+end
+
+export fn AgentBridge.detach(self)
+    self.attached = false
+    kit.setAgentHook(None)
+end
+
+export fn AgentBridge.clearNodes(self)
+    self.nodes = []
+end
+
+export fn AgentBridge.clearTrace(self)
+    self.trace = []
+    self.events = []
+end
+
+export fn AgentBridge.findNodeByRef(self, refId: String) -> Option<kit.PrimitiveNodeInfo>
+    for n in self.nodes do
+        if n.id == refId then
+            return Some(n)
+        end
+    end
+    None
+end
+
+export fn AgentBridge.findNodeByLabel(self, label: String) -> Option<kit.PrimitiveNodeInfo>
+    -- Exact match first
+    for n in self.nodes do
+        if n.label == label then
+            return Some(n)
+        end
+    end
+    -- Case-insensitive fallback
+    want = label.trim().toLower()
+    for n in self.nodes do
+        if n.label.trim().toLower() == want then
+            return Some(n)
+        end
+    end
+    None
+end
+
+fn liveSnapshot(info: kit.PrimitiveNodeInfo) -> kit.PrimitiveSnapshot
+    snap = kit.snapshotPrimitiveNode(info)
+    liveDis = info.disabled or match snap.state.get("disabled") with
+        Some(v) then v == "true"
+        None then false
+    end or match snap.state.get("loading") with
+        Some(v) then v == "true"
+        None then false
+    end
+    kit.PrimitiveSnapshot {
+        id: snap.id,
+        component: snap.component,
+        label: snap.label,
+        role: snap.role,
+        sensitive: snap.sensitive,
+        disabled: liveDis,
+        state: snap.state,
+        actions: snap.actions,
+    }
+end
+
+export fn AgentBridge.snapshot(self) -> List<kit.PrimitiveSnapshot>
+    out: List<kit.PrimitiveSnapshot> = []
+    for n in self.nodes do
+        out = out.push(liveSnapshot(n))
+    end
+    out
+end
+
+export fn AgentBridge.snapshotOf(self, refOrLabel: String) -> Option<kit.PrimitiveSnapshot>
+    match self.findNodeByRef(refOrLabel) with
+        Some(n) then Some(liveSnapshot(n))
+        None then
+            match self.findNodeByLabel(refOrLabel) with
+                Some(n) then Some(liveSnapshot(n))
+                None then None
+            end
+    end
+end
+
+fn escJson(s: String) -> String
+    a = s.replace("\\", "\\\\")
+    b = a.replace("\"", "\\\"")
+    c = b.replace("\n", "\\n")
+    d = c.replace("\r", "\\r")
+    d.replace("\t", "\\t")
+end
+
+fn mapToJson(m: Map<String, String>) -> String
+    parts: List<String> = []
+    for (k, v) in m do
+        parts = parts.push("\"{escJson(k)}\":\"{escJson(v)}\"")
+    end
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+fn strListToJson(xs: List<String>) -> String
+    parts: List<String> = []
+    for x in xs do
+        parts = parts.push("\"{escJson(x)}\"")
+    end
+    "[" ++ parts.join(",") ++ "]"
+end
+
+fn extractSnapshotValue(snap: kit.PrimitiveSnapshot) -> String
+    if snap.sensitive then
+        return "[REDACTED]"
+    end
+    match snap.state.get("value") with
+        Some(v) then v
+        None then
+            match snap.state.get("pressed") with
+                Some(p) then p
+                None then
+                    match snap.state.get("open") with
+                        Some(o) then o
+                        None then ""
+                    end
+            end
+    end
+end
+
+export fn snapshotToJson(snap: kit.PrimitiveSnapshot) -> String
+    val = extractSnapshotValue(snap)
+    dis = if snap.disabled then "true" else "false" end
+    sens = if snap.sensitive then "true" else "false" end
+    src = "exp/ui/kit/{snap.component}#{snap.id}"
+    parts: List<String> = [
+        "\"ref\":\"{escJson(snap.id)}\"",
+        "\"component\":\"{escJson(snap.component)}\"",
+        "\"label\":\"{escJson(snap.label)}\"",
+        "\"role\":\"{escJson(snap.role)}\"",
+        "\"value\":\"{escJson(val)}\"",
+        "\"state\":{mapToJson(snap.state)}",
+        "\"disabled\":{dis}",
+        "\"sensitive\":{sens}",
+        "\"actions\":{strListToJson(snap.actions)}",
+        "\"src\":\"{escJson(src)}\"",
+    ]
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+export fn AgentBridge.snapshotJson(self) -> String
+    items: List<String> = []
+    for snap in self.snapshot() do
+        items = items.push(snapshotToJson(snap))
+    end
+    "[" ++ items.join(",") ++ "]"
+end
+
+fn resolveTarget(bridge: AgentBridge, step: AgentStep) -> Option<kit.PrimitiveNodeInfo>
+    if step.ref.len() > 0 then
+        return bridge.findNodeByRef(step.ref)
+    end
+    if step.label.len() > 0 then
+        return bridge.findNodeByLabel(step.label)
+    end
+    None
+end
+
+fn nextTraceSeq(bridge: AgentBridge) -> Int
+    s = bridge.nextSeq
+    bridge.nextSeq = s + 1
+    s
+end
+
+-- Executes steps sequentially by ref OR label, enforcing AgentPolicy.allow,
+-- disabled checks, primitive validation/cancellation, and sensitive redaction.
+-- Stops cleanly on the first denied, cancelled, or error step.
+export fn AgentBridge.act(self, steps: List<AgentStep>) -> AgentBatchResult
+    results: List<AgentTraceEvent> = []
+    completed = 0
+    i = 0
+
+    for step in steps do
+        targetOpt = resolveTarget(self, step)
+        match targetOpt with
+            None then
+                targetKey = if step.ref.len() > 0 then step.ref else step.label end
+                errMsg = "target primitive not found: {targetKey}"
+                ev = AgentTraceEvent {
+                    seq: nextTraceSeq(self),
+                    ref: step.ref,
+                    component: "",
+                    label: step.label,
+                    action: step.action,
+                    ok: false,
+                    denied: false,
+                    cancelled: false,
+                    error: errMsg,
+                    before: [:],
+                    after: [:],
+                    value: "",
+                }
+                self.trace = self.trace.push(ev)
+                results = results.push(ev)
+                return AgentBatchResult {
+                    ok: false,
+                    completed: completed,
+                    stoppedAt: Some(i),
+                    results: results,
+                    error: errMsg,
+                }
+            Some(info) then
+                beforeSnap = liveSnapshot(info)
+                req = kit.AgentActionReq {
+                    nodeId: info.id,
+                    action: step.action,
+                    args: step.args,
+                    source: bt.InputSource.Agent,
+                }
+                allowFn = self.policy.allow
+                if not allowFn(req) then
+                    errMsg = "action denied by agent policy: {info.id}.{step.action}"
+                    ev = AgentTraceEvent {
+                        seq: nextTraceSeq(self),
+                        ref: info.id,
+                        component: info.component,
+                        label: info.label,
+                        action: step.action,
+                        ok: false,
+                        denied: true,
+                        cancelled: false,
+                        error: errMsg,
+                        before: beforeSnap.state,
+                        after: beforeSnap.state,
+                        value: "",
+                    }
+                    self.trace = self.trace.push(ev)
+                    results = results.push(ev)
+                    return AgentBatchResult {
+                        ok: false,
+                        completed: completed,
+                        stoppedAt: Some(i),
+                        results: results,
+                        error: errMsg,
+                    }
+                end
+
+                if beforeSnap.disabled then
+                    errMsg = "primitive is disabled: {info.id}"
+                    ev = AgentTraceEvent {
+                        seq: nextTraceSeq(self),
+                        ref: info.id,
+                        component: info.component,
+                        label: info.label,
+                        action: step.action,
+                        ok: false,
+                        denied: false,
+                        cancelled: false,
+                        error: errMsg,
+                        before: beforeSnap.state,
+                        after: beforeSnap.state,
+                        value: "",
+                    }
+                    self.trace = self.trace.push(ev)
+                    results = results.push(ev)
+                    return AgentBatchResult {
+                        ok: false,
+                        completed: completed,
+                        stoppedAt: Some(i),
+                        results: results,
+                        error: errMsg,
+                    }
+                end
+
+                perf = info.perform
+                res = perf(req)
+                afterSnap = liveSnapshot(info)
+                safeVal = kit.redactValue(info.sensitive, res.value)
+
+                ev = AgentTraceEvent {
+                    seq: nextTraceSeq(self),
+                    ref: info.id,
+                    component: info.component,
+                    label: info.label,
+                    action: step.action,
+                    ok: res.ok,
+                    denied: false,
+                    cancelled: res.cancelled,
+                    error: res.error,
+                    before: beforeSnap.state,
+                    after: afterSnap.state,
+                    value: safeVal,
+                }
+                self.trace = self.trace.push(ev)
+                results = results.push(ev)
+
+                if not res.ok then
+                    return AgentBatchResult {
+                        ok: false,
+                        completed: completed,
+                        stoppedAt: Some(i),
+                        results: results,
+                        error: if res.error.len() > 0 then res.error else "action failed" end,
+                    }
+                end
+                completed = completed + 1
+        end
+        i = i + 1
+    end
+
+    AgentBatchResult {
+        ok: true,
+        completed: completed,
+        stoppedAt: None,
+        results: results,
+        error: "",
+    }
+end
+
+export fn AgentBridge.actOne(self, step: AgentStep) -> AgentBatchResult
+    self.act([step])
+end
+
+export fn traceEventToJson(ev: AgentTraceEvent) -> String
+    parts: List<String> = [
+        "\"seq\":{ev.seq}",
+        "\"ref\":\"{escJson(ev.ref)}\"",
+        "\"component\":\"{escJson(ev.component)}\"",
+        "\"label\":\"{escJson(ev.label)}\"",
+        "\"action\":\"{escJson(ev.action)}\"",
+        "\"ok\":{if ev.ok then "true" else "false" end}",
+        "\"denied\":{if ev.denied then "true" else "false" end}",
+        "\"cancelled\":{if ev.cancelled then "true" else "false" end}",
+        "\"error\":\"{escJson(ev.error)}\"",
+        "\"value\":\"{escJson(ev.value)}\"",
+        "\"before\":{mapToJson(ev.before)}",
+        "\"after\":{mapToJson(ev.after)}",
+    ]
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+export fn batchResultToJson(res: AgentBatchResult) -> String
+    evJson: List<String> = []
+    for ev in res.results do
+        evJson = evJson.push(traceEventToJson(ev))
+    end
+    stoppedStr = match res.stoppedAt with
+        Some(idx) then "{idx}"
+        None then "null"
+    end
+    parts: List<String> = [
+        "\"ok\":{if res.ok then "true" else "false" end}",
+        "\"completed\":{res.completed}",
+        "\"stoppedAt\":{stoppedStr}",
+        "\"error\":\"{escJson(res.error)}\"",
+        "\"results\":[" ++ evJson.join(",") ++ "]",
+    ]
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+export fn AgentBridge.traceJson(self) -> String
+    parts: List<String> = []
+    for ev in self.trace do
+        parts = parts.push(traceEventToJson(ev))
+    end
+    "[" ++ parts.join(",") ++ "]"
+end

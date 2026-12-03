@@ -1,0 +1,40 @@
+-- exp/ui/kit/separator: 100% portable Separator primitive.
+-- Supports Horizontal | Vertical orientation and decorative mode:
+-- * decorative == true  -> role="none" (hidden from assistive tech), no aria-orientation
+-- * decorative == false -> role="separator" + aria-orientation="horizontal"|"vertical"
+-- Never focusable; always emits data-orientation for styling.
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+
+export type SeparatorProps = {
+    id: String = ""
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    decorative: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Root(props: SeparatorProps) ! {Ui}
+    oriStr = bt.orientationName(props.orientation)
+    roleStr = if props.decorative then "none" else "separator" end
+    extra: List<(String, String)> = []
+    if not props.decorative then
+        extra = extra.push(("aria-orientation", oriStr))
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "separator",
+        id: props.id,
+        className: props.class,
+        role: roleStr,
+        ariaLabel: if props.decorative then "" else props.ariaLabel end,
+        orientation: oriStr,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+    kit.emitPartVoid(attrs)
+end

@@ -1,0 +1,1525 @@
+-- exp/http: Core HTTP types, routing, server-side AuthGuard, TransportError,
+-- explicit idempotency & retry discipline, and lightweight structural wire codecs.
+--
+-- Distributed-systems guarantees:
+--   1. TransportError is strictly separated from domain Fail<E[...]> errors.
+--   2. UnknownOutcome models ambiguous partial failures where the server may have
+--      committed before the response was lost.
+--   3. Non-idempotent operations are NEVER auto-retried without an explicit
+--      IdempotencyKey backed by a server-side IdempotencyStore (at-least-once
+--      delivery + idempotent deduplication, never magical "exactly-once").
+--   4. AuthGuard runs on the server boundary for every request, verifying
+--      credentials independently of client-side types.
+
+-- ============================================================================
+-- 1. Lightweight Structural Codec Interface (parallel-safe with exp/schema)
+-- ============================================================================
+
+export enum WireDecodeError
+    InvalidJson(String)
+    MissingField(String)
+    InvalidFormat(String)
+    UnexpectedStatus(Int, String)
+end
+
+export type JsonCodec<t> = {
+    encodeJson: (t) -> String
+    decodeJson: (String) -> t ! {Fail<WireDecodeError>}
+}
+
+export type StringCodec<t> = {
+    encode: (t) -> String
+    decode: (String) -> t ! {Fail<WireDecodeError>}
+}
+
+export fn jsonEscape(s: String) -> String
+    if not s.contains("\\") and not s.contains("\"") and not s.contains("\n") and not s.contains("\r") and not s.contains("\t") then
+        return s
+    end
+    bs = s.toBytes()
+    n = bs.len()
+    out = ""
+    runStart = 0
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 92 or b == 34 or b == 10 or b == 13 or b == 9 then
+            if i > runStart then
+                out = out ++ String.fromBytes(bs.slice(runStart, i))
+            end
+            if b == 92 then
+                out = out ++ "\\\\"
+            else if b == 34 then
+                out = out ++ "\\\""
+            else if b == 10 then
+                out = out ++ "\\n"
+            else if b == 13 then
+                out = out ++ "\\r"
+            else
+                out = out ++ "\\t"
+            end
+            runStart = i + 1
+        end
+        i = i + 1
+    end
+    if runStart == 0 then
+        return s
+    end
+    if runStart < n then
+        out = out ++ String.fromBytes(bs.slice(runStart, n))
+    end
+    out
+end
+
+export fn jsonUnescape(s: String) -> String
+    if not s.contains("\\") then
+        return s
+    end
+    bs = s.toBytes()
+    n = bs.len()
+    out = ""
+    runStart = 0
+    i = 0
+    while i < n do
+        if bs.get(i).unwrapOr(-1) == 92 and i + 1 < n then
+            if i > runStart then
+                out = out ++ String.fromBytes(bs.slice(runStart, i))
+            end
+            nxt = bs.get(i + 1).unwrapOr(-1)
+            if nxt == 110 then
+                out = out ++ "\n"
+                i = i + 2
+            else if nxt == 114 then
+                out = out ++ "\r"
+                i = i + 2
+            else if nxt == 116 then
+                out = out ++ "\t"
+                i = i + 2
+            else if nxt == 34 then
+                out = out ++ "\""
+                i = i + 2
+            else if nxt == 92 then
+                out = out ++ "\\"
+                i = i + 2
+            else if nxt < 128 then
+                out = out ++ String.fromBytes(bs.slice(i + 1, i + 2))
+                i = i + 2
+            else
+                cEnd = i + 2
+                while cEnd < n and (bs.get(cEnd).unwrapOr(0) & 0xC0) == 0x80 do
+                    cEnd = cEnd + 1
+                end
+                out = out ++ String.fromBytes(bs.slice(i + 1, cEnd))
+                i = cEnd
+            end
+            runStart = i
+        else
+            i = i + 1
+        end
+    end
+    if runStart == 0 then
+        return s
+    end
+    if runStart < n then
+        out = out ++ String.fromBytes(bs.slice(runStart, n))
+    end
+    out
+end
+
+export fn jsonQuote(s: String) -> String
+    "\"" ++ jsonEscape(s) ++ "\""
+end
+
+export fn jsonSkipWsBytes(bs: Bytes, n: Int, idx: Int) -> Int
+    i = idx
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 32 or b == 10 or b == 13 or b == 9 then
+            i = i + 1
+        else
+            return i
+        end
+    end
+    i
+end
+
+-- Find closing quote byte index for a JSON string starting at `startIdx` (the opening `"`).
+-- Returns -1 if unterminated.
+export fn jsonFindStringEndBytes(bs: Bytes, n: Int, startIdx: Int) -> Int
+    i = startIdx + 1
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 92 then
+            i = i + 2
+        else if b == 34 then
+            return i
+        else
+            i = i + 1
+        end
+    end
+    -1
+end
+
+-- Find end byte index (exclusive) of a JSON value starting at `startIdx` (already skipping leading ws).
+-- Returns -1 if malformed.
+export fn jsonFindValueEndBytes(bs: Bytes, n: Int, startIdx: Int) -> Int
+    if startIdx >= n then
+        return -1
+    end
+    first = bs.get(startIdx).unwrapOr(-1)
+    if first == 34 then
+        endQ = jsonFindStringEndBytes(bs, n, startIdx)
+        if endQ < 0 then -1 else endQ + 1 end
+    else if first == 123 or first == 91 then
+        depth = 0
+        i = startIdx
+        while i < n do
+            b = bs.get(i).unwrapOr(-1)
+            if b == 34 then
+                endQ = jsonFindStringEndBytes(bs, n, i)
+                if endQ < 0 then
+                    return -1
+                end
+                i = endQ + 1
+            else if b == 123 or b == 91 then
+                depth = depth + 1
+                i = i + 1
+            else if b == 125 or b == 93 then
+                depth = depth - 1
+                i = i + 1
+                if depth == 0 then
+                    return i
+                end
+            else
+                i = i + 1
+            end
+        end
+        -1
+    else
+        i = startIdx
+        while i < n do
+            b = bs.get(i).unwrapOr(-1)
+            if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13 or b == 9 then
+                return i
+            end
+            i = i + 1
+        end
+        n
+    end
+end
+
+-- Parse a signed decimal JSON integer directly from `bs[startIdx..endIdx)` without allocating a String.
+export fn jsonParseIntBytes(bs: Bytes, startIdx: Int, endIdx: Int) -> Option<Int>
+    s = jsonSkipWsBytes(bs, endIdx, startIdx)
+    e = endIdx
+    while e > s do
+        b = bs.get(e - 1).unwrapOr(-1)
+        if b == 32 or b == 10 or b == 13 or b == 9 then
+            e = e - 1
+        else
+            break
+        end
+    end
+    if s >= e then
+        return None
+    end
+    i = s
+    neg = false
+    fb = bs.get(i).unwrapOr(-1)
+    if fb == 45 then
+        neg = true
+        i = i + 1
+    else if fb == 43 then
+        i = i + 1
+    end
+    if i >= e then
+        return None
+    end
+    digits = e - i
+    if digits <= 15 then
+        acc = 0
+        while i < e do
+            b = bs.get(i).unwrapOr(-1)
+            if b < 48 or b > 57 then
+                return None
+            end
+            acc = acc * 10 + (b - 48)
+            i = i + 1
+        end
+        return Some(if neg and acc != 0 then -acc else acc end)
+    end
+    String.fromBytes(bs.slice(s, e)).toInt()
+end
+
+fn bytesHasBackslash(bs: Bytes, start: Int, endIdx: Int) -> Bool
+    i = start
+    while i < endIdx do
+        if bs.get(i).unwrapOr(-1) == 92 then
+            return true
+        end
+        i = i + 1
+    end
+    false
+end
+
+fn bytesEqRange(bs: Bytes, start: Int, endIdx: Int, target: Bytes, tLen: Int) -> Bool
+    if endIdx - start != tLen then
+        return false
+    end
+    i = 0
+    while i < tLen do
+        if bs.get(start + i).unwrapOr(-1) != target.get(i).unwrapOr(-2) then
+            return false
+        end
+        i = i + 1
+    end
+    true
+end
+
+-- Extract the raw JSON value slice for a top-level object field `key`.
+export fn jsonExtractRawField(raw: String, key: String) -> Option<String>
+    bs = raw.toBytes()
+    n = bs.len()
+    isAscii = n == raw.lenChars()
+    start = jsonSkipWsBytes(bs, n, 0)
+    if start >= n or bs.get(start).unwrapOr(-1) != 123 then
+        return None
+    end
+    keyBs = key.toBytes()
+    keyLen = keyBs.len()
+    i = jsonSkipWsBytes(bs, n, start + 1)
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 125 then
+            return None
+        end
+        if b == 44 then
+            i = jsonSkipWsBytes(bs, n, i + 1)
+            continue
+        end
+        if b != 34 then
+            return None
+        end
+        endKey = jsonFindStringEndBytes(bs, n, i)
+        if endKey < 0 then
+            return None
+        end
+        keyMatch = if bytesHasBackslash(bs, i + 1, endKey) then
+            rawKey = if isAscii then raw.slice(i + 1, endKey) else String.fromBytes(bs.slice(i + 1, endKey)) end
+            jsonUnescape(rawKey) == key
+        else
+            bytesEqRange(bs, i + 1, endKey, keyBs, keyLen)
+        end
+        colonPos = jsonSkipWsBytes(bs, n, endKey + 1)
+        if colonPos >= n or bs.get(colonPos).unwrapOr(-1) != 58 then
+            return None
+        end
+        valStart = jsonSkipWsBytes(bs, n, colonPos + 1)
+        valEnd = jsonFindValueEndBytes(bs, n, valStart)
+        if valEnd < 0 then
+            return None
+        end
+        if keyMatch then
+            if isAscii then
+                return Some(raw.slice(valStart, valEnd))
+            end
+            return Some(String.fromBytes(bs.slice(valStart, valEnd)))
+        end
+        i = jsonSkipWsBytes(bs, n, valEnd)
+    end
+    None
+end
+
+export fn jsonDecodeString(raw: String) -> String ! {Fail<WireDecodeError>}
+    t = raw.trim()
+    if not t.startsWith("\"") or not t.endsWith("\"") then
+        fail(WireDecodeError.InvalidJson("expected JSON string, got: " ++ t))
+    end
+    n = t.len()
+    if n < 2 then
+        fail(WireDecodeError.InvalidJson("expected JSON string, got: " ++ t))
+    end
+    if n == 2 then
+        return ""
+    end
+    jsonUnescape(t.slice(1, n - 1))
+end
+
+export fn jsonDecodeInt(raw: String) -> Int ! {Fail<WireDecodeError>}
+    t = raw.trim()
+    match t.toInt() with
+        Some(v) then v
+        None then fail(WireDecodeError.InvalidJson("expected JSON Int, got: " ++ t))
+    end
+end
+
+export fn jsonDecodeBool(raw: String) -> Bool ! {Fail<WireDecodeError>}
+    t = raw.trim()
+    if t == "true" then
+        true
+    else if t == "false" then
+        false
+    else
+        fail(WireDecodeError.InvalidJson("expected JSON Bool, got: " ++ t))
+    end
+end
+
+export fn jsonRequireField(raw: String, key: String) -> String ! {Fail<WireDecodeError>}
+    match jsonExtractRawField(raw, key) with
+        Some(v) then v
+        None then fail(WireDecodeError.MissingField(key))
+    end
+end
+
+export fn jsonRequireStringField(raw: String, key: String) -> String ! {Fail<WireDecodeError>}
+    valRaw = jsonRequireField(raw, key)
+    jsonDecodeString(valRaw)
+end
+
+export fn jsonRequireIntField(raw: String, key: String) -> Int ! {Fail<WireDecodeError>}
+    valRaw = jsonRequireField(raw, key)
+    jsonDecodeInt(valRaw)
+end
+
+export fn jsonRequireBoolField(raw: String, key: String) -> Bool ! {Fail<WireDecodeError>}
+    valRaw = jsonRequireField(raw, key)
+    jsonDecodeBool(valRaw)
+end
+
+export fn stringJsonCodec() -> JsonCodec<String>
+    {
+        encodeJson: s => jsonQuote(s),
+        decodeJson: raw => jsonDecodeString(raw),
+    }
+end
+
+export fn intJsonCodec() -> JsonCodec<Int>
+    {
+        encodeJson: n => show(n),
+        decodeJson: raw => jsonDecodeInt(raw),
+    }
+end
+
+export fn boolJsonCodec() -> JsonCodec<Bool>
+    {
+        encodeJson: b => if b then "true" else "false" end,
+        decodeJson: raw => jsonDecodeBool(raw),
+    }
+end
+
+export fn unitJsonCodec() -> JsonCodec<Unit>
+    {
+        encodeJson: _ => "null",
+        decodeJson: _ => (),
+    }
+end
+
+export fn rawJsonCodec() -> JsonCodec<String>
+    {
+        encodeJson: s => s,
+        decodeJson: raw => raw,
+    }
+end
+
+export fn stringParamCodec() -> StringCodec<String>
+    {
+        encode: s => s,
+        decode: raw => raw,
+    }
+end
+
+export fn intParamCodec() -> StringCodec<Int>
+    {
+        encode: n => show(n),
+        decode: raw =>
+            match raw.trim().toInt() with
+                Some(v) then v
+                None then fail(WireDecodeError.InvalidFormat("invalid Int parameter: " ++ raw))
+            end,
+    }
+end
+
+export fn boolParamCodec() -> StringCodec<Bool>
+    {
+        encode: b => if b then "true" else "false" end,
+        decode: raw =>
+            low = raw.trim().toLower()
+            if low == "true" or low == "1" then
+                true
+            else if low == "false" or low == "0" then
+                false
+            else
+                fail(WireDecodeError.InvalidFormat("invalid Bool parameter: " ++ raw))
+            end,
+    }
+end
+
+-- ============================================================================
+-- 2. TransportError & Explicit Idempotency / Retry Discipline
+-- ============================================================================
+
+export enum TransportError
+    Unreachable(String)
+    Timeout(Int)
+    Reset(String)
+    Evicted(String)
+    Overloaded(Int)
+    UnknownOutcome(String)
+    DecodeError(String)
+end
+
+export type IdempotencyKey = distinct String
+
+export enum RetrySafety
+    Idempotent
+    NonIdempotent
+end
+
+export enum RetryRefusal
+    NonIdempotentWithoutKey(String)
+end
+
+export struct RetryPolicy
+    maxAttempts: Int = 3
+    baseDelayMs: Int = 50
+    maxDelayMs: Int = 2000
+    retryOnOverloaded: Bool = true
+    retryOnUnknownOutcome: Bool = true
+end
+
+export fn defaultRetryPolicy() -> RetryPolicy
+    RetryPolicy {}
+end
+
+export fn noRetryPolicy() -> RetryPolicy
+    RetryPolicy { maxAttempts: 1 }
+end
+
+export fn isRetryableTransportError(err: TransportError, allowUnknownOutcome: Bool) -> Bool
+    match err with
+        TransportError.Unreachable(_) then true
+        TransportError.Timeout(_) then true
+        TransportError.Reset(_) then true
+        TransportError.Evicted(_) then true
+        TransportError.Overloaded(_) then true
+        TransportError.UnknownOutcome(_) then allowUnknownOutcome
+        TransportError.DecodeError(_) then false
+    end
+end
+
+export fn retryDelayForAttempt(policy: RetryPolicy, attempt: Int, err: TransportError) -> Int
+    match err with
+        TransportError.Overloaded(retryAfterMs) then
+            if retryAfterMs > 0 then
+                if retryAfterMs > policy.maxDelayMs then policy.maxDelayMs else retryAfterMs end
+            else
+                policy.baseDelayMs
+            end
+        _ then
+            delay = policy.baseDelayMs
+            step = 1
+            while step < attempt and delay < policy.maxDelayMs do
+                delay = delay * 2
+                step = step + 1
+            end
+            if delay > policy.maxDelayMs then policy.maxDelayMs else delay end
+    end
+end
+
+export fn shouldRetryWithPolicy(policy: RetryPolicy, err: TransportError, allowUnknown: Bool) -> Bool
+    match err with
+        TransportError.Overloaded(_) then policy.retryOnOverloaded
+        TransportError.UnknownOutcome(_) then allowUnknown and policy.retryOnUnknownOutcome
+        _ then isRetryableTransportError(err, allowUnknown)
+    end
+end
+
+-- Safe synchronous retry for explicitly IDEMPOTENT operations.
+-- Retries transient TransportErrors (Timeout/Reset/Unreachable/Evicted/Overloaded/UnknownOutcome),
+-- NEVER retries DecodeError.
+export fn executeIdempotent<t>(
+    policy: RetryPolicy,
+    op: (Int) -> t ! {Fail<TransportError>},
+) -> t ! {Fail<TransportError>}
+    limit = if policy.maxAttempts < 1 then 1 else policy.maxAttempts end
+    attempt = 1
+    while attempt < limit do
+        res = handle
+            Some(op(attempt))
+        with
+            fail(TransportError.Unreachable(_)) => None
+            fail(TransportError.Timeout(_)) => None
+            fail(TransportError.Reset(_)) => None
+            fail(TransportError.Evicted(_)) => None
+            fail(TransportError.Overloaded(ms)) =>
+                if not policy.retryOnOverloaded then
+                    fail(TransportError.Overloaded(ms))
+                end
+                None
+            fail(TransportError.UnknownOutcome(d)) =>
+                if not policy.retryOnUnknownOutcome then
+                    fail(TransportError.UnknownOutcome(d))
+                end
+                None
+            fail(TransportError.DecodeError(d)) =>
+                fail(TransportError.DecodeError(d))
+        end
+        match res with
+            Some(v) then return v
+            None then attempt = attempt + 1
+        end
+    end
+    op(limit)
+end
+
+-- Safe synchronous retry for MUTATING operations carrying an explicit IdempotencyKey.
+-- Server MUST deduplicate retries using the key in a durable IdempotencyStore.
+export fn executeWithKey<t>(
+    policy: RetryPolicy,
+    key: IdempotencyKey,
+    op: (IdempotencyKey, Int) -> t ! {Fail<TransportError>},
+) -> t ! {Fail<TransportError>}
+    executeIdempotent(policy, attempt => op(key, attempt))
+end
+
+-- Guarded retry that REFUSES to auto-retry NonIdempotent operations without an IdempotencyKey!
+export fn executeGuarded<t>(
+    safety: RetrySafety,
+    key: Option<IdempotencyKey>,
+    policy: RetryPolicy,
+    opName: String,
+    op: (Option<IdempotencyKey>, Int) -> t ! {Fail<TransportError>},
+) -> t ! {Fail<TransportError>, Fail<RetryRefusal>}
+    match safety with
+        RetrySafety.Idempotent then
+            executeIdempotent(policy, attempt => op(key, attempt))
+        RetrySafety.NonIdempotent then
+            match key with
+                Some(k) then
+                    executeWithKey(policy, k, (ik, attempt) => op(Some(ik), attempt))
+                None then
+                    if policy.maxAttempts > 1 then
+                        fail(
+                            RetryRefusal.NonIdempotentWithoutKey(
+                                "auto-retry refused for non-idempotent operation '" ++ opName ++
+                                    "' without an explicit IdempotencyKey",
+                            ),
+                        )
+                    else
+                        op(None, 1)
+                    end
+            end
+    end
+end
+
+-- Async retry with backoff delay via Async.sleep (deterministic under virtual clock).
+export fn executeIdempotentAsync<t>(
+    policy: RetryPolicy,
+    op: (Int) -> t ! {Async, Fail<TransportError>},
+) -> t ! {Async, Fail<TransportError>}
+    limit = if policy.maxAttempts < 1 then 1 else policy.maxAttempts end
+    attempt = 1
+    while attempt < limit do
+        outcome = handle
+            (Some(op(attempt)), 0)
+        with
+            fail(TransportError.Unreachable(d)) =>
+                (None, retryDelayForAttempt(policy, attempt, TransportError.Unreachable(d)))
+            fail(TransportError.Timeout(ms)) =>
+                (None, retryDelayForAttempt(policy, attempt, TransportError.Timeout(ms)))
+            fail(TransportError.Reset(d)) =>
+                (None, retryDelayForAttempt(policy, attempt, TransportError.Reset(d)))
+            fail(TransportError.Evicted(d)) =>
+                (None, retryDelayForAttempt(policy, attempt, TransportError.Evicted(d)))
+            fail(TransportError.Overloaded(ms)) =>
+                if not policy.retryOnOverloaded then
+                    fail(TransportError.Overloaded(ms))
+                end
+                (None, retryDelayForAttempt(policy, attempt, TransportError.Overloaded(ms)))
+            fail(TransportError.UnknownOutcome(d)) =>
+                if not policy.retryOnUnknownOutcome then
+                    fail(TransportError.UnknownOutcome(d))
+                end
+                (None, retryDelayForAttempt(policy, attempt, TransportError.UnknownOutcome(d)))
+            fail(TransportError.DecodeError(d)) =>
+                fail(TransportError.DecodeError(d))
+        end
+        match outcome.0 with
+            Some(v) then return v
+            None then
+                if outcome.1 > 0 then
+                    Async.sleep(outcome.1)
+                end
+                attempt = attempt + 1
+        end
+    end
+    op(limit)
+end
+
+export fn executeWithKeyAsync<t>(
+    policy: RetryPolicy,
+    key: IdempotencyKey,
+    op: (IdempotencyKey, Int) -> t ! {Async, Fail<TransportError>},
+) -> t ! {Async, Fail<TransportError>}
+    executeIdempotentAsync(policy, attempt => op(key, attempt))
+end
+
+-- ============================================================================
+-- 3. HTTP Primitives: Method, Headers, QueryParams, HttpRequest, HttpResponse
+-- ============================================================================
+
+export enum Method
+    Get
+    Post
+    Put
+    Patch
+    Delete
+    Head
+    Options
+end
+
+export fn Method.asString(self: Method) -> String
+    match self with
+        Method.Get then "GET"
+        Method.Post then "POST"
+        Method.Put then "PUT"
+        Method.Patch then "PATCH"
+        Method.Delete then "DELETE"
+        Method.Head then "HEAD"
+        Method.Options then "OPTIONS"
+    end
+end
+
+export fn Method.asLower(self: Method) -> String
+    self.asString().toLower()
+end
+
+export fn Method.isSafe(self: Method) -> Bool
+    match self with
+        Method.Get | Method.Head | Method.Options then true
+        _ then false
+    end
+end
+
+export fn Method.isIdempotentBySpec(self: Method) -> Bool
+    match self with
+        Method.Get | Method.Put | Method.Delete | Method.Head | Method.Options then true
+        Method.Post | Method.Patch then false
+    end
+end
+
+export fn parseMethod(raw: String) -> Option<Method>
+    up = raw.trim().toUpper()
+    if up == "GET" then
+        Some(Method.Get)
+    else if up == "POST" then
+        Some(Method.Post)
+    else if up == "PUT" then
+        Some(Method.Put)
+    else if up == "PATCH" then
+        Some(Method.Patch)
+    else if up == "DELETE" then
+        Some(Method.Delete)
+    else if up == "HEAD" then
+        Some(Method.Head)
+    else if up == "OPTIONS" then
+        Some(Method.Options)
+    else
+        None
+    end
+end
+
+export struct Header
+    name: String
+    value: String
+end
+
+export struct Headers
+    entries: List<Header> = []
+end
+
+export fn Headers.empty() -> Headers
+    Headers { entries: [] }
+end
+
+export fn Headers.fromList(entries: List<Header>) -> Headers
+    Headers { entries: entries }
+end
+
+export fn Headers.get(self: Headers, name: String) -> Option<String>
+    if self.entries.isEmpty() then
+        return None
+    end
+    needle = ""
+    hasNeedle = false
+    for h in self.entries do
+        if h.name == name then
+            return Some(h.value)
+        end
+        if not hasNeedle then
+            needle = name.toLower()
+            hasNeedle = true
+        end
+        if h.name.toLower() == needle then
+            return Some(h.value)
+        end
+    end
+    None
+end
+
+export fn Headers.getAll(self: Headers, name: String) -> List<String>
+    needle = name.toLower()
+    out: List<String> = []
+    for h in self.entries do
+        if h.name.toLower() == needle then
+            out = out.push(h.value)
+        end
+    end
+    out
+end
+
+export fn Headers.has(self: Headers, name: String) -> Bool
+    self.get(name).isSome()
+end
+
+export fn Headers.set(self: Headers, name: String, value: String) -> Headers
+    needle = name.toLower()
+    kept: List<Header> = []
+    replaced = false
+    for h in self.entries do
+        if h.name.toLower() == needle then
+            if not replaced then
+                kept = kept.push(Header { name: name, value: value })
+                replaced = true
+            end
+        else
+            kept = kept.push(h)
+        end
+    end
+    if not replaced then
+        kept = kept.push(Header { name: name, value: value })
+    end
+    Headers { entries: kept }
+end
+
+export fn Headers.append(self: Headers, name: String, value: String) -> Headers
+    Headers { entries: self.entries.push(Header { name: name, value: value }) }
+end
+
+export fn Headers.delete(self: Headers, name: String) -> Headers
+    needle = name.toLower()
+    kept: List<Header> = []
+    for h in self.entries do
+        if h.name.toLower() != needle then
+            kept = kept.push(h)
+        end
+    end
+    Headers { entries: kept }
+end
+
+export fn Headers.merge(self: Headers, other: Headers) -> Headers
+    acc = self
+    for h in other.entries do
+        acc = acc.set(h.name, h.value)
+    end
+    acc
+end
+
+export struct QueryParams
+    entries: List<(String, String)> = []
+end
+
+export fn QueryParams.empty() -> QueryParams
+    QueryParams { entries: [] }
+end
+
+export fn parseQuery(raw: String) -> QueryParams
+    s = raw.trim()
+    if s.startsWith("?") then
+        s = s.slice(1, s.len())
+    end
+    if s.isEmpty() then
+        return QueryParams.empty()
+    end
+    pairs: List<(String, String)> = []
+    for part in s.split("&") do
+        if part.isEmpty() then
+            continue
+        end
+        if part.contains("=") then
+            match part.indexOf("=") with
+                Some(eqIdx) then
+                    k = part.slice(0, eqIdx)
+                    v = part.slice(eqIdx + 1, part.len())
+                    pairs = pairs.push((k, v))
+                None then
+                    pairs = pairs.push((part, ""))
+            end
+        else
+            pairs = pairs.push((part, ""))
+        end
+    end
+    QueryParams { entries: pairs }
+end
+
+export fn QueryParams.get(self: QueryParams, key: String) -> Option<String>
+    for (k, v) in self.entries do
+        if k == key then
+            return Some(v)
+        end
+    end
+    None
+end
+
+export fn QueryParams.getAll(self: QueryParams, key: String) -> List<String>
+    out: List<String> = []
+    for (k, v) in self.entries do
+        if k == key then
+            out = out.push(v)
+        end
+    end
+    out
+end
+
+export fn QueryParams.set(self: QueryParams, key: String, value: String) -> QueryParams
+    kept: List<(String, String)> = []
+    replaced = false
+    for (k, v) in self.entries do
+        if k == key then
+            if not replaced then
+                kept = kept.push((key, value))
+                replaced = true
+            end
+        else
+            kept = kept.push((k, v))
+        end
+    end
+    if not replaced then
+        kept = kept.push((key, value))
+    end
+    QueryParams { entries: kept }
+end
+
+export fn QueryParams.toQueryString(self: QueryParams) -> String
+    parts: List<String> = []
+    for (k, v) in self.entries do
+        parts = parts.push(k ++ "=" ++ v)
+    end
+    parts.join("&")
+end
+
+export struct HttpRequest
+    method: Method
+    path: String
+    query: QueryParams = QueryParams.empty()
+    headers: Headers = Headers.empty()
+    body: String = ""
+    params: Map<String, String> = [:]
+end
+
+export fn makeRequest(method: Method, fullPath: String, body: String) -> HttpRequest
+    if fullPath.contains("?") then
+        match fullPath.indexOf("?") with
+            Some(qIdx) then
+                p = fullPath.slice(0, qIdx)
+                q = parseQuery(fullPath.slice(qIdx + 1, fullPath.len()))
+                HttpRequest { method: method, path: p, query: q, body: body }
+            None then
+                HttpRequest { method: method, path: fullPath, body: body }
+        end
+    else
+        HttpRequest { method: method, path: fullPath, body: body }
+    end
+end
+
+export fn HttpRequest.header(self: HttpRequest, name: String) -> Option<String>
+    self.headers.get(name)
+end
+
+export fn HttpRequest.withHeader(self: HttpRequest, name: String, value: String) -> HttpRequest
+    { ...self, headers: self.headers.set(name, value) }
+end
+
+export fn HttpRequest.param(self: HttpRequest, name: String) -> Option<String>
+    self.params.get(name)
+end
+
+export fn HttpRequest.withIdempotencyKey(self: HttpRequest, key: IdempotencyKey) -> HttpRequest
+    self.withHeader("Idempotency-Key", key.value())
+end
+
+export fn HttpRequest.idempotencyKey(self: HttpRequest) -> Option<IdempotencyKey>
+    match self.headers.get("Idempotency-Key") with
+        Some(raw) then
+            trimmed = raw.trim()
+            if trimmed.len() > 0 then Some(IdempotencyKey(trimmed)) else None end
+        None then None
+    end
+end
+
+export struct HttpResponse
+    status: Int
+    headers: Headers = Headers.empty()
+    body: String = ""
+end
+
+export fn statusCode(res: HttpResponse) -> Int
+    res.status
+end
+
+export fn HttpResponse.isOk(self: HttpResponse) -> Bool
+    self.status >= 200 and self.status < 300
+end
+
+export fn HttpResponse.header(self: HttpResponse, name: String) -> Option<String>
+    self.headers.get(name)
+end
+
+export fn HttpResponse.withHeader(self: HttpResponse, name: String, value: String) -> HttpResponse
+    { ...self, headers: self.headers.set(name, value) }
+end
+
+export fn jsonResponse(status: Int, bodyJson: String) -> HttpResponse
+    HttpResponse {
+        status: status,
+        headers: Headers {
+            entries: [Header { name: "Content-Type", value: "application/json; charset=utf-8" }],
+        },
+        body: bodyJson,
+    }
+end
+
+export fn textResponse(status: Int, text: String) -> HttpResponse
+    HttpResponse {
+        status: status,
+        headers: Headers {
+            entries: [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }],
+        },
+        body: text,
+    }
+end
+
+export fn noContent() -> HttpResponse
+    HttpResponse { status: 204 }
+end
+
+export fn errorResponse(status: Int, code: String, message: String) -> HttpResponse
+    body = "\{\"error\":" ++ jsonQuote(code) ++ ",\"message\":" ++ jsonQuote(message) ++ "\}"
+    jsonResponse(status, body)
+end
+
+-- ============================================================================
+-- 4. Route Patterns & Typed Path Parameter Extraction
+-- ============================================================================
+
+export enum RouteSegment
+    Literal(String)
+    Param(String)
+    Wildcard(String)
+end
+
+export struct RoutePattern
+    raw: String
+    normalized: String
+    segments: List<RouteSegment>
+    paramNames: List<String>
+end
+
+fn splitPathSegments(path: String) -> List<String>
+    p = path.trim()
+    if p.contains("?") then
+        match p.indexOf("?") with
+            Some(qIdx) then p = p.slice(0, qIdx)
+            None then ()
+        end
+    end
+    if p.isEmpty() or p == "/" then
+        return []
+    end
+    raw = p.split("/")
+    n = raw.len()
+    if n == 2 and raw[0].isEmpty() and not raw[1].isEmpty() then
+        return [raw[1]]
+    end
+    if n == 3 and raw[0].isEmpty() and not raw[1].isEmpty() and not raw[2].isEmpty() then
+        return [raw[1], raw[2]]
+    end
+    if n == 4 and raw[0].isEmpty() and not raw[1].isEmpty() and not raw[2].isEmpty() and not raw[3].isEmpty() then
+        return [raw[1], raw[2], raw[3]]
+    end
+    out: List<String> = []
+    for part in raw do
+        if not part.isEmpty() then
+            out = out.push(part)
+        end
+    end
+    out
+end
+
+export fn joinPaths(prefix: String, sub: String) -> String
+    pSegs = splitPathSegments(prefix)
+    sSegs = splitPathSegments(sub)
+    all = pSegs ++ sSegs
+    if all.isEmpty() then
+        "/"
+    else
+        "/" ++ all.join("/")
+    end
+end
+
+export fn parseRoute(template: String) -> RoutePattern
+    rawSegs = splitPathSegments(template)
+    segs: List<RouteSegment> = []
+    pnames: List<String> = []
+    normParts: List<String> = []
+    for part in rawSegs do
+        plen = part.len()
+        if plen >= 3 and part.slice(0, 1) == "\{" and part.slice(plen - 1, plen) == "\}" then
+            inner = part.slice(1, plen - 1)
+            if inner.startsWith("*") and inner.len() > 1 then
+                wname = inner.slice(1, inner.len())
+                segs = segs.push(RouteSegment.Wildcard(wname))
+                pnames = pnames.push(wname)
+                normParts = normParts.push("\{*\}")
+            else
+                segs = segs.push(RouteSegment.Param(inner))
+                pnames = pnames.push(inner)
+                normParts = normParts.push("\{\}")
+            end
+        else
+            segs = segs.push(RouteSegment.Literal(part))
+            normParts = normParts.push(part)
+        end
+    end
+    norm = if normParts.isEmpty() then "/" else "/" ++ normParts.join("/") end
+    RoutePattern {
+        raw: template,
+        normalized: norm,
+        segments: segs,
+        paramNames: pnames,
+    }
+end
+
+-- Zero-allocation route match check over pre-split path segments.
+fn routeSegmentsMatch(pattern: RoutePattern, actual: List<String>) -> Bool
+    segs = pattern.segments
+    pLen = segs.len()
+    aLen = actual.len()
+    if pattern.paramNames.isEmpty() then
+        if pLen != aLen then
+            return false
+        end
+        i = 0
+        while i < pLen do
+            match segs[i] with
+                RouteSegment.Literal(expected) then
+                    if actual[i] != expected then
+                        return false
+                    end
+                _ then return false
+            end
+            i = i + 1
+        end
+        return true
+    end
+    i = 0
+    while i < pLen do
+        match segs[i] with
+            RouteSegment.Wildcard(_) then
+                return true
+            RouteSegment.Literal(expected) then
+                if i >= aLen or actual[i] != expected then
+                    return false
+                end
+            RouteSegment.Param(_) then
+                if i >= aLen then
+                    return false
+                end
+        end
+        i = i + 1
+    end
+    aLen == pLen
+end
+
+-- Extract route parameter Map AFTER `routeSegmentsMatch` has already returned true.
+fn extractRouteParams(pattern: RoutePattern, actual: List<String>) -> Map<String, String>
+    segs = pattern.segments
+    pLen = segs.len()
+    aLen = actual.len()
+    params: Map<String, String> = [:]
+    i = 0
+    while i < pLen do
+        match segs[i] with
+            RouteSegment.Wildcard(name) then
+                rest = if i < aLen then actual.slice(i, aLen).join("/") else "" end
+                return params.set(name, rest)
+            RouteSegment.Param(name) then
+                params = params.set(name, actual[i])
+            RouteSegment.Literal(_) then ()
+        end
+        i = i + 1
+    end
+    params
+end
+
+export fn matchRoute(pattern: RoutePattern, path: String) -> Option<Map<String, String>>
+    actual = splitPathSegments(path)
+    if not routeSegmentsMatch(pattern, actual) then
+        return None
+    end
+    if pattern.paramNames.isEmpty() then
+        Some([:])
+    else
+        Some(extractRouteParams(pattern, actual))
+    end
+end
+
+export fn extractParam<t>(
+    req: HttpRequest,
+    name: String,
+    codec: StringCodec<t>,
+) -> t ! {Fail<WireDecodeError>}
+    match req.params.get(name) with
+        Some(raw) then codec.decode(raw)
+        None then fail(WireDecodeError.MissingField("path param: " ++ name))
+    end
+end
+
+export fn renderRoute(
+    pattern: RoutePattern,
+    params: Map<String, String>,
+) -> String ! {Fail<WireDecodeError>}
+    parts: List<String> = []
+    for seg in pattern.segments do
+        match seg with
+            RouteSegment.Literal(lit) then
+                parts = parts.push(lit)
+            RouteSegment.Param(name) then
+                match params.get(name) with
+                    Some(val) then parts = parts.push(val)
+                    None then fail(WireDecodeError.MissingField("route param: " ++ name))
+                end
+            RouteSegment.Wildcard(name) then
+                match params.get(name) with
+                    Some(val) then
+                        if val.len() > 0 then
+                            parts = parts.push(val)
+                        end
+                    None then ()
+                end
+        end
+    end
+    if parts.isEmpty() then "/" else "/" ++ parts.join("/") end
+end
+
+-- ============================================================================
+-- 5. Server-Side AuthGuard & CurrentUser Capability
+-- ============================================================================
+
+export struct Principal
+    subject: String
+    roles: List<String> = []
+    scopes: List<String> = []
+    claims: Map<String, String> = [:]
+    tokenId: String = ""
+end
+
+export enum AuthError
+    MissingCredentials
+    InvalidToken(String)
+    ExpiredToken
+    InsufficientScope(String)
+    Forbidden(String)
+end
+
+export effect CurrentUser
+    principal() -> Principal
+    subject() -> String
+    hasRole(role: String) -> Bool
+    hasScope(scope: String) -> Bool
+    requireRole(role: String) -> Unit ! {Fail<AuthError[Forbidden]>}
+    requireScope(scope: String) -> Unit ! {Fail<AuthError[InsufficientScope]>}
+end
+
+export handler WithPrincipal(p: Principal): CurrentUser
+    fn principal() => p
+    fn subject() => p.subject
+    fn hasRole(role) => p.roles.contains(role)
+    fn hasScope(scope) => p.scopes.contains(scope)
+    fn requireRole(role)
+        if not p.roles.contains(role) then
+            fail(AuthError.Forbidden("missing required role: " ++ role))
+        end
+    end
+    fn requireScope(scope)
+        if not p.scopes.contains(scope) then
+            fail(AuthError.InsufficientScope(scope))
+        end
+    end
+end
+
+export fn withPrincipal(p: Principal) -> Handler<CurrentUser>
+    WithPrincipal(p)
+end
+
+export type CredentialVerifier = (HttpRequest) -> Principal ! {Fail<AuthError>}
+
+export struct AuthGuard
+    verifier: CredentialVerifier
+    requiredScopes: List<String> = []
+    requiredRoles: List<String> = []
+    realm: String = "api"
+end
+
+export fn authErrorToResponse(err: AuthError, realm: String) -> HttpResponse
+    match err with
+        AuthError.MissingCredentials then
+            errorResponse(401, "missing_credentials", "Authorization credentials required")
+                .withHeader("WWW-Authenticate", "Bearer realm=\"" ++ realm ++ "\"")
+        AuthError.InvalidToken(reason) then
+            errorResponse(401, "invalid_token", reason)
+                .withHeader("WWW-Authenticate", "Bearer realm=\"" ++ realm ++ "\", error=\"invalid_token\"")
+        AuthError.ExpiredToken then
+            errorResponse(401, "expired_token", "Credentials have expired")
+                .withHeader("WWW-Authenticate", "Bearer realm=\"" ++ realm ++ "\", error=\"invalid_token\"")
+        AuthError.InsufficientScope(scope) then
+            errorResponse(403, "insufficient_scope", "Required scope missing: " ++ scope)
+        AuthError.Forbidden(reason) then
+            errorResponse(403, "forbidden", reason)
+    end
+end
+
+-- Extract Bearer token from Authorization header on the server boundary.
+export fn bearerVerifier(
+    verifyToken: (String) -> Principal ! {Fail<AuthError>},
+) -> CredentialVerifier
+    req =>
+        match req.headers.get("Authorization") with
+            None then fail(AuthError.MissingCredentials)
+            Some(rawAuth) then
+                trimmed = rawAuth.trim()
+                if not trimmed.startsWith("Bearer ") then
+                    if trimmed.len() < 7 then
+                        fail(AuthError.InvalidToken("malformed Authorization header"))
+                    end
+                    prefix = trimmed.slice(0, 7).toLower()
+                    if prefix != "bearer " then
+                        fail(AuthError.InvalidToken("expected Bearer scheme"))
+                    end
+                end
+                token = trimmed.slice(7, trimmed.len()).trim()
+                if token.isEmpty() then
+                    fail(AuthError.MissingCredentials)
+                end
+                verifyToken(token)
+        end
+end
+
+export fn verifyRequestAuth(guard: AuthGuard, req: HttpRequest) -> Principal ! {Fail<AuthError>}
+    p = guard.verifier(req)
+    for role in guard.requiredRoles do
+        if not p.roles.contains(role) then
+            fail(AuthError.Forbidden("missing required role: " ++ role))
+        end
+    end
+    for scope in guard.requiredScopes do
+        if not p.scopes.contains(scope) then
+            fail(AuthError.InsufficientScope(scope))
+        end
+    end
+    p
+end
+
+-- ============================================================================
+-- 6. Router & Composable Middleware Chain
+-- ============================================================================
+
+export type RouteHandler = (HttpRequest) -> HttpResponse
+export type Middleware = (RouteHandler) -> RouteHandler
+
+-- Server-side AuthGuard middleware: ALWAYS runs before inner handler on every request,
+-- verifying credentials independently of client-side types.
+export fn guardMiddleware(guard: AuthGuard) -> Middleware
+    next =>
+        req =>
+            handle
+                p = verifyRequestAuth(guard, req)
+                authedReq = req.withHeader("X-Exp-Verified-Subject", p.subject)
+                next(authedReq)
+            with
+                fail(AuthError.MissingCredentials) =>
+                    authErrorToResponse(AuthError.MissingCredentials, guard.realm)
+                fail(AuthError.InvalidToken(r)) =>
+                    authErrorToResponse(AuthError.InvalidToken(r), guard.realm)
+                fail(AuthError.ExpiredToken) =>
+                    authErrorToResponse(AuthError.ExpiredToken, guard.realm)
+                fail(AuthError.InsufficientScope(s)) =>
+                    authErrorToResponse(AuthError.InsufficientScope(s), guard.realm)
+                fail(AuthError.Forbidden(r)) =>
+                    authErrorToResponse(AuthError.Forbidden(r), guard.realm)
+            end
+end
+
+-- Wrap a handler behind server-side AuthGuard verification.
+-- Verifies credentials on the server boundary and passes the verified Principal
+-- directly to handlerFn (which may also install `use handle http.WithPrincipal(p)`
+-- lexically for CurrentUser-effectful business functions).
+export fn guardRoute(
+    guard: AuthGuard,
+    handlerFn: (HttpRequest, Principal) -> HttpResponse,
+) -> RouteHandler
+    do |req|
+        handle
+            p = verifyRequestAuth(guard, req)
+            handlerFn(req, p)
+        with
+            fail(AuthError.MissingCredentials) =>
+                authErrorToResponse(AuthError.MissingCredentials, guard.realm)
+            fail(AuthError.InvalidToken(r)) =>
+                authErrorToResponse(AuthError.InvalidToken(r), guard.realm)
+            fail(AuthError.ExpiredToken) =>
+                authErrorToResponse(AuthError.ExpiredToken, guard.realm)
+            fail(AuthError.InsufficientScope(s)) =>
+                authErrorToResponse(AuthError.InsufficientScope(s), guard.realm)
+            fail(AuthError.Forbidden(r)) =>
+                authErrorToResponse(AuthError.Forbidden(r), guard.realm)
+        end
+    end
+end
+
+export struct RouteEntry
+    method: Method
+    pattern: RoutePattern
+    handler: RouteHandler
+    name: String = ""
+end
+
+export struct Router
+    routes: List<RouteEntry> = []
+    middlewares: List<Middleware> = []
+    notFoundHandler: Option<RouteHandler> = None
+end
+
+export fn Router.new() -> Router
+    Router {}
+end
+
+export fn Router.route(
+    self: Router,
+    method: Method,
+    template: String,
+    handlerFn: RouteHandler,
+) -> Router
+    entry = RouteEntry {
+        method: method,
+        pattern: parseRoute(template),
+        handler: handlerFn,
+    }
+    { ...self, routes: self.routes.push(entry) }
+end
+
+export fn Router.get(self: Router, template: String, handlerFn: RouteHandler) -> Router
+    self.route(Method.Get, template, handlerFn)
+end
+
+export fn Router.post(self: Router, template: String, handlerFn: RouteHandler) -> Router
+    self.route(Method.Post, template, handlerFn)
+end
+
+export fn Router.put(self: Router, template: String, handlerFn: RouteHandler) -> Router
+    self.route(Method.Put, template, handlerFn)
+end
+
+export fn Router.patch(self: Router, template: String, handlerFn: RouteHandler) -> Router
+    self.route(Method.Patch, template, handlerFn)
+end
+
+export fn Router.delete(self: Router, template: String, handlerFn: RouteHandler) -> Router
+    self.route(Method.Delete, template, handlerFn)
+end
+
+export fn Router.useMiddleware(self: Router, mw: Middleware) -> Router
+    { ...self, middlewares: self.middlewares.push(mw) }
+end
+
+export fn Router.useAuth(self: Router, guard: AuthGuard) -> Router
+    self.useMiddleware(guardMiddleware(guard))
+end
+
+export fn Router.withNotFound(self: Router, handlerFn: RouteHandler) -> Router
+    { ...self, notFoundHandler: Some(handlerFn) }
+end
+
+export fn Router.mount(self: Router, prefix: String, sub: Router) -> Router
+    acc = self
+    for entry in sub.routes do
+        fullPath = joinPaths(prefix, entry.pattern.raw)
+        wrapped = applyMiddlewares(sub.middlewares, entry.handler)
+        acc = acc.route(entry.method, fullPath, wrapped)
+    end
+    acc
+end
+
+fn applyMiddlewares(mws: List<Middleware>, inner: RouteHandler) -> RouteHandler
+    h = inner
+    idx = mws.len() - 1
+    while idx >= 0 do
+        mw = mws[idx]
+        h = mw(h)
+        idx = idx - 1
+    end
+    h
+end
+
+fn dispatchCore(router: Router, req: HttpRequest) -> HttpResponse
+    actual = splitPathSegments(req.path)
+    -- Pass 1 (hot path): check method first, then pre-split segments without allocating params Map on mismatch.
+    for entry in router.routes do
+        if entry.method != req.method then
+            continue
+        end
+        if routeSegmentsMatch(entry.pattern, actual) then
+            if entry.pattern.paramNames.isEmpty() then
+                if req.params.isEmpty() then
+                    return entry.handler(req)
+                else
+                    return entry.handler({ ...req, params: [:] })
+                end
+            else
+                matchedParams = extractRouteParams(entry.pattern, actual)
+                return entry.handler({ ...req, params: matchedParams })
+            end
+        end
+    end
+    -- Pass 2 (miss path only): check if another HTTP method matches the path for 405 Method Not Allowed.
+    allowedMethods: List<String> = []
+    for entry in router.routes do
+        if entry.method == req.method then
+            continue
+        end
+        if routeSegmentsMatch(entry.pattern, actual) then
+            ms = entry.method.asString()
+            if not allowedMethods.contains(ms) then
+                allowedMethods = allowedMethods.push(ms)
+            end
+        end
+    end
+    if not allowedMethods.isEmpty() then
+        errorResponse(405, "method_not_allowed", "Method " ++ req.method.asString() ++ " not allowed")
+            .withHeader("Allow", allowedMethods.join(", "))
+    else
+        match router.notFoundHandler with
+            Some(nf) then nf(req)
+            None then errorResponse(404, "not_found", "No route matched " ++ req.path)
+        end
+    end
+end
+
+export fn Router.handleRequest(self: Router, req: HttpRequest) -> HttpResponse
+    if self.middlewares.isEmpty() then
+        return dispatchCore(self, req)
+    end
+    base: RouteHandler = r => dispatchCore(self, r)
+    pipeline = applyMiddlewares(self.middlewares, base)
+    pipeline(req)
+end

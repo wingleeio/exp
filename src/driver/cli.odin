@@ -1274,6 +1274,19 @@ cmd_inspect :: proc(sess: ^Compile_Session, parsed: Cli_Args) -> int {
 	return 0
 }
 
+@(private = "file")
+cmd_run_server :: proc(is_mcp: bool, safe_mode: bool) -> int {
+	bridge: Lsp_Macro_Bridge
+	if lsp_macro_bridge_init(&bridge, safe_mode) {
+		defer lsp_macro_bridge_destroy(&bridge)
+		if is_mcp {
+			return server.run_mcp_stdio(collect_lsp_macro_diagnostics, &bridge)
+		}
+		return server.run_lsp_stdio(collect_lsp_macro_diagnostics, &bridge)
+	}
+	return server.run_mcp_stdio() if is_mcp else server.run_lsp_stdio()
+}
+
 run_cli :: proc(args: []string) -> int {
 	parsed := parse_cli_args(args)
 	if len(parsed.parse_error) > 0 {
@@ -1292,11 +1305,8 @@ run_cli :: proc(args: []string) -> int {
 		_, _ = os.write_string(os.stdout, "\n")
 		return 0
 	}
-	if parsed.cmd == .Lsp {
-		return server.run_lsp_stdio()
-	}
-	if parsed.cmd == .Mcp {
-		return server.run_mcp_stdio()
+	if parsed.cmd == .Lsp || parsed.cmd == .Mcp {
+		return cmd_run_server(parsed.cmd == .Mcp, parsed.safe_mode)
 	}
 	sess: Compile_Session
 	if !session_init(&sess) {

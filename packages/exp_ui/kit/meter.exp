@@ -1,0 +1,328 @@
+-- exp/ui/kit/meter: 100% portable Meter primitive with lexical MeterScope,
+-- HTML <meter> optimum-zone evaluation (Optimal | Suboptimal | EvenLessOptimal),
+-- value/min/max/low/high/optimum, percentage calculation, and role="meter".
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import kit = "./common"
+
+export enum MeterOptimum
+    Optimal
+    Suboptimal
+    EvenLessOptimal
+end
+
+export fn meterOptimumName(opt: MeterOptimum) -> String
+    match opt with
+        MeterOptimum.Optimal then "optimal"
+        MeterOptimum.Suboptimal then "suboptimal"
+        MeterOptimum.EvenLessOptimal then "even-less-optimal"
+    end
+end
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if v < lo then lo else if v > hi then hi else v end
+end
+
+-- Exact HTML Living Standard <meter> optimum-zone evaluation
+export fn evaluateMeterOptimum(
+    value: Float,
+    min: Float,
+    max: Float,
+    low: Option<Float>,
+    high: Option<Float>,
+    optimum: Option<Float>,
+) -> MeterOptimum
+    hiBound = if max > min then max else min + 100.0 end
+    v = clampF(value, min, hiBound)
+    lo = match low with
+        Some(l) then clampF(l, min, hiBound)
+        None then min
+    end
+    hi = match high with
+        Some(h) then clampF(h, lo, hiBound)
+        None then hiBound
+    end
+    opt = match optimum with
+        Some(o) then clampF(o, min, hiBound)
+        None then (min + hiBound) / 2.0
+    end
+    if opt < lo then
+        if v <= lo then
+            return MeterOptimum.Optimal
+        end
+        if v <= hi then
+            return MeterOptimum.Suboptimal
+        end
+        return MeterOptimum.EvenLessOptimal
+    end
+    if opt > hi then
+        if v >= hi then
+            return MeterOptimum.Optimal
+        end
+        if v >= lo then
+            return MeterOptimum.Suboptimal
+        end
+        return MeterOptimum.EvenLessOptimal
+    end
+    if v >= lo and v <= hi then
+        MeterOptimum.Optimal
+    else
+        MeterOptimum.Suboptimal
+    end
+end
+
+export type MeterConfig = {
+    id: String = ""
+    value: Float = 0.0
+    valueSignal: Option<ui.Signal<Float>> = None
+    min: Float = 0.0
+    max: Float = 100.0
+    low: Option<Float> = None
+    high: Option<Float> = None
+    optimum: Option<Float> = None
+    label: String = ""
+}
+
+export struct MeterController
+    id: String
+    valueSig: ui.Signal<Float>
+    min: Float
+    max: Float
+    low: Option<Float>
+    high: Option<Float>
+    optimum: Option<Float>
+    mut label: String
+end
+
+export fn meterController(cfg: MeterConfig) -> MeterController
+    mid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("meter") end
+    hi = if cfg.max > cfg.min then cfg.max else cfg.min + 100.0 end
+    sig = match cfg.valueSignal with
+        Some(s) then s
+        None then ui.signal(cfg.value)
+    end
+    MeterController {
+        id: mid,
+        valueSig: sig,
+        min: cfg.min,
+        max: hi,
+        low: cfg.low,
+        high: cfg.high,
+        optimum: cfg.optimum,
+        label: cfg.label,
+    }
+end
+
+export fn MeterController.getValue(self) -> Float
+    self.valueSig.get()
+end
+
+export fn MeterController.peekValue(self) -> Float
+    self.valueSig.peek()
+end
+
+export fn MeterController.setValue(self, next: Float)
+    self.valueSig.set(next)
+end
+
+export fn MeterController.clampedValue(self) -> Float
+    clampF(self.valueSig.get(), self.min, self.max)
+end
+
+export fn MeterController.percentage(self) -> Float
+    v = self.clampedValue()
+    span = self.max - self.min
+    if span <= 0.0 then 0.0 else ((v - self.min) / span) * 100.0 end
+end
+
+export fn MeterController.optimumZone(self) -> MeterOptimum
+    evaluateMeterOptimum(
+        self.valueSig.get(),
+        self.min,
+        self.max,
+        self.low,
+        self.high,
+        self.optimum,
+    )
+end
+
+-- ============================================================================
+-- Lexical MeterScope Effect
+-- ============================================================================
+
+export effect MeterScope
+    controller() -> MeterController
+end
+
+handler MeterScopeHandler(ctrl: MeterController): MeterScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: MeterController) -> Handler<MeterScope>
+    MeterScopeHandler(ctrl)
+end
+
+fn registerMeterAgent(ctrl: MeterController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "meter",
+        label: ctrl.label,
+        role: "meter",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            raw = ctrl.peekValue()
+            clamped = clampF(raw, ctrl.min, ctrl.max)
+            pct = ((clamped - ctrl.min) / (ctrl.max - ctrl.min)) * 100.0
+            zone = evaluateMeterOptimum(raw, ctrl.min, ctrl.max, ctrl.low, ctrl.high, ctrl.optimum)
+            [
+                "value": "{clamped}",
+                "percent": "{pct:.1}",
+                "optimum": meterOptimumName(zone),
+                "min": "{ctrl.min}",
+                "max": "{ctrl.max}",
+            ]
+        end,
+        actions: [],
+        perform: do |req: kit.AgentActionReq|
+            kit.agentError("meter is read-only: {req.action}")
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Track, Indicator
+-- ============================================================================
+
+export type MeterRootProps<c> = {
+    id: String = ""
+    controller: Option<MeterController> = None
+    value: Float = 0.0
+    valueSignal: Option<ui.Signal<Float>> = None
+    min: Float = 0.0
+    max: Float = 100.0
+    low: Option<Float> = None
+    high: Option<Float> = None
+    optimum: Option<Float> = None
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<MeterScope>) -> c ! e
+}
+
+export fn Root<c>(props: MeterRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            meterController {
+                id: props.id,
+                value: props.value,
+                valueSignal: props.valueSignal,
+                min: props.min,
+                max: props.max,
+                low: props.low,
+                high: props.high,
+                optimum: props.optimum,
+                label: props.ariaLabel,
+            }
+    end
+
+    buildAttrs = do
+        clamped = ctrl.clampedValue()
+        optName = meterOptimumName(ctrl.optimumZone())
+        kit.PartAttrs {
+            tag: "div",
+            slot: "meter",
+            id: ctrl.id,
+            className: props.class,
+            role: "meter",
+            ariaLabel: props.ariaLabel,
+            testId: props.testId,
+            extraAttrs: [
+                ("aria-valuemin", "{ctrl.min}"),
+                ("aria-valuemax", "{ctrl.max}"),
+                ("aria-valuenow", "{clamped}"),
+                ("data-optimum", optName),
+            ],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    scopeH = MeterScopeHandler(ctrl)
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerMeterAgent(ctrl)
+    res
+end
+
+export type MeterTrackProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Track<c>(props: MeterTrackProps<c>) -> c ! {Ui, MeterScope | e}
+    ctrl = MeterScope.controller()
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "meter-track",
+            id: "{ctrl.id}-track",
+            className: props.class,
+            testId: props.testId,
+            extraAttrs: [("data-optimum", meterOptimumName(ctrl.optimumZone()))],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type MeterIndicatorProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Indicator(props: MeterIndicatorProps) ! {Ui, MeterScope}
+    ctrl = MeterScope.controller()
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "meter-indicator",
+            id: "{ctrl.id}-indicator",
+            className: props.class,
+            testId: props.testId,
+            extraAttrs: [
+                ("data-percent", "{ctrl.percentage():.1}"),
+                ("data-optimum", meterOptimumName(ctrl.optimumZone())),
+            ],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

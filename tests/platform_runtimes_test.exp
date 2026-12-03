@@ -1,0 +1,322 @@
+-- Comprehensive T0 test suite for exp/platform (universal portable effects,
+-- Web-Standard HTTP value types, pure crypto vectors, and deterministic TestRuntime).
+
+import p = "exp/platform"
+
+test("Headers, HttpRequest, and HttpResponse value types preserve case-insensitive lookup") do
+    h = p.Headers.empty()
+        .append("Content-Type", "application/json")
+        .append("X-Tag", "alpha")
+        .append("x-tag", "beta")
+
+    assert(h.has("content-type"))
+    assertEq(h.get("CONTENT-TYPE"), Some("application/json"))
+    assertEq(h.getAll("X-TAG"), ["alpha", "beta"])
+
+    h2 = h.set("x-tag", "gamma")
+    assertEq(h2.getAll("X-Tag"), ["gamma"])
+
+    h3 = h2.delete("CONTENT-TYPE")
+    assert(not h3.has("content-type"))
+    assert(h3.has("x-tag"))
+
+    req = p.httpRequest("POST", "https://api.example.com/items", h2, Some("{\"ok\":true}"))
+    assertEq(req.getHeader("x-tag"), Some("gamma"))
+
+    cReq = p.httpClientReqFromRequest(req)
+    assertEq(cReq.method, "POST")
+    assertEq(cReq.url, "https://api.example.com/items")
+
+    res = p.httpJsonResponse(201, "{\"id\":1}")
+    assert(res.isOk())
+    assertEq(res.statusText, "Created")
+    assertEq(res.responseHeader("content-type"), Some("application/json; charset=utf-8"))
+
+    notFound = p.httpResponse(404, "missing")
+    assert(not notFound.isOk())
+    assertEq(notFound.statusText, "Not Found")
+end
+
+test("TestRuntime Clock: virtual time, advanceMs, monotonicNs, and sleepMs") do
+    env = p.newTestEnvAt(1_700_000_000_000, 42)
+    use handle p.testClock(env)
+
+    t0 = Clock.nowMs()
+    m0 = Clock.monotonicNs()
+    assertEq(t0, 1_700_000_000_000)
+    assertEq(m0, 0)
+
+    env.advanceMs(250)
+    assertEq(Clock.nowMs(), 1_700_000_000_250)
+    assertEq(Clock.monotonicNs(), 250_000_000)
+
+    Clock.sleepMs(150)
+    assertEq(Clock.nowMs(), 1_700_000_000_400)
+    assertEq(Clock.monotonicNs(), 400_000_000)
+    assertEq(env.recordedSleeps(), [150])
+end
+
+test("TestRuntime Random: deterministic seeded xorshift64* PRNG, bytes, and UUID v4") do
+    env1 = p.newTestEnv(123456789)
+    env2 = p.newTestEnv(123456789)
+
+    (f1, n1, b1, u1) = handle
+        f = Random.nextFloat()
+        n = Random.nextInt(10, 20)
+        b = Random.bytes(8)
+        u = Random.uuidV4()
+        (f, n, b, u)
+    with p.testRandom(env1)
+
+    (f2, n2, b2, u2) = handle
+        f = Random.nextFloat()
+        n = Random.nextInt(10, 20)
+        b = Random.bytes(8)
+        u = Random.uuidV4()
+        (f, n, b, u)
+    with p.testRandom(env2)
+
+    assert(f1 >= 0.0 and f1 < 1.0)
+    assertEq(f1, f2)
+    assert(n1 >= 10 and n1 < 20)
+    assertEq(n1, n2)
+    assertEq(b1.len(), 8)
+    assertEq(p.bytesToHex(b1), p.bytesToHex(b2))
+    assertEq(u1, u2)
+    assertEq(u1.len(), 36)
+    -- RFC 4122 v4 marker at index 14 is '4' and dashes at 8, 13, 18, 23
+    assertEq(u1.slice(14, 15), "4")
+    assertEq(u1.slice(8, 9), "-")
+    assertEq(u1.slice(13, 14), "-")
+    assertEq(u1.slice(18, 19), "-")
+    assertEq(u1.slice(23, 24), "-")
+
+    -- Different seed produces different UUID
+    env3 = p.newTestEnv(987654321)
+    u3 = handle Random.uuidV4() with p.testRandom(env3)
+    assert(u1 != u3)
+end
+
+test("TestRuntime Logger and Tracer: structured capture and lexical withSpan defer cleanup") do
+    env = p.newTestEnvAt(5000, 7)
+    use handle
+        p.testClock(env)
+        p.testLogger(env)
+        p.testTracer(env)
+    end
+
+    p.logDebug("boot", [("env", "test")])
+    p.logInfo("request started", [("path", "/users")])
+    p.logWarn("slow query", [("ms", "420")])
+    p.logError("upstream failed", [("code", "502")])
+
+    assertEq(env.logCount(), 4)
+    assert(env.hasLog(p.LogLevel.Info, "request started"))
+    assert(env.hasLog(p.LogLevel.Error, "upstream"))
+    assert(not env.hasLog(p.LogLevel.Warn, "nonexistent"))
+
+    -- Normal exit closes span with ok=true and accurate duration
+    val = p.withSpan("db.query", [("table", "users")]) do
+        env.advanceMs(35)
+        42
+    end
+    assertEq(val, 42)
+    assert(env.allSpansEnded())
+    match env.findSpan("db.query") with
+        Some(sp) then
+            assert(sp.ended)
+            assert(sp.ok)
+            assertEq(sp.startMs, 5000)
+            assertEq(sp.endMs, 5035)
+            assertEq(sp.detail, "ok")
+        None then assert(false)
+    end
+
+    -- Abnormal exit via Fail still ends the span with ok=false via defer!
+    failedOut = handle
+        p.withSpan("failing.op", [("kind", "rpc")]) do
+            env.advanceMs(12)
+            fail("boom")
+            0
+        end
+    with
+        fail(_) => -1
+    end
+    assertEq(failedOut, -1)
+    assert(env.allSpansEnded())
+    match env.findSpan("failing.op") with
+        Some(sp) then
+            assert(sp.ended)
+            assert(not sp.ok)
+            assertEq(sp.endMs - sp.startMs, 12)
+        None then assert(false)
+    end
+end
+
+test("TestRuntime Crypto: exact FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, randomHex, constantTimeEq") do
+    env = p.newTestEnv(77)
+    use handle p.testCrypto(env)
+
+    -- Standard FIPS 180-4 SHA-256 test vectors
+    assertEq(
+        Crypto.sha256Hex(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    )
+    assertEq(
+        Crypto.sha256Hex("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )
+
+    -- Standard RFC 4231 Test Case 2 HMAC-SHA256 ("Jefe", "what do ya want for nothing?")
+    assertEq(
+        Crypto.hmacSha256Hex("Jefe", "what do ya want for nothing?"),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    )
+
+    -- Hex round-trip & deterministic randomHex
+    tok = Crypto.randomHex(16)
+    assertEq(tok.len(), 32)
+    match p.hexToBytes(tok) with
+        Some(bs) then assertEq(p.bytesToHex(bs), tok)
+        None then assert(false)
+    end
+
+    assert(Crypto.constantTimeEq("secret-token-123", "secret-token-123"))
+    assert(not Crypto.constantTimeEq("secret-token-123", "secret-token-124"))
+    assert(not Crypto.constantTimeEq("short", "longer-string"))
+end
+
+test("TestRuntime HttpClient: stubbing, request recording, explicit fault injection & retry recovery") do
+    env = p.newTestEnv(99)
+    -- Inject one transient timeout, then one reset, followed by a 200 JSON stub
+    env.injectTimeoutOnce("https://api.example.com/orders", 500)
+    env.injectResetOnce("https://api.example.com/orders", "ECONNRESET")
+    env.stubHttpJson("https://api.example.com/orders", 200, "{\"status\":\"created\"}")
+    env.injectUnreachable("https://down.example.com", "ENOTFOUND")
+
+    p.runWithTestEnv(env) do |rt|
+        use handle rt.clock, rt.random, rt.logger, rt.tracer, rt.crypto, rt.http
+        -- First attempt hits injected Timeout(500)
+        r1 = handle HttpClient.send(p.httpGet("https://api.example.com/orders")) with
+            fail(p.HttpTransportError.Timeout(ms)) => "timeout:" ++ show(ms)
+            fail(_) => "other"
+            value(res) => "ok:" ++ show(res.status)
+        end
+        assertEq(r1, "timeout:500")
+
+        -- Second attempt hits injected Reset("ECONNRESET")
+        r2 = handle HttpClient.send(p.httpGet("https://api.example.com/orders")) with
+            fail(p.HttpTransportError.Reset(msg)) => "reset:" ++ msg
+            fail(_) => "other"
+            value(res) => "ok:" ++ show(res.status)
+        end
+        assertEq(r2, "reset:ECONNRESET")
+
+        -- Third attempt succeeds against the stub
+        r3 = handle HttpClient.send(p.httpPost("https://api.example.com/orders", "{\"qty\":2}")) with
+            fail(_) => "failed"
+            value(res) =>
+                assert(res.ok())
+                assertEq(res.header("content-type"), Some("application/json"))
+                res.body
+        end
+        assertEq(r3, "{\"status\":\"created\"}")
+
+        -- Unreachable host maps to Unreachable
+        r4 = handle HttpClient.send(p.httpGet("https://down.example.com/ping")) with
+            fail(p.HttpTransportError.Unreachable(msg)) => "unreachable:" ++ msg
+            fail(_) => "other"
+            value(_) => "ok"
+        end
+        assertEq(r4, "unreachable:ENOTFOUND")
+
+        -- Invalid URL fails deterministically with InvalidUrl
+        r5 = handle HttpClient.send(p.httpGet("not-a-url")) with
+            fail(p.HttpTransportError.InvalidUrl(u)) => "badurl:" ++ u
+            fail(_) => "other"
+            value(_) => "ok"
+        end
+        assertEq(r5, "badurl:not-a-url")
+    end
+
+    assertEq(env.requestCount(), 5)
+    match env.lastRequest() with
+        Some(last) then assertEq(last.url, "not-a-url")
+        None then assert(false)
+    end
+end
+
+test("TestRuntime HttpClient + Async.retry recovers deterministically from transient faults") do
+    env = p.newTestEnv(2026)
+    env.injectTimeoutOnce("https://payments.example.com/charge", 250)
+    env.injectResetOnce("https://payments.example.com/charge", "connection reset by peer")
+    env.stubHttpMethod(
+        "POST",
+        "https://payments.example.com/charge",
+        p.HttpClientRes {
+            status: 201,
+            statusText: "Created",
+            headers: [p.makeHeader("x-charge-id", "chg_42")],
+            body: "{\"charged\":true}",
+        },
+    )
+
+    p.runWithTestEnv(env) do |rt|
+        use handle rt.clock, rt.random, rt.logger, rt.tracer, rt.crypto, rt.http
+
+        res = handle
+            Async.retry(attempts: 3) do
+                p.withSpan("http.charge", [("target", "payments")]) do
+                    HttpClient.send(p.httpPost("https://payments.example.com/charge", "{\"amount\":100}"))
+                end
+            end
+        with
+            fail(_) => p.HttpClientRes { status: 500, statusText: "Err", headers: [], body: "" }
+        end
+
+        assertEq(res.status, 201)
+        assertEq(res.header("x-charge-id"), Some("chg_42"))
+        httpRes = res.toHttpResponse()
+        assert(httpRes.isOk())
+        assertEq(httpRes.responseHeader("x-charge-id"), Some("chg_42"))
+    end
+
+    -- 2 transient failures + 1 success = 3 recorded attempts and 3 ended spans (2 failed, 1 ok)
+    assertEq(env.requestCount(), 3)
+    assertEq(env.spanCount(), 3)
+    assert(env.allSpansEnded())
+end
+
+test("TestRuntime HttpClient: programmable dynamic responder and clearHttp reset") do
+    env = p.newTestEnv(303)
+    env.setHttpResponder(do |req: p.HttpClientReq|
+        if req.url.endsWith("/health") then
+            p.TestHttpOutcome.Respond(p.HttpClientRes {
+                status: 200,
+                statusText: "OK",
+                headers: [p.makeHeader("x-echo-method", req.method)],
+                body: "healthy",
+            })
+        else
+            p.TestHttpOutcome.Fault(p.HttpTransportError.Aborted)
+        end
+    end)
+
+    use handle p.testHttpClient(env)
+    okBody = handle HttpClient.send(p.httpGet("https://svc.local/health")) with
+        fail(_) => "err"
+        value(res) => res.body ++ ":" ++ res.header("x-echo-method").unwrapOr("")
+    end
+    assertEq(okBody, "healthy:GET")
+
+    abortOut = handle HttpClient.send(p.httpGet("https://svc.local/other")) with
+        fail(p.HttpTransportError.Aborted) => "aborted"
+        fail(_) => "other"
+        value(_) => "ok"
+    end
+    assertEq(abortOut, "aborted")
+
+    env.clearHttp()
+    assertEq(env.requestCount(), 0)
+end
+

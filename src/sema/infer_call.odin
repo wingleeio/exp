@@ -1606,6 +1606,42 @@ infer_use_field_target :: proc(
 	)
 }
 
+resolve_callable_field :: proc(
+	s: ^Sema,
+	obj_ty: base.Type_Id,
+	m_sym: base.Str_Id,
+) -> (Node_Res, base.Type_Id, bool) {
+	if obj_ty == base.INVALID_TYPE {
+		return {}, base.INVALID_TYPE, false
+	}
+	ok := s.tp.kinds.items[u32(obj_ty)]
+	if ok == .Record {
+		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(obj_ty)]))
+		entries: Dyn_Buf(Row_Entry)
+		buf_init(&entries, u32(MAX_ROW_LEN))
+		defer buf_destroy(&entries, s.scratch_alloc)
+		_, _, _ = flatten_row(&s.uc, row_id, &entries)
+		for e in buf_slice(&entries) {
+			if e.label_sym == m_sym {
+				return Node_Res{kind = .Record_Field, id = u32(m_sym)}, e.payload, true
+			}
+		}
+	}
+	if ok == .Variant {
+		if td_id, f, ft, fok := find_callable_struct_field(s, obj_ty, m_sym); fok {
+			return Node_Res{kind = .Nominal_Field, id = u32(td_id), aux = f}, ft, true
+		}
+	}
+	if ok == .Tuple {
+		idx, is_num := parse_tuple_index(get_sym_text(s, m_sym))
+		elems := get_tuple_elems(&s.tp, obj_ty)
+		if is_num && int(idx) < len(elems) {
+			return Node_Res{kind = .Tuple_Field, id = idx}, elems[idx], true
+		}
+	}
+	return {}, base.INVALID_TYPE, false
+}
+
 @(private = "file")
 infer_use_instance_method :: proc(
 	s: ^Sema,
@@ -1625,20 +1661,10 @@ infer_use_instance_method :: proc(
 		return base.INVALID_TYPE, true
 	}
 	ok := s.tp.kinds.items[u32(obj_ty)]
-	if ok == .Record {
-		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(obj_ty)]))
-		for e in get_row_entries(&s.tp, row_id) {
-			if e.label_sym == m_sym {
-				return infer_use_indirect_ty(s, use_node, e.payload, args, pat_slice, rest, span), true
-			}
-		}
-	}
-	if ok == .Variant {
-		if td_id, f, ft, fok := find_callable_struct_field(s, obj_ty, m_sym); fok {
-			s.node_res[u32(fa_node)] = Node_Res{kind = .Nominal_Field, id = u32(td_id), aux = f}
-			s.node_types[u32(fa_node)] = ft
-			return infer_use_indirect_ty(s, use_node, ft, args, pat_slice, rest, span), true
-		}
+	if fres, fty, fok := resolve_callable_field(s, obj_ty, m_sym); fok {
+		s.node_res[u32(fa_node)] = fres
+		s.node_types[u32(fa_node)] = fty
+		return infer_use_indirect_ty(s, use_node, fty, args, pat_slice, rest, span), true
 	}
 	if ok == .Variant || ok == .Distinct || ok == .Opaque_Extern ||
 		(ok == .Record && s.tp.b.items[u32(obj_ty)] != 0) {
@@ -1851,20 +1877,11 @@ try_infer_field_call :: proc(
 	args: []u32,
 	span: base.Byte_Span,
 ) -> (base.Type_Id, bool) {
-	if ok == .Record {
-		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(obj_ty)]))
-		for e in get_row_entries(&s.tp, row_id) {
-			if e.label_sym == m_sym {
-				s.node_res[u32(fa_node)] = Node_Res{kind = .Record_Field, id = u32(m_sym)}
-				return infer_indirect_call_args(s, call_node, e.payload, args, span), true
-			}
-		}
-	}
-	if ok == .Variant {
-		if td_id, f, ft, fok := find_callable_struct_field(s, obj_ty, m_sym); fok {
-			s.node_res[u32(fa_node)] = Node_Res{kind = .Nominal_Field, id = u32(td_id), aux = f}
-			return infer_indirect_call_args(s, call_node, ft, args, span), true
-		}
+	_ = ok
+	if fres, fty, fok := resolve_callable_field(s, obj_ty, m_sym); fok {
+		s.node_res[u32(fa_node)] = fres
+		s.node_types[u32(fa_node)] = fty
+		return infer_indirect_call_args(s, call_node, fty, args, span), true
 	}
 	return base.INVALID_TYPE, false
 }

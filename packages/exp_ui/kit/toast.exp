@@ -1,0 +1,254 @@
+-- exp/ui/kit/toast: 100% portable Toast store & notification primitive.
+-- Timed auto-dismiss via TimerHost and screen-reader announcement via AnnouncerHost
+-- (Polite for Info/Success/Warning, Assertive for Error).
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "./common"
+
+export enum ToastLevel
+    Info
+    Success
+    Warning
+    Error
+end
+
+export fn toastLevelName(level: ToastLevel) -> String
+    match level with
+        ToastLevel.Info then "info"
+        ToastLevel.Success then "success"
+        ToastLevel.Warning then "warning"
+        ToastLevel.Error then "error"
+    end
+end
+
+export fn toastPoliteness(level: ToastLevel) -> bt.AnnouncePoliteness
+    match level with
+        ToastLevel.Error then bt.AnnouncePoliteness.Assertive
+        _ then bt.AnnouncePoliteness.Polite
+    end
+end
+
+export struct ToastItem
+    id: String
+    level: ToastLevel
+    title: String
+    description: String
+    durationMs: Int
+    mut cancelTimer: Option<() -> Unit>
+end
+
+export struct ToastStore
+    items: ui.Signal<List<ToastItem>>
+    defaultDurationMs: Int
+    maxVisible: Int
+end
+
+export fn createToastStore(defaultDurationMs: Int, maxVisible: Int) -> ToastStore
+    dur = if defaultDurationMs >= 0 then defaultDurationMs else 4000 end
+    cap = if maxVisible > 0 then maxVisible else 5 end
+    ToastStore {
+        items: ui.signal([]),
+        defaultDurationMs: dur,
+        maxVisible: cap,
+    }
+end
+
+export fn toastStore() -> ToastStore
+    createToastStore(4000, 5)
+end
+
+fn cancelToastTimer(item: ToastItem)
+    match item.cancelTimer with
+        Some(cancel) then
+            item.cancelTimer = None
+            cancel()
+        None then ()
+    end
+end
+
+export fn ToastStore.dismiss(self, id: String)
+    cur = self.items.peek()
+    next: List<ToastItem> = []
+    for it in cur do
+        if it.id == id then
+            cancelToastTimer(it)
+        else
+            next = next.push(it)
+        end
+    end
+    self.items.setForce(next)
+    kit.notifyAgentEvent(id, "toast:dismiss", id)
+end
+
+export fn ToastStore.dismissAll(self)
+    for it in self.items.peek() do
+        cancelToastTimer(it)
+    end
+    self.items.setForce([])
+end
+
+export fn ToastStore.list(self) -> List<ToastItem>
+    self.items.get()
+end
+
+export fn ToastStore.count(self) -> Int
+    self.items.get().len()
+end
+
+export fn ToastStore.push(
+    self,
+    level: ToastLevel,
+    title: String,
+    description: String,
+    durationMs: Int,
+) -> String ! {AnnouncerHost, TimerHost}
+    tid = kit.nextKitId("toast")
+    dur = if durationMs < 0 then self.defaultDurationMs else durationMs end
+    item = ToastItem {
+        id: tid,
+        level: level,
+        title: title,
+        description: description,
+        durationMs: dur,
+        cancelTimer: None,
+    }
+    cur = self.items.peek()
+    next = cur.push(item)
+    if next.len() > self.maxVisible then
+        evictCount = next.len() - self.maxVisible
+        for i in 0..evictCount do
+            match next.get(i) with
+                Some(old) then cancelToastTimer(old)
+                None then ()
+            end
+        end
+        next = next.slice(evictCount, next.len())
+    end
+    self.items.setForce(next)
+
+    announceText = if description.len() > 0 then "{title}: {description}" else title end
+    AnnouncerHost.announce(announceText, toastPoliteness(level))
+
+    if dur > 0 then
+        cancel = TimerHost.scheduleMs(dur, do
+            self.dismiss(tid)
+        end)
+        item.cancelTimer = Some(cancel)
+    end
+    kit.notifyAgentEvent(tid, "toast:show", announceText)
+    tid
+end
+
+export fn ToastStore.info(self, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    self.push(ToastLevel.Info, title, description, self.defaultDurationMs)
+end
+
+export fn ToastStore.success(self, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    self.push(ToastLevel.Success, title, description, self.defaultDurationMs)
+end
+
+export fn ToastStore.warning(self, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    self.push(ToastLevel.Warning, title, description, self.defaultDurationMs)
+end
+
+export fn ToastStore.error(self, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    self.push(ToastLevel.Error, title, description, self.defaultDurationMs)
+end
+
+-- Module-level convenience functions: toast.info / success / warning / error / dismiss / dismissAll
+export fn info(store: ToastStore, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    store.info(title, description)
+end
+
+export fn success(store: ToastStore, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    store.success(title, description)
+end
+
+export fn warning(store: ToastStore, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    store.warning(title, description)
+end
+
+export fn error(store: ToastStore, title: String, description: String) -> String ! {AnnouncerHost, TimerHost}
+    store.error(title, description)
+end
+
+export fn dismiss(store: ToastStore, id: String)
+    store.dismiss(id)
+end
+
+export fn dismissAll(store: ToastStore)
+    store.dismissAll()
+end
+
+-- Portable Toast viewport renderer using ordinary EXP `for` loops (never `ui.For`)
+export type ToastViewportProps = {
+    store: ToastStore
+    class: String = ""
+    ariaLabel: String = "Notifications"
+    testId: String = ""
+}
+
+export fn Viewport(props: ToastViewportProps) ! {Ui}
+    vpAttrs = kit.PartAttrs {
+        tag: "div",
+        slot: "toast-viewport",
+        id: "exp-toast-viewport",
+        className: props.class,
+        role: "region",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+        extraAttrs: [("aria-live", "polite")],
+    }
+    kit.emitPart(vpAttrs, do
+        for item in props.store.items.get() do
+            lvl = toastLevelName(item.level)
+            isErr = item.level == ToastLevel.Error
+            itemAttrs = kit.PartAttrs {
+                tag: "div",
+                slot: "toast-root",
+                id: item.id,
+                role: if isErr then "alert" else "status" end,
+                extraAttrs: [
+                    ("data-level", lvl),
+                    ("aria-live", if isErr then "assertive" else "polite" end),
+                ],
+            }
+            kit.emitPart(itemAttrs, do
+                kit.emitPartText(
+                    kit.PartAttrs { tag: "div", slot: "toast-title" },
+                    item.title,
+                )
+                if item.description.len() > 0 then
+                    kit.emitPartText(
+                        kit.PartAttrs { tag: "div", slot: "toast-description" },
+                        item.description,
+                    )
+                end
+                dismissId = item.id
+                closeAttrs = kit.PartAttrs {
+                    tag: "button",
+                    slot: "toast-close",
+                    id: "{item.id}-close",
+                    role: "button",
+                    ariaLabel: "Dismiss {item.title}",
+                    tabIndex: Some(0),
+                    extraAttrs: [("type", "button")],
+                }
+                closeCbs = kit.PartCallbacks {
+                    onClick: Some(do props.store.dismiss(dismissId) end),
+                    onKeyDown: None,
+                    onInput: None,
+                    readAttrs: None,
+                    focusable: true,
+                    scopeId: "",
+                }
+                kit.emitInteractivePart(closeAttrs, closeCbs, do
+                    Ui.emitText("Dismiss")
+                end)
+            end)
+        end
+    end)
+end

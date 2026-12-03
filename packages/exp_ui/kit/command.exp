@@ -1,0 +1,873 @@
+-- exp/ui/kit/command: 100% portable Command Palette primitive with lexical CommandScope,
+-- multi-page stack (pushPage, popPage, currentPage, Backspace on empty query pops page!),
+-- fuzzy textMatch scoring & ranked results, keyboard shortcut display & matching (formatShortcut),
+-- ArrowUp/ArrowDown/Enter/Escape navigation,
+-- and AgentBridge actions ("setQuery", "runCommand", "pushPage", "popPage").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bs = "../behaviors/selection"
+import bi = "../behaviors/interaction"
+import kit = "./common"
+
+export struct CommandItemSpec
+    id: String
+    label: String
+    group: String
+    page: String
+    keywords: List<String>
+    shortcut: String
+    disabled: Bool
+    onSelect: Option<() -> Unit>
+end
+
+export fn commandItem(
+    id: String,
+    label: String,
+    group: String,
+    page: String,
+    keywords: List<String>,
+    shortcut: String,
+    disabled: Bool,
+    onSelect: Option<() -> Unit>,
+) -> CommandItemSpec
+    CommandItemSpec {
+        id: id,
+        label: label,
+        group: group,
+        page: page,
+        keywords: keywords,
+        shortcut: shortcut,
+        disabled: disabled,
+        onSelect: onSelect,
+    }
+end
+
+struct PageFrame
+    page: String
+    savedQuery: String
+end
+
+export struct RankedCommand
+    spec: CommandItemSpec
+    score: Int
+    spans: List<bs.TextSpan>
+end
+
+export type CommandConfig = {
+    id: String = ""
+    items: List<CommandItemSpec> = []
+    defaultQuery: String = ""
+    query: Option<ui.Signal<String>> = None
+    controlledQuery: Option<() -> String> = None
+    onQueryChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onRunCommand: Option<(String) -> Unit> = None
+    onDismiss: Option<() -> Unit> = None
+    autoHighlight: Bool = true
+    loop: Bool = true
+    isMac: Bool = false
+    placeholder: String = "Type a command or search..."
+    label: String = ""
+}
+
+export struct CommandController
+    id: String
+    inputId: String
+    listId: String
+    autoHighlight: Bool
+    isMac: Bool
+    items: ui.Signal<List<CommandItemSpec>>
+    ranked: ui.Signal<List<RankedCommand>>
+    queryState: kit.ControlledString
+    pageStack: ui.Signal<List<PageFrame>>
+    selection: bs.SelectionModel
+    lastRunCommand: ui.Signal<Option<String>>
+    onRunCommand: Option<(String) -> Unit>
+    onDismiss: Option<() -> Unit>
+    placeholder: String
+    mut label: String
+end
+
+fn currentPageFromStack(stack: List<PageFrame>) -> String
+    n = stack.len()
+    if n == 0 then
+        ""
+    else
+        match stack.get(n - 1) with
+            Some(f) then f.page
+            None then ""
+        end
+    end
+end
+
+fn sortRankedCommands(xs: List<RankedCommand>) -> List<RankedCommand>
+    arr: List<RankedCommand> = []
+    for item in xs do
+        inserted = false
+        next: List<RankedCommand> = []
+        for ex in arr do
+            if not inserted and item.score > ex.score then
+                next = next.push(item)
+                inserted = true
+            end
+            next = next.push(ex)
+        end
+        if not inserted then
+            next = next.push(item)
+        end
+        arr = next
+    end
+    arr
+end
+
+fn scoreCommand(query: String, item: CommandItemSpec) -> Option<RankedCommand>
+    q = query.trim()
+    if q.len() == 0 then
+        return Some(RankedCommand { spec: item, score: 0, spans: [] })
+    end
+    bestScore = -1000000
+    bestSpans: List<bs.TextSpan> = []
+    matched = false
+
+    match bs.textMatch(q, item.label) with
+        Some(m) then
+            matched = true
+            bestScore = m.score
+            bestSpans = m.spans
+        None then ()
+    end
+    match bs.textMatch(q, item.id) with
+        Some(m) then
+            sc = m.score - 15
+            if not matched or sc > bestScore then
+                matched = true
+                bestScore = sc
+            end
+        None then ()
+    end
+    for kw in item.keywords do
+        match bs.textMatch(q, kw) with
+            Some(m) then
+                sc = m.score - 20
+                if not matched or sc > bestScore then
+                    matched = true
+                    bestScore = sc
+                end
+            None then ()
+        end
+    end
+    if item.group.len() > 0 then
+        match bs.textMatch(q, item.group) with
+            Some(m) then
+                sc = m.score - 40
+                if not matched or sc > bestScore then
+                    matched = true
+                    bestScore = sc
+                end
+            None then ()
+        end
+    end
+    if matched then
+        Some(RankedCommand { spec: item, score: bestScore, spans: bestSpans })
+    else
+        None
+    end
+end
+
+fn toCmdSelItems(ranked: List<RankedCommand>) -> List<bs.SelectionItem>
+    out: List<bs.SelectionItem> = []
+    for r in ranked do
+        out = out.push(bs.selectionItem(r.spec.id, r.spec.label, r.spec.disabled))
+    end
+    out
+end
+
+fn recomputeCommandRanked(ctrl: CommandController)
+    page = currentPageFromStack(ctrl.pageStack.peek())
+    q = ctrl.queryState.peek()
+    scored: List<RankedCommand> = []
+    for it in ctrl.items.peek() do
+        if it.page != page then
+            continue
+        end
+        match scoreCommand(q, it) with
+            Some(rc) then scored = scored.push(rc)
+            None then ()
+        end
+    end
+    sorted = if q.trim().len() > 0 then sortRankedCommands(scored) else scored end
+    ctrl.ranked.setForce(sorted)
+    ctrl.selection.setItems(toCmdSelItems(sorted))
+    if ctrl.autoHighlight and sorted.len() > 0 then
+        _ = ctrl.selection.moveFirst()
+    else if sorted.len() == 0 then
+        ctrl.selection.highlight(None)
+    end
+end
+
+fn findCmdSpec(items: List<CommandItemSpec>, cmdId: String, page: String) -> Option<CommandItemSpec>
+    -- First match on active page
+    for it in items do
+        if it.id == cmdId and it.page == page then
+            return Some(it)
+        end
+    end
+    -- Fallback to any page
+    for it in items do
+        if it.id == cmdId then
+            return Some(it)
+        end
+    end
+    None
+end
+
+export fn commandController(cfg: CommandConfig) -> CommandController
+    cid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("command") end
+    qSt = kit.controlledString(
+        cfg.defaultQuery,
+        cfg.query,
+        cfg.controlledQuery,
+        cfg.onQueryChange,
+    )
+    sel = bs.createSelectionModel(bs.SelectionMode.Single, [], [], cfg.loop)
+    ctrl = CommandController {
+        id: cid,
+        inputId: "{cid}-input",
+        listId: "{cid}-list",
+        autoHighlight: cfg.autoHighlight,
+        isMac: cfg.isMac,
+        items: ui.signal(cfg.items),
+        ranked: ui.signal([]),
+        queryState: qSt,
+        pageStack: ui.signal([]),
+        selection: sel,
+        lastRunCommand: ui.signal(None),
+        onRunCommand: cfg.onRunCommand,
+        onDismiss: cfg.onDismiss,
+        placeholder: cfg.placeholder,
+        label: cfg.label,
+    }
+    recomputeCommandRanked(ctrl)
+    ctrl
+end
+
+export fn CommandController.query(self) -> String
+    self.queryState.get()
+end
+
+export fn CommandController.currentPage(self) -> String
+    currentPageFromStack(self.pageStack.get())
+end
+
+export fn CommandController.pageDepth(self) -> Int
+    self.pageStack.get().len()
+end
+
+export fn CommandController.rankedResults(self) -> List<RankedCommand>
+    self.ranked.get()
+end
+
+export fn CommandController.highlightedId(self) -> Option<String>
+    self.selection.highlighted.get()
+end
+
+export fn CommandController.isHighlighted(self, cmdId: String) -> Bool
+    self.selection.isHighlighted(cmdId)
+end
+
+export fn CommandController.isItemVisible(self, cmdId: String) -> Bool
+    for r in self.ranked.get() do
+        if r.spec.id == cmdId then
+            return true
+        end
+    end
+    false
+end
+
+export fn CommandController.formatItemShortcut(self, raw: String) -> String
+    if raw.len() == 0 then
+        return ""
+    end
+    bi.formatShortcut(bi.parseShortcut(raw), self.isMac)
+end
+
+export fn CommandController.setItems(self, items: List<CommandItemSpec>)
+    self.items.setForce(items)
+    recomputeCommandRanked(self)
+end
+
+export fn CommandController.registerItem(self, spec: CommandItemSpec)
+    cur = self.items.peek()
+    next: List<CommandItemSpec> = []
+    found = false
+    for ex in cur do
+        if ex.id == spec.id and ex.page == spec.page then
+            merged = CommandItemSpec {
+                id: spec.id,
+                label: if spec.label.len() > 0 then spec.label else ex.label end,
+                group: if spec.group.len() > 0 then spec.group else ex.group end,
+                page: spec.page,
+                keywords: if spec.keywords.len() > 0 then spec.keywords else ex.keywords end,
+                shortcut: if spec.shortcut.len() > 0 then spec.shortcut else ex.shortcut end,
+                disabled: spec.disabled or ex.disabled,
+                onSelect: if spec.onSelect.isSome() then spec.onSelect else ex.onSelect end,
+            }
+            next = next.push(merged)
+            found = true
+        else
+            next = next.push(ex)
+        end
+    end
+    if not found then
+        next = next.push(spec)
+    end
+    self.items.setForce(next)
+    recomputeCommandRanked(self)
+end
+
+export fn CommandController.setQuery(self, q: String, source: bt.InputSource) -> Bool
+    if not self.queryState.request(q, "query-change", source) then
+        return false
+    end
+    recomputeCommandRanked(self)
+    kit.notifyAgentEvent(self.id, "queryChange", q)
+    true
+end
+
+export fn CommandController.pushPage(self, pageId: String, source: bt.InputSource) -> Bool
+    if pageId.len() == 0 then
+        return false
+    end
+    saved = self.queryState.peek()
+    curStack = self.pageStack.peek()
+    self.pageStack.setForce(curStack.push(PageFrame { page: pageId, savedQuery: saved }))
+    _ = self.queryState.request("", "push-page", source)
+    recomputeCommandRanked(self)
+    kit.notifyAgentEvent(self.id, "pushPage", pageId)
+    true
+end
+
+export fn CommandController.popPage(self, source: bt.InputSource) -> Option<String>
+    curStack = self.pageStack.peek()
+    n = curStack.len()
+    if n == 0 then
+        return None
+    end
+    popped = curStack.get(n - 1)
+    self.pageStack.setForce(curStack.slice(0, n - 1))
+    match popped with
+        Some(frame) then
+            _ = self.queryState.request(frame.savedQuery, "pop-page", source)
+            recomputeCommandRanked(self)
+            kit.notifyAgentEvent(self.id, "popPage", frame.page)
+            Some(frame.page)
+        None then None
+    end
+end
+
+export fn CommandController.runCommand(self, cmdId: String, source: bt.InputSource) -> Bool
+    page = currentPageFromStack(self.pageStack.peek())
+    spec = match findCmdSpec(self.items.peek(), cmdId, page) with
+        Some(s) then s
+        None then return false
+    end
+    if spec.disabled then
+        return false
+    end
+    self.lastRunCommand.setForce(Some(spec.id))
+    match spec.onSelect with
+        Some(cb) then cb()
+        None then ()
+    end
+    match self.onRunCommand with
+        Some(cb) then cb(spec.id)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "runCommand", "{spec.id}:{bt.inputSourceName(source)}")
+    true
+end
+
+export fn CommandController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    -- Check item shortcuts across active page (even when filtered out by query!)
+    if ev.ctrl or ev.meta or ev.alt then
+        page = currentPageFromStack(self.pageStack.peek())
+        for it in self.items.peek() do
+            if it.page == page and not it.disabled and it.shortcut.len() > 0 then
+                if bi.matchesShortcut(it.shortcut, ev, self.isMac) then
+                    ev.preventDefault()
+                    return self.runCommand(it.id, bt.InputSource.Keyboard)
+                end
+            end
+        end
+    end
+
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        return self.selection.moveNext().isSome()
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        return self.selection.movePrev().isSome()
+    end
+    if ev.key == "Enter" then
+        match self.selection.highlighted.peek() with
+            Some(hid) then
+                ev.preventDefault()
+                return self.runCommand(hid, bt.InputSource.Keyboard)
+            None then return false
+        end
+    end
+    if ev.key == "Backspace" and self.queryState.peek().len() == 0 and self.pageStack.peek().len() > 0 then
+        ev.preventDefault()
+        return self.popPage(bt.InputSource.Keyboard).isSome()
+    end
+    if ev.key == "Escape" then
+        if self.queryState.peek().len() > 0 then
+            ev.preventDefault()
+            return self.setQuery("", bt.InputSource.Keyboard)
+        end
+        if self.pageStack.peek().len() > 0 then
+            ev.preventDefault()
+            return self.popPage(bt.InputSource.Keyboard).isSome()
+        end
+        match self.onDismiss with
+            Some(cb) then
+                ev.preventDefault()
+                cb()
+                return true
+            None then ()
+        end
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical CommandScope, Page/Group stacks & AgentBridge
+-- ============================================================================
+
+export effect CommandScope
+    controller() -> CommandController
+end
+
+handler CommandScopeHandler(ctrl: CommandController): CommandScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: CommandController) -> Handler<CommandScope>
+    CommandScopeHandler(ctrl)
+end
+
+struct CommandContextStack
+    mut pages: List<String>
+    mut groups: List<String>
+end
+
+cmdCtxStack = CommandContextStack { pages: [], groups: [] }
+
+fn activeDeclPage() -> String
+    n = cmdCtxStack.pages.len()
+    if n == 0 then
+        ""
+    else
+        match cmdCtxStack.pages.get(n - 1) with
+            Some(p) then p
+            None then ""
+        end
+    end
+end
+
+fn activeDeclGroup() -> String
+    n = cmdCtxStack.groups.len()
+    if n == 0 then
+        ""
+    else
+        match cmdCtxStack.groups.get(n - 1) with
+            Some(g) then g
+            None then ""
+        end
+    end
+end
+
+fn performCommandAction(ctrl: CommandController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if req.action == "setQuery" then
+        q = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if not ctrl.setQuery(q, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.queryState.peek())
+    end
+    if req.action == "runCommand" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("runCommand requires command id")
+        end
+        if not ctrl.runCommand(target, req.source) then
+            return kit.agentError("command not found or disabled: {target}")
+        end
+        return kit.agentOk(target)
+    end
+    if req.action == "pushPage" then
+        pageId = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("pushPage requires page id")
+        end
+        if not ctrl.pushPage(pageId, req.source) then
+            return kit.agentError("invalid page id")
+        end
+        return kit.agentOk(pageId)
+    end
+    if req.action == "popPage" then
+        match ctrl.popPage(req.source) with
+            Some(popped) then return kit.agentOk(popped)
+            None then return kit.agentOk("")
+        end
+    end
+    kit.agentError("unknown command action: {req.action}")
+end
+
+fn registerCommandAgent(ctrl: CommandController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "command",
+        label: ctrl.label,
+        role: "combobox",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            hl = match ctrl.selection.highlighted.peek() with
+                Some(v) then v
+                None then ""
+            end
+            [
+                "query": ctrl.queryState.peek(),
+                "page": currentPageFromStack(ctrl.pageStack.peek()),
+                "pageDepth": "{ctrl.pageStack.peek().len()}",
+                "highlighted": hl,
+                "resultCount": "{ctrl.ranked.peek().len()}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setQuery", description: "Filter command palette by query", paramNames: ["query"] },
+            kit.ActionSpec { name: "runCommand", description: "Run a command by id", paramNames: ["id"] },
+            kit.ActionSpec { name: "pushPage", description: "Navigate into a nested command page", paramNames: ["page"] },
+            kit.ActionSpec { name: "popPage", description: "Navigate back to previous command page", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performCommandAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Command Parts: Root, Input, List, Group, Item, Empty, Page
+-- ============================================================================
+
+export type CommandRootProps<c> = {
+    id: String = ""
+    controller: Option<CommandController> = None
+    items: List<CommandItemSpec> = []
+    defaultQuery: String = ""
+    query: Option<ui.Signal<String>> = None
+    controlledQuery: Option<() -> String> = None
+    onQueryChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onRunCommand: Option<(String) -> Unit> = None
+    onDismiss: Option<() -> Unit> = None
+    autoHighlight: Bool = true
+    loop: Bool = true
+    isMac: Bool = false
+    placeholder: String = "Type a command or search..."
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<CommandScope>) -> c ! e
+}
+
+export fn Root<c>(props: CommandRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.items.len() > 0 then
+                existing.setItems(props.items)
+            end
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            commandController {
+                id: props.id,
+                items: props.items,
+                defaultQuery: props.defaultQuery,
+                query: props.query,
+                controlledQuery: props.controlledQuery,
+                onQueryChange: props.onQueryChange,
+                onRunCommand: props.onRunCommand,
+                onDismiss: props.onDismiss,
+                autoHighlight: props.autoHighlight,
+                loop: props.loop,
+                isMac: props.isMac,
+                placeholder: props.placeholder,
+                label: props.ariaLabel,
+            }
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "command-root",
+        id: ctrl.id,
+        className: props.class,
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+    }
+    scopeH = CommandScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerCommandAgent(ctrl)
+    res
+end
+
+export type CommandInputProps = {
+    placeholder: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Input(props: CommandInputProps) ! {Ui, CommandScope}
+    ctrl = CommandScope.controller()
+    if props.ariaLabel.len() > 0 then
+        ctrl.label = props.ariaLabel
+    end
+    buildAttrs = do
+        extra: List<(String, String)> = [("aria-autocomplete", "list")]
+        ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
+        if ph.len() > 0 then
+            extra = extra.push(("placeholder", ph))
+        end
+        match ctrl.highlightedId() with
+            Some(hl) then
+                extra = extra.push(("aria-activedescendant", "{ctrl.id}-item-{hl}"))
+            None then ()
+        end
+        kit.PartAttrs {
+            tag: "input",
+            slot: "command-input",
+            id: ctrl.inputId,
+            className: props.class,
+            role: "combobox",
+            ariaLabel: props.ariaLabel,
+            ariaControls: ctrl.listId,
+            ariaExpanded: Some(true),
+            tabIndex: Some(0),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: Some(do |nextQ: String|
+            _ = ctrl.setQuery(nextQ, bt.InputSource.Keyboard)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type CommandListProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn List<c>(props: CommandListProps<c>) -> c ! {Ui, CommandScope | e}
+    ctrl = CommandScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "command-list",
+        id: ctrl.listId,
+        className: props.class,
+        role: "listbox",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type CommandPageProps<c> = {
+    id: String
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Page<c>(props: CommandPageProps<c>) ! {Ui, CommandScope | e}
+    ctrl = CommandScope.controller()
+    cmdCtxStack.pages = cmdCtxStack.pages.push(props.id)
+    defer do
+        n = cmdCtxStack.pages.len()
+        if n > 0 then
+            cmdCtxStack.pages = cmdCtxStack.pages.slice(0, n - 1)
+        end
+    end
+    if ctrl.currentPage() != props.id then
+        return ()
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "command-page",
+        id: "{ctrl.id}-page-{props.id}",
+        className: props.class,
+        testId: props.testId,
+        extraAttrs: [("data-page", props.id)],
+    }
+    _ = kit.emitPart(attrs, props.children)
+end
+
+export type CommandGroupProps<c> = {
+    heading: String = ""
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Group<c>(props: CommandGroupProps<c>) -> c ! {Ui, CommandScope | e}
+    ctrl = CommandScope.controller()
+    cmdCtxStack.groups = cmdCtxStack.groups.push(props.heading)
+    defer do
+        n = cmdCtxStack.groups.len()
+        if n > 0 then
+            cmdCtxStack.groups = cmdCtxStack.groups.slice(0, n - 1)
+        end
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "command-group",
+        id: "{ctrl.id}-group-{props.heading}",
+        className: props.class,
+        role: "group",
+        ariaLabel: props.heading,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, do
+        if props.heading.len() > 0 then
+            kit.emitPartText(
+                kit.PartAttrs { tag: "div", slot: "command-group-heading", role: "presentation" },
+                props.heading,
+            )
+        end
+        props.children()
+    end)
+end
+
+export type CommandItemProps<c> = {
+    id: String
+    label: String = ""
+    keywords: List<String> = []
+    shortcut: String = ""
+    disabled: Bool = false
+    onSelect: Option<() -> Unit> = None
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Item<c>(props: CommandItemProps<c>) ! {Ui, CommandScope | e}
+    ctrl = CommandScope.controller()
+    effLabel = if props.label.len() > 0 then props.label else props.id end
+    declPage = activeDeclPage()
+    declGroup = activeDeclGroup()
+    ctrl.registerItem(CommandItemSpec {
+        id: props.id,
+        label: effLabel,
+        group: declGroup,
+        page: declPage,
+        keywords: props.keywords,
+        shortcut: props.shortcut,
+        disabled: props.disabled,
+        onSelect: props.onSelect,
+    })
+    if not ctrl.isItemVisible(props.id) then
+        return ()
+    end
+    itemDomId = "{ctrl.id}-item-{props.id}"
+    formattedShortcut = ctrl.formatItemShortcut(props.shortcut)
+    buildAttrs = do
+        hl = ctrl.isHighlighted(props.id)
+        extra: List<(String, String)> = [("data-value", props.id)]
+        if props.shortcut.len() > 0 then
+            spec = bi.parseShortcut(props.shortcut)
+            extra = extra.push(("aria-keyshortcuts", bi.formatAriaKeyshortcuts(spec, ctrl.isMac)))
+            extra = extra.push(("data-shortcut", formattedShortcut))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "command-item",
+            id: itemDomId,
+            className: props.class,
+            role: "option",
+            ariaSelected: Some(hl),
+            ariaDisabled: props.disabled,
+            highlighted: hl,
+            disabled: props.disabled,
+            tabIndex: Some(-1),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = ctrl.runCommand(props.id, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
+        res = props.children()
+        if formattedShortcut.len() > 0 then
+            kit.emitPartText(
+                kit.PartAttrs { tag: "kbd", slot: "command-shortcut", ariaHidden: true },
+                formattedShortcut,
+            )
+        end
+        res
+    end)
+end
+
+export type CommandEmptyProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Empty<c>(props: CommandEmptyProps<c>) ! {Ui, CommandScope | e}
+    ctrl = CommandScope.controller()
+    if ctrl.ranked.get().len() > 0 then
+        return ()
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "command-empty",
+        id: "{ctrl.id}-empty",
+        className: props.class,
+        role: "status",
+        testId: props.testId,
+    }
+    _ = kit.emitPart(attrs, props.children)
+end

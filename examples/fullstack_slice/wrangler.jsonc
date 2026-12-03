@@ -1,0 +1,30 @@
+{
+  // Cloudflare Workers configuration validated at compile time by #cf.env(wrangler: "wrangler.jsonc")
+  "name": "exp-fullstack-slice",
+  "main": "dist/worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "d1_databases": [
+    {
+      "binding": "db",
+      "database_name": "projects-db",
+      "database_id": "00000000-0000-4000-8000-000000000001"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "cache",
+      "id": "00000000000000000000000000000002"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "projects",
+        "class_name": "ProjectStoreDO"
+      }
+    ]
+  },
+  "vars": {
+    "appEnv": "production"
+  }
+}

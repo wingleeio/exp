@@ -1,0 +1,311 @@
+-- worker.exp: Real Cloudflare Workers Entrypoint compiled to ES2022 JS (`dist/worker.mjs`).
+-- Demonstrates compile-time #cf.env(wrangler: "wrangler.jsonc") validation,
+-- AuthGuard enforcement, exp/schema validation, KV caching, wire-safe DO RPC envelopes,
+-- default Worker export (`export default ...`), AND Durable Object class re-export
+-- (`export class ProjectStoreDO extends DurableObject`).
+
+import platform = "exp/platform"
+import cf = "exp/runtime/workerd"
+import http = "exp/http"
+import durable = "exp/durable"
+import schema = "exp/schema"
+import shared = "./shared"
+import apiContract = "./api"
+import projectDo = "./project_do"
+
+-- ============================================================================
+-- 1. Compile-Time Wrangler-Validated Environment Struct
+-- ============================================================================
+
+#cf.env(wrangler: "wrangler.jsonc")
+export struct Env
+    db: cf.D1
+    cache: cf.KV
+    projects: cf.DO
+    appEnv: String
+end
+
+fn callProjectDo<req, res>(
+    env: Env,
+    method: String,
+    payload: req,
+    reqCodec: http.JsonCodec<req>,
+    resCodec: http.JsonCodec<res>,
+) -> res ! {Async, Fail<shared.ProjectError>, Fail<http.TransportError>}
+    stub = projectDo.ProjectStoreDOStub.fromNamespace(env.projects, "workspace-default")
+    reply = stub.callJson(
+        method,
+        payload,
+        reqCodec,
+        resCodec,
+        apiContract.projectErrorCodec(),
+    )
+    match reply with
+        durable.RpcEnvelope.Ok(val) then val
+        durable.RpcEnvelope.Err(err) then fail(err)
+    end
+end
+
+-- ============================================================================
+-- 2. Request Helpers (AuthGuard + Schema Field Errors + Error Serialization)
+-- ============================================================================
+
+fn extractHttpRequestForAuth(req: cf.CfRequest, pathname: String) -> http.HttpRequest
+    hdrs = http.Headers.empty()
+    cfH = req.headers()
+    match cfH.get("authorization") with
+        Some(v) then hdrs = hdrs.set("Authorization", v)
+        None then ()
+    end
+    match cfH.get("idempotency-key") with
+        Some(v) then hdrs = hdrs.set("Idempotency-Key", v)
+        None then ()
+    end
+    m = match req.method().toUpper() with
+        "GET" then http.Method.Get
+        "POST" then http.Method.Post
+        "PUT" then http.Method.Put
+        "PATCH" then http.Method.Patch
+        "DELETE" then http.Method.Delete
+        _ then http.Method.Get
+    end
+    base = http.makeRequest(m, pathname, "")
+    { ...base, headers: hdrs }
+end
+
+fn checkWriteAuth(req: cf.CfRequest, pathname: String) -> Option<cf.CfResponse>
+    baseGuard = apiContract.projectsAuthGuard()
+    effGuard = {
+        ...baseGuard,
+        requiredScopes: baseGuard.requiredScopes ++ ["projects:write"],
+    }
+    hReq = extractHttpRequestForAuth(req, pathname)
+    verifier = effGuard.verifier
+    handle
+        p = verifier(hReq)
+        for role in effGuard.requiredRoles do
+            if not p.roles.contains(role) then
+                fail(http.AuthError.Forbidden("missing required role: " ++ role))
+            end
+        end
+        for scope in effGuard.requiredScopes do
+            if not p.scopes.contains(scope) then
+                fail(http.AuthError.InsufficientScope(scope))
+            end
+        end
+        None
+    with
+        fail(http.AuthError.MissingCredentials) =>
+            r = http.authErrorToResponse(http.AuthError.MissingCredentials, effGuard.realm)
+            Some(cf.jsonResponseStatus(r.status, r.body))
+        fail(http.AuthError.InvalidToken(reason)) =>
+            r = http.authErrorToResponse(http.AuthError.InvalidToken(reason), effGuard.realm)
+            Some(cf.jsonResponseStatus(r.status, r.body))
+        fail(http.AuthError.ExpiredToken) =>
+            r = http.authErrorToResponse(http.AuthError.ExpiredToken, effGuard.realm)
+            Some(cf.jsonResponseStatus(r.status, r.body))
+        fail(http.AuthError.InsufficientScope(sc)) =>
+            r = http.authErrorToResponse(http.AuthError.InsufficientScope(sc), effGuard.realm)
+            Some(cf.jsonResponseStatus(r.status, r.body))
+        fail(http.AuthError.Forbidden(reason)) =>
+            r = http.authErrorToResponse(http.AuthError.Forbidden(reason), effGuard.realm)
+            Some(cf.jsonResponseStatus(r.status, r.body))
+    end
+end
+
+fn encodeFieldErrorsJson(err: schema.SchemaError) -> String
+    fmap = err.fieldErrors()
+    parts: List<String> = []
+    for (k, v) in fmap.entries() do
+        parts = parts.push(http.jsonQuote(k) ++ ":" ++ http.jsonQuote(v))
+    end
+    "\{\"error\":\"validation_failed\",\"fieldErrors\":\{" ++ parts.join(",") ++ "\}\}"
+end
+
+fn transportErrorToCfResponse(err: http.TransportError) -> cf.CfResponse
+    msg = match err with
+        http.TransportError.Unreachable(m) then "unreachable: " ++ m
+        http.TransportError.Timeout(ms) then "timeout after " ++ show(ms) ++ "ms"
+        http.TransportError.Reset(m) then "reset: " ++ m
+        http.TransportError.Evicted(m) then "evicted: " ++ m
+        http.TransportError.Overloaded(ms) then "overloaded: retry after " ++ show(ms) ++ "ms"
+        http.TransportError.UnknownOutcome(m) then "unknown outcome: " ++ m
+        http.TransportError.DecodeError(m) then "decode error: " ++ m
+    end
+    cf.jsonResponseStatus(
+        503,
+        "\{\"error\":\"transport_error\",\"message\":" ++ http.jsonQuote(msg) ++ "\}",
+    )
+end
+
+fn handleProjectDoErrors(
+    body: () -> cf.CfResponse ! {Async, Fail<shared.ProjectError>, Fail<http.TransportError>},
+) -> cf.CfResponse ! {Async}
+    handle
+        handle
+            body()
+        with
+            fail(shared.ProjectError.NotFound(id)) =>
+                e = shared.ProjectError.NotFound(id)
+                cf.jsonResponseStatus(e.httpStatus(), e.encodeJson())
+            fail(shared.ProjectError.SlugTaken(s)) =>
+                e = shared.ProjectError.SlugTaken(s)
+                cf.jsonResponseStatus(e.httpStatus(), e.encodeJson())
+            fail(shared.ProjectError.QuotaExceeded(lim)) =>
+                e = shared.ProjectError.QuotaExceeded(lim)
+                cf.jsonResponseStatus(e.httpStatus(), e.encodeJson())
+        end
+    with
+        fail(http.TransportError.Unreachable(m)) => transportErrorToCfResponse(http.TransportError.Unreachable(m))
+        fail(http.TransportError.Timeout(ms)) => transportErrorToCfResponse(http.TransportError.Timeout(ms))
+        fail(http.TransportError.Reset(m)) => transportErrorToCfResponse(http.TransportError.Reset(m))
+        fail(http.TransportError.Evicted(m)) => transportErrorToCfResponse(http.TransportError.Evicted(m))
+        fail(http.TransportError.Overloaded(ms)) => transportErrorToCfResponse(http.TransportError.Overloaded(ms))
+        fail(http.TransportError.UnknownOutcome(m)) => transportErrorToCfResponse(http.TransportError.UnknownOutcome(m))
+        fail(http.TransportError.DecodeError(m)) => transportErrorToCfResponse(http.TransportError.DecodeError(m))
+    end
+end
+
+-- ============================================================================
+-- 3. Cloudflare Worker Fetch Handler
+-- ============================================================================
+
+fn dispatchFetch(req: cf.CfRequest, env: Env) -> cf.CfResponse ! {Async, Clock, Random, Logger}
+    url = cf.newCfURL(req.url())
+    pathname = url.pathname()
+    method = req.method().toUpper()
+
+    if method == "GET" and pathname == "/health" then
+        return cf.jsonResponse(
+            "\{\"ok\":true,\"appEnv\":" ++ http.jsonQuote(env.appEnv) ++ "\}",
+        )
+    end
+
+    if method == "GET" and pathname == "/openapi.json" then
+        return cf.jsonResponse(apiContract.projectsOpenApi())
+    end
+
+    if method == "GET" and (pathname == "/projects" or pathname == "/projects/") then
+        return handleProjectDoErrors(do
+            list = callProjectDo(
+                env,
+                "list",
+                (),
+                http.unitJsonCodec(),
+                apiContract.projectListCodec(),
+            )
+            cf.jsonResponseStatus(200, list.encodePublicJson())
+        end)
+    end
+
+    if method == "POST" and (pathname == "/projects" or pathname == "/projects/") then
+        match checkWriteAuth(req, pathname) with
+            Some(rejectResp) then return rejectResp
+            None then ()
+        end
+        body = req.text()
+        createInput = match schema.tryDecode(=> shared.ProjectCreate.decodeJson(body)) with
+            schema.DecodeStep.OkVal(v) then v
+            schema.DecodeStep.ErrVal(err) then
+                return cf.jsonResponseStatus(400, encodeFieldErrorsJson(err))
+        end
+        newId = Random.uuidV4()
+        nowMs = Clock.nowMs()
+        idemKey = req.headers().get("idempotency-key")
+        cmd = projectDo.DoCreateCmd {
+            input: createInput,
+            idempotencyKey: idemKey,
+            projectId: newId,
+            createdAt: "2026-12-03T00:00:00Z",
+            nowMs: nowMs,
+        }
+        return handleProjectDoErrors(do
+            created = callProjectDo(
+                env,
+                "create",
+                cmd,
+                projectDo.doCreateCmdWireCodec(),
+                apiContract.projectPublicCodec(),
+            )
+            pubJson = created.encodePublicJson()
+            env.cache.put("proj:" ++ created.id.value(), pubJson)
+            cf.jsonResponseStatus(201, pubJson)
+        end)
+    end
+
+    if pathname.startsWith("/projects/") then
+        projectId = pathname.slice(10, pathname.len())
+        if method == "GET" then
+            match env.cache.get("proj:" ++ projectId) with
+                Some(cached) then return cf.jsonResponseStatus(200, cached)
+                None then ()
+            end
+            return handleProjectDoErrors(do
+                proj = callProjectDo(
+                    env,
+                    "getById",
+                    projectId,
+                    http.stringJsonCodec(),
+                    apiContract.projectPublicCodec(),
+                )
+                pubJson = proj.encodePublicJson()
+                env.cache.put("proj:" ++ projectId, pubJson)
+                cf.jsonResponseStatus(200, pubJson)
+            end)
+        end
+
+        if method == "PATCH" then
+            match checkWriteAuth(req, pathname) with
+                Some(rejectResp) then return rejectResp
+                None then ()
+            end
+            body = req.text()
+            patchInput = match schema.tryDecode(=> shared.ProjectPatch.decodeJson(body)) with
+                schema.DecodeStep.OkVal(v) then v
+                schema.DecodeStep.ErrVal(err) then
+                    return cf.jsonResponseStatus(400, encodeFieldErrorsJson(err))
+            end
+            expVer = match req.headers().get("x-expected-version") with
+                Some(vs) then vs.trim().toInt()
+                None then None
+            end
+            cmd = projectDo.DoPatchCmd {
+                id: projectId,
+                patch: patchInput,
+                expectedVersion: expVer,
+            }
+            return handleProjectDoErrors(do
+                updated = callProjectDo(
+                    env,
+                    "patch",
+                    cmd,
+                    projectDo.doPatchCmdWireCodec(),
+                    apiContract.projectPublicCodec(),
+                )
+                pubJson = updated.encodePublicJson()
+                env.cache.put("proj:" ++ projectId, pubJson)
+                cf.jsonResponseStatus(200, pubJson)
+            end)
+        end
+    end
+
+    cf.jsonResponseStatus(404, "\{\"error\":\"not_found\"\}")
+end
+
+fn handleFetch(req: cf.CfRequest, env: Env, _ctx: cf.ExecutionContext) -> cf.CfResponse ! {Async}
+    rt = cf.workerdRuntime()
+    use handle rt.clock, rt.random, rt.logger
+    dispatchFetch(req, env)
+end
+
+-- ============================================================================
+-- 4. Cloudflare Module Exports (Default Worker + Re-Exported Durable Object)
+-- ============================================================================
+
+#durable.export_class(name: "ProjectStoreDO")
+export fn projectStoreDoClass()
+    projectDo.projectStoreDoClass()
+end
+
+#extern(js, export_default: true)
+export workerApp = cf.worker { fetch: handleFetch }

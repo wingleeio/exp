@@ -1,0 +1,664 @@
+-- exp/ui/kit/carousel: 100% portable Carousel primitive with lexical CarouselScope,
+-- loop/clamp navigation, autoPlayMs via TimerHost (auto-pauses on hover, focus, and
+-- prefers-reduced-motion via MediaHost!), aria-roledescription="carousel", keyboard
+-- Arrow/Home/End navigation with RTL support, and AgentBridge actions ("next", "prev",
+-- "goTo"). Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "./common"
+
+export type CarouselConfig = {
+    id: String = ""
+    slideCount: Int = 0
+    defaultIndex: Int = 0
+    index: Option<ui.Signal<Int>> = None
+    controlledIndex: Option<() -> Int> = None
+    onIndexChange: Option<(Int, bt.ChangeDetails<String>) -> Unit> = None
+    loop: Bool = false
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    autoPlayMs: Int = 0
+    disabled: Bool = false
+    label: String = ""
+}
+
+export struct CarouselController
+    id: String
+    slideCount: ui.Signal<Int>
+    indexState: kit.ControlledInt
+    loop: Bool
+    orientation: bt.Orientation
+    dir: bt.Direction
+    autoPlayMs: Int
+    playing: ui.Signal<Bool>
+    hovered: ui.Signal<Bool>
+    focused: ui.Signal<Bool>
+    reducedMotionPaused: ui.Signal<Bool>
+    disabled: ui.Signal<Bool>
+    mut userPaused: Bool
+    mut generation: Int
+    mut cancelTimer: Option<() -> Unit>
+    mut label: String
+end
+
+fn clampIndex(idx: Int, count: Int, loopMode: Bool) -> Int
+    if count <= 0 then
+        return 0
+    end
+    if loopMode then
+        r = idx % count
+        return if r < 0 then r + count else r end
+    end
+    if idx < 0 then 0 else if idx >= count then count - 1 else idx end
+end
+
+export fn carouselController(cfg: CarouselConfig) -> CarouselController
+    cid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("carousel") end
+    cnt = if cfg.slideCount > 0 then cfg.slideCount else 0 end
+    initIdx = clampIndex(cfg.defaultIndex, cnt, cfg.loop)
+    st = kit.controlledInt(
+        initIdx,
+        cfg.index,
+        cfg.controlledIndex,
+        cfg.onIndexChange,
+    )
+    CarouselController {
+        id: cid,
+        slideCount: ui.signal(cnt),
+        indexState: st,
+        loop: cfg.loop,
+        orientation: cfg.orientation,
+        dir: cfg.dir,
+        autoPlayMs: if cfg.autoPlayMs > 0 then cfg.autoPlayMs else 0 end,
+        playing: ui.signal(false),
+        hovered: ui.signal(false),
+        focused: ui.signal(false),
+        reducedMotionPaused: ui.signal(false),
+        disabled: ui.signal(cfg.disabled),
+        userPaused: false,
+        generation: 0,
+        cancelTimer: None,
+        label: cfg.label,
+    }
+end
+
+fn cancelAutoPlayTimer(ctrl: CarouselController)
+    match ctrl.cancelTimer with
+        Some(cancel) then
+            ctrl.cancelTimer = None
+            cancel()
+        None then ()
+    end
+end
+
+export fn CarouselController.currentIndex(self) -> Int
+    clampIndex(self.indexState.get(), self.slideCount.get(), self.loop)
+end
+
+export fn CarouselController.peekIndex(self) -> Int
+    clampIndex(self.indexState.peek(), self.slideCount.peek(), self.loop)
+end
+
+export fn CarouselController.count(self) -> Int
+    self.slideCount.get()
+end
+
+export fn CarouselController.setSlideCount(self, count: Int)
+    cnt = if count > 0 then count else 0 end
+    self.slideCount.set(cnt)
+    cur = self.indexState.peek()
+    if cnt > 0 and cur >= cnt then
+        _ = self.indexState.request(cnt - 1, "clamp", bt.InputSource.Programmatic)
+    end
+end
+
+export fn CarouselController.canPrev(self) -> Bool
+    cnt = self.slideCount.get()
+    if self.disabled.get() or cnt <= 1 then
+        return false
+    end
+    self.loop or self.currentIndex() > 0
+end
+
+export fn CarouselController.canNext(self) -> Bool
+    cnt = self.slideCount.get()
+    if self.disabled.get() or cnt <= 1 then
+        return false
+    end
+    self.loop or self.currentIndex() < cnt - 1
+end
+
+export fn CarouselController.goTo(
+    self,
+    target: Int,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    cnt = self.slideCount.peek()
+    if self.disabled.peek() or cnt <= 0 then
+        return false
+    end
+    nextIdx = clampIndex(target, cnt, self.loop)
+    if nextIdx == self.peekIndex() then
+        return false
+    end
+    if not self.indexState.request(nextIdx, reason, source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "slideChange", "{self.peekIndex()}")
+    true
+end
+
+export fn CarouselController.next(self, source: bt.InputSource) -> Bool
+    self.goTo(self.peekIndex() + 1, "next", source)
+end
+
+export fn CarouselController.prev(self, source: bt.InputSource) -> Bool
+    self.goTo(self.peekIndex() - 1, "prev", source)
+end
+
+fn onAutoPlayTick(ctrl: CarouselController, gen: Int)
+    if ctrl.generation != gen then
+        return ()
+    end
+    ctrl.cancelTimer = None
+    if ctrl.disabled.peek() or ctrl.hovered.peek() or ctrl.focused.peek() or ctrl.userPaused then
+        ctrl.playing.set(false)
+        return ()
+    end
+    cnt = ctrl.slideCount.peek()
+    if cnt <= 1 then
+        ctrl.playing.set(false)
+        return ()
+    end
+    cur = ctrl.peekIndex()
+    nextIdx = if cur + 1 >= cnt then
+        if ctrl.loop then 0 else cur end
+    else
+        cur + 1
+    end
+    if nextIdx != cur then
+        _ = ctrl.goTo(nextIdx, "autoplay", bt.InputSource.Programmatic)
+    end
+    if ctrl.loop or nextIdx < cnt - 1 then
+        scheduleNextAutoTick(ctrl, gen)
+    else
+        ctrl.playing.set(false)
+    end
+end
+
+fn scheduleNextAutoTick(ctrl: CarouselController, gen: Int)
+    if ctrl.generation != gen or ctrl.autoPlayMs <= 0 then
+        return ()
+    end
+    use handle kit.activeTimerHost()
+    cancel = TimerHost.scheduleMs(ctrl.autoPlayMs, do
+        onAutoPlayTick(ctrl, gen)
+    end)
+    ctrl.cancelTimer = Some(cancel)
+end
+
+export fn CarouselController.startAutoPlay(self) -> Bool ! {MediaHost, TimerHost}
+    cancelAutoPlayTimer(self)
+    self.generation = self.generation + 1
+    if self.autoPlayMs <= 0 or self.disabled.peek() or self.slideCount.peek() <= 1 then
+        self.playing.set(false)
+        return false
+    end
+    if MediaHost.prefersReducedMotion() then
+        self.reducedMotionPaused.set(true)
+        self.playing.set(false)
+        return false
+    end
+    self.reducedMotionPaused.set(false)
+    if self.hovered.peek() or self.focused.peek() or self.userPaused then
+        self.playing.set(false)
+        return false
+    end
+    self.playing.set(true)
+    gen = self.generation
+    cancel = TimerHost.scheduleMs(self.autoPlayMs, do
+        onAutoPlayTick(self, gen)
+    end)
+    self.cancelTimer = Some(cancel)
+    true
+end
+
+export fn CarouselController.stopAutoPlay(self)
+    cancelAutoPlayTimer(self)
+    self.generation = self.generation + 1
+    self.playing.set(false)
+end
+
+export fn CarouselController.pause(self)
+    self.userPaused = true
+    self.stopAutoPlay()
+end
+
+export fn CarouselController.resumeAutoPlay(self) -> Bool ! {MediaHost, TimerHost}
+    self.userPaused = false
+    self.startAutoPlay()
+end
+
+export fn CarouselController.setHovered(self, isHovered: Bool) ! {MediaHost, TimerHost}
+    self.hovered.set(isHovered)
+    if isHovered then
+        self.stopAutoPlay()
+    else if self.autoPlayMs > 0 and not self.userPaused then
+        _ = self.startAutoPlay()
+    end
+end
+
+export fn CarouselController.setFocused(self, isFocused: Bool) ! {MediaHost, TimerHost}
+    self.focused.set(isFocused)
+    if isFocused then
+        self.stopAutoPlay()
+    else if self.autoPlayMs > 0 and not self.userPaused then
+        _ = self.startAutoPlay()
+    end
+end
+
+export fn CarouselController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.disabled.peek() or self.slideCount.peek() <= 0 then
+        return false
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        return self.goTo(0, "home-key", bt.InputSource.Keyboard)
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        return self.goTo(self.slideCount.peek() - 1, "end-key", bt.InputSource.Keyboard)
+    end
+    delta = match self.orientation with
+        bt.Orientation.Horizontal then
+            if ev.key == "ArrowRight" then
+                if self.dir == bt.Direction.Rtl then -1 else 1 end
+            else if ev.key == "ArrowLeft" then
+                if self.dir == bt.Direction.Rtl then 1 else -1 end
+            else
+                0
+            end
+        bt.Orientation.Vertical then
+            if ev.key == "ArrowDown" then 1
+            else if ev.key == "ArrowUp" then -1
+            else 0
+            end
+    end
+    if delta == 0 then
+        return false
+    end
+    ev.preventDefault()
+    if delta > 0 then
+        self.next(bt.InputSource.Keyboard)
+    else
+        self.prev(bt.InputSource.Keyboard)
+    end
+end
+
+export fn CarouselController.dispose(self)
+    self.stopAutoPlay()
+end
+
+-- ============================================================================
+-- Lexical CarouselScope Effect
+-- ============================================================================
+
+export effect CarouselScope
+    controller() -> CarouselController
+end
+
+handler CarouselScopeHandler(ctrl: CarouselController): CarouselScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: CarouselController) -> Handler<CarouselScope>
+    CarouselScopeHandler(ctrl)
+end
+
+fn startAutoPlayWithActiveHosts(ctrl: CarouselController)
+    use handle
+        kit.activeMediaHost()
+        kit.activeTimerHost()
+    end
+    _ = ctrl.startAutoPlay()
+end
+
+fn performCarouselAction(ctrl: CarouselController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("carousel is disabled")
+    end
+    if req.action == "next" then
+        if not ctrl.next(req.source) then
+            return kit.agentError("cannot advance carousel")
+        end
+        return kit.agentOk("{ctrl.peekIndex()}")
+    end
+    if req.action == "prev" then
+        if not ctrl.prev(req.source) then
+            return kit.agentError("cannot step carousel back")
+        end
+        return kit.agentOk("{ctrl.peekIndex()}")
+    end
+    if req.action == "goTo" then
+        raw = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("goTo requires slide index")
+        end
+        idx = match raw.trim().toInt() with
+            Some(n) then n
+            None then return kit.agentError("invalid slide index: {raw}")
+        end
+        if idx < 0 or idx >= ctrl.slideCount.peek() then
+            return kit.agentError("slide index out of range: {idx}")
+        end
+        if idx == ctrl.peekIndex() then
+            return kit.agentOk("{idx}")
+        end
+        if not ctrl.goTo(idx, "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("{ctrl.peekIndex()}")
+    end
+    kit.agentError("unknown carousel action: {req.action}")
+end
+
+fn registerCarouselAgent(ctrl: CarouselController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "carousel",
+        label: ctrl.label,
+        role: "region",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            [
+                "index": "{ctrl.peekIndex()}",
+                "slideCount": "{ctrl.slideCount.peek()}",
+                "playing": if ctrl.playing.peek() then "true" else "false" end,
+                "reducedMotionPaused": if ctrl.reducedMotionPaused.peek() then "true" else "false" end,
+                "loop": if ctrl.loop then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "next", description: "Go to next slide", paramNames: [] },
+            kit.ActionSpec { name: "prev", description: "Go to previous slide", paramNames: [] },
+            kit.ActionSpec { name: "goTo", description: "Go to specific slide index (0-based)", paramNames: ["index"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performCarouselAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Viewport, Slide, Prev, Next, Dots, Dot
+-- ============================================================================
+
+export type CarouselRootProps<c> = {
+    id: String = ""
+    controller: Option<CarouselController> = None
+    slideCount: Int = 0
+    defaultIndex: Int = 0
+    index: Option<ui.Signal<Int>> = None
+    controlledIndex: Option<() -> Int> = None
+    onIndexChange: Option<(Int, bt.ChangeDetails<String>) -> Unit> = None
+    loop: Bool = false
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    autoPlayMs: Int = 0
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<CarouselScope>) -> c ! e
+}
+
+export fn Root<c>(props: CarouselRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.disabled then existing.disabled.set(true) end
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            carouselController {
+                id: props.id,
+                slideCount: props.slideCount,
+                defaultIndex: props.defaultIndex,
+                index: props.index,
+                controlledIndex: props.controlledIndex,
+                onIndexChange: props.onIndexChange,
+                loop: props.loop,
+                orientation: props.orientation,
+                dir: props.dir,
+                autoPlayMs: props.autoPlayMs,
+                disabled: props.disabled,
+                label: props.ariaLabel,
+            }
+    end
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "section",
+            slot: "carousel",
+            id: ctrl.id,
+            className: props.class,
+            role: "region",
+            ariaLabel: props.ariaLabel,
+            orientation: bt.orientationName(ctrl.orientation),
+            disabled: ctrl.disabled.get(),
+            testId: props.testId,
+            extraAttrs: [("aria-roledescription", "carousel")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    scopeH = CarouselScopeHandler(ctrl)
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    if ctrl.autoPlayMs > 0 and ctrl.cancelTimer.isNone() and not ctrl.userPaused then
+        startAutoPlayWithActiveHosts(ctrl)
+    end
+    registerCarouselAgent(ctrl)
+    res
+end
+
+export type CarouselContainerProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Viewport<c>(props: CarouselContainerProps<c>) -> c ! {Ui, CarouselScope | e}
+    ctrl = CarouselScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "carousel-viewport",
+        id: "{ctrl.id}-viewport",
+        className: props.class,
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type CarouselSlideProps<c> = {
+    index: Int
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Slide<c>(props: CarouselSlideProps<c>) -> c ! {Ui, CarouselScope | e}
+    ctrl = CarouselScope.controller()
+    if props.index + 1 > ctrl.slideCount.peek() then
+        ctrl.slideCount.set(props.index + 1)
+    end
+    buildAttrs = do
+        active = ctrl.currentIndex() == props.index
+        extra: List<(String, String)> = [
+            ("aria-roledescription", "slide"),
+            ("data-index", "{props.index}"),
+        ]
+        if active then
+            extra = extra.push(("data-active", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "carousel-slide",
+            id: "{ctrl.id}-slide-{props.index}",
+            className: props.class,
+            role: "group",
+            ariaLabel: props.ariaLabel,
+            ariaHidden: not active,
+            selected: active,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export fn Prev<c>(props: CarouselContainerProps<c>) -> c ! {Ui, CarouselScope | e}
+    ctrl = CarouselScope.controller()
+    buildAttrs = do
+        isDis = not ctrl.canPrev()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "carousel-prev",
+            id: "{ctrl.id}-prev",
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.prev(bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: ctrl.canPrev(),
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export fn Next<c>(props: CarouselContainerProps<c>) -> c ! {Ui, CarouselScope | e}
+    ctrl = CarouselScope.controller()
+    buildAttrs = do
+        isDis = not ctrl.canNext()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "carousel-next",
+            id: "{ctrl.id}-next",
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.next(bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: ctrl.canNext(),
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export fn Dots<c>(props: CarouselContainerProps<c>) -> c ! {Ui, CarouselScope | e}
+    ctrl = CarouselScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "carousel-dots",
+        id: "{ctrl.id}-dots",
+        className: props.class,
+        role: "tablist",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type CarouselDotProps = {
+    index: Int
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Dot(props: CarouselDotProps) ! {Ui, CarouselScope}
+    ctrl = CarouselScope.controller()
+    buildAttrs = do
+        active = ctrl.currentIndex() == props.index
+        isDis = ctrl.disabled.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "carousel-dot",
+            id: "{ctrl.id}-dot-{props.index}",
+            className: props.class,
+            role: "tab",
+            ariaLabel: props.ariaLabel,
+            ariaSelected: Some(active),
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(if active then 0 else -1 end) end,
+            disabled: isDis,
+            selected: active,
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("data-index", "{props.index}")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.goTo(props.index, "dot-click", bt.InputSource.Mouse)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

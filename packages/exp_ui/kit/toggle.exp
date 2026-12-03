@@ -1,0 +1,614 @@
+-- exp/ui/kit/toggle: Reusable custom primitive exemplar (Toggle & ToggleGroup).
+-- Controlled/uncontrolled/Signal pressed state, onPressedChange(next, details) with
+-- details.cancel(), Space/Enter handling, aria-pressed, data-pressed, ToggleGroup
+-- single/multiple selection + RovingFocus, and AgentBridge actions ("toggle", "setPressed").
+-- 100% pure portable EXP: zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import kit = "./common"
+
+export enum ToggleReason
+    Click
+    Keyboard
+    Programmatic
+    Agent
+    GroupChange
+end
+
+export fn toggleReasonName(reason: ToggleReason) -> String
+    match reason with
+        ToggleReason.Click then "click"
+        ToggleReason.Keyboard then "keyboard"
+        ToggleReason.Programmatic then "programmatic"
+        ToggleReason.Agent then "agent"
+        ToggleReason.GroupChange then "group-change"
+    end
+end
+
+export enum ToggleGroupMode
+    Single
+    Multiple
+end
+
+export type ToggleConfig = {
+    id: String = ""
+    defaultPressed: Bool = false
+    pressed: Option<ui.Signal<Bool>> = None
+    controlledPressed: Option<() -> Bool> = None
+    onPressedChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    value: String = ""
+    label: String = ""
+}
+
+export struct ToggleController
+    id: String
+    value: String
+    state: kit.ControlledBool
+    disabled: ui.Signal<Bool>
+    mut label: String
+end
+
+export fn toggleController(cfg: ToggleConfig) -> ToggleController
+    tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("toggle") end
+    st = kit.controlledBool(
+        cfg.defaultPressed,
+        cfg.pressed,
+        cfg.controlledPressed,
+        cfg.onPressedChange,
+    )
+    ToggleController {
+        id: tid,
+        value: if cfg.value.len() > 0 then cfg.value else tid end,
+        state: st,
+        disabled: ui.signal(cfg.disabled),
+        label: cfg.label,
+    }
+end
+
+export fn ToggleController.isPressed(self) -> Bool
+    self.state.get()
+end
+
+export fn ToggleController.peekPressed(self) -> Bool
+    self.state.peek()
+end
+
+export fn ToggleController.isDisabled(self) -> Bool
+    self.disabled.get()
+end
+
+export fn ToggleController.setDisabled(self, next: Bool)
+    self.disabled.set(next)
+end
+
+export fn ToggleController.setPressed(
+    self,
+    next: Bool,
+    reason: ToggleReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    ok = self.state.request(next, toggleReasonName(reason), source)
+    if ok then
+        vStr = if self.state.peek() then "true" else "false" end
+        kit.notifyAgentEvent(self.id, "pressedChange", vStr)
+    end
+    ok
+end
+
+export fn ToggleController.toggle(
+    self,
+    reason: ToggleReason,
+    source: bt.InputSource,
+) -> Bool
+    self.setPressed(not self.state.peek(), reason, source)
+end
+
+export fn ToggleController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == " " or ev.key == "Enter" then
+        ev.preventDefault()
+        return self.toggle(ToggleReason.Keyboard, bt.InputSource.Keyboard)
+    end
+    false
+end
+
+export fn ToggleController.partAttrs(
+    self,
+    className: String,
+    ariaLabel: String,
+    testId: String,
+    tabIndex: Option<Int>,
+) -> kit.PartAttrs
+    p = self.state.get()
+    dis = self.disabled.get()
+    ti = match tabIndex with
+        Some(v) then Some(v)
+        None then if dis then None else Some(0) end
+    end
+    kit.PartAttrs {
+        tag: "button",
+        slot: "toggle",
+        id: self.id,
+        className: className,
+        role: "button",
+        ariaLabel: ariaLabel,
+        ariaPressed: Some(p),
+        ariaDisabled: dis,
+        tabIndex: ti,
+        disabled: dis,
+        pressed: p,
+        testId: testId,
+        extraAttrs: [("type", "button")],
+    }
+end
+
+-- ============================================================================
+-- ToggleGroup: single/multiple selection + RovingFocus coordination
+-- ============================================================================
+
+export type ToggleGroupConfig = {
+    id: String = ""
+    mode: ToggleGroupMode = ToggleGroupMode.Single
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    loopFocus: Bool = true
+    disabled: Bool = false
+}
+
+export struct ToggleGroupController
+    id: String
+    mode: ToggleGroupMode
+    state: kit.ControlledList<String>
+    roving: bf.RovingFocus
+    disabled: ui.Signal<Bool>
+    mut items: List<bf.RovingItem>
+end
+
+fn strListHas(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn strListDrop(xs: List<String>, needle: String) -> List<String>
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+export fn toggleGroupController(cfg: ToggleGroupConfig) -> ToggleGroupController
+    gid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("toggle-group") end
+    st = kit.controlledList(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    rf = bf.createRovingFocus(cfg.orientation, cfg.dir, cfg.loopFocus, [])
+    ToggleGroupController {
+        id: gid,
+        mode: cfg.mode,
+        state: st,
+        roving: rf,
+        disabled: ui.signal(cfg.disabled),
+        items: [],
+    }
+end
+
+export fn ToggleGroupController.values(self) -> List<String>
+    self.state.get()
+end
+
+export fn ToggleGroupController.isValuePressed(self, val: String) -> Bool
+    strListHas(self.state.get(), val)
+end
+
+export fn ToggleGroupController.registerItem(self, itemId: String, disabled: Bool)
+    next: List<bf.RovingItem> = []
+    found = false
+    for it in self.items do
+        if it.id == itemId then
+            next = next.push(bf.rovingItem(itemId, disabled))
+            found = true
+        else
+            next = next.push(it)
+        end
+    end
+    if not found then
+        next = next.push(bf.rovingItem(itemId, disabled))
+    end
+    self.items = next
+    self.roving.setItems(next)
+end
+
+export fn ToggleGroupController.setValuePressed(
+    self,
+    val: String,
+    pressed: Bool,
+    reason: ToggleReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    cur = self.state.peek()
+    next = match self.mode with
+        ToggleGroupMode.Single then
+            if pressed then [val] else strListDrop(cur, val) end
+        ToggleGroupMode.Multiple then
+            if pressed then
+                if strListHas(cur, val) then cur else cur.push(val) end
+            else
+                strListDrop(cur, val)
+            end
+    end
+    self.state.request(next, toggleReasonName(reason), source)
+end
+
+export fn ToggleGroupController.toggleValue(
+    self,
+    val: String,
+    reason: ToggleReason,
+    source: bt.InputSource,
+) -> Bool
+    curPressed = strListHas(self.state.peek(), val)
+    self.setValuePressed(val, not curPressed, reason, source)
+end
+
+export fn ToggleGroupController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool ! {FocusHost}
+    self.roving.handleKeyAndFocus(ev).isSome()
+end
+
+-- Lexical ToggleGroupScope + optional ambient stack for standalone Toggle.Root
+export effect ToggleGroupScope
+    group() -> ToggleGroupController
+end
+
+handler ToggleGroupScopeHandler(ctrl: ToggleGroupController): ToggleGroupScope
+    fn group() => ctrl
+end
+
+struct ToggleGroupStack
+    mut stack: List<ToggleGroupController>
+end
+
+tgStack = ToggleGroupStack { stack: [] }
+
+fn currentToggleGroup() -> Option<ToggleGroupController>
+    n = tgStack.stack.len()
+    if n == 0 then None else tgStack.stack.get(n - 1) end
+end
+
+fn pushToggleGroup(g: ToggleGroupController)
+    tgStack.stack = tgStack.stack.push(g)
+end
+
+fn popToggleGroup()
+    n = tgStack.stack.len()
+    if n > 0 then
+        tgStack.stack = tgStack.stack.slice(0, n - 1)
+    end
+end
+
+fn parseBoolArg(s: String) -> Option<Bool>
+    low = s.trim().toLower()
+    if low == "true" or low == "1" or low == "on" then
+        Some(true)
+    else if low == "false" or low == "0" or low == "off" then
+        Some(false)
+    else
+        None
+    end
+end
+
+fn performToggleAction(
+    ctrl: ToggleController,
+    groupOpt: Option<ToggleGroupController>,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    groupDis = match groupOpt with
+        Some(g) then g.disabled.peek()
+        None then false
+    end
+    if ctrl.disabled.peek() or groupDis then
+        return kit.agentError("toggle is disabled")
+    end
+    if req.action == "toggle" then
+        ok = match groupOpt with
+            Some(g) then g.toggleValue(ctrl.value, ToggleReason.Agent, req.source)
+            None then ctrl.toggle(ToggleReason.Agent, req.source)
+        end
+        if not ok then
+            return kit.agentCancelled()
+        end
+        nowPressed = match groupOpt with
+            Some(g) then strListHas(g.state.peek(), ctrl.value)
+            None then ctrl.state.peek()
+        end
+        return kit.agentOk(if nowPressed then "true" else "false" end)
+    end
+    if req.action == "setPressed" then
+        argStr = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("setPressed requires boolean argument")
+        end
+        target = match parseBoolArg(argStr) with
+            Some(b) then b
+            None then return kit.agentError("invalid boolean for setPressed: {argStr}")
+        end
+        ok = match groupOpt with
+            Some(g) then g.setValuePressed(ctrl.value, target, ToggleReason.Agent, req.source)
+            None then ctrl.setPressed(target, ToggleReason.Agent, req.source)
+        end
+        if not ok then
+            return kit.agentCancelled()
+        end
+        nowPressed = match groupOpt with
+            Some(g) then strListHas(g.state.peek(), ctrl.value)
+            None then ctrl.state.peek()
+        end
+        return kit.agentOk(if nowPressed then "true" else "false" end)
+    end
+    kit.agentError("unknown toggle action: {req.action}")
+end
+
+fn handleToggleItemKeyDown(
+    ctrl: ToggleController,
+    groupOpt: Option<ToggleGroupController>,
+    ev: bt.KeyEvent,
+) -> Bool
+    match groupOpt with
+        Some(g) then
+            use handle kit.activeFocusHost()
+            moved = g.handleKeyDown(ev)
+            if moved then
+                return true
+            end
+            if not ev.ctrl and not ev.meta and not ev.alt and (ev.key == " " or ev.key == "Enter") then
+                ev.preventDefault()
+                return g.toggleValue(ctrl.value, ToggleReason.Keyboard, bt.InputSource.Keyboard)
+            end
+            false
+        None then
+            ctrl.handleKeyDown(ev)
+    end
+end
+
+fn captureToggleText(captured: Ref<String>, txt: String) ! {Ui}
+    cur = captured.get()
+    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+    Ui.emitText(txt)
+end
+
+fn registerToggleAgent(
+    ctrl: ToggleController,
+    groupOpt: Option<ToggleGroupController>,
+)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "toggle",
+        label: ctrl.label,
+        role: "button",
+        sensitive: false,
+        disabled: ctrl.disabled.peek() or match groupOpt with
+            Some(g) then g.disabled.peek()
+            None then false
+        end,
+        readState: do
+            pressed = match groupOpt with
+                Some(g) then strListHas(g.state.peek(), ctrl.value)
+                None then ctrl.state.peek()
+            end
+            dis = ctrl.disabled.peek() or match groupOpt with
+                Some(g) then g.disabled.peek()
+                None then false
+            end
+            [
+                "pressed": if pressed then "true" else "false" end,
+                "value": ctrl.value,
+                "disabled": if dis then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "toggle", description: "Toggle pressed state", paramNames: [] },
+            kit.ActionSpec { name: "setPressed", description: "Set pressed state", paramNames: ["pressed"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performToggleAction(ctrl, groupOpt, req)
+        end,
+    })
+end
+
+export type ToggleProps<c> = {
+    id: String = ""
+    value: String = ""
+    defaultPressed: Bool = false
+    pressed: Option<ui.Signal<Bool>> = None
+    controlledPressed: Option<() -> Bool> = None
+    onPressedChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    controller: Option<ToggleController> = None
+    children: () -> c ! e
+}
+
+export fn Root<c>(props: ToggleProps<c>) -> c ! {Ui | e}
+    groupOpt = currentToggleGroup()
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.disabled then
+                existing.disabled.set(true)
+            end
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            toggleController {
+                id: props.id,
+                value: props.value,
+                defaultPressed: props.defaultPressed,
+                pressed: props.pressed,
+                controlledPressed: props.controlledPressed,
+                onPressedChange: props.onPressedChange,
+                disabled: props.disabled,
+                label: props.ariaLabel,
+            }
+    end
+
+    effDis = ctrl.disabled.peek() or match groupOpt with
+        Some(g) then g.disabled.peek()
+        None then false
+    end
+    match groupOpt with
+        Some(g) then g.registerItem(ctrl.id, effDis)
+        None then ()
+    end
+
+    buildAttrs = do
+        isP = match groupOpt with
+            Some(g) then g.isValuePressed(ctrl.value)
+            None then ctrl.isPressed()
+        end
+        isD = ctrl.disabled.get() or match groupOpt with
+            Some(g) then g.disabled.get()
+            None then false
+        end
+        ti = match groupOpt with
+            Some(g) then Some(g.roving.tabIndexFor(ctrl.id))
+            None then if isD then None else Some(0) end
+        end
+        kit.PartAttrs {
+            tag: "button",
+            slot: "toggle",
+            id: ctrl.id,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaPressed: Some(isP),
+            ariaDisabled: isD,
+            tabIndex: ti,
+            disabled: isD,
+            pressed: isP,
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("data-value", ctrl.value)],
+        }
+    end
+
+    attrs = buildAttrs()
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            match groupOpt with
+                Some(g) then
+                    _ = g.roving.setActive(ctrl.id)
+                    _ = g.toggleValue(ctrl.value, ToggleReason.Click, bt.InputSource.Mouse)
+                None then
+                    _ = ctrl.toggle(ToggleReason.Click, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleToggleItemKeyDown(ctrl, groupOpt, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not effDis,
+        scopeId: match groupOpt with
+            Some(g) then g.id
+            None then ""
+        end,
+    }
+
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitInteractivePart(attrs, cbs, props.children) end,
+    )
+
+    if ctrl.label.len() == 0 and captured.get().len() > 0 then
+        ctrl.label = captured.get().trim()
+    end
+    registerToggleAgent(ctrl, groupOpt)
+    res
+end
+
+export fn groupScope(ctrl: ToggleGroupController) -> Handler<ToggleGroupScope>
+    ToggleGroupScopeHandler(ctrl)
+end
+
+export type ToggleGroupProps<c> = {
+    id: String = ""
+    mode: ToggleGroupMode = ToggleGroupMode.Single
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    loopFocus: Bool = true
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    controller: Option<ToggleGroupController> = None
+    children: () -> c ! e
+}
+
+export fn ToggleGroup<c>(props: ToggleGroupProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then existing
+        None then
+            toggleGroupController {
+                id: props.id,
+                mode: props.mode,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                orientation: props.orientation,
+                dir: props.dir,
+                loopFocus: props.loopFocus,
+                disabled: props.disabled,
+            }
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "toggle-group",
+        id: ctrl.id,
+        className: props.class,
+        role: "group",
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        orientation: bt.orientationName(ctrl.roving.orientation),
+        testId: props.testId,
+    }
+    pushToggleGroup(ctrl)
+    defer do
+        popToggleGroup()
+    end
+    kit.emitPart(attrs, props.children)
+end

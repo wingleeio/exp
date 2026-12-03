@@ -1,0 +1,578 @@
+-- exp/ui/kit/listbox: 100% portable Listbox primitive with lexical ListboxScope,
+-- always-visible single/multiple/shift-range selection (SelectionModel),
+-- RovingFocus + TypeaheadBuffer, role="listbox"/role="option", aria-multiselectable,
+-- and AgentBridge actions ("select", "toggle", "clear").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import bs = "../behaviors/selection"
+import kit = "./common"
+
+export struct ListboxOptionSpec
+    id: String
+    value: String
+    label: String
+    disabled: Bool
+end
+
+export type ListboxConfig = {
+    id: String = ""
+    multiple: Bool = false
+    deselectable: Bool = false
+    manualActivation: Bool = false
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Vertical
+    dir: bt.Direction = bt.Direction.Ltr
+    loop: Bool = true
+    disabled: Bool = false
+    label: String = ""
+    typeaheadTimeoutMs: Int = 500
+}
+
+export struct ListboxController
+    id: String
+    multiple: Bool
+    deselectable: Bool
+    manualActivation: Bool
+    valueState: kit.ControlledList<String>
+    disabled: ui.Signal<Bool>
+    selection: bs.SelectionModel
+    roving: bf.RovingFocus
+    typeahead: bs.TypeaheadBuffer
+    mut options: List<ListboxOptionSpec>
+    mut label: String
+end
+
+fn hasLbVal(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn findLbOpt(opts: List<ListboxOptionSpec>, val: String) -> Option<ListboxOptionSpec>
+    for o in opts do
+        if o.value == val or o.id == val then
+            return Some(o)
+        end
+    end
+    None
+end
+
+fn toLbSelItems(opts: List<ListboxOptionSpec>) -> List<bs.SelectionItem>
+    out: List<bs.SelectionItem> = []
+    for o in opts do
+        out = out.push(bs.selectionItem(o.value, o.label, o.disabled))
+    end
+    out
+end
+
+fn toLbRovingItems(opts: List<ListboxOptionSpec>) -> List<bf.RovingItem>
+    out: List<bf.RovingItem> = []
+    for o in opts do
+        out = out.push(bf.rovingItem(o.id, o.disabled))
+    end
+    out
+end
+
+export fn listboxController(cfg: ListboxConfig) -> ListboxController
+    lid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("listbox") end
+    valSt = kit.controlledList(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    mode = if cfg.multiple then bs.SelectionMode.Multiple else bs.SelectionMode.Single end
+    sel = bs.createSelectionModel(mode, [], valSt.peek(), cfg.loop)
+    rf = bf.createRovingFocus(cfg.orientation, cfg.dir, cfg.loop, [])
+    ta = bs.createTypeahead(cfg.typeaheadTimeoutMs)
+    ListboxController {
+        id: lid,
+        multiple: cfg.multiple,
+        deselectable: cfg.deselectable,
+        manualActivation: cfg.manualActivation,
+        valueState: valSt,
+        disabled: ui.signal(cfg.disabled),
+        selection: sel,
+        roving: rf,
+        typeahead: ta,
+        options: [],
+        label: cfg.label,
+    }
+end
+
+export fn ListboxController.values(self) -> List<String>
+    self.valueState.get()
+end
+
+export fn ListboxController.isSelected(self, val: String) -> Bool
+    hasLbVal(self.valueState.get(), val)
+end
+
+export fn ListboxController.registerOption(self, spec: ListboxOptionSpec)
+    next: List<ListboxOptionSpec> = []
+    found = false
+    for ex in self.options do
+        if ex.value == spec.value then
+            next = next.push(spec)
+            found = true
+        else
+            next = next.push(ex)
+        end
+    end
+    if not found then
+        next = next.push(spec)
+    end
+    self.options = next
+    self.selection.setItems(toLbSelItems(next))
+    self.roving.setItems(toLbRovingItems(next))
+    -- Anchor roving focus onto first selected enabled option if available
+    match self.valueState.peek().get(0) with
+        Some(v) then
+            match findLbOpt(next, v) with
+                Some(o) then
+                    if not o.disabled then
+                        _ = self.roving.setActive(o.id)
+                    end
+                None then ()
+            end
+        None then ()
+    end
+end
+
+fn commitSelection(
+    ctrl: ListboxController,
+    nextVals: List<String>,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if not ctrl.valueState.request(nextVals, reason, source) then
+        -- Revert SelectionModel to authoritative state if cancelled
+        ctrl.selection.selected.setForce(ctrl.valueState.peek())
+        return false
+    end
+    ctrl.selection.selected.setForce(ctrl.valueState.peek())
+    kit.notifyAgentEvent(ctrl.id, reason, ctrl.valueState.peek().join(","))
+    true
+end
+
+export fn ListboxController.select(self, val: String, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    opt = match findLbOpt(self.options, val) with
+        Some(o) then o
+        None then return false
+    end
+    if opt.disabled then
+        return false
+    end
+    self.selection.selected.setForce(self.valueState.peek())
+    nextVals = self.selection.select(opt.value)
+    _ = self.roving.setActive(opt.id)
+    commitSelection(self, nextVals, "select", source)
+end
+
+export fn ListboxController.toggle(self, val: String, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    opt = match findLbOpt(self.options, val) with
+        Some(o) then o
+        None then return false
+    end
+    if opt.disabled then
+        return false
+    end
+    self.selection.selected.setForce(self.valueState.peek())
+    nextVals = if not self.multiple and not self.deselectable and hasLbVal(self.valueState.peek(), opt.value) then
+        self.valueState.peek()
+    else
+        self.selection.toggle(opt.value)
+    end
+    _ = self.roving.setActive(opt.id)
+    commitSelection(self, nextVals, "toggle", source)
+end
+
+export fn ListboxController.selectRange(self, toVal: String, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    opt = match findLbOpt(self.options, toVal) with
+        Some(o) then o
+        None then return false
+    end
+    if opt.disabled then
+        return false
+    end
+    self.selection.selected.setForce(self.valueState.peek())
+    nextVals = self.selection.selectRange(opt.value)
+    _ = self.roving.setActive(opt.id)
+    commitSelection(self, nextVals, "select-range", source)
+end
+
+export fn ListboxController.selectAll(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or not self.multiple then
+        return false
+    end
+    nextVals = self.selection.selectAll()
+    commitSelection(self, nextVals, "select-all", source)
+end
+
+export fn ListboxController.clear(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    self.selection.clear()
+    commitSelection(self, [], "clear", source)
+end
+
+fn runLbTypeahead(self: ListboxController, ch: String) -> Option<ListboxOptionSpec> ! {FocusHost, TimerHost}
+    enabledOpts: List<ListboxOptionSpec> = []
+    labels: List<String> = []
+    curIdx = -1
+    curActive = self.roving.activeId.peek()
+    for o in self.options do
+        if not o.disabled then
+            match curActive with
+                Some(aid) then
+                    if aid == o.id then
+                        curIdx = enabledOpts.len()
+                    end
+                None then ()
+            end
+            enabledOpts = enabledOpts.push(o)
+            labels = labels.push(o.label)
+        end
+    end
+    match self.typeahead.pushChar(ch, labels, curIdx) with
+        Some(idx) then
+            match enabledOpts.get(idx) with
+                Some(o) then
+                    _ = self.roving.focusItem(o.id)
+                    self.selection.highlight(Some(o.value))
+                    if not self.multiple and not self.manualActivation then
+                        _ = self.select(o.value, bt.InputSource.Keyboard)
+                    end
+                    Some(o)
+                None then None
+            end
+        None then None
+    end
+end
+
+export fn ListboxController.handleKeyDown(
+    self,
+    focusedVal: String,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    if (ev.ctrl or ev.meta) and ev.key.toLower() == "a" and self.multiple then
+        ev.preventDefault()
+        return self.selectAll(bt.InputSource.Keyboard)
+    end
+    if ev.key == " " or ev.key == "Enter" then
+        if ev.key == " " and self.typeahead.isActive() then
+            ev.preventDefault()
+            return runLbTypeahead(self, ev.key).isSome()
+        end
+        ev.preventDefault()
+        if ev.shift and self.multiple then
+            return self.selectRange(focusedVal, bt.InputSource.Keyboard)
+        end
+        if self.multiple or self.deselectable then
+            return self.toggle(focusedVal, bt.InputSource.Keyboard)
+        end
+        return self.select(focusedVal, bt.InputSource.Keyboard)
+    end
+
+    movedId = self.roving.handleKeyAndFocus(ev)
+    match movedId with
+        Some(nextId) then
+            match findLbOpt(self.options, nextId) with
+                Some(opt) then
+                    self.selection.highlight(Some(opt.value))
+                    if ev.shift and self.multiple then
+                        _ = self.selectRange(opt.value, bt.InputSource.Keyboard)
+                    else if not self.multiple and not self.manualActivation then
+                        _ = self.select(opt.value, bt.InputSource.Keyboard)
+                    end
+                None then ()
+            end
+            return true
+        None then ()
+    end
+
+    if bs.isTypeaheadKey(ev, self.typeahead.isActive()) then
+        ev.preventDefault()
+        return runLbTypeahead(self, ev.key).isSome()
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical ListboxScope & AgentBridge
+-- ============================================================================
+
+export effect ListboxScope
+    controller() -> ListboxController
+end
+
+handler ListboxScopeHandler(ctrl: ListboxController): ListboxScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: ListboxController) -> Handler<ListboxScope>
+    ListboxScopeHandler(ctrl)
+end
+
+fn handleLbKeyWithHosts(ctrl: ListboxController, focusedVal: String, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeTimerHost()
+    end
+    ctrl.handleKeyDown(focusedVal, ev)
+end
+
+fn performListboxAction(ctrl: ListboxController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("listbox is disabled")
+    end
+    if req.action == "select" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("select requires option value")
+        end
+        if not ctrl.select(target, req.source) then
+            return kit.agentError("option unavailable or cancelled: {target}")
+        end
+        return kit.agentOk(ctrl.valueState.peek().join(","))
+    end
+    if req.action == "toggle" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("toggle requires option value")
+        end
+        if not ctrl.toggle(target, req.source) then
+            return kit.agentError("option unavailable or cancelled: {target}")
+        end
+        return kit.agentOk(ctrl.valueState.peek().join(","))
+    end
+    if req.action == "clear" then
+        if not ctrl.clear(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("")
+    end
+    kit.agentError("unknown listbox action: {req.action}")
+end
+
+fn registerListboxAgent(ctrl: ListboxController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "listbox",
+        label: ctrl.label,
+        role: "listbox",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            [
+                "value": ctrl.valueState.peek().join(","),
+                "multiple": if ctrl.multiple then "true" else "false" end,
+                "optionCount": "{ctrl.options.len()}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "select", description: "Select an option value", paramNames: ["value"] },
+            kit.ActionSpec { name: "toggle", description: "Toggle an option value", paramNames: ["value"] },
+            kit.ActionSpec { name: "clear", description: "Clear selection", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performListboxAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Listbox Parts: Root, Group, GroupLabel, Option
+-- ============================================================================
+
+export type ListboxRootProps<c> = {
+    id: String = ""
+    controller: Option<ListboxController> = None
+    multiple: Bool = false
+    deselectable: Bool = false
+    manualActivation: Bool = false
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Vertical
+    dir: bt.Direction = bt.Direction.Ltr
+    loop: Bool = true
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<ListboxScope>) -> c ! e
+}
+
+export fn Root<c>(props: ListboxRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            listboxController {
+                id: props.id,
+                multiple: props.multiple,
+                deselectable: props.deselectable,
+                manualActivation: props.manualActivation,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                orientation: props.orientation,
+                dir: props.dir,
+                loop: props.loop,
+                disabled: props.disabled,
+                label: props.ariaLabel,
+            }
+    end
+    extra: List<(String, String)> = [("aria-orientation", bt.orientationName(ctrl.roving.orientation))]
+    if ctrl.multiple then
+        extra = extra.push(("aria-multiselectable", "true"))
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "listbox-root",
+        id: ctrl.id,
+        className: props.class,
+        role: "listbox",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: ctrl.disabled.get(),
+        disabled: ctrl.disabled.get(),
+        orientation: bt.orientationName(ctrl.roving.orientation),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+    scopeH = ListboxScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerListboxAgent(ctrl)
+    res
+end
+
+export type ListboxGroupProps<c> = {
+    id: String = ""
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Group<c>(props: ListboxGroupProps<c>) -> c ! {Ui, ListboxScope | e}
+    _ = ListboxScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "listbox-group",
+        id: props.id,
+        className: props.class,
+        role: "group",
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type ListboxGroupLabelProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn GroupLabel<c>(props: ListboxGroupLabelProps<c>) -> c ! {Ui, ListboxScope | e}
+    _ = ListboxScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "listbox-group-label",
+        className: props.class,
+        role: "presentation",
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type ListboxOptionProps<c> = {
+    value: String
+    label: String = ""
+    disabled: Bool = false
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Option<c>(props: ListboxOptionProps<c>) -> c ! {Ui, ListboxScope | e}
+    ctrl = ListboxScope.controller()
+    optId = "{ctrl.id}-opt-{props.value}"
+    effLabel = if props.label.len() > 0 then props.label else props.value end
+    effDis = props.disabled or ctrl.disabled.peek()
+    ctrl.registerOption(ListboxOptionSpec {
+        id: optId,
+        value: props.value,
+        label: effLabel,
+        disabled: effDis,
+    })
+
+    buildAttrs = do
+        isDis = props.disabled or ctrl.disabled.get()
+        sel = ctrl.isSelected(props.value)
+        ti = if isDis then Some(-1) else Some(ctrl.roving.tabIndexFor(optId)) end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "listbox-option",
+            id: optId,
+            className: props.class,
+            role: "option",
+            ariaSelected: Some(sel),
+            ariaDisabled: isDis,
+            selected: sel,
+            highlighted: ctrl.roving.isActive(optId),
+            disabled: isDis,
+            tabIndex: ti,
+            testId: props.testId,
+            extraAttrs: [("data-value", props.value)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not effDis then
+                if ctrl.multiple or ctrl.deselectable then
+                    _ = ctrl.toggle(props.value, bt.InputSource.Mouse)
+                else
+                    _ = ctrl.select(props.value, bt.InputSource.Mouse)
+                end
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleLbKeyWithHosts(ctrl, props.value, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not effDis,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end

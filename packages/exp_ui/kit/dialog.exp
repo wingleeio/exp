@@ -1,0 +1,913 @@
+-- exp/ui/kit/dialog: 100% portable Dialog primitive with lexical DialogScope,
+-- typed DialogController<p, r> + openAsync(payload) with Async.onCancel auto-close,
+-- full FocusScope (touch-aware initialFocus, Tab trap, finalFocus fallback chain),
+-- DismissController (Escape, OutsidePress, dismissible, details.cancel()),
+-- PresenceMachine (data-starting-style/data-ending-style), OverlayHost top-layer,
+-- and AgentBridge actions ("open", "close").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import bo = "../behaviors/overlay"
+import kit = "./common"
+
+export enum DialogOutcome<r>
+    Resolved(value: r)
+    Dismissed(reason: bt.DismissReason)
+end
+
+export type DialogConfig = {
+    id: String = ""
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    modal: Bool = true
+    dismissible: Bool = true
+    keepMounted: Bool = false
+    presentation: bt.Presentation = bt.Presentation.Auto
+    initialFocus: bt.InitialFocus = bt.InitialFocus.AutoFocus
+    finalFocus: bt.FinalFocus = bt.FinalFocus.RestoreFocus
+    autofocusId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+    label: String = ""
+}
+
+-- Non-generic runtime core shared by DialogScope parts (Title, Description, Content, Close, Backdrop)
+export struct DialogCore
+    id: String
+    contentId: String
+    titleId: String
+    descriptionId: String
+    mut triggerId: Option<String>
+    modal: Bool
+    mut dismissible: Bool
+    presentationPref: bt.Presentation
+    mut resolvedPresentation: bt.Presentation
+    openState: kit.ControlledBool
+    presence: bo.PresenceMachine
+    focusScope: bf.FocusScope
+    dismissCtrl: bo.DismissController
+    mut titleText: String
+    mut ariaLabel: String
+    mut hasTitle: Bool
+    mut hasDescription: Bool
+    mut focusableIds: List<String>
+    mut pendingFocusSource: Option<bt.InputSource>
+    mut pendingOpenedByController: Bool
+    mut onCloseHook: Option<(bt.DismissReason) -> Unit>
+end
+
+export struct DialogController<p, r>
+    core: DialogCore
+    payload: ui.Signal<Option<p>>
+    mut pendingWaiter: Option<Channel<Bool>>
+    mut pendingOutcome: Option<DialogOutcome<r>>
+end
+
+fn strListAppendUnique(xs: List<String>, val: String) -> List<String>
+    for x in xs do
+        if x == val then
+            return xs
+        end
+    end
+    xs.push(val)
+end
+
+export fn dialogController<p, r>(cfg: DialogConfig) -> DialogController<p, r>
+    did = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("dialog") end
+    cid = "{did}-content"
+    tid = "{did}-title"
+    descId = "{did}-description"
+
+    openSt = kit.controlledBool(
+        cfg.defaultOpen,
+        cfg.open,
+        cfg.controlledOpen,
+        cfg.onOpenChange,
+    )
+    pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
+    fscope = bf.createFocusScope {
+        scopeId: did,
+        contentId: cid,
+        triggerId: None,
+        parentReturnId: cfg.parentReturnId,
+        fallbackIds: cfg.fallbackIds,
+        autofocusId: cfg.autofocusId,
+        focusableIds: [],
+        modal: cfg.modal,
+        trapFocus: cfg.modal,
+        initialFocus: cfg.initialFocus,
+        finalFocus: cfg.finalFocus,
+    }
+    -- DismissController validates ambient dismissal policy (Escape, OutsidePress, etc.)
+    dctrl = bo.createDismissController(
+        cfg.dismissible,
+        do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
+        cfg.onDismissAttempt,
+    )
+
+    core = DialogCore {
+        id: did,
+        contentId: cid,
+        titleId: tid,
+        descriptionId: descId,
+        triggerId: None,
+        modal: cfg.modal,
+        dismissible: cfg.dismissible,
+        presentationPref: cfg.presentation,
+        resolvedPresentation: cfg.presentation,
+        openState: openSt,
+        presence: pres,
+        focusScope: fscope,
+        dismissCtrl: dctrl,
+        titleText: cfg.label,
+        ariaLabel: "",
+        hasTitle: false,
+        hasDescription: false,
+        focusableIds: [],
+        pendingFocusSource: None,
+        pendingOpenedByController: false,
+        onCloseHook: None,
+    }
+
+    ctrl: DialogController<p, r> = DialogController {
+        core: core,
+        payload: ui.signal(None),
+        pendingWaiter: None,
+        pendingOutcome: None,
+    }
+
+    core.onCloseHook = Some(do |reason: bt.DismissReason|
+        if ctrl.pendingOutcome.isNone() then
+            ctrl.pendingOutcome = Some(DialogOutcome.Dismissed(reason: reason))
+        end
+        match ctrl.pendingWaiter with
+            Some(ch) then
+                ctrl.pendingWaiter = None
+                ch.close()
+            None then ()
+        end
+    end)
+
+    ctrl
+end
+
+export fn DialogCore.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn DialogCore.peekOpen(self) -> Bool
+    self.openState.peek()
+end
+
+export fn DialogCore.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn DialogCore.setDismissible(self, v: Bool)
+    self.dismissible = v
+    self.dismissCtrl.setDismissible(v)
+end
+
+export fn DialogCore.registerFocusable(self, fid: String)
+    if fid.len() == 0 then
+        return ()
+    end
+    self.focusableIds = strListAppendUnique(self.focusableIds, fid)
+    self.focusScope.setFocusableIds(self.focusableIds)
+end
+
+export fn DialogCore.registerTrigger(self, trigId: String)
+    if trigId.len() > 0 then
+        self.triggerId = Some(trigId)
+        self.focusScope.setTriggerId(Some(trigId))
+    end
+end
+
+export fn DialogCore.openCore(
+    self,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    reason = if openedByController then
+        "programmatic"
+    else if source == bt.InputSource.Agent then
+        "agent"
+    else
+        "trigger-press"
+    end
+    if not self.openState.request(true, reason, source) then
+        return false
+    end
+    self.resolvedPresentation = bo.resolvePresentationFromHost(self.presentationPref)
+    OverlayHost.presentTopLayer(self.contentId, self.modal)
+    self.presence.setOpen(true)
+    activated = self.focusScope.activateWithMode(source, openedByController)
+    if not activated then
+        self.pendingFocusSource = Some(source)
+        self.pendingOpenedByController = openedByController
+    else
+        self.pendingFocusSource = None
+    end
+    kit.notifyAgentEvent(self.id, "open", bt.inputSourceName(source))
+    true
+end
+
+export fn DialogCore.closeCore(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    -- Honor dismissible policy for ambient dismissals (Escape, OutsidePress, etc.)
+    if not self.dismissCtrl.attemptDismiss(reason, source) then
+        return false
+    end
+    if not self.openState.requestDismiss(false, reason, source) then
+        return false
+    end
+    self.presence.setOpen(false)
+    OverlayHost.dismissTopLayer(self.contentId)
+    _ = self.focusScope.deactivate(reason)
+    match self.onCloseHook with
+        Some(cb) then cb(reason)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+export fn DialogCore.handleKeyDown(
+    self,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    if ev.key == "Tab" then
+        return self.focusScope.handleKeyDown(ev)
+    end
+    if ev.key == "Escape" then
+        if ev.isDefaultPrevented() then
+            return false
+        end
+        if self.closeCore(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+        return false
+    end
+    false
+end
+
+export fn DialogCore.handleOutsidePress(
+    self,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.closeCore(bt.DismissReason.OutsidePress, source)
+end
+
+-- Typed DialogController<p, r> methods
+export fn DialogController.isOpen<p, r>(self) -> Bool
+    self.core.isOpen()
+end
+
+export fn DialogController.isMounted<p, r>(self) -> Bool
+    self.core.isMounted()
+end
+
+export fn DialogController.setDismissible<p, r>(self, v: Bool)
+    self.core.setDismissible(v)
+end
+
+export fn DialogController.openWithSource<p, r>(
+    self,
+    payload: Option<p>,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    self.payload.setForce(payload)
+    self.core.openCore(source, openedByController)
+end
+
+export fn DialogController.open<p, r>(
+    self,
+    payload: Option<p>,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    self.openWithSource(payload, bt.InputSource.Programmatic, true)
+end
+
+export fn DialogController.dismissWithSource<p, r>(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.core.closeCore(reason, source)
+end
+
+export fn DialogController.dismiss<p, r>(
+    self,
+    reason: bt.DismissReason,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+-- Module-level close helper (note: instance method `.close` is reserved for affine resources in EXP)
+export fn close<p, r>(
+    ctrl: DialogController<p, r>,
+    reason: bt.DismissReason,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    ctrl.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+-- Resolves an openAsync dialog with a typed result `value: r` and closes it cleanly.
+export fn DialogController.resolve<p, r>(self, value: r) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.pendingOutcome = Some(DialogOutcome.Resolved(value: value))
+    closed = self.core.closeCore(bt.DismissReason.ClosePress, bt.InputSource.Programmatic)
+    if not closed then
+        -- If dialog already closed or onOpenChange kept it open, still wake waiter if resolved
+        match self.pendingWaiter with
+            Some(ch) then
+                self.pendingWaiter = None
+                ch.close()
+            None then ()
+        end
+    end
+    closed
+end
+
+fn openWithActiveHosts<p, r>(
+    ctrl: DialogController<p, r>,
+    payload: Option<p>,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeMediaHost()
+        kit.activeTimerHost()
+    end
+    ctrl.openWithSource(payload, source, openedByController)
+end
+
+fn openCoreWithActiveHosts(
+    core: DialogCore,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeMediaHost()
+        kit.activeTimerHost()
+    end
+    core.openCore(source, openedByController)
+end
+
+fn closeCoreWithActiveHosts(
+    core: DialogCore,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.closeCore(reason, source)
+end
+
+fn handleKeyDownWithActiveHosts(core: DialogCore, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.handleKeyDown(ev)
+end
+
+fn handleOutsideWithActiveHosts(core: DialogCore, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.handleOutsidePress(source)
+end
+
+fn activateFocusWithActiveHosts(
+    core: DialogCore,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle kit.activeFocusHost()
+    core.focusScope.activateWithMode(source, openedByController)
+end
+
+-- Suspends via Async + Channel until resolved or closed; automatically closes the
+-- dialog if the caller's Async.scope cancels or times out via Async.onCancel!
+export fn DialogController.openAsync<p, r>(self, payload: Option<p>) -> DialogOutcome<r> ! {Async}
+    ch: Channel<Bool> = Channel.new()
+    self.pendingOutcome = None
+    self.pendingWaiter = Some(ch)
+    opened = openWithActiveHosts(self, payload, bt.InputSource.Programmatic, true)
+    if not opened then
+        self.pendingWaiter = None
+        return DialogOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+    unsub = Async.onCancel do
+        if self.core.peekOpen() then
+            _ = closeCoreWithActiveHosts(self.core, bt.DismissReason.Programmatic, bt.InputSource.Programmatic)
+        end
+        self.pendingWaiter = None
+        ch.close()
+    end
+    defer do
+        unsub()
+        self.pendingWaiter = None
+    end
+    _ = ch.receive()
+    match self.pendingOutcome with
+        Some(out) then out
+        None then DialogOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+end
+
+-- ============================================================================
+-- Lexical DialogScope Effect (compile-time error outside dialog.Root!)
+-- ============================================================================
+
+export effect DialogScope
+    core() -> DialogCore
+end
+
+handler DialogScopeHandler(core: DialogCore): DialogScope
+    fn core() => core
+end
+
+export fn scope<p, r>(ctrl: DialogController<p, r>) -> Handler<DialogScope>
+    DialogScopeHandler(ctrl.core)
+end
+
+struct DialogStackState
+    mut stack: List<DialogCore>
+end
+
+dlgStack = DialogStackState { stack: [] }
+
+fn currentDialogCore() -> Option<DialogCore>
+    n = dlgStack.stack.len()
+    if n == 0 then None else dlgStack.stack.get(n - 1) end
+end
+
+fn pushDialogCore(core: DialogCore)
+    dlgStack.stack = dlgStack.stack.push(core)
+end
+
+fn popDialogCore()
+    n = dlgStack.stack.len()
+    if n > 0 then
+        dlgStack.stack = dlgStack.stack.slice(0, n - 1)
+    end
+end
+
+fn performDialogAction(core: DialogCore, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if req.action == "open" then
+        ok = openCoreWithActiveHosts(core, req.source, false)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("open")
+    end
+    if req.action == "close" then
+        if not core.peekOpen() then
+            return kit.agentOk("closed")
+        end
+        if not core.dismissible then
+            return kit.agentError("dialog is not dismissible")
+        end
+        ok = closeCoreWithActiveHosts(core, bt.DismissReason.Agent, req.source)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("closed")
+    end
+    kit.agentError("unknown dialog action: {req.action}")
+end
+
+fn registerDialogAgent(core: DialogCore)
+    lbl = if core.titleText.len() > 0 then core.titleText else core.ariaLabel end
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: core.id,
+        component: "dialog",
+        label: lbl,
+        role: "dialog",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            [
+                "open": if core.peekOpen() then "true" else "false" end,
+                "phase": bt.presencePhaseName(core.presence.phase.peek()),
+                "modal": if core.modal then "true" else "false" end,
+                "dismissible": if core.dismissible then "true" else "false" end,
+                "presentation": bt.presentationName(core.resolvedPresentation),
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "open", description: "Open dialog", paramNames: [] },
+            kit.ActionSpec { name: "close", description: "Close dialog", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performDialogAction(core, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Dialog Parts: Root, Trigger, DetachedTrigger, Backdrop, Content, Title,
+-- Description, Close
+-- ============================================================================
+
+export type DialogRootProps<p, r, c> = {
+    id: String = ""
+    controller: Option<DialogController<p, r>> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    modal: Bool = true
+    dismissible: Bool = true
+    keepMounted: Bool = false
+    presentation: bt.Presentation = bt.Presentation.Auto
+    initialFocus: bt.InitialFocus = bt.InitialFocus.AutoFocus
+    finalFocus: bt.FinalFocus = bt.FinalFocus.RestoreFocus
+    autofocusId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+    children: (Handler<DialogScope>) -> c ! e
+}
+
+export fn Root<p, r, c>(props: DialogRootProps<p, r, c>) -> c ! {Ui | e}
+    ctrl: DialogController<p, r> = match props.controller with
+        Some(existing) then existing
+        None then
+            dialogController {
+                id: props.id,
+                defaultOpen: props.defaultOpen,
+                open: props.open,
+                controlledOpen: props.controlledOpen,
+                onOpenChange: props.onOpenChange,
+                onDismissAttempt: props.onDismissAttempt,
+                modal: props.modal,
+                dismissible: props.dismissible,
+                keepMounted: props.keepMounted,
+                presentation: props.presentation,
+                initialFocus: props.initialFocus,
+                finalFocus: props.finalFocus,
+                autofocusId: props.autofocusId,
+                parentReturnId: props.parentReturnId,
+                fallbackIds: props.fallbackIds,
+            }
+    end
+
+    pushDialogCore(ctrl.core)
+    defer do
+        popDialogCore()
+    end
+    scopeH = DialogScopeHandler(ctrl.core)
+    res = props.children(scopeH)
+    registerDialogAgent(ctrl.core)
+    res
+end
+
+-- Trigger inside dialog.Root (uses DialogScope) OR detached with explicit core/controller!
+export type TriggerProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, DialogScope | e}
+    core = DialogScope.core()
+    trigId = if props.id.len() > 0 then props.id else "{core.id}-trigger" end
+    core.registerTrigger(trigId)
+
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "button",
+            slot: "dialog-trigger",
+            id: trigId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaControls: core.contentId,
+            ariaExpanded: Some(core.isOpen()),
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            open: core.isOpen(),
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = openCoreWithActiveHosts(core, bt.InputSource.Mouse, false)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                _ = openCoreWithActiveHosts(core, bt.InputSource.Keyboard, false)
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not props.disabled,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+-- Detached trigger with explicit typed controller + payload (works ANYWHERE, even outside dialog.Root!)
+export type DetachedTriggerProps<p, r, c> = {
+    id: String = ""
+    controller: DialogController<p, r>
+    payload: Option<p> = None
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn DetachedTrigger<p, r, c>(props: DetachedTriggerProps<p, r, c>) -> c ! {Ui | e}
+    ctrl = props.controller
+    core = ctrl.core
+    trigId = if props.id.len() > 0 then props.id else kit.nextKitId("{core.id}-trigger") end
+
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "button",
+            slot: "dialog-trigger",
+            id: trigId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaControls: core.contentId,
+            ariaExpanded: Some(core.isOpen()),
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            open: core.isOpen(),
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                core.registerTrigger(trigId)
+                _ = openWithActiveHosts(ctrl, props.payload, bt.InputSource.Mouse, false)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                core.registerTrigger(trigId)
+                _ = openWithActiveHosts(ctrl, props.payload, bt.InputSource.Keyboard, false)
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not props.disabled,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type BackdropProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Backdrop(props: BackdropProps) ! {Ui, DialogScope}
+    core = DialogScope.core()
+    if not core.isMounted() then
+        return ()
+    end
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "dialog-backdrop",
+            id: "{core.id}-backdrop",
+            className: props.class,
+            ariaHidden: true,
+            open: core.isOpen(),
+            startingStyle: core.presence.isStartingStyle(),
+            endingStyle: core.presence.isEndingStyle(),
+            hidden: core.presence.isHidden(),
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = handleOutsideWithActiveHosts(core, bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type ContentProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: ContentProps<c>) ! {Ui, DialogScope | e}
+    core = DialogScope.core()
+    if props.ariaLabel.len() > 0 then
+        core.ariaLabel = props.ariaLabel
+    end
+    if not core.isMounted() then
+        return ()
+    end
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "dialog-content",
+            id: core.contentId,
+            className: props.class,
+            role: "dialog",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
+            ariaDescribedBy: if core.hasDescription then core.descriptionId else "" end,
+            ariaModal: core.modal,
+            tabIndex: Some(-1),
+            open: core.isOpen(),
+            startingStyle: core.presence.isStartingStyle(),
+            endingStyle: core.presence.isEndingStyle(),
+            hidden: core.presence.isHidden(),
+            presentation: bt.presentationName(core.resolvedPresentation),
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleKeyDownWithActiveHosts(core, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: core.id,
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
+        kit.withFocusableSink(
+            do |fid: String|
+                if fid != core.contentId then
+                    core.registerFocusable(fid)
+                end
+            end,
+            props.children,
+        )
+    end)
+    match core.pendingFocusSource with
+        Some(src) then
+            core.pendingFocusSource = None
+            _ = activateFocusWithActiveHosts(core, src, core.pendingOpenedByController)
+        None then ()
+    end
+    registerDialogAgent(core)
+end
+
+fn captureDialogText(captured: Ref<String>, txt: String) ! {Ui}
+    cur = captured.get()
+    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+    Ui.emitText(txt)
+end
+
+export type TitleProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Title<c>(props: TitleProps<c>) -> c ! {Ui, DialogScope | e}
+    core = DialogScope.core()
+    core.hasTitle = true
+    attrs = kit.PartAttrs {
+        tag: "h2",
+        slot: "dialog-title",
+        id: core.titleId,
+        className: props.class,
+        testId: props.testId,
+    }
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitPart(attrs, props.children) end,
+    )
+    if captured.get().len() > 0 then
+        core.titleText = captured.get().trim()
+    end
+    res
+end
+
+export type DescriptionProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Description<c>(props: DescriptionProps<c>) -> c ! {Ui, DialogScope | e}
+    core = DialogScope.core()
+    core.hasDescription = true
+    attrs = kit.PartAttrs {
+        tag: "p",
+        slot: "dialog-description",
+        id: core.descriptionId,
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type CloseProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Close<c>(props: CloseProps<c>) -> c ! {Ui, DialogScope | e}
+    core = DialogScope.core()
+    cid = if props.id.len() > 0 then props.id else "{core.id}-close" end
+    if not props.disabled then
+        core.registerFocusable(cid)
+    end
+    attrs = kit.PartAttrs {
+        tag: "button",
+        slot: "dialog-close",
+        id: cid,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: props.disabled,
+        tabIndex: if props.disabled then None else Some(0) end,
+        disabled: props.disabled,
+        testId: props.testId,
+        extraAttrs: [("type", "button")],
+    }
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = closeCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                _ = closeCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Keyboard)
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: None,
+        focusable: not props.disabled,
+        scopeId: core.id,
+    }
+    kit.emitInteractivePart(attrs, cbs, props.children)
+end

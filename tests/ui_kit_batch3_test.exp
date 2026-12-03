@@ -1,0 +1,1569 @@
+-- Comprehensive headless test suite for Phase D3 (Batch 3):
+-- Tests ALL 21 portable UI Kit primitives:
+-- textarea, number_input, password_input, otp_input, file_input, token_input,
+-- date_input, time_input, calendar, date_picker, color_picker,
+-- avatar, image, image_cropper, progress, meter,
+-- pagination, carousel, tree, timeline, waterfall.
+-- Zero web_dom / web/* imports; runs in sub-ms via `./build/exp test`.
+
+import ui = "exp/ui"
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import kit = "exp/ui/kit/common"
+import form = "exp/ui/kit/form"
+import field = "exp/ui/kit/field"
+import textarea = "exp/ui/kit/textarea"
+import number_input = "exp/ui/kit/number_input"
+import password_input = "exp/ui/kit/password_input"
+import otp_input = "exp/ui/kit/otp_input"
+import file_input = "exp/ui/kit/file_input"
+import token_input = "exp/ui/kit/token_input"
+import date_input = "exp/ui/kit/date_input"
+import time_input = "exp/ui/kit/time_input"
+import calendar = "exp/ui/kit/calendar"
+import date_picker = "exp/ui/kit/date_picker"
+import color_picker = "exp/ui/kit/color_picker"
+import avatar = "exp/ui/kit/avatar"
+import image = "exp/ui/kit/image"
+import image_cropper = "exp/ui/kit/image_cropper"
+import progress = "exp/ui/kit/progress"
+import meter = "exp/ui/kit/meter"
+import pagination = "exp/ui/kit/pagination"
+import carousel = "exp/ui/kit/carousel"
+import tree = "exp/ui/kit/tree"
+import timeline = "exp/ui/kit/timeline"
+import waterfall = "exp/ui/kit/waterfall"
+import ag = "exp/ui/agent"
+import testing = "exp/ui/testing"
+
+test("1. Textarea: auto-grow rows, FieldScope/FormScope wiring, submitShortcut, sensitive & agent") do
+    kit.resetKitIds()
+    assertEq(textarea.computeRows("", 3, 6), 3)
+    assertEq(textarea.computeRows("a\nb\nc\nd", 3, 6), 4)
+    assertEq(textarea.computeRows("1\n2\n3\n4\n5\n6\n7\n8", 3, 6), 6)
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    submitted = Ref.new("")
+    frm = form.formController { id: "note-form" }
+    bioCtrl = textarea.textareaController {
+        id: "bio-area",
+        name: "bio",
+        minRows: 2,
+        maxRows: 5,
+        submitShortcut: textarea.TextareaSubmitShortcut.ModEnter,
+        onSubmit: Some(do |v: String| submitted.set(v) end),
+    }
+    secretCtrl = textarea.textareaController {
+        id: "secret-key-area",
+        name: "privateKey",
+        sensitive: true,
+        label: "Private Key",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        form.Root {
+            controller: Some(frm),
+            children: do |fScope|
+                use handle fScope
+                field.Root {
+                    id: "f-bio",
+                    name: "bio",
+                    required: true,
+                    children: do |fdScope|
+                        use handle fdScope
+                        field.Label { children: do Ui.emitText("Bio") end }
+                        textarea.Root { controller: Some(bioCtrl) }
+                    end,
+                }
+                textarea.Root { controller: Some(secretCtrl) }
+            end,
+        }
+    end)
+
+    session.assertAria("bio-area", "aria-multiline", "true")
+    session.assertAria("bio-area", "rows", "2")
+    session.assertAria("bio-area", "aria-required", "true")
+
+    r1 = session.act([{ ref: "bio-area", action: "setValue", args: ["line1\nline2\nline3\nline4"] }])
+    assert(r1.ok)
+    assertEq(bioCtrl.currentRows(), 4)
+    assertEq(frm.getField("bio"), "line1\nline2\nline3\nline4")
+    session.assertAria("bio-area", "rows", "4")
+
+    assert(session.focusById("bio-area"))
+    assert(session.pressKeyWith("Enter", false, true, false, false))
+    assertEq(submitted.get(), "line1\nline2\nline3\nline4")
+
+    rClear = session.act([{ ref: "bio-area", action: "clear" }])
+    assert(rClear.ok)
+    assertEq(bioCtrl.getValue(), "")
+    assertEq(bioCtrl.currentRows(), 2)
+
+    -- Sensitive textarea is redacted in agent snapshots
+    assert(session.act([{ ref: "secret-key-area", action: "setValue", args: ["TOP-SECRET-KEY"] }]).ok)
+    snap = session.bridge.snapshotOf("secret-key-area").unwrap()
+    assert(snap.sensitive)
+    assertEq(snap.state.get("value"), Some("[REDACTED]"))
+    assert(not session.snapshotJson().contains("TOP-SECRET-KEY"))
+end
+
+test("2. NumberInput: formatting, parsing, Arrow/Shift/Home/End, clamp-on-blur, scrubber & agent") do
+    kit.resetKitIds()
+    cfg = number_input.NumberFormatConfig {
+        decimals: 2,
+        prefix: "$",
+        suffix: "",
+        thousandsSep: ",",
+    }
+    assertEq(number_input.formatNumber(1234.567, cfg), "$1,234.57")
+    assertEq(number_input.formatNumber(-42.5, cfg), "-$42.50")
+    assertEq(number_input.parseNumber("$1,234.57", cfg), Some(1234.57))
+    assertEq(number_input.parseNumber("-$42.50", cfg), Some(-42.5))
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = number_input.numberInputController {
+        id: "qty-num",
+        defaultValue: Some(5.0),
+        min: Some(0.0),
+        max: Some(100.0),
+        step: 1.0,
+        largeStep: 10.0,
+        label: "Quantity",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        number_input.Root {
+            controller: Some(ctrl),
+            children: do |ns|
+                use handle ns
+                number_input.Decrement { ariaLabel: "Decrease", children: do Ui.emitText("-") end }
+                number_input.Input { ariaLabel: "Quantity" }
+                number_input.Increment { ariaLabel: "Increase", children: do Ui.emitText("+") end }
+                number_input.Scrubber { children: do Ui.emitText("Drag") end }
+            end,
+        }
+    end)
+
+    session.assertAria("qty-num-input", "role", "spinbutton")
+    session.assertAria("qty-num-input", "aria-valuemin", "0")
+    session.assertAria("qty-num-input", "aria-valuemax", "100")
+    session.assertAria("qty-num-input", "aria-valuenow", "5")
+
+    assert(session.focusById("qty-num-input"))
+    assert(session.pressKey("ArrowUp"))
+    assertEq(ctrl.getValue(), Some(6.0))
+    assert(session.pressKeyWith("ArrowUp", true, false, false, false))
+    assertEq(ctrl.getValue(), Some(16.0))
+    assert(session.pressKey("End"))
+    assertEq(ctrl.getValue(), Some(100.0))
+    assert(not ctrl.canIncrement())
+    assert(session.pressKey("Home"))
+    assertEq(ctrl.getValue(), Some(0.0))
+    assert(not ctrl.canDecrement())
+
+    -- Clamp on blur
+    ctrl.setInputText("250")
+    assert(ctrl.blur())
+    assertEq(ctrl.getValue(), Some(100.0))
+
+    -- Scrubber
+    assert(ctrl.scrubDelta(-12.0, 4.0, bt.InputSource.Mouse))
+    assertEq(ctrl.getValue(), Some(97.0))
+
+    -- Agent actions
+    assert(session.act([
+        { ref: "qty-num", action: "setValue", args: ["20"] },
+        { ref: "qty-num", action: "increment" },
+        { ref: "qty-num", action: "increment" },
+        { ref: "qty-num", action: "decrement" },
+    ]).ok)
+    assertEq(ctrl.getValue(), Some(21.0))
+end
+
+test("3. PasswordInput: ALWAYS sensitive [REDACTED], visibility toggle never leaks, strength meter") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    authForm = form.formController { id: "auth-form" }
+    pwdCtrl = password_input.passwordController {
+        id: "user-pwd",
+        name: "password",
+        label: "Password",
+    }
+    assert(pwdCtrl.sensitive)
+
+    session.mount(do |hUi|
+        use handle hUi
+        form.Root {
+            controller: Some(authForm),
+            children: do |fs|
+                use handle fs
+                field.Root {
+                    id: "f-pwd",
+                    name: "password",
+                    children: do |fds|
+                        use handle fds
+                        field.Label { children: do Ui.emitText("Password") end }
+                        password_input.Root {
+                            controller: Some(pwdCtrl),
+                            children: do |ps|
+                                use handle ps
+                                password_input.Input { ariaLabel: "Password" }
+                                password_input.Toggle { ariaLabel: "Show password", children: do Ui.emitText("Show") end }
+                                password_input.StrengthMeter { ariaLabel: "Password strength" }
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("f-pwd-control", "type", "password")
+    session.assertAria("user-pwd-toggle", "aria-pressed", "false")
+
+    -- Agent sets password & toggles visibility: plaintext MUST NEVER appear in snapshot, JSON, trace, or form snapshot!
+    res = session.act([
+        { ref: "user-pwd", action: "setValue", args: ["SuperSecret!99"] },
+        { ref: "user-pwd", action: "toggleVisibility" },
+    ])
+    assert(res.ok)
+    assertEq(pwdCtrl.getValue(), "SuperSecret!99")
+    assert(pwdCtrl.isRevealed())
+    assertEq(pwdCtrl.strengthLevel(), password_input.PasswordStrength.Strong)
+    assertEq(pwdCtrl.strengthScore(), 4)
+    session.assertAria("f-pwd-control", "type", "text")
+    session.assertAria("user-pwd-toggle", "aria-pressed", "true")
+    session.assertAria("user-pwd-strength", "aria-valuenow", "4")
+
+    -- Verify strict redaction across ALL agent surfaces
+    pwdSnap = session.bridge.snapshotOf("user-pwd").unwrap()
+    assert(pwdSnap.sensitive)
+    assertEq(pwdSnap.state.get("value"), Some("[REDACTED]"))
+    assertEq(res.results[0].value, "[REDACTED]")
+    assertEq(res.results[1].value, "[REDACTED]")
+    formSnap = session.bridge.snapshotOf("auth-form").unwrap()
+    assertEq(formSnap.state.get("field:password"), Some("[REDACTED]"))
+    assert(not session.snapshotJson().contains("SuperSecret!99"))
+    assert(not session.bridge.traceJson().contains("SuperSecret!99"))
+    for ev in session.bridge.events do
+        assert(not ev.detail.contains("SuperSecret!99"))
+    end
+end
+
+test("4. OtpInput: auto-advance, backspace, paste distribution, onComplete, sensitive [REDACTED]") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    completedCode = Ref.new("")
+    otpCtrl = otp_input.otpController {
+        id: "mfa-otp",
+        length: 6,
+        onComplete: Some(do |code: String| completedCode.set(code) end),
+        label: "Verification Code",
+    }
+    assert(otpCtrl.sensitive)
+
+    session.mount(do |hUi|
+        use handle hUi
+        otp_input.Root {
+            controller: Some(otpCtrl),
+            children: do |os|
+                use handle os
+                otp_input.Group {
+                    children: do
+                        for i in 0..3 do
+                            otp_input.Slot { index: i }
+                        end
+                    end,
+                }
+                otp_input.Separator {}
+                otp_input.Group {
+                    children: do
+                        for i in 3..6 do
+                            otp_input.Slot { index: i }
+                        end
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Typing digits auto-advances active slot
+    assert(session.focusById("mfa-otp-slot-0"))
+    assert(session.pressKey("4"))
+    assertEq(otpCtrl.activeSlot(), 1)
+    assert(session.pressKey("2"))
+    assertEq(otpCtrl.activeSlot(), 2)
+    assertEq(otpCtrl.getValue(), "42")
+
+    -- Backspace moves back and deletes
+    assert(session.pressKey("Backspace"))
+    assertEq(otpCtrl.getValue(), "4")
+    assertEq(otpCtrl.activeSlot(), 1)
+
+    -- Paste full code distributes across all 6 slots and fires onComplete
+    assert(otpCtrl.paste("847-291", bt.InputSource.Keyboard))
+    assertEq(otpCtrl.getValue(), "847291")
+    assert(otpCtrl.isComplete())
+    assertEq(completedCode.get(), "847291")
+    session.assertAria("mfa-otp", "data-complete", "")
+
+    -- Privacy by default: OTP code NEVER exposed in agent snapshots or trace!
+    snap = session.bridge.snapshotOf("mfa-otp").unwrap()
+    assert(snap.sensitive)
+    assertEq(snap.state.get("value"), Some("[REDACTED]"))
+    assert(not session.snapshotJson().contains("847291"))
+
+    -- Agent actions setCode & clear
+    assert(session.act([{ ref: "mfa-otp", action: "setCode", args: ["991122"] }]).ok)
+    assertEq(otpCtrl.getValue(), "991122")
+    assert(not session.bridge.traceJson().contains("991122"))
+    assert(session.act([{ ref: "mfa-otp", action: "clear" }]).ok)
+    assertEq(otpCtrl.getValue(), "")
+end
+
+test("5. FileInput: maxFiles, maxSizeBytes, acceptTypes rejections, remove, clear & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    rejectedSeen: Ref<List<file_input.FileRejected>> = Ref.new([])
+    ctrl = file_input.fileInputController {
+        id: "doc-upload",
+        maxFiles: 2,
+        maxSizeBytes: 1024,
+        acceptTypes: ["image/*", ".pdf"],
+        onReject: Some(do |rs: List<file_input.FileRejected>| rejectedSeen.set(rs) end),
+        label: "Attachments",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        file_input.Root {
+            controller: Some(ctrl),
+            children: do |fs|
+                use handle fs
+                file_input.Dropzone { ariaLabel: "Drop files", children: do Ui.emitText("Drop here") end }
+                file_input.Trigger { ariaLabel: "Browse", children: do Ui.emitText("Browse") end }
+                file_input.List {
+                    ariaLabel: "Uploaded files",
+                    children: do
+                        for f in ctrl.files() do
+                            file_input.Item {
+                                file: f,
+                                children: do
+                                    Ui.emitText(f.name)
+                                    file_input.ItemRemove { fileId: f.id, ariaLabel: "Remove {f.name}", children: do Ui.emitText("x") end }
+                                end,
+                            }
+                        end
+                    end,
+                }
+            end,
+        }
+    end)
+
+    f1 = file_input.fileEntry("f1", "photo.png", 500, "image/png")
+    f2 = file_input.fileEntry("f2", "huge.png", 5000, "image/png")
+    f3 = file_input.fileEntry("f3", "script.exe", 100, "application/x-msdownload")
+    f4 = file_input.fileEntry("f4", "spec.pdf", 800, "application/pdf")
+    f5 = file_input.fileEntry("f5", "extra.png", 200, "image/png")
+
+    (acc, rej) = ctrl.dropFiles([f1, f2, f3, f4, f5])
+    assertEq(acc.len(), 2)
+    assertEq(rej.len(), 3)
+    assertEq(rej[0].reasons, [file_input.FileRejectReason.TooLarge])
+    assertEq(rej[1].reasons, [file_input.FileRejectReason.InvalidType])
+    assertEq(rej[2].reasons, [file_input.FileRejectReason.TooManyFiles])
+    assertEq(rejectedSeen.get().len(), 3)
+
+    -- Remove and clear via agent
+    assert(session.act([{ ref: "doc-upload", action: "removeFile", args: ["f1"] }]).ok)
+    assertEq(ctrl.files().len(), 1)
+    assert(session.act([{ ref: "doc-upload", action: "addFiles", args: ["notes.pdf|300|application/pdf"] }]).ok)
+    assertEq(ctrl.files().len(), 2)
+    assert(session.act([{ ref: "doc-upload", action: "clear" }]).ok)
+    assertEq(ctrl.files().len(), 0)
+end
+
+test("6. TokenInput: highlight-then-remove Backspace, ArrowLeft/Right, duplicate guard & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = token_input.tokenInputController {
+        id: "tag-box",
+        defaultTokens: [
+            token_input.tokenItem("t1", "exp", "lang", false),
+            token_input.tokenItem("t2", "ui", "tag", true),
+            token_input.tokenItem("t3", "aether", "target", true),
+        ],
+        allowDuplicates: false,
+        label: "Tags",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        token_input.Root {
+            controller: Some(ctrl),
+            children: do |ts|
+                use handle ts
+                for tok in ctrl.tokens() do
+                    token_input.Token {
+                        token: tok,
+                        children: do
+                            Ui.emitText(tok.label)
+                            if tok.removable then
+                                token_input.TokenRemove { tokenId: tok.id, ariaLabel: "Remove {tok.label}", children: do Ui.emitText("x") end }
+                            end
+                        end,
+                    }
+                end
+                token_input.Input { ariaLabel: "Add tag" }
+            end,
+        }
+    end)
+
+    -- Duplicate guard blocks case-insensitive duplicate
+    assert(not ctrl.addToken(token_input.tokenItem("t4", "UI", "tag", true), "user", bt.InputSource.Keyboard))
+    assertEq(ctrl.tokens().len(), 3)
+
+    -- Backspace on empty input highlights last token first, second Backspace removes it
+    assert(session.focusById("tag-box-input"))
+    assert(session.pressKey("Backspace"))
+    assertEq(ctrl.highlightedToken(), Some("t3"))
+    assertEq(ctrl.tokens().len(), 3)
+    assert(session.pressKey("Backspace"))
+    assertEq(ctrl.tokens().len(), 2)
+    assertEq(ctrl.highlightedToken(), None)
+
+    -- ArrowLeft walks across tokens; ArrowRight exits back to input
+    assert(session.pressKey("ArrowLeft"))
+    assertEq(ctrl.highlightedToken(), Some("t2"))
+    assert(session.pressKey("ArrowLeft"))
+    assertEq(ctrl.highlightedToken(), Some("t1"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(ctrl.highlightedToken(), Some("t2"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(ctrl.highlightedToken(), None)
+
+    -- Non-removable token cannot be removed
+    assert(not ctrl.removeToken("t1", "test", bt.InputSource.Keyboard))
+    assertEq(ctrl.tokens().len(), 2)
+
+    -- Agent actions
+    assert(session.act([
+        { ref: "tag-box", action: "addToken", args: ["portable", "tag"] },
+        { ref: "tag-box", action: "setInput", args: ["draft"] },
+        { ref: "tag-box", action: "removeToken", args: ["ui"] },
+    ]).ok)
+    assertEq(ctrl.tokens().len(), 2)
+    assertEq(ctrl.getInput(), "draft")
+    assert(session.act([{ ref: "tag-box", action: "clear" }]).ok)
+    -- Only locked token t1 remains
+    assertEq(ctrl.tokens().len(), 1)
+    assertEq(ctrl.tokens()[0].id, "t1")
+end
+
+test("7. DateInput: Gregorian calendar math, leap years, segment stepping, typing & agent") do
+    kit.resetKitIds()
+    assert(date_input.isLeapYear(2024))
+    assert(date_input.isLeapYear(2000))
+    assert(not date_input.isLeapYear(1900))
+    assert(not date_input.isLeapYear(2023))
+    assertEq(date_input.daysInMonth(2024, 2), 29)
+    assertEq(date_input.daysInMonth(2023, 2), 28)
+    assertEq(date_input.dayOfWeek(date_input.calendarDate(1970, 1, 1)), 4)
+    assertEq(date_input.dayOfWeek(date_input.calendarDate(2024, 2, 29)), 4)
+    assertEq(date_input.formatIsoDate(date_input.addDays(date_input.calendarDate(2024, 2, 28), 1)), "2024-02-29")
+    assertEq(date_input.formatIsoDate(date_input.addMonths(date_input.calendarDate(2024, 1, 31), 1)), "2024-02-29")
+    assertEq(date_input.formatIsoDate(date_input.addMonths(date_input.calendarDate(2023, 1, 31), 1)), "2023-02-28")
+    assertEq(date_input.parseIsoDate("2023-02-29"), None)
+    assertEq(date_input.parseIsoDate("2024-02-29"), Some(date_input.calendarDate(2024, 2, 29)))
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = date_input.dateInputController {
+        id: "dob",
+        order: date_input.DateOrder.Mdy,
+        defaultValue: Some(date_input.calendarDate(2024, 1, 31)),
+        label: "Start Date",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        date_input.Root {
+            controller: Some(ctrl),
+            children: do |ds|
+                use handle ds
+                for seg in date_input.orderedSegments(ctrl.order) do
+                    date_input.Segment { segment: seg }
+                end
+            end,
+        }
+    end)
+
+    -- Stepping Month from Jan 31 -> Feb clamps Day to 29 (2024 leap year!)
+    assert(session.focusById("dob-month"))
+    assert(session.pressKey("ArrowUp"))
+    assertEq(ctrl.getDate(), Some(date_input.calendarDate(2024, 2, 29)))
+
+    -- ArrowRight moves from Month -> Day in Mdy order
+    assert(session.pressKey("ArrowRight"))
+    session.assertFocused("dob-day")
+
+    -- Agent action setDate
+    assert(session.act([{ ref: "dob", action: "setDate", args: ["2026-12-03"] }]).ok)
+    assertEq(ctrl.getDate(), Some(date_input.calendarDate(2026, 12, 3)))
+end
+
+test("8. TimeInput: 12h/24h formatting/parsing, AM/PM toggle, ArrowUp/Down wrap & agent") do
+    kit.resetKitIds()
+    t14 = time_input.clockTime(14, 30, 5)
+    assertEq(time_input.formatTime(t14, false, false), "14:30")
+    assertEq(time_input.formatTime(t14, false, true), "14:30:05")
+    assertEq(time_input.formatTime(t14, true, false), "02:30 PM")
+    assertEq(time_input.parseTime("12:00 AM"), Some(time_input.clockTime(0, 0, 0)))
+    assertEq(time_input.parseTime("2:30 PM"), Some(time_input.clockTime(14, 30, 0)))
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = time_input.timeInputController {
+        id: "alarm-time",
+        hour12: true,
+        minuteStep: 15,
+        defaultValue: Some(time_input.clockTime(9, 45, 0)),
+        label: "Alarm",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        time_input.Root {
+            controller: Some(ctrl),
+            children: do |ts|
+                use handle ts
+                for seg in ctrl.segments() do
+                    time_input.Segment { segment: seg }
+                end
+            end,
+        }
+    end)
+
+    -- Minute step wraps 45 + 15 -> 00
+    assert(session.focusById("alarm-time-minute"))
+    assert(session.pressKey("ArrowUp"))
+    assertEq(ctrl.getTime(), Some(time_input.clockTime(9, 0, 0)))
+
+    -- DayPeriod 'p' switches AM -> PM (09:00 -> 21:00)
+    assert(session.focusById("alarm-time-dayPeriod"))
+    assert(session.pressKey("p"))
+    assertEq(ctrl.getTime(), Some(time_input.clockTime(21, 0, 0)))
+
+    -- Agent setTime
+    assert(session.act([{ ref: "alarm-time", action: "setTime", args: ["07:15 AM"] }]).ok)
+    assertEq(ctrl.getTime(), Some(time_input.clockTime(7, 15, 0)))
+end
+
+test("9. Calendar: 6x7 Gregorian grid, leap year, range selection, keyboard nav & agent") do
+    kit.resetKitIds()
+    grid = calendar.buildMonthGrid(2024, 2, 0)
+    assertEq(grid.len(), 42)
+    hasLeap = false
+    for d in grid do
+        if d.year == 2024 and d.month == 2 and d.day == 29 then
+            hasLeap = true
+        end
+    end
+    assert(hasLeap)
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = calendar.calendarController {
+        id: "booking-cal",
+        mode: calendar.CalendarMode.Range,
+        initialYear: 2024,
+        initialMonth: 2,
+        today: Some(date_input.calendarDate(2024, 2, 15)),
+        minDate: Some(date_input.calendarDate(2024, 2, 1)),
+        maxDate: Some(date_input.calendarDate(2024, 3, 31)),
+        label: "Booking Dates",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        calendar.Root {
+            controller: Some(ctrl),
+            children: do |cs|
+                use handle cs
+                calendar.Header {
+                    children: do
+                        calendar.PrevButton { ariaLabel: "Prev", children: do Ui.emitText("<") end }
+                        calendar.Heading {}
+                        calendar.NextButton { ariaLabel: "Next", children: do Ui.emitText(">") end }
+                    end,
+                }
+                calendar.Grid {
+                    children: do
+                        for cell in ctrl.cells() do
+                            calendar.Cell { cell: cell }
+                        end
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Keyboard nav: starts on 2024-02-15 -> ArrowRight (+1d), ArrowDown (+7d), Home (week start Sun Feb 18), End (Sat Feb 24)
+    assert(session.focusById("booking-cal-day-2024-02-15"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(ctrl.focusedDate.get(), date_input.calendarDate(2024, 2, 16))
+    assert(session.pressKey("ArrowDown"))
+    assertEq(ctrl.focusedDate.get(), date_input.calendarDate(2024, 2, 23))
+    assert(session.pressKey("Home"))
+    assertEq(ctrl.focusedDate.get(), date_input.calendarDate(2024, 2, 18))
+    assert(session.pressKey("End"))
+    assertEq(ctrl.focusedDate.get(), date_input.calendarDate(2024, 2, 24))
+
+    -- Range selection: select Feb 24 then Feb 10 -> auto-ordered start=Feb 10, endDate=Feb 24!
+    assert(session.act([
+        { ref: "booking-cal", action: "selectDate", args: ["2024-02-24"] },
+        { ref: "booking-cal", action: "selectDate", args: ["2024-02-10"] },
+    ]).ok)
+    rng = ctrl.selectedRange()
+    assertEq(rng.start, Some(date_input.calendarDate(2024, 2, 10)))
+    assertEq(rng.endDate, Some(date_input.calendarDate(2024, 2, 24)))
+
+    -- Next/Prev month via agent
+    assert(session.act([{ ref: "booking-cal", action: "nextMonth" }]).ok)
+    assertEq(ctrl.headingText(), "March 2024")
+    assert(session.act([{ ref: "booking-cal", action: "prevMonth" }]).ok)
+    assertEq(ctrl.headingText(), "February 2024")
+end
+
+test("10. DatePicker: composes DateInput + Calendar + Auto->Sheet overlay, Dismiss & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    -- Narrow touch viewport triggers Presentation.Auto -> Sheet!
+    session.setViewport(390.0, 844.0)
+    session.setMedia(false, true, false, "light", false)
+
+    ctrl = date_picker.datePickerController {
+        id: "due-picker",
+        presentation: bt.Presentation.Auto,
+        today: Some(date_input.calendarDate(2026, 6, 15)),
+        label: "Due Date",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        date_picker.Root {
+            controller: Some(ctrl),
+            children: do |dps|
+                use handle dps
+                date_picker.Input { ariaLabel: "Due date input" }
+                date_picker.Trigger { ariaLabel: "Open calendar", children: do Ui.emitText("Calendar") end }
+                date_picker.Clear { ariaLabel: "Clear date", children: do Ui.emitText("Clear") end }
+                date_picker.Content {
+                    ariaLabel: "Calendar popup",
+                    children: do |cs|
+                        use handle cs
+                        calendar.Heading {}
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(session.act([{ ref: "due-picker", action: "open" }]).ok)
+    assert(ctrl.isOpen())
+    assertEq(ctrl.resolvedPresentation, bt.Presentation.Sheet)
+    assert(session.isPresented("due-picker-content"))
+
+    -- Agent setDate & close & clear
+    assert(session.act([{ ref: "due-picker", action: "setDate", args: ["2026-06-20"] }]).ok)
+    assertEq(ctrl.displayValue(), "2026-06-20")
+    assert(session.act([{ ref: "due-picker", action: "close" }]).ok)
+    assert(not ctrl.isOpen())
+    assert(session.act([{ ref: "due-picker", action: "clear" }]).ok)
+    assertEq(ctrl.getDate(), None)
+end
+
+test("11. ColorPicker: HSVA/RGBA/Hex/RGB/HSL round-trip, Area/Hue/Alpha keyboard, Swatch & agent") do
+    kit.resetKitIds()
+    rgba = color_picker.parseHex("#0ea5e9").unwrap()
+    assertEq(rgba.r, 14)
+    assertEq(rgba.g, 165)
+    assertEq(rgba.b, 233)
+    hsva = color_picker.rgbaToHsva(rgba)
+    roundTrip = color_picker.hsvaToRgba(hsva)
+    assertEq(color_picker.formatHex(roundTrip, false), "#0ea5e9")
+    assertEq(color_picker.formatRgb(rgba), "rgb(14, 165, 233)")
+    assert(color_picker.formatHsl(rgba).startsWith("hsl("))
+
+    alphaColor = color_picker.parseHex("#10b98180").unwrap()
+    assertEq(color_picker.formatHex(alphaColor, true), "#10b98180")
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = color_picker.colorPickerController {
+        id: "brand-color",
+        defaultHex: "#0ea5e9",
+        label: "Brand Color",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        color_picker.Root {
+            controller: Some(ctrl),
+            children: do |cs|
+                use handle cs
+                color_picker.Area {
+                    ariaLabel: "Saturation and value",
+                    children: do color_picker.AreaThumb {} end,
+                }
+                color_picker.HueSlider { ariaLabel: "Hue" }
+                color_picker.AlphaSlider { ariaLabel: "Alpha" }
+                color_picker.Input { ariaLabel: "Hex color" }
+                color_picker.Swatch { color: "#ef4444", ariaLabel: "Red swatch" }
+            end,
+        }
+    end)
+
+    -- Swatch click updates hex
+    assert(session.clickByLabel("Red swatch"))
+    assertEq(ctrl.hex(), "#ef4444")
+
+    -- HueSlider keyboard stepping
+    assert(session.focusById("brand-color-hue"))
+    assert(session.pressKeyWith("ArrowRight", true, false, false, false))
+    assert(ctrl.hsva().h > 5.0)
+
+    -- Agent actions setHex & setHsva
+    assert(session.act([{ ref: "brand-color", action: "setHex", args: ["#22c55e"] }]).ok)
+    assertEq(ctrl.hex(), "#22c55e")
+    assert(session.act([{ ref: "brand-color", action: "setHsva", args: ["240", "1", "1", "1"] }]).ok)
+    assertEq(ctrl.hex(), "#0000ff")
+end
+
+test("12. Avatar: ImageLoadStatus transitions & delayMs via TimerHost preventing flash") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = avatar.avatarController {
+        id: "user-av",
+        src: "https://example.com/ada.png",
+        delayMs: 200,
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        avatar.Root {
+            controller: Some(ctrl),
+            children: do |avs|
+                use handle avs
+                avatar.Image { src: "https://example.com/ada.png", alt: "Ada Lovelace" }
+                avatar.Fallback { children: do Ui.emitText("AL") end }
+            end,
+        }
+    end)
+
+    -- Before delayMs elapses, fallback stays hidden to prevent flash on fast loads!
+    assertEq(ctrl.loadStatus(), avatar.ImageLoadStatus.Loading)
+    assert(not ctrl.shouldShowFallback())
+    _ = session.advanceMs(100)
+    assert(not ctrl.shouldShowFallback())
+    _ = session.advanceMs(120)
+    assert(ctrl.shouldShowFallback())
+
+    -- Once image loads, image shows and fallback hides
+    ctrl.markLoaded()
+    assert(ctrl.shouldShowImage())
+    assert(not ctrl.shouldShowFallback())
+
+    -- On error, fallback appears immediately
+    ctrl.markError()
+    assertEq(ctrl.loadStatus(), avatar.ImageLoadStatus.Error)
+    assert(ctrl.shouldShowFallback())
+end
+
+test("13. Image: load status, aspect ratio, retry/reset, and explicit alt vs decorative contract") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    hero = image.imageController {
+        id: "hero-img",
+        src: "/hero.jpg",
+        alt: "Mountain sunrise",
+        width: Some(1600),
+        height: Some(900),
+    }
+    deco = image.imageController {
+        id: "bg-pattern",
+        src: "/dots.svg",
+        decorative: true,
+    }
+    missingAlt = image.imageController {
+        id: "no-alt",
+        src: "/raw.png",
+    }
+
+    assert(hero.hasValidAccessibility())
+    assert(deco.hasValidAccessibility())
+    assert(not missingAlt.hasValidAccessibility())
+    assertEq(deco.alt, "")
+    assertEq(missingAlt.alt, "")
+
+    session.mount(do |hUi|
+        use handle hUi
+        image.Root {
+            controller: Some(hero),
+            children: Some(do |is|
+                use handle is
+                image.Fallback { children: do Ui.emitText("Loading hero...") end }
+            end),
+        }
+        image.Root { controller: Some(deco) }
+    end)
+
+    session.assertAria("hero-img-img", "alt", "Mountain sunrise")
+    session.assertAria("bg-pattern-img", "alt", "")
+    session.assertAria("bg-pattern-img", "aria-hidden", "true")
+
+    hero.markError()
+    assertEq(hero.loadStatus(), image.ImageLoadStatus.Error)
+    assertEq(hero.retry(), 1)
+    assertEq(hero.loadStatus(), image.ImageLoadStatus.Loading)
+    hero.markLoaded()
+    assertEq(hero.loadStatus(), image.ImageLoadStatus.Loaded)
+    hero.reset()
+    assertEq(hero.loadStatus(), image.ImageLoadStatus.Idle)
+end
+
+test("14. ImageCropper: aspect ratio clamp, bounds clamp, keyboard nudge, zoom/reset & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = image_cropper.cropperController {
+        id: "cover-crop",
+        imageWidth: 400.0,
+        imageHeight: 300.0,
+        aspectRatio: Some(2.0),
+        defaultCrop: Some(image_cropper.cropRect(50.0, 50.0, 200.0, 100.0)),
+        minZoom: 1.0,
+        maxZoom: 3.0,
+        label: "Cover Photo",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        image_cropper.Root {
+            controller: Some(ctrl),
+            children: do |cs|
+                use handle cs
+                image_cropper.Canvas {
+                    children: do
+                        image_cropper.Selection {
+                            ariaLabel: "Crop selection",
+                            children: do
+                                image_cropper.Handle { edge: image_cropper.CropHandle.BottomRight, ariaLabel: "Resize SE" }
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Keyboard nudge: ArrowRight (+1px), Shift+ArrowDown (+10px)
+    assert(session.focusById("cover-crop-selection"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(ctrl.crop().x, 51.0)
+    assert(session.pressKeyWith("ArrowDown", true, false, false, false))
+    assertEq(ctrl.crop().y, 60.0)
+
+    -- Clamping out-of-bounds crop preserves 2:1 aspect ratio inside 400x300
+    assert(session.act([{ ref: "cover-crop", action: "setCrop", args: ["350", "280", "300", "50"] }]).ok)
+    c = ctrl.crop()
+    assertEq(c.width, 300.0)
+    assertEq(c.height, 150.0)
+    assertEq(c.x, 100.0)
+    assertEq(c.y, 150.0)
+
+    -- Zoom clamps to maxZoom=3.0 and reset restores initial crop/zoom
+    assert(session.act([{ ref: "cover-crop", action: "setZoom", args: ["9.0"] }]).ok)
+    assertEq(ctrl.zoom(), 3.0)
+    assert(session.act([{ ref: "cover-crop", action: "reset" }]).ok)
+    assertEq(ctrl.zoom(), 1.0)
+    assertEq(ctrl.crop().x, 50.0)
+end
+
+test("15. Progress: Indeterminate omits aria-valuenow, Loading/Complete states & percentage") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = progress.progressController {
+        id: "upload-prog",
+        value: None,
+        min: 0.0,
+        max: 200.0,
+        label: "Upload progress",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        progress.Root {
+            controller: Some(ctrl),
+            ariaLabel: "Upload progress",
+            children: do |ps|
+                use handle ps
+                progress.Track { children: do progress.Indicator {} end }
+            end,
+        }
+    end)
+
+    assertEq(ctrl.state(), progress.ProgressState.Indeterminate)
+    session.assertAria("upload-prog", "role", "progressbar")
+    session.assertAria("upload-prog", "data-indeterminate", "")
+    assertEq(session.getAria("upload-prog", "aria-valuenow"), None)
+
+    ctrl.setValue(Some(100.0))
+    assertEq(ctrl.state(), progress.ProgressState.Loading)
+    assertEq(ctrl.percentage(), Some(50.0))
+    session.assertAria("upload-prog", "aria-valuenow", "100")
+    session.assertAria("upload-prog", "data-progressing", "")
+
+    ctrl.setValue(Some(200.0))
+    assertEq(ctrl.state(), progress.ProgressState.Complete)
+    session.assertAria("upload-prog", "data-complete", "")
+end
+
+test("16. Meter: HTML <meter> optimum-zone evaluation (low, mid, high) & ARIA role") do
+    kit.resetKitIds()
+    -- High-optimal (e.g. battery): min=0, low=20, high=80, max=100, optimum=90
+    assertEq(meter.evaluateMeterOptimum(90.0, 0.0, 100.0, Some(20.0), Some(80.0), Some(90.0)), meter.MeterOptimum.Optimal)
+    assertEq(meter.evaluateMeterOptimum(50.0, 0.0, 100.0, Some(20.0), Some(80.0), Some(90.0)), meter.MeterOptimum.Suboptimal)
+    assertEq(meter.evaluateMeterOptimum(10.0, 0.0, 100.0, Some(20.0), Some(80.0), Some(90.0)), meter.MeterOptimum.EvenLessOptimal)
+
+    -- Low-optimal (e.g. CPU temp / error rate): optimum=10
+    assertEq(meter.evaluateMeterOptimum(15.0, 0.0, 100.0, Some(30.0), Some(70.0), Some(10.0)), meter.MeterOptimum.Optimal)
+    assertEq(meter.evaluateMeterOptimum(50.0, 0.0, 100.0, Some(30.0), Some(70.0), Some(10.0)), meter.MeterOptimum.Suboptimal)
+    assertEq(meter.evaluateMeterOptimum(85.0, 0.0, 100.0, Some(30.0), Some(70.0), Some(10.0)), meter.MeterOptimum.EvenLessOptimal)
+
+    -- Mid-optimal: optimum=50
+    assertEq(meter.evaluateMeterOptimum(50.0, 0.0, 100.0, Some(30.0), Some(70.0), Some(50.0)), meter.MeterOptimum.Optimal)
+    assertEq(meter.evaluateMeterOptimum(10.0, 0.0, 100.0, Some(30.0), Some(70.0), Some(50.0)), meter.MeterOptimum.Suboptimal)
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = meter.meterController {
+        id: "disk-meter",
+        value: 85.0,
+        min: 0.0,
+        max: 100.0,
+        low: Some(30.0),
+        high: Some(75.0),
+        optimum: Some(20.0),
+        label: "Disk Usage",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        meter.Root {
+            controller: Some(ctrl),
+            ariaLabel: "Disk Usage",
+            children: do |ms|
+                use handle ms
+                meter.Track { children: do meter.Indicator {} end }
+            end,
+        }
+    end)
+
+    session.assertAria("disk-meter", "role", "meter")
+    session.assertAria("disk-meter", "aria-valuenow", "85")
+    session.assertAria("disk-meter", "data-optimum", "even-less-optimal")
+end
+
+test("17. Pagination: computePageRange ellipsis, aria-current='page', clamping & agent") do
+    kit.resetKitIds()
+    shortToks = pagination.computePageRange(2, 5, 1, 1)
+    assertEq(shortToks.len(), 5)
+
+    midToks = pagination.computePageRange(5, 10, 1, 1)
+    assertEq(midToks, [
+        pagination.PageToken.PageNum(page: 1),
+        pagination.PageToken.Ellipsis,
+        pagination.PageToken.PageNum(page: 4),
+        pagination.PageToken.PageNum(page: 5),
+        pagination.PageToken.PageNum(page: 6),
+        pagination.PageToken.Ellipsis,
+        pagination.PageToken.PageNum(page: 10),
+    ])
+
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ctrl = pagination.paginationController {
+        id: "results-pager",
+        totalPages: 10,
+        defaultPage: 1,
+        label: "Results pages",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        pagination.Root {
+            controller: Some(ctrl),
+            ariaLabel: "Results pages",
+            children: do |ps|
+                use handle ps
+                pagination.Prev { ariaLabel: "Previous", children: do Ui.emitText("Prev") end }
+                for tok in ctrl.tokens() do
+                    match tok with
+                        pagination.PageToken.PageNum(p) then pagination.Item { page: p }
+                        pagination.PageToken.Ellipsis then pagination.Ellipsis {}
+                    end
+                end
+                pagination.Next { ariaLabel: "Next", children: do Ui.emitText("Next") end }
+            end,
+        }
+    end)
+
+    assert(not ctrl.canPrev())
+    session.assertAria("results-pager-page-1", "aria-current", "page")
+    assert(session.act([
+        { ref: "results-pager", action: "goToPage", args: ["5"] },
+        { ref: "results-pager", action: "next" },
+        { ref: "results-pager", action: "prev" },
+    ]).ok)
+    assertEq(ctrl.page(), 5)
+    assert(ctrl.last(bt.InputSource.Programmatic))
+    assertEq(ctrl.page(), 10)
+    assert(not ctrl.canNext())
+end
+
+test("18. Carousel: loop/clamp, reduced-motion & hover autoplay pause, Arrow nav & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    -- First test: reduced motion prevents autoplay!
+    session.setMedia(true, false, false, "light", false)
+    rmCtrl = carousel.carouselController {
+        id: "rm-car",
+        slideCount: 3,
+        loop: true,
+        autoPlayMs: 1000,
+        label: "Hero Slides",
+    }
+    session.mount(do |hUi|
+        use handle hUi
+        carousel.Root {
+            controller: Some(rmCtrl),
+            ariaLabel: "Hero Slides",
+            children: do |cs|
+                use handle cs
+                carousel.Viewport {
+                    children: do
+                        carousel.Slide { index: 0, children: do Ui.emitText("S0") end }
+                        carousel.Slide { index: 1, children: do Ui.emitText("S1") end }
+                        carousel.Slide { index: 2, children: do Ui.emitText("S2") end }
+                    end,
+                }
+                carousel.Prev { ariaLabel: "Previous", children: do Ui.emitText("<") end }
+                carousel.Next { ariaLabel: "Next", children: do Ui.emitText(">") end }
+                carousel.Dots {
+                    children: do
+                        carousel.Dot { index: 0, ariaLabel: "Slide 1" }
+                        carousel.Dot { index: 1, ariaLabel: "Slide 2" }
+                        carousel.Dot { index: 2, ariaLabel: "Slide 3" }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("rm-car", "aria-roledescription", "carousel")
+    assert(rmCtrl.reducedMotionPaused.get())
+    assert(not rmCtrl.playing.get())
+    _ = session.advanceMs(3000)
+    assertEq(rmCtrl.currentIndex(), 0)
+
+    -- Turn off reduced motion: autoplay advances via TimerHost and pauses on hover!
+    session.setMedia(false, false, false, "light", false)
+    started = session.withHosts(do |h|
+        use handle h.media, h.timer
+        rmCtrl.startAutoPlay()
+    end)
+    assert(started)
+    assert(rmCtrl.playing.get())
+    _ = session.advanceMs(1000)
+    assertEq(rmCtrl.currentIndex(), 1)
+
+    session.withHosts(do |h|
+        use handle h.media, h.timer
+        rmCtrl.setHovered(true)
+    end)
+    assert(not rmCtrl.playing.get())
+    _ = session.advanceMs(2000)
+    assertEq(rmCtrl.currentIndex(), 1)
+
+    -- Keyboard Arrow & loop wrap + AgentBridge actions
+    assert(session.focusById("rm-car"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(rmCtrl.currentIndex(), 2)
+    assert(session.pressKey("ArrowRight"))
+    assertEq(rmCtrl.currentIndex(), 0)
+    assert(session.act([
+        { ref: "rm-car", action: "goTo", args: ["2"] },
+        { ref: "rm-car", action: "prev" },
+    ]).ok)
+    assertEq(rmCtrl.currentIndex(), 1)
+    rmCtrl.dispose()
+end
+
+test("19. Tree: WAI-ARIA TreeView ArrowRight/Left expand/collapse/parent jump, typeahead & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    nodes = [
+        tree.treeNode("src", "src", [
+            tree.treeLeaf("main", "main.exp", false),
+            tree.treeNode("kit", "kit", [
+                tree.treeLeaf("tree-file", "tree.exp", false),
+            ], false),
+        ], false),
+        tree.treeLeaf("readme", "README.md", false),
+    ]
+    ctrl = tree.treeController {
+        id: "file-tree",
+        nodes: nodes,
+        label: "Project files",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        tree.Root {
+            controller: Some(ctrl),
+            ariaLabel: "Project files",
+            children: do |ts|
+                use handle ts
+                for it in ctrl.visibleItems() do
+                    tree.Item { item: it }
+                end
+            end,
+        }
+    end)
+
+    assertEq(ctrl.visibleItems().len(), 2)
+    session.assertAria("file-tree-item-src", "aria-expanded", "false")
+    session.assertAria("file-tree-item-src", "aria-level", "1")
+
+    -- ArrowRight expands collapsed branch, second ArrowRight enters first child!
+    assert(session.focusById("file-tree-item-src"))
+    assert(session.pressKey("ArrowRight"))
+    assert(ctrl.isExpanded("src"))
+    assertEq(ctrl.visibleItems().len(), 4)
+    session.rerender()
+
+    assert(session.pressKey("ArrowRight"))
+    assertEq(ctrl.focusedId.get(), Some("main"))
+    session.assertAria("file-tree-item-main", "aria-level", "2")
+
+    -- ArrowLeft on leaf jumps to parent ("src"), second ArrowLeft collapses "src"!
+    assert(session.pressKey("ArrowLeft"))
+    assertEq(ctrl.focusedId.get(), Some("src"))
+    assert(session.pressKey("ArrowLeft"))
+    assert(not ctrl.isExpanded("src"))
+    assertEq(ctrl.visibleItems().len(), 2)
+
+    -- Typeahead jumps to README.md
+    assert(session.typeText("r"))
+    assertEq(ctrl.focusedId.get(), Some("readme"))
+
+    -- Agent actions expand, select, collapse
+    assert(session.act([
+        { ref: "file-tree", action: "expand", args: ["src"] },
+        { ref: "file-tree", action: "select", args: ["main"] },
+    ]).ok)
+    assertEq(ctrl.selectedIds(), ["main"])
+    assert(session.act([{ ref: "file-tree", action: "collapse", args: ["src"] }]).ok)
+    assert(not ctrl.isExpanded("src"))
+end
+
+test("20. Timeline: status semantics, aria-current='step', RovingFocus navigation & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    items = [
+        timeline.timelineItem("placed", "Order placed", "10:00", timeline.TimelineStatus.Complete, "Confirmed"),
+        timeline.timelineItem("shipped", "In transit", "12:30", timeline.TimelineStatus.Current, "Carrier scan"),
+        timeline.timelineItem("delivered", "Delivered", "Est. 16:00", timeline.TimelineStatus.Upcoming, ""),
+    ]
+    ctrl = timeline.timelineController {
+        id: "order-tl",
+        items: items,
+        label: "Order progress",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        timeline.Root {
+            controller: Some(ctrl),
+            ariaLabel: "Order progress",
+            children: do |tls|
+                use handle tls
+                n = items.len()
+                for i in 0..n do
+                    it = items[i]
+                    timeline.Item {
+                        item: it,
+                        index: i,
+                        total: n,
+                        children: do
+                            timeline.Dot { status: it.status }
+                            timeline.Connector { isLast: i + 1 >= n }
+                            timeline.Content { children: do Ui.emitText(it.title) end }
+                        end,
+                    }
+                end
+            end,
+        }
+    end)
+
+    -- Current item gets initial tab stop and aria-current="step"
+    session.assertAria("order-tl-item-shipped", "aria-current", "step")
+    session.assertAria("order-tl-item-shipped", "tabindex", "0")
+    session.assertAria("order-tl-item-placed", "tabindex", "-1")
+
+    -- RovingFocus ArrowDown moves to "delivered", ArrowUp back to "shipped"
+    assert(session.focusById("order-tl-item-shipped"))
+    assert(session.pressKey("ArrowDown"))
+    session.assertFocused("order-tl-item-delivered")
+    assert(ctrl.isActive("delivered"))
+
+    -- Agent focusItem
+    assert(session.act([{ ref: "order-tl", action: "focusItem", args: ["placed"] }]).ok)
+    assert(ctrl.isActive("placed"))
+    assertEq(ctrl.activeItem().unwrap().title, "Order placed")
+end
+
+test("21. Waterfall: shared axis geometry, nested expand/collapse, keyboard nav, zoom & agent") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    spans = [
+        waterfall.waterfallSpan("req", None, "POST /checkout", 100.0, 200.0, "ok", "http", [
+            waterfall.waterfallSpan("auth", Some("req"), "auth.verify", 100.0, 50.0, "ok", "rpc", []),
+            waterfall.waterfallSpan("pay", Some("req"), "payments.charge", 150.0, 150.0, "ok", "rpc", [
+                waterfall.waterfallSpan("db", Some("pay"), "pg.insert", 200.0, 50.0, "ok", "db", []),
+            ]),
+        ]),
+    ]
+    ctrl = waterfall.waterfallController {
+        id: "trace-wf",
+        spans: spans,
+        defaultExpanded: ["req"],
+        label: "Checkout trace",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        waterfall.Root {
+            controller: Some(ctrl),
+            ariaLabel: "Checkout trace",
+            children: do |ws|
+                use handle ws
+                waterfall.Axis { ticks: 5 }
+                for r in ctrl.rows() do
+                    waterfall.Row {
+                        row: r,
+                        children: do
+                            Ui.emitText(r.span.label)
+                            waterfall.Bar { row: r }
+                        end,
+                    }
+                end
+                waterfall.Detail {}
+            end,
+        }
+    end)
+
+    -- Shared [100, 300] axis (span=200ms): req=[0%,100%], auth=[0%,25%], pay=[25%,75%]
+    (mn, mx) = ctrl.bounds()
+    assertEq(mn, 100.0)
+    assertEq(mx, 300.0)
+    rows = ctrl.rows()
+    assertEq(rows.len(), 3)
+    assertEq(rows[0].offsetPct, 0.0)
+    assertEq(rows[0].widthPct, 100.0)
+    assertEq(rows[1].depth, 1)
+    assertEq(rows[1].offsetPct, 0.0)
+    assertEq(rows[1].widthPct, 25.0)
+    assertEq(rows[2].offsetPct, 25.0)
+    assertEq(rows[2].widthPct, 75.0)
+
+    -- Expand nested "pay" via keyboard ArrowRight reveals "db" at depth 2 ([50%, 25%])
+    assert(session.focusById("trace-wf-row-pay"))
+    assert(session.pressKey("ArrowRight"))
+    rows2 = ctrl.rows()
+    assertEq(rows2.len(), 4)
+    assertEq(rows2[3].span.id, "db")
+    assertEq(rows2[3].depth, 2)
+    assertEq(rows2[3].offsetPct, 50.0)
+    assertEq(rows2[3].widthPct, 25.0)
+
+    -- Time-range zoom [150, 250] (100ms window): "db" (200..250) becomes [50%, 50%]!
+    ctrl.setZoomWindow(150.0, 250.0)
+    zRows = ctrl.rows()
+    assertEq(zRows[3].offsetPct, 50.0)
+    assertEq(zRows[3].widthPct, 50.0)
+    ctrl.resetZoom()
+
+    -- Agent actions selectSpan, collapse, expand
+    assert(session.act([
+        { ref: "trace-wf", action: "selectSpan", args: ["db"] },
+        { ref: "trace-wf", action: "collapse", args: ["pay"] },
+        { ref: "trace-wf", action: "expand", args: ["pay"] },
+    ]).ok)
+    assertEq(ctrl.selectedSpan().unwrap().label, "pg.insert")
+
+    -- ArrowLeft from child jumps to parent ("pay"), then collapses "pay"
+    session.rerender()
+    assert(session.focusById("trace-wf-row-db"))
+    assert(session.pressKey("ArrowLeft"))
+    assertEq(ctrl.focusedId.get(), Some("pay"))
+    assert(session.pressKey("ArrowLeft"))
+    assert(not ctrl.isExpanded("pay"))
+end
+
+test("22. Edge cases: details.cancel() across Textarea/NumberInput/OtpInput + alphanumeric OTP") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    blockChange = Ref.new(true)
+    taCtrl = textarea.textareaController {
+        id: "ta-guard",
+        defaultValue: "keep",
+        onValueChange: Some(do |_v: String, d: bt.ChangeDetails<String>|
+            if blockChange.get() then d.cancel() end
+        end),
+    }
+    numCtrl = number_input.numberInputController {
+        id: "num-guard",
+        defaultValue: Some(10.0),
+        onValueChange: Some(do |_v: Option<Float>, d: bt.ChangeDetails<String>|
+            if blockChange.get() then d.cancel() end
+        end),
+    }
+    otpCtrl = otp_input.otpController {
+        id: "otp-alnum",
+        length: 4,
+        alphanumeric: true,
+        onValueChange: Some(do |_v: String, d: bt.ChangeDetails<String>|
+            if blockChange.get() then d.cancel() end
+        end),
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        textarea.Root { controller: Some(taCtrl) }
+        number_input.Root {
+            controller: Some(numCtrl),
+            children: do |ns|
+                use handle ns
+                number_input.Input {}
+            end,
+        }
+        otp_input.Root {
+            controller: Some(otpCtrl),
+            children: do |os|
+                use handle os
+                for i in 0..4 do otp_input.Slot { index: i } end
+            end,
+        }
+    end)
+
+    -- Blocked by details.cancel()
+    rTa = session.act([{ ref: "ta-guard", action: "setValue", args: ["changed"] }])
+    assert(not rTa.ok)
+    assert(rTa.results[0].cancelled)
+    assertEq(taCtrl.getValue(), "keep")
+
+    rNum = session.act([{ ref: "num-guard", action: "increment" }])
+    assert(not rNum.ok)
+    assert(rNum.results[0].cancelled)
+    assertEq(numCtrl.getValue(), Some(10.0))
+
+    rOtp = session.act([{ ref: "otp-alnum", action: "setCode", args: ["A7K9"] }])
+    assert(not rOtp.ok)
+    assert(rOtp.results[0].cancelled)
+    assertEq(otpCtrl.getValue(), "")
+
+    -- Unblock: alphanumeric OTP accepts A7K9 and remains redacted!
+    blockChange.set(false)
+    assert(session.act([{ ref: "otp-alnum", action: "setCode", args: ["A7-K9"] }]).ok)
+    assertEq(otpCtrl.getValue(), "A7K9")
+    assert(not session.snapshotJson().contains("A7K9"))
+end
+
+test("23. Edge cases: Calendar Multiple/disabled/Escape-range + DatePicker Range & module close()") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    -- Multiple selection + disabled predicate
+    multiCal = calendar.calendarController {
+        id: "multi-cal",
+        mode: calendar.CalendarMode.Multiple,
+        initialYear: 2026,
+        initialMonth: 5,
+        isDateDisabled: Some(do |d: date_input.CalendarDate| d.day == 13 end),
+    }
+    assert(not multiCal.selectDate(date_input.calendarDate(2026, 5, 13), bt.InputSource.Mouse))
+    assert(multiCal.selectDate(date_input.calendarDate(2026, 5, 10), bt.InputSource.Mouse))
+    assert(multiCal.selectDate(date_input.calendarDate(2026, 5, 12), bt.InputSource.Mouse))
+    assertEq(multiCal.selectedDates().len(), 2)
+    -- Toggle off May 10
+    assert(multiCal.selectDate(date_input.calendarDate(2026, 5, 10), bt.InputSource.Mouse))
+    assertEq(multiCal.selectedDates().len(), 1)
+
+    -- Range Escape cancels unfinished range
+    rngPicker = date_picker.datePickerController {
+        id: "rng-dp",
+        mode: calendar.CalendarMode.Range,
+        today: Some(date_input.calendarDate(2026, 5, 1)),
+    }
+    opened = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.media, h.timer
+        rngPicker.open(bt.InputSource.Mouse)
+    end)
+    assert(opened)
+    -- Select first date of range -> stays open
+    _ = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.timer
+        rngPicker.selectCalendarDate(date_input.calendarDate(2026, 5, 5), bt.InputSource.Mouse)
+    end)
+    assert(rngPicker.isOpen())
+    -- Cancel unfinished range via Escape on calendar
+    assert(rngPicker.calendar.handleKeyDown(bt.simpleKeyEvent("Escape")))
+    assertEq(rngPicker.selectedRange().start, None)
+
+    -- Select full range -> auto-closes!
+    _ = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.timer
+        _ = rngPicker.selectCalendarDate(date_input.calendarDate(2026, 5, 5), bt.InputSource.Mouse)
+        rngPicker.selectCalendarDate(date_input.calendarDate(2026, 5, 9), bt.InputSource.Mouse)
+    end)
+    assert(not rngPicker.isOpen())
+    assertEq(rngPicker.displayValue(), "2026-05-05 - 2026-05-09")
+
+    -- Re-open & close using module-level date_picker.close(...)
+    _ = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.media, h.timer
+        rngPicker.open(bt.InputSource.Programmatic)
+    end)
+    assert(rngPicker.isOpen())
+    closed = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.timer
+        date_picker.close(rngPicker, bt.DismissReason.ClosePress, bt.InputSource.Programmatic)
+    end)
+    assert(closed)
+    assert(not rngPicker.isOpen())
+end
+
+test("24. Edge cases: DateInput numeric typing + ColorPicker 2D Area/Alpha + Tree Multi & Branch parts") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    -- DateInput numeric typing & out-of-range check
+    diCtrl = date_input.dateInputController {
+        id: "typed-date",
+        order: date_input.DateOrder.Ymd,
+        minDate: Some(date_input.calendarDate(2025, 1, 1)),
+    }
+    assert(diCtrl.inputDigit(date_input.DateSegment.Year, "2", bt.InputSource.Keyboard))
+    assert(diCtrl.inputDigit(date_input.DateSegment.Year, "0", bt.InputSource.Keyboard))
+    assert(diCtrl.inputDigit(date_input.DateSegment.Year, "2", bt.InputSource.Keyboard))
+    assert(diCtrl.inputDigit(date_input.DateSegment.Year, "4", bt.InputSource.Keyboard))
+    assertEq(diCtrl.activeSegment.get(), date_input.DateSegment.Month)
+    assert(diCtrl.inputDigit(date_input.DateSegment.Month, "6", bt.InputSource.Keyboard))
+    assertEq(diCtrl.activeSegment.get(), date_input.DateSegment.Day)
+    assert(diCtrl.inputDigit(date_input.DateSegment.Day, "1", bt.InputSource.Keyboard))
+    assert(diCtrl.inputDigit(date_input.DateSegment.Day, "5", bt.InputSource.Keyboard))
+    assertEq(diCtrl.getDate(), Some(date_input.calendarDate(2024, 6, 15)))
+    assert(diCtrl.isOutOfRange())
+
+    -- ColorPicker 3-char hex + 2D Area Shift+Arrow + Alpha Home/End
+    cpCtrl = color_picker.colorPickerController { id: "cp2", defaultHex: "#abc" }
+    assertEq(cpCtrl.hex(), "#aabbcc")
+    beforeS = cpCtrl.hsva().s
+    assert(cpCtrl.handleAreaKeyDown(bt.makeKeyEvent("ArrowRight", "ArrowRight", false, false, false, true)))
+    assert(cpCtrl.hsva().s > beforeS)
+    assert(cpCtrl.handleAlphaKeyDown(bt.simpleKeyEvent("Home")))
+    assertEq(cpCtrl.hsva().a, 0.0)
+    assert(cpCtrl.handleAlphaKeyDown(bt.simpleKeyEvent("End")))
+    assertEq(cpCtrl.hsva().a, 1.0)
+
+    -- Tree Multiple selection + Branch/BranchTrigger/BranchContent parts
+    tCtrl = tree.treeController {
+        id: "multi-tree",
+        selectionMode: tree.TreeSelectionMode.Multiple,
+        nodes: [
+            tree.treeNode("pkg", "packages", [
+                tree.treeLeaf("ui", "exp_ui", false),
+                tree.treeLeaf("sch", "exp_schema", false),
+            ], false),
+        ],
+    }
+    session.mount(do |hUi|
+        use handle hUi
+        tree.Root {
+            controller: Some(tCtrl),
+            children: do |ts|
+                use handle ts
+                tree.Branch {
+                    nodeId: "pkg",
+                    level: 1,
+                    children: do
+                        tree.BranchTrigger { nodeId: "pkg", ariaLabel: "Toggle packages", children: do Ui.emitText("packages") end }
+                        tree.BranchContent {
+                            nodeId: "pkg",
+                            children: do Ui.emitText("children") end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(session.clickByLabel("Toggle packages"))
+    assert(tCtrl.isExpanded("pkg"))
+    assert(tCtrl.select("ui", bt.InputSource.Mouse))
+    assert(tCtrl.select("sch", bt.InputSource.Mouse))
+    assertEq(tCtrl.selectedIds(), ["ui", "sch"])
+end

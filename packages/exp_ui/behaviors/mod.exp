@@ -1,0 +1,284 @@
+-- exp/ui/behaviors/mod: Clean facade re-exporting all portable behavior types & constructors.
+-- 100% platform-independent pure EXP: zero browser, DOM, or CSS assumptions.
+-- Note: For effect declarations (FocusHost, OverlayHost, AnnouncerHost, MediaHost, TimerHost)
+-- or direct enum constructors & struct methods across modules, consumers may also import the
+-- focused submodules directly ("exp/ui/behaviors/types", "exp/ui/behaviors/hosts",
+-- "exp/ui/behaviors/focus", "exp/ui/behaviors/overlay", "exp/ui/behaviors/selection",
+-- "exp/ui/behaviors/interaction").
+
+import t = "./types"
+import "./hosts"
+import f = "./focus"
+import o = "./overlay"
+import s = "./selection"
+import i = "./interaction"
+
+-- Re-exported Types (from types.exp)
+export type InputSource = t.InputSource
+export type Side = t.Side
+export type Align = t.Align
+export type Orientation = t.Orientation
+export type Direction = t.Direction
+export type Presentation = t.Presentation
+export type DismissReason = t.DismissReason
+export type InitialFocus = t.InitialFocus
+export type FinalFocus = t.FinalFocus
+export type Rect = t.Rect
+export type Size = t.Size
+export type ChangeDetails<r> = t.ChangeDetails<r>
+export type PlacementConfig = t.PlacementConfig
+export type PlacementResult = t.PlacementResult
+export type PresencePhase = t.PresencePhase
+export type AnnouncePoliteness = t.AnnouncePoliteness
+export type KeyEvent = t.KeyEvent
+
+-- Re-exported Types (from focus.exp)
+export type FocusScopeConfig = f.FocusScopeConfig
+export type FocusScope = f.FocusScope
+export type RovingItem = f.RovingItem
+export type RovingFocus = f.RovingFocus
+
+-- Re-exported Types (from overlay.exp)
+export type PresenceMachine = o.PresenceMachine
+export type DismissController = o.DismissController
+
+-- Re-exported Types (from selection.exp)
+export type SelectionMode = s.SelectionMode
+export type SelectionItem = s.SelectionItem
+export type SelectionModel = s.SelectionModel
+export type TypeaheadBuffer = s.TypeaheadBuffer
+export type TextSpan = s.TextSpan
+export type TextMatchResult = s.TextMatchResult
+export type AsyncOptionsState<v> = s.AsyncOptionsState<v>
+
+-- Re-exported Types (from interaction.exp)
+export type ShortcutSpec = i.ShortcutSpec
+export type DragAxis = i.DragAxis
+export type DragState = i.DragState
+export type UndoHistory<v> = i.UndoHistory<v>
+export type UserPreferences = i.UserPreferences
+
+-- Constructors & Helpers (types.exp)
+export fn zeroRect() -> Rect
+    t.zeroRect()
+end
+
+export fn zeroSize() -> Size
+    t.zeroSize()
+end
+
+export fn changeDetails<r>(reason: r, source: InputSource) -> ChangeDetails<r>
+    t.changeDetails(reason, source)
+end
+
+export fn defaultPlacementConfig() -> PlacementConfig
+    t.defaultPlacementConfig()
+end
+
+export fn makeKeyEvent(
+    key: String,
+    code: String,
+    ctrl: Bool,
+    meta: Bool,
+    alt: Bool,
+    shift: Bool,
+) -> KeyEvent
+    t.makeKeyEvent(key, code, ctrl, meta, alt, shift)
+end
+
+export fn simpleKeyEvent(key: String) -> KeyEvent
+    t.simpleKeyEvent(key)
+end
+
+export fn isTouchSource(src: InputSource) -> Bool
+    t.isTouchSource(src)
+end
+
+export fn inputSourceName(src: InputSource) -> String
+    t.inputSourceName(src)
+end
+
+export fn sideName(side: Side) -> String
+    t.sideName(side)
+end
+
+export fn alignName(align: Align) -> String
+    t.alignName(align)
+end
+
+export fn orientationName(ori: Orientation) -> String
+    t.orientationName(ori)
+end
+
+export fn directionName(dir: Direction) -> String
+    t.directionName(dir)
+end
+
+export fn presentationName(pres: Presentation) -> String
+    t.presentationName(pres)
+end
+
+export fn dismissReasonName(reason: DismissReason) -> String
+    t.dismissReasonName(reason)
+end
+
+export fn presencePhaseName(phase: PresencePhase) -> String
+    t.presencePhaseName(phase)
+end
+
+export fn isAmbientDismissReason(reason: DismissReason) -> Bool
+    t.isAmbientDismissReason(reason)
+end
+
+-- Constructors & Helpers (focus.exp)
+export fn createFocusScope(cfg: FocusScopeConfig) -> FocusScope
+    f.createFocusScope(cfg)
+end
+
+export fn rovingItem(id: String, disabled: Bool) -> RovingItem
+    f.rovingItem(id, disabled)
+end
+
+export fn createRovingFocus(
+    orientation: Orientation,
+    dir: Direction,
+    loopNav: Bool,
+    initialItems: List<RovingItem>,
+) -> RovingFocus
+    f.createRovingFocus(orientation, dir, loopNav, initialItems)
+end
+
+-- Constructors & Helpers (overlay.exp)
+export fn solvePosition(
+    anchor: Rect,
+    content: Size,
+    viewport: Size,
+    cfg: PlacementConfig,
+) -> PlacementResult
+    o.solvePosition(anchor, content, viewport, cfg)
+end
+
+export fn resolvePresentation(
+    pref: Presentation,
+    isCoarse: Bool,
+    viewportW: Float,
+) -> Presentation
+    o.resolvePresentation(pref, isCoarse, viewportW)
+end
+
+export fn resolvePresentationFromHost(
+    pref: Presentation,
+) -> Presentation ! {MediaHost, OverlayHost}
+    o.resolvePresentationFromHost(pref)
+end
+
+export fn createPresence(
+    surfaceId: String,
+    initialOpen: Bool,
+    keepMounted: Bool,
+) -> PresenceMachine
+    o.createPresence(surfaceId, initialOpen, keepMounted)
+end
+
+export fn createDismissController(
+    dismissible: Bool,
+    onDismiss: (ChangeDetails<DismissReason>) -> Unit,
+    onDismissAttempt: Option<(ChangeDetails<DismissReason>) -> Unit>,
+) -> DismissController
+    o.createDismissController(dismissible, onDismiss, onDismissAttempt)
+end
+
+-- Constructors & Helpers (selection.exp)
+export fn selectionItem(id: String, label: String, disabled: Bool) -> SelectionItem
+    s.selectionItem(id, label, disabled)
+end
+
+export fn createSelectionModel(
+    mode: SelectionMode,
+    initialItems: List<SelectionItem>,
+    initialSelected: List<String>,
+    loopNav: Bool,
+) -> SelectionModel
+    s.createSelectionModel(mode, initialItems, initialSelected, loopNav)
+end
+
+export fn createTypeahead(timeoutMs: Int) -> TypeaheadBuffer
+    s.createTypeahead(timeoutMs)
+end
+
+export fn defaultTypeahead() -> TypeaheadBuffer
+    s.defaultTypeahead()
+end
+
+export fn isTypeaheadKey(ev: KeyEvent, active: Bool) -> Bool
+    s.isTypeaheadKey(ev, active)
+end
+
+export fn textMatch(query: String, text: String) -> Option<TextMatchResult>
+    s.textMatch(query, text)
+end
+
+export fn createAsyncOptions<v>() -> AsyncOptionsState<v>
+    s.createAsyncOptions()
+end
+
+-- Constructors & Helpers (interaction.exp)
+export fn parseShortcut(raw: String) -> ShortcutSpec
+    i.parseShortcut(raw)
+end
+
+export fn matchesKey(spec: ShortcutSpec, ev: KeyEvent, isMac: Bool) -> Bool
+    i.matchesKey(spec, ev, isMac)
+end
+
+export fn matchesShortcut(raw: String, ev: KeyEvent, isMac: Bool) -> Bool
+    i.matchesShortcut(raw, ev, isMac)
+end
+
+export fn formatShortcut(spec: ShortcutSpec, isMac: Bool) -> String
+    i.formatShortcut(spec, isMac)
+end
+
+export fn formatShortcutStr(raw: String, isMac: Bool) -> String
+    i.formatShortcutStr(raw, isMac)
+end
+
+export fn formatAriaKeyshortcuts(spec: ShortcutSpec, isMac: Bool) -> String
+    i.formatAriaKeyshortcuts(spec, isMac)
+end
+
+export fn createDragState(axis: DragAxis) -> DragState
+    i.createDragState(axis)
+end
+
+export fn nearestSnap(value: Float, snaps: List<Float>) -> Float
+    i.nearestSnap(value, snaps)
+end
+
+export fn nearestSnapWithVelocity(
+    value: Float,
+    velocityPxPerMs: Float,
+    snaps: List<Float>,
+    projectionMs: Float,
+) -> Float
+    i.nearestSnapWithVelocity(value, velocityPxPerMs, snaps, projectionMs)
+end
+
+export fn createUndoHistory<v>(initial: v, limit: Int) -> UndoHistory<v>
+    i.createUndoHistory(initial, limit)
+end
+
+export fn createUserPreferences(
+    reducedMotion: Bool,
+    colorScheme: String,
+    highContrast: Bool,
+    dir: Direction,
+    isCoarsePointer: Bool,
+    isMac: Bool,
+) -> UserPreferences
+    i.createUserPreferences(reducedMotion, colorScheme, highContrast, dir, isCoarsePointer, isMac)
+end
+
+export fn readUserPreferences(dir: Direction) -> UserPreferences ! {MediaHost}
+    i.readUserPreferences(dir)
+end

@@ -93,6 +93,8 @@ Text_Edit :: struct {
 	replacement: string,
 }
 
+Fix_Edit :: Text_Edit
+
 Diagnostic :: struct {
 	severity: Diag_Severity,
 	code:     string,

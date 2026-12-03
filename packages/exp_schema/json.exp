@@ -1,0 +1,584 @@
+-- exp/schema/json: RFC-8259-compliant recursive-descent JSON parser and serializer.
+-- Pure EXP: runs identically on T0, JS, and C99 with zero reflection or host dependencies.
+
+export enum JsonVal
+    JNull
+    JBool(value: Bool)
+    JNum(value: Float)
+    JInt(value: Int)
+    JStr(value: String)
+    JArr(items: List<JsonVal>)
+    JObj(entries: List<(String, JsonVal)>)
+end
+
+export enum JsonParseError
+    JsonSyntax(offset: Int, message: String)
+end
+
+struct JsonParser
+    src: String
+    bs: Bytes
+    len: Int
+    isAscii: Bool
+    mut pos: Int
+end
+
+fn byteAt(bs: Bytes, idx: Int) -> Int
+    bs.get(idx).unwrapOr(-1)
+end
+
+fn skipWs(p: JsonParser)
+    bs = p.bs
+    n = p.len
+    pos = p.pos
+    while pos < n do
+        b = bs.get(pos).unwrapOr(-1)
+        if b == 32 or b == 9 or b == 10 or b == 13 then
+            pos = pos + 1
+        else
+            break
+        end
+    end
+    p.pos = pos
+end
+
+fn isDigit(b: Int) -> Bool
+    b >= 48 and b <= 57
+end
+
+fn hexVal(b: Int) -> Int
+    if b >= 48 and b <= 57 then
+        b - 48
+    else if b >= 65 and b <= 70 then
+        b - 55
+    else if b >= 97 and b <= 102 then
+        b - 87
+    else
+        -1
+    end
+end
+
+fn parseHex4(p: JsonParser, errPos: Int) -> Int ! {Fail<JsonParseError>}
+    if p.pos + 4 > p.len then
+        fail(JsonParseError.JsonSyntax(errPos, "incomplete \\uXXXX escape"))
+    end
+    d0 = hexVal(byteAt(p.bs, p.pos))
+    d1 = hexVal(byteAt(p.bs, p.pos + 1))
+    d2 = hexVal(byteAt(p.bs, p.pos + 2))
+    d3 = hexVal(byteAt(p.bs, p.pos + 3))
+    if d0 < 0 or d1 < 0 or d2 < 0 or d3 < 0 then
+        fail(JsonParseError.JsonSyntax(errPos, "invalid hex digit in \\uXXXX escape"))
+    end
+    p.pos = p.pos + 4
+    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+end
+
+fn encodeUtf8Codepoint(cp: Int) -> String
+    if cp < 0x80 then
+        String.fromBytes(Bytes.new([cp]))
+    else if cp < 0x800 then
+        b0 = 0xC0 | (cp >> 6)
+        b1 = 0x80 | (cp & 0x3F)
+        String.fromBytes(Bytes.new([b0, b1]))
+    else if cp < 0x10000 then
+        b0 = 0xE0 | (cp >> 12)
+        b1 = 0x80 | ((cp >> 6) & 0x3F)
+        b2 = 0x80 | (cp & 0x3F)
+        String.fromBytes(Bytes.new([b0, b1, b2]))
+    else
+        b0 = 0xF0 | (cp >> 18)
+        b1 = 0x80 | ((cp >> 12) & 0x3F)
+        b2 = 0x80 | ((cp >> 6) & 0x3F)
+        b3 = 0x80 | (cp & 0x3F)
+        String.fromBytes(Bytes.new([b0, b1, b2, b3]))
+    end
+end
+
+fn parseString(p: JsonParser) -> String ! {Fail<JsonParseError>}
+    bs = p.bs
+    n = p.len
+    startQuote = p.pos
+    if bs.get(startQuote).unwrapOr(-1) != 34 then
+        fail(JsonParseError.JsonSyntax(startQuote, "expected '\"'"))
+    end
+    pos = startQuote + 1
+    chunkStart = pos
+    -- Fast path: scan unescaped string with zero intermediate buffer allocation.
+    while pos < n do
+        b = bs.get(pos).unwrapOr(-1)
+        if b == 34 then
+            p.pos = pos + 1
+            if pos == chunkStart then
+                return ""
+            end
+            if p.isAscii then
+                return p.src.slice(chunkStart, pos)
+            end
+            return String.fromBytes(bs.slice(chunkStart, pos))
+        else if b == 92 then
+            break
+        else if b < 32 then
+            p.pos = pos
+            fail(JsonParseError.JsonSyntax(pos, "unescaped control character in JSON string"))
+        else
+            pos = pos + 1
+        end
+    end
+    if pos >= n then
+        fail(JsonParseError.JsonSyntax(startQuote, "unterminated JSON string"))
+    end
+    -- Slow path: at least one escape sequence present; slice contiguous clean runs in chunks.
+    out = if pos > chunkStart then
+        if p.isAscii then p.src.slice(chunkStart, pos) else String.fromBytes(bs.slice(chunkStart, pos)) end
+    else
+        ""
+    end
+    chunkStart = pos
+    while pos < n do
+        b = bs.get(pos).unwrapOr(-1)
+        if b == 34 then
+            if pos > chunkStart then
+                out = out ++ (if p.isAscii then p.src.slice(chunkStart, pos) else String.fromBytes(bs.slice(chunkStart, pos)) end)
+            end
+            p.pos = pos + 1
+            return out
+        else if b == 92 then
+            if pos > chunkStart then
+                out = out ++ (if p.isAscii then p.src.slice(chunkStart, pos) else String.fromBytes(bs.slice(chunkStart, pos)) end)
+            end
+            escPos = pos
+            pos = pos + 1
+            if pos >= n then
+                p.pos = pos
+                fail(JsonParseError.JsonSyntax(escPos, "unterminated escape sequence"))
+            end
+            eb = bs.get(pos).unwrapOr(-1)
+            pos = pos + 1
+            if eb == 34 then
+                out = out ++ "\""
+            else if eb == 92 then
+                out = out ++ "\\"
+            else if eb == 47 then
+                out = out ++ "/"
+            else if eb == 98 then
+                out = out ++ String.fromBytes(Bytes.new([8]))
+            else if eb == 102 then
+                out = out ++ String.fromBytes(Bytes.new([12]))
+            else if eb == 110 then
+                out = out ++ "\n"
+            else if eb == 114 then
+                out = out ++ "\r"
+            else if eb == 116 then
+                out = out ++ "\t"
+            else if eb == 117 then
+                p.pos = pos
+                u1 = parseHex4(p, escPos)
+                pos = p.pos
+                if u1 >= 0xD800 and u1 <= 0xDBFF then
+                    if bs.get(pos).unwrapOr(-1) != 92 or bs.get(pos + 1).unwrapOr(-1) != 117 then
+                        fail(JsonParseError.JsonSyntax(escPos, "expected low surrogate after high surrogate"))
+                    end
+                    lowPos = pos
+                    p.pos = pos + 2
+                    u2 = parseHex4(p, lowPos)
+                    pos = p.pos
+                    if u2 < 0xDC00 or u2 > 0xDFFF then
+                        fail(JsonParseError.JsonSyntax(lowPos, "invalid low surrogate in \\uXXXX escape"))
+                    end
+                    cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                    out = out ++ encodeUtf8Codepoint(cp)
+                else if u1 >= 0xDC00 and u1 <= 0xDFFF then
+                    fail(JsonParseError.JsonSyntax(escPos, "unexpected lone low surrogate"))
+                else
+                    out = out ++ encodeUtf8Codepoint(u1)
+                end
+            else
+                p.pos = pos
+                fail(JsonParseError.JsonSyntax(escPos, "invalid JSON escape sequence"))
+            end
+            chunkStart = pos
+        else if b < 32 then
+            p.pos = pos
+            fail(JsonParseError.JsonSyntax(pos, "unescaped control character in JSON string"))
+        else
+            pos = pos + 1
+        end
+    end
+    fail(JsonParseError.JsonSyntax(startQuote, "unterminated JSON string"))
+end
+
+fn parseNumber(p: JsonParser) -> JsonVal ! {Fail<JsonParseError>}
+    bs = p.bs
+    n = p.len
+    start = p.pos
+    pos = start
+    isFloat = false
+    neg = false
+    if bs.get(pos).unwrapOr(-1) == 45 then
+        neg = true
+        pos = pos + 1
+    end
+    if pos >= n then
+        p.pos = pos
+        fail(JsonParseError.JsonSyntax(start, "expected digit in number"))
+    end
+    first = bs.get(pos).unwrapOr(-1)
+    acc = 0
+    digits = 0
+    if first == 48 then
+        pos = pos + 1
+        digits = 1
+        if isDigit(bs.get(pos).unwrapOr(-1)) then
+            p.pos = pos
+            fail(JsonParseError.JsonSyntax(pos, "leading zeros are not allowed in JSON numbers"))
+        end
+    else if first >= 49 and first <= 57 then
+        acc = first - 48
+        digits = 1
+        pos = pos + 1
+        while pos < n do
+            d = bs.get(pos).unwrapOr(-1)
+            if d >= 48 and d <= 57 then
+                if digits < 16 then
+                    acc = acc * 10 + (d - 48)
+                end
+                digits = digits + 1
+                pos = pos + 1
+            else
+                break
+            end
+        end
+    else
+        p.pos = pos
+        fail(JsonParseError.JsonSyntax(pos, "expected digit in number"))
+    end
+    if bs.get(pos).unwrapOr(-1) == 46 then
+        isFloat = true
+        pos = pos + 1
+        if not isDigit(bs.get(pos).unwrapOr(-1)) then
+            p.pos = pos
+            fail(JsonParseError.JsonSyntax(pos, "expected digit after decimal point"))
+        end
+        while isDigit(bs.get(pos).unwrapOr(-1)) do
+            pos = pos + 1
+        end
+    end
+    eb = bs.get(pos).unwrapOr(-1)
+    if eb == 101 or eb == 69 then
+        isFloat = true
+        pos = pos + 1
+        sb = bs.get(pos).unwrapOr(-1)
+        if sb == 43 or sb == 45 then
+            pos = pos + 1
+        end
+        if not isDigit(bs.get(pos).unwrapOr(-1)) then
+            p.pos = pos
+            fail(JsonParseError.JsonSyntax(pos, "expected digit in exponent"))
+        end
+        while isDigit(bs.get(pos).unwrapOr(-1)) do
+            pos = pos + 1
+        end
+    end
+    p.pos = pos
+    if not isFloat and digits <= 15 then
+        return JsonVal.JInt(if neg and acc != 0 then -acc else acc end)
+    end
+    raw = if p.isAscii then p.src.slice(start, pos) else String.fromBytes(bs.slice(start, pos)) end
+    if not isFloat then
+        match raw.toInt() with
+            Some(iv) then return JsonVal.JInt(iv)
+            None then ()
+        end
+    end
+    match raw.toFloat() with
+        Some(fv) then JsonVal.JNum(fv)
+        None then fail(JsonParseError.JsonSyntax(start, "invalid JSON number"))
+    end
+end
+
+fn parseArray(p: JsonParser, depth: Int) -> JsonVal ! {Fail<JsonParseError>}
+    bs = p.bs
+    n = p.len
+    p.pos = p.pos + 1
+    skipWs(p)
+    items: List<JsonVal> = []
+    if bs.get(p.pos).unwrapOr(-1) == 93 then
+        p.pos = p.pos + 1
+        return JsonVal.JArr(items)
+    end
+    loop do
+        skipWs(p)
+        v = parseValue(p, depth + 1)
+        items = items.push(v)
+        skipWs(p)
+        if p.pos >= n then
+            fail(JsonParseError.JsonSyntax(p.pos, "unterminated JSON array"))
+        end
+        b = bs.get(p.pos).unwrapOr(-1)
+        if b == 44 then
+            p.pos = p.pos + 1
+        else if b == 93 then
+            p.pos = p.pos + 1
+            return JsonVal.JArr(items)
+        else
+            fail(JsonParseError.JsonSyntax(p.pos, "expected ',' or ']' in JSON array"))
+        end
+    end
+    JsonVal.JArr(items)
+end
+
+fn parseObject(p: JsonParser, depth: Int) -> JsonVal ! {Fail<JsonParseError>}
+    bs = p.bs
+    n = p.len
+    p.pos = p.pos + 1
+    skipWs(p)
+    entries: List<(String, JsonVal)> = []
+    if bs.get(p.pos).unwrapOr(-1) == 125 then
+        p.pos = p.pos + 1
+        return JsonVal.JObj(entries)
+    end
+    loop do
+        skipWs(p)
+        if bs.get(p.pos).unwrapOr(-1) != 34 then
+            fail(JsonParseError.JsonSyntax(p.pos, "expected string key in JSON object"))
+        end
+        key = parseString(p)
+        skipWs(p)
+        if bs.get(p.pos).unwrapOr(-1) != 58 then
+            fail(JsonParseError.JsonSyntax(p.pos, "expected ':' after object key"))
+        end
+        p.pos = p.pos + 1
+        skipWs(p)
+        val = parseValue(p, depth + 1)
+        entries = entries.push((key, val))
+        skipWs(p)
+        if p.pos >= n then
+            fail(JsonParseError.JsonSyntax(p.pos, "unterminated JSON object"))
+        end
+        b = bs.get(p.pos).unwrapOr(-1)
+        if b == 44 then
+            p.pos = p.pos + 1
+        else if b == 125 then
+            p.pos = p.pos + 1
+            return JsonVal.JObj(entries)
+        else
+            fail(JsonParseError.JsonSyntax(p.pos, "expected ',' or '}' in JSON object"))
+        end
+    end
+    JsonVal.JObj(entries)
+end
+
+fn parseValue(p: JsonParser, depth: Int) -> JsonVal ! {Fail<JsonParseError>}
+    if depth > 256 then
+        fail(JsonParseError.JsonSyntax(p.pos, "JSON nesting depth exceeded 256"))
+    end
+    skipWs(p)
+    pos = p.pos
+    n = p.len
+    if pos >= n then
+        fail(JsonParseError.JsonSyntax(pos, "unexpected end of JSON input"))
+    end
+    bs = p.bs
+    b = bs.get(pos).unwrapOr(-1)
+    if b == 123 then
+        parseObject(p, depth)
+    else if b == 91 then
+        parseArray(p, depth)
+    else if b == 34 then
+        JsonVal.JStr(parseString(p))
+    else if b == 116 then
+        if pos + 4 <= n and
+            bs.get(pos + 1).unwrapOr(-1) == 114 and
+            bs.get(pos + 2).unwrapOr(-1) == 117 and
+            bs.get(pos + 3).unwrapOr(-1) == 101
+        then
+            p.pos = pos + 4
+            JsonVal.JBool(true)
+        else
+            fail(JsonParseError.JsonSyntax(pos, "expected 'true'"))
+        end
+    else if b == 102 then
+        if pos + 5 <= n and
+            bs.get(pos + 1).unwrapOr(-1) == 97 and
+            bs.get(pos + 2).unwrapOr(-1) == 108 and
+            bs.get(pos + 3).unwrapOr(-1) == 115 and
+            bs.get(pos + 4).unwrapOr(-1) == 101
+        then
+            p.pos = pos + 5
+            JsonVal.JBool(false)
+        else
+            fail(JsonParseError.JsonSyntax(pos, "expected 'false'"))
+        end
+    else if b == 110 then
+        if pos + 4 <= n and
+            bs.get(pos + 1).unwrapOr(-1) == 117 and
+            bs.get(pos + 2).unwrapOr(-1) == 108 and
+            bs.get(pos + 3).unwrapOr(-1) == 108
+        then
+            p.pos = pos + 4
+            JsonVal.JNull
+        else
+            fail(JsonParseError.JsonSyntax(pos, "expected 'null'"))
+        end
+    else if b == 45 or isDigit(b) then
+        parseNumber(p)
+    else
+        fail(JsonParseError.JsonSyntax(pos, "unexpected token in JSON"))
+    end
+end
+
+export fn parseJsonRaw(input: String) -> JsonVal ! {Fail<JsonParseError>}
+    bs = input.toBytes()
+    n = bs.len()
+    p = JsonParser { src: input, bs: bs, len: n, isAscii: n == input.lenChars(), pos: 0 }
+    val = parseValue(p, 0)
+    skipWs(p)
+    if p.pos < p.len then
+        fail(JsonParseError.JsonSyntax(p.pos, "unexpected trailing token after JSON value"))
+    end
+    val
+end
+
+fn hexDigitChar(n: Int) -> String
+    if n == 0 then
+        "0"
+    else if n == 1 then
+        "1"
+    else if n == 2 then
+        "2"
+    else if n == 3 then
+        "3"
+    else if n == 4 then
+        "4"
+    else if n == 5 then
+        "5"
+    else if n == 6 then
+        "6"
+    else if n == 7 then
+        "7"
+    else if n == 8 then
+        "8"
+    else if n == 9 then
+        "9"
+    else if n == 10 then
+        "a"
+    else if n == 11 then
+        "b"
+    else if n == 12 then
+        "c"
+    else if n == 13 then
+        "d"
+    else if n == 14 then
+        "e"
+    else
+        "f"
+    end
+end
+
+export fn escapeJsonStr(s: String) -> String
+    if s.isEmpty() then
+        return s
+    end
+    bs = s.toBytes()
+    n = bs.len()
+    i = 0
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 34 or b == 92 or b < 32 then
+            break
+        end
+        i = i + 1
+    end
+    if i == n then
+        return s
+    end
+    out = if i > 0 then String.fromBytes(bs.slice(0, i)) else "" end
+    chunkStart = i
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 34 or b == 92 or b < 32 then
+            if i > chunkStart then
+                out = out ++ String.fromBytes(bs.slice(chunkStart, i))
+            end
+            if b == 34 then
+                out = out ++ "\\\""
+            else if b == 92 then
+                out = out ++ "\\\\"
+            else if b == 8 then
+                out = out ++ "\\b"
+            else if b == 12 then
+                out = out ++ "\\f"
+            else if b == 10 then
+                out = out ++ "\\n"
+            else if b == 13 then
+                out = out ++ "\\r"
+            else if b == 9 then
+                out = out ++ "\\t"
+            else
+                hi = (b >> 4) & 15
+                lo = b & 15
+                out = out ++ "\\u00" ++ hexDigitChar(hi) ++ hexDigitChar(lo)
+            end
+            chunkStart = i + 1
+        end
+        i = i + 1
+    end
+    if chunkStart < n then
+        out = out ++ String.fromBytes(bs.slice(chunkStart, n))
+    end
+    out
+end
+
+export fn encodeJsonStr(s: String) -> String
+    "\"" ++ escapeJsonStr(s) ++ "\""
+end
+
+export fn jsonTypeName(v: JsonVal) -> String
+    match v with
+        JsonVal.JNull then "null"
+        JsonVal.JBool(_) then "boolean"
+        JsonVal.JNum(_) then "number"
+        JsonVal.JInt(_) then "integer"
+        JsonVal.JStr(_) then "string"
+        JsonVal.JArr(_) then "array"
+        JsonVal.JObj(_) then "object"
+    end
+end
+
+export fn stringifyJson(v: JsonVal) -> String
+    match v with
+        JsonVal.JNull then "null"
+        JsonVal.JBool(b) then if b then "true" else "false" end
+        JsonVal.JInt(i) then show(i)
+        JsonVal.JNum(f) then
+            s = show(f)
+            if s.contains(".") or s.contains("e") or s.contains("E") then s else s ++ ".0" end
+        JsonVal.JStr(s) then encodeJsonStr(s)
+        JsonVal.JArr(items) then
+            if items.isEmpty() then
+                "[]"
+            else
+                parts = items.map(el => stringifyJson(el))
+                "[" ++ parts.join(",") ++ "]"
+            end
+        JsonVal.JObj(entries) then
+            if entries.isEmpty() then
+                "\{\}"
+            else
+                parts = entries.map(entry => encodeJsonStr(entry.0) ++ ":" ++ stringifyJson(entry.1))
+                "\{" ++ parts.join(",") ++ "\}"
+            end
+    end
+end
+
+export fn objLookup(entries: List<(String, JsonVal)>, key: String) -> Option<JsonVal>
+    i = entries.len() - 1
+    while i >= 0 do
+        entry = entries[i]
+        if entry.0 == key then
+            return Some(entry.1)
+        end
+        i = i - 1
+    end
+    None
+end

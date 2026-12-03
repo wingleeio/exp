@@ -188,6 +188,13 @@ Js_Extern_Meta :: struct {
 	throws_ctor_tag: i32,
 }
 
+Js_Export_Meta :: struct {
+	export_default: bool,
+	class_name:     base.Str_Id,
+	extends_module: base.Str_Id,
+	extends_name:   base.Str_Id,
+}
+
 Wasm_Extern_Meta :: struct {
 	import_module: base.Str_Id,
 	import_name:   base.Str_Id,

@@ -1,0 +1,494 @@
+-- exp/ui/behaviors/interaction: Portable keyboard shortcuts, drag/swipe math,
+-- bounded signal-backed UndoHistory<T>, and UserPreferences.
+-- Zero browser or DOM assumptions.
+
+import ui = "exp/ui"
+import t = "./types"
+import "./hosts"
+
+-- ============================================================================
+-- Keyboard Shortcuts: ShortcutSpec, parseShortcut, matchesKey, formatShortcut
+-- ============================================================================
+
+export struct ShortcutSpec
+    key: String
+    modKey: Bool
+    ctrl: Bool
+    meta: Bool
+    alt: Bool
+    shift: Bool
+end
+
+fn normalizeKeyToken(raw: String) -> String
+    low = raw.trim().toLower()
+    if low == "space" or low == "spacebar" then
+        " "
+    else if low == "esc" then
+        "escape"
+    else if low == "return" then
+        "enter"
+    else if low == "del" then
+        "delete"
+    else if low == "up" then
+        "arrowup"
+    else if low == "down" then
+        "arrowdown"
+    else if low == "left" then
+        "arrowleft"
+    else if low == "right" then
+        "arrowright"
+    else
+        low
+    end
+end
+
+export fn parseShortcut(raw: String) -> ShortcutSpec
+    trimmed = raw.trim()
+    -- Handle literal "+" as the final key (e.g. "mod++" or "+")
+    endsWithPlus = trimmed == "+" or trimmed.endsWith("++")
+    clean = if trimmed == "+" then
+        ""
+    else if trimmed.endsWith("++") then
+        trimmed.slice(0, trimmed.lenChars() - 1)
+    else
+        trimmed
+    end
+    modKey = false
+    ctrl = false
+    meta = false
+    alt = false
+    shift = false
+    key = if endsWithPlus then "+" else "" end
+
+    if clean.len() > 0 then
+        parts = clean.split("+")
+        for part in parts do
+            tok = part.trim().toLower()
+            if tok.len() == 0 then
+                continue
+            end
+            if tok == "mod" or tok == "cmdorctrl" then
+                modKey = true
+            else if tok == "ctrl" or tok == "control" then
+                ctrl = true
+            else if tok == "meta" or tok == "cmd" or tok == "command" or tok == "super" then
+                meta = true
+            else if tok == "alt" or tok == "option" or tok == "opt" then
+                alt = true
+            else if tok == "shift" then
+                shift = true
+            else
+                key = normalizeKeyToken(tok)
+            end
+        end
+    end
+
+    ShortcutSpec {
+        key: key,
+        modKey: modKey,
+        ctrl: ctrl,
+        meta: meta,
+        alt: alt,
+        shift: shift,
+    }
+end
+
+export fn matchesKey(spec: ShortcutSpec, ev: t.KeyEvent, isMac: Bool) -> Bool
+    needMeta = spec.meta or (spec.modKey and isMac)
+    needCtrl = spec.ctrl or (spec.modKey and not isMac)
+    if ev.meta != needMeta or ev.ctrl != needCtrl or ev.alt != spec.alt or ev.shift != spec.shift then
+        return false
+    end
+    evKey = normalizeKeyToken(ev.key)
+    evKey == spec.key
+end
+
+export fn matchesShortcut(raw: String, ev: t.KeyEvent, isMac: Bool) -> Bool
+    matchesKey(parseShortcut(raw), ev, isMac)
+end
+
+fn displayKeyLabel(key: String, isMac: Bool) -> String
+    if key == " " then
+        "Space"
+    else if key == "escape" then
+        if isMac then "⎋" else "Esc" end
+    else if key == "enter" then
+        if isMac then "⏎" else "Enter" end
+    else if key == "backspace" then
+        if isMac then "⌫" else "Backspace" end
+    else if key == "delete" then
+        if isMac then "⌦" else "Del" end
+    else if key == "tab" then
+        if isMac then "⇥" else "Tab" end
+    else if key == "arrowup" then
+        "↑"
+    else if key == "arrowdown" then
+        "↓"
+    else if key == "arrowleft" then
+        "←"
+    else if key == "arrowright" then
+        "→"
+    else if key.lenChars() == 1 then
+        key.toUpper()
+    else
+        key.slice(0, 1).toUpper() ++ key.slice(1, key.lenChars())
+    end
+end
+
+export fn formatShortcut(spec: ShortcutSpec, isMac: Bool) -> String
+    useMeta = spec.meta or (spec.modKey and isMac)
+    useCtrl = spec.ctrl or (spec.modKey and not isMac)
+    keyLbl = displayKeyLabel(spec.key, isMac)
+    if isMac then
+        out = ""
+        if useCtrl then out = out ++ "⌃" end
+        if spec.alt then out = out ++ "⌥" end
+        if spec.shift then out = out ++ "⇧" end
+        if useMeta then out = out ++ "⌘" end
+        out ++ keyLbl
+    else
+        parts: List<String> = []
+        if useCtrl then parts = parts.push("Ctrl") end
+        if spec.alt then parts = parts.push("Alt") end
+        if spec.shift then parts = parts.push("Shift") end
+        if useMeta then parts = parts.push("Meta") end
+        if keyLbl.len() > 0 then parts = parts.push(keyLbl) end
+        parts.join("+")
+    end
+end
+
+export fn formatShortcutStr(raw: String, isMac: Bool) -> String
+    formatShortcut(parseShortcut(raw), isMac)
+end
+
+export fn formatAriaKeyshortcuts(spec: ShortcutSpec, isMac: Bool) -> String
+    useMeta = spec.meta or (spec.modKey and isMac)
+    useCtrl = spec.ctrl or (spec.modKey and not isMac)
+    parts: List<String> = []
+    if useCtrl then parts = parts.push("Control") end
+    if spec.alt then parts = parts.push("Alt") end
+    if spec.shift then parts = parts.push("Shift") end
+    if useMeta then parts = parts.push("Meta") end
+    k = if spec.key == " " then
+        "Space"
+    else if spec.key == "+" then
+        "Plus"
+    else if spec.key.lenChars() == 1 then
+        spec.key.toUpper()
+    else
+        spec.key.slice(0, 1).toUpper() ++ spec.key.slice(1, spec.key.lenChars())
+    end
+    parts = parts.push(k)
+    parts.join("+")
+end
+
+-- ============================================================================
+-- DragState: start/current/delta/velocity (px/ms), axis lock, and nearestSnap
+-- ============================================================================
+
+export enum DragAxis
+    Both
+    AxisX
+    AxisY
+    AutoLock
+end
+
+export struct DragState
+    mut active: Bool
+    mut axis: DragAxis
+    mut lockedAxis: DragAxis
+    lockThreshold: Float
+    mut startX: Float
+    mut startY: Float
+    mut currentX: Float
+    mut currentY: Float
+    mut prevX: Float
+    mut prevY: Float
+    mut startTimeMs: Float
+    mut lastTimeMs: Float
+    mut velocityX: Float
+    mut velocityY: Float
+end
+
+export fn createDragState(axis: DragAxis) -> DragState
+    DragState {
+        active: false,
+        axis: axis,
+        lockedAxis: axis,
+        lockThreshold: 6.0,
+        startX: 0.0,
+        startY: 0.0,
+        currentX: 0.0,
+        currentY: 0.0,
+        prevX: 0.0,
+        prevY: 0.0,
+        startTimeMs: 0.0,
+        lastTimeMs: 0.0,
+        velocityX: 0.0,
+        velocityY: 0.0,
+    }
+end
+
+export fn DragState.begin(self, x: Float, y: Float, timeMs: Float)
+    self.active = true
+    self.lockedAxis = self.axis
+    self.startX = x
+    self.startY = y
+    self.currentX = x
+    self.currentY = y
+    self.prevX = x
+    self.prevY = y
+    self.startTimeMs = timeMs
+    self.lastTimeMs = timeMs
+    self.velocityX = 0.0
+    self.velocityY = 0.0
+end
+
+export fn DragState.update(self, x: Float, y: Float, timeMs: Float)
+    if not self.active then
+        return ()
+    end
+    rawDx = x - self.startX
+    rawDy = y - self.startY
+    if self.lockedAxis == DragAxis.AutoLock then
+        ax = rawDx.abs()
+        ay = rawDy.abs()
+        if ax >= self.lockThreshold or ay >= self.lockThreshold then
+            self.lockedAxis = if ax >= ay then DragAxis.AxisX else DragAxis.AxisY end
+        end
+    end
+    nx = if self.lockedAxis == DragAxis.AxisY then self.startX else x end
+    ny = if self.lockedAxis == DragAxis.AxisX then self.startY else y end
+
+    dt = timeMs - self.lastTimeMs
+    if dt > 0.0 then
+        self.velocityX = (nx - self.currentX) / dt
+        self.velocityY = (ny - self.currentY) / dt
+    end
+    self.prevX = self.currentX
+    self.prevY = self.currentY
+    self.currentX = nx
+    self.currentY = ny
+    self.lastTimeMs = timeMs
+end
+
+export fn DragState.finish(self, x: Float, y: Float, timeMs: Float)
+    self.update(x, y, timeMs)
+    self.active = false
+end
+
+export fn DragState.cancel(self)
+    self.currentX = self.startX
+    self.currentY = self.startY
+    self.prevX = self.startX
+    self.prevY = self.startY
+    self.velocityX = 0.0
+    self.velocityY = 0.0
+    self.active = false
+end
+
+export fn DragState.deltaX(self) -> Float
+    self.currentX - self.startX
+end
+
+export fn DragState.deltaY(self) -> Float
+    self.currentY - self.startY
+end
+
+export fn DragState.shouldSwipeDismiss(
+    self,
+    distancePx: Float,
+    velocityThresholdPxPerMs: Float,
+) -> Bool
+    match self.lockedAxis with
+        DragAxis.AxisX then
+            self.deltaX().abs() >= distancePx or self.velocityX.abs() >= velocityThresholdPxPerMs
+        DragAxis.AxisY then
+            self.deltaY() >= distancePx or self.velocityY >= velocityThresholdPxPerMs
+        _ then
+            self.deltaY() >= distancePx or self.velocityY >= velocityThresholdPxPerMs
+    end
+end
+
+export fn nearestSnap(value: Float, snaps: List<Float>) -> Float
+    if snaps.len() == 0 then
+        return value
+    end
+    best = match snaps.get(0) with
+        Some(v) then v
+        None then value
+    end
+    bestDist = (value - best).abs()
+    for pt in snaps do
+        d = (value - pt).abs()
+        if d < bestDist then
+            bestDist = d
+            best = pt
+        end
+    end
+    best
+end
+
+export fn nearestSnapWithVelocity(
+    value: Float,
+    velocityPxPerMs: Float,
+    snaps: List<Float>,
+    projectionMs: Float,
+) -> Float
+    nearestSnap(value + velocityPxPerMs * projectionMs, snaps)
+end
+
+-- ============================================================================
+-- UndoHistory<T>: bounded undo/redo stack backed by Signal<T>
+-- ============================================================================
+
+export struct UndoHistory<t>
+    current: ui.Signal<t>
+    limit: Int
+    mut past: List<t>
+    mut future: List<t>
+    canUndoSig: ui.Signal<Bool>
+    canRedoSig: ui.Signal<Bool>
+end
+
+export fn createUndoHistory<t>(initial: t, limit: Int) -> UndoHistory<t>
+    cap = if limit > 0 then limit else 50 end
+    UndoHistory {
+        current: ui.signal(initial),
+        limit: cap,
+        past: [],
+        future: [],
+        canUndoSig: ui.signal(false),
+        canRedoSig: ui.signal(false),
+    }
+end
+
+fn syncUndoFlags<t>(h: UndoHistory<t>)
+    h.canUndoSig.set(h.past.len() > 0)
+    h.canRedoSig.set(h.future.len() > 0)
+end
+
+export fn UndoHistory.value<t>(self) -> t
+    self.current.get()
+end
+
+export fn UndoHistory.peek<t>(self) -> t
+    self.current.peek()
+end
+
+export fn UndoHistory.canUndo<t>(self) -> Bool
+    self.canUndoSig.get()
+end
+
+export fn UndoHistory.canRedo<t>(self) -> Bool
+    self.canRedoSig.get()
+end
+
+export fn UndoHistory.push<t>(self, next: t)
+    prev = self.current.peek()
+    p = self.past.push(prev)
+    if p.len() > self.limit then
+        p = p.slice(p.len() - self.limit, p.len())
+    end
+    self.past = p
+    self.future = []
+    self.current.setForce(next)
+    syncUndoFlags(self)
+end
+
+export fn UndoHistory.undo<t>(self) -> Option<t>
+    n = self.past.len()
+    if n == 0 then
+        return None
+    end
+    lastIdx = n - 1
+    match self.past.get(lastIdx) with
+        None then None
+        Some(prev) then
+            cur = self.current.peek()
+            self.past = self.past.slice(0, lastIdx)
+            self.future = self.future.push(cur)
+            self.current.setForce(prev)
+            syncUndoFlags(self)
+            Some(prev)
+    end
+end
+
+export fn UndoHistory.redo<t>(self) -> Option<t>
+    n = self.future.len()
+    if n == 0 then
+        return None
+    end
+    lastIdx = n - 1
+    match self.future.get(lastIdx) with
+        None then None
+        Some(nxt) then
+            cur = self.current.peek()
+            self.future = self.future.slice(0, lastIdx)
+            p = self.past.push(cur)
+            if p.len() > self.limit then
+                p = p.slice(p.len() - self.limit, p.len())
+            end
+            self.past = p
+            self.current.setForce(nxt)
+            syncUndoFlags(self)
+            Some(nxt)
+    end
+end
+
+export fn UndoHistory.reset<t>(self, value: t)
+    self.past = []
+    self.future = []
+    self.current.setForce(value)
+    syncUndoFlags(self)
+end
+
+-- ============================================================================
+-- UserPreferences: reactive reducedMotion, colorScheme, highContrast, dir
+-- ============================================================================
+
+export struct UserPreferences
+    reducedMotion: ui.Signal<Bool>
+    colorScheme: ui.Signal<String>
+    highContrast: ui.Signal<Bool>
+    dir: ui.Signal<t.Direction>
+    isCoarsePointer: ui.Signal<Bool>
+    isMac: ui.Signal<Bool>
+end
+
+export fn createUserPreferences(
+    reducedMotion: Bool,
+    colorScheme: String,
+    highContrast: Bool,
+    dir: t.Direction,
+    isCoarsePointer: Bool,
+    isMac: Bool,
+) -> UserPreferences
+    UserPreferences {
+        reducedMotion: ui.signal(reducedMotion),
+        colorScheme: ui.signal(colorScheme),
+        highContrast: ui.signal(highContrast),
+        dir: ui.signal(dir),
+        isCoarsePointer: ui.signal(isCoarsePointer),
+        isMac: ui.signal(isMac),
+    }
+end
+
+export fn readUserPreferences(dir: t.Direction) -> UserPreferences ! {MediaHost}
+    createUserPreferences(
+        MediaHost.prefersReducedMotion(),
+        MediaHost.colorScheme(),
+        MediaHost.highContrast(),
+        dir,
+        MediaHost.isCoarsePointer(),
+        MediaHost.isMacPlatform(),
+    )
+end
+
+export fn UserPreferences.syncFromHost(self) ! {MediaHost}
+    self.reducedMotion.set(MediaHost.prefersReducedMotion())
+    self.colorScheme.set(MediaHost.colorScheme())
+    self.highContrast.set(MediaHost.highContrast())
+    self.isCoarsePointer.set(MediaHost.isCoarsePointer())
+    self.isMac.set(MediaHost.isMacPlatform())
+end

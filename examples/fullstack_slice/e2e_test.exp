@@ -1,0 +1,615 @@
+-- e2e_test.exp: Single deterministic `./build/exp test` covering the ENTIRE full-stack slice:
+--   platform.TestRuntime + durable.TestNamespace + api.ApiServer + api.TestApiClient +
+--   exp/schema (all 5 policies) + exp/ui/testing.UiTestSession + AgentBridge!
+
+import platform = "exp/platform"
+import http = "exp/http"
+import api = "exp/http/api"
+import durable = "exp/durable"
+import schema = "exp/schema"
+import ui = "exp/ui"
+import kit = "exp/ui/kit/common"
+import dialog = "exp/ui/kit/dialog"
+import form = "exp/ui/kit/form"
+import select = "exp/ui/kit/select"
+import overlays = "exp/ui/kit/overlays"
+import ag = "exp/ui/agent"
+import testing = "exp/ui/testing"
+import shared = "./shared"
+import apiContract = "./api"
+import projectDo = "./project_do"
+import uiApp = "./ui_app"
+
+-- ============================================================================
+-- Helper: Wire ApiServer backed by durable.TestNamespace + platform.TestRuntime
+-- ============================================================================
+
+fn callDoUnwrap(
+    ns: durable.TestNamespace<projectDo.ProjectDoEphemeral, projectDo.ProjectActorReq, projectDo.ProjectActorReply, shared.ProjectError>,
+    actorId: String,
+    req: projectDo.ProjectActorReq,
+) -> durable.ActorOutcome<projectDo.ProjectActorReply, shared.ProjectError>
+    handle
+        ns.call(actorId, req)
+    with
+        fail(http.TransportError.Unreachable(m)) => durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound("transport:" ++ m))
+        fail(http.TransportError.Timeout(_)) => durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound("transport:timeout"))
+        fail(http.TransportError.Reset(m)) => durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound("transport:" ++ m))
+        fail(http.TransportError.Evicted(m)) => durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound("transport:" ++ m))
+        fail(http.TransportError.Overloaded(_)) => durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound("transport:overloaded"))
+        fail(http.TransportError.UnknownOutcome(m)) => durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound("transport:" ++ m))
+        fail(http.TransportError.DecodeError(m)) => durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound("transport:" ++ m))
+    end
+end
+
+fn buildFullStackServer(
+    testEnv: platform.TestEnv,
+    ns: durable.TestNamespace<projectDo.ProjectDoEphemeral, projectDo.ProjectActorReq, projectDo.ProjectActorReply, shared.ProjectError>,
+) -> api.ApiServer
+    actorId = "workspace-default"
+    api.ApiServer.new()
+        .withPrefix("/projects")
+        .withAuth(apiContract.projectsAuthGuard())
+        .register(
+            apiContract.listProjectsEndpoint(),
+            do |_, _, _|
+                match callDoUnwrap(ns, actorId, projectDo.ProjectActorReq.List) with
+                    durable.ActorOutcome.Ok(projectDo.ProjectActorReply.ListOk(list)) then
+                        api.ApiOutcome.Ok(list)
+                    durable.ActorOutcome.DomainErr(e) then api.ApiOutcome.DomainErr(e)
+                    _ then api.ApiOutcome.DomainErr(shared.ProjectError.NotFound("list"))
+                end
+            end,
+        )
+        .register(
+            apiContract.getProjectEndpoint(),
+            do |_, params, _|
+                pid = match params.get("id") with
+                    Some(v) then v
+                    None then ""
+                end
+                match callDoUnwrap(ns, actorId, projectDo.ProjectActorReq.GetById(pid)) with
+                    durable.ActorOutcome.Ok(projectDo.ProjectActorReply.ProjectOk(rep)) then
+                        api.ApiOutcome.Ok(rep.project)
+                    durable.ActorOutcome.DomainErr(e) then api.ApiOutcome.DomainErr(e)
+                    _ then api.ApiOutcome.DomainErr(shared.ProjectError.NotFound(pid))
+                end
+            end,
+        )
+        .registerAuthed(
+            apiContract.createProjectEndpoint(),
+            do |createBody, _, idemKey, principal|
+                use handle
+                    http.withPrincipal(principal)
+                    platform.testClock(testEnv)
+                    platform.testRandom(testEnv)
+                    platform.testLogger(testEnv)
+                    platform.testTracer(testEnv)
+                end
+                platform.withSpan("projects.create", [("caller", CurrentUser.subject())]) do
+                    newUuid = Random.uuidV4()
+                    platform.logInfo("creating project", [("slug", createBody.slug.value())])
+                    match callDoUnwrap(
+                        ns,
+                        actorId,
+                        projectDo.ProjectActorReq.Create(
+                            createBody,
+                            shared.ProjectId(newUuid),
+                            "2026-12-03T00:00:00Z",
+                            idemKey,
+                        ),
+                    ) with
+                        durable.ActorOutcome.Ok(projectDo.ProjectActorReply.ProjectOk(rep)) then
+                            api.ApiOutcome.Ok(rep.project)
+                        durable.ActorOutcome.DomainErr(e) then api.ApiOutcome.DomainErr(e)
+                        _ then api.ApiOutcome.DomainErr(shared.ProjectError.NotFound(newUuid))
+                    end
+                end
+            end,
+        )
+        .registerAuthed(
+            apiContract.patchProjectEndpoint(),
+            do |patchBody, params, _, principal|
+                use handle http.withPrincipal(principal)
+                pid = match params.get("id") with
+                    Some(v) then v
+                    None then ""
+                end
+                match callDoUnwrap(ns, actorId, projectDo.ProjectActorReq.Patch(pid, patchBody, None)) with
+                    durable.ActorOutcome.Ok(projectDo.ProjectActorReply.ProjectOk(rep)) then
+                        api.ApiOutcome.Ok(rep.project)
+                    durable.ActorOutcome.DomainErr(e) then api.ApiOutcome.DomainErr(e)
+                    _ then api.ApiOutcome.DomainErr(shared.ProjectError.NotFound(pid))
+                end
+            end,
+        )
+end
+
+-- Bridge ProjectsApi algebraic effect to api.TestApiClient (used by ui_app.CreateProjectDialog!)
+handler TestApiClientProjectsHandler(client: api.TestApiClient, reqSeq: Ref<Int>): ProjectsApi
+    fn list()
+        out = handle
+            client.call(apiContract.listProjectsEndpoint(), (), None)
+        with
+            fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        end
+        match out with
+            api.ApiOutcome.Ok(list) then list
+            _ then shared.ProjectList { items: [] }
+        end
+    end
+
+    fn getById(id)
+        out = handle
+            client.call(apiContract.getProjectEndpoint(), id, None)
+        with
+            fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        end
+        match out with
+            api.ApiOutcome.Ok(p) then p
+            api.ApiOutcome.DomainErr(shared.ProjectError.NotFound(nid)) then
+                fail(shared.ProjectError.NotFound(nid))
+            _ then fail(shared.ProjectError.NotFound(id))
+        end
+    end
+
+    fn create(body)
+        seq = reqSeq.get() + 1
+        reqSeq.set(seq)
+        key = http.IdempotencyKey("ui-create-" ++ show(seq))
+        out = handle
+            client.call(apiContract.createProjectEndpoint(), body, Some(key))
+        with
+            fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        end
+        match out with
+            api.ApiOutcome.Ok(p) then p
+            api.ApiOutcome.DomainErr(shared.ProjectError.SlugTaken(s)) then
+                fail(shared.ProjectError.SlugTaken(s))
+            api.ApiOutcome.DomainErr(shared.ProjectError.QuotaExceeded(lim)) then
+                fail(shared.ProjectError.QuotaExceeded(lim))
+            _ then fail(shared.ProjectError.SlugTaken(body.slug.value()))
+        end
+    end
+
+    fn patch(id, body)
+        out = handle
+            client.call(apiContract.patchProjectEndpointFor(id), body, None)
+        with
+            fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "t")
+            fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        end
+        match out with
+            api.ApiOutcome.Ok(p) then p
+            api.ApiOutcome.DomainErr(shared.ProjectError.NotFound(nid)) then
+                fail(shared.ProjectError.NotFound(nid))
+            api.ApiOutcome.DomainErr(shared.ProjectError.SlugTaken(s)) then
+                fail(shared.ProjectError.SlugTaken(s))
+            _ then fail(shared.ProjectError.NotFound(id))
+        end
+    end
+end
+
+fn apiClientCallNoTransport<req, res, err>(
+    client: api.TestApiClient,
+    ep: api.TypedEndpoint<req, res, err>,
+    payload: req,
+    key: Option<http.IdempotencyKey>,
+) -> api.ApiOutcome<res, err>
+    handle
+        client.call(ep, payload, key)
+    with
+        fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "transport")
+        fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "transport")
+        fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "transport")
+        fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "transport")
+        fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "transport")
+        fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "transport")
+        fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "transport")
+    end
+end
+
+-- ============================================================================
+-- Test 1 (a): Trusted Server AuthGuard, OpenAPI 3.1.0, and 5 Schema Policies
+-- ============================================================================
+
+test("a. Server AuthGuard rejects unauthenticated & missing-scope mutations + OpenAPI 3.1 + Schema 5 policies") do
+    -- OpenAPI 3.1.0 contract check
+    oa = apiContract.projectsOpenApi()
+    assert(oa.contains("\"openapi\":\"3.1.0\""))
+    assert(oa.contains("\"/projects\""))
+    assert(oa.contains("\"/projects/\{id\}\""))
+    assert(oa.contains("\"bearerAuth\":[\"projects:write\"]"))
+    assert(oa.contains("\"x-idempotent\":false"))
+    assert(oa.contains("\"409\""))
+    assert(oa.contains("\"404\""))
+    assert(oa.contains("\"429\""))
+
+    -- Schema 5 policies & alias check
+    secretVal = "whsec_policy_check_999"
+    proj = shared.Project {
+        id: shared.ProjectId("550e8400-e29b-41d4-a716-446655440000"),
+        name: "Core Edge",
+        slug: shared.ProjectSlug("core-edge"),
+        region: "iad",
+        autoDeploy: true,
+        webhookSecret: schema.Secret.wrap(secretVal),
+        createdAt: "2026-12-03T00:00:00Z",
+    }
+    -- Policy 1 (Logging): ALWAYS "[REDACTED]"
+    assert(show(proj).contains("[REDACTED]"))
+    assert(not show(proj).contains(secretVal))
+    -- Policy 2 (Public/Json): statically omits secret
+    assert(not proj.toPublic().encodeJson().contains(secretVal))
+    assert(not proj.toJson().encodeJson().contains("webhookSecret"))
+    -- Policy 3 (Private), Policy 4 (Database), Policy 5 (Wire): preserve secret (never "[REDACTED]")
+    assert(proj.toPrivate().encodeJson().contains(secretVal))
+    assert(proj.toDatabase().encodeJson().contains(secretVal))
+    assert(not proj.encodeDbJson().contains("[REDACTED]"))
+    assert(proj.toWire().encodeJson().contains(secretVal))
+    -- Schema evolution #schema.alias("project_name") + #schema.version(1)
+    assertEq(shared.Project.schemaVersion(), 1)
+    aliasDec = match schema.tryDecode(=> shared.ProjectCreate.decodeJson("\{\"project_name\":\"Legacy Name\",\"slug\":\"legacy-app\",\"webhookSecret\":\"whsec_12345678\"\}")) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(e) then panic("alias decode failed: " ++ e.format())
+    end
+    assertEq(aliasDec.name, "Legacy Name")
+
+    -- Server AuthGuard enforcement even when client holds valid TypedEndpoint<ProjectCreate, ...>
+    testEnv = platform.newTestEnvAt(1_700_000_000_000, 101)
+    outboxDelivered: Ref<List<String>> = Ref.new([])
+    ns = durable.TestNamespace.withStartTime(
+        projectDo.projectActorSpec(10, outboxDelivered),
+        1_700_000_000_000,
+    )
+    server = buildFullStackServer(testEnv, ns)
+
+    validCreate = shared.ProjectCreate {
+        name: "Unauthorized Attempt",
+        slug: shared.ProjectSlug("unauth-try"),
+        region: "iad",
+        autoDeploy: true,
+        webhookSecret: schema.Secret.wrap("whsec_valid_secret_0001"),
+    }
+
+    -- 1. Unauthenticated client -> 401, DO never touched!
+    anonClient = api.TestApiClient.new(server)
+    anonRes = apiClientCallNoTransport(anonClient, apiContract.createProjectEndpoint(), validCreate, None)
+    match anonRes with
+        api.ApiOutcome.AuthRejected(st, _) then assertEq(st, 401)
+        _ then assert(false)
+    end
+    assertEq(ns.turnCount("workspace-default"), 0)
+
+    -- 2. Reader-only token (missing "projects:write") -> 403, DO never touched!
+    readerClient = api.TestApiClient.new(server).withBearerToken("tok-projects-reader")
+    readerRes = apiClientCallNoTransport(readerClient, apiContract.createProjectEndpoint(), validCreate, None)
+    match readerRes with
+        api.ApiOutcome.AuthRejected(st, _) then assertEq(st, 403)
+        _ then assert(false)
+    end
+    assertEq(ns.turnCount("workspace-default"), 0)
+
+    -- 3. StripAuth wire fault on writer client -> 401!
+    writerClient = api.TestApiClient.new(server).withBearerToken("tok-projects-writer")
+    writerClient.injectFault(api.HttpFault.StripAuth)
+    strippedRes = apiClientCallNoTransport(writerClient, apiContract.createProjectEndpoint(), validCreate, None)
+    match strippedRes with
+        api.ApiOutcome.AuthRejected(st, _) then assertEq(st, 401)
+        _ then assert(false)
+    end
+    assertEq(ns.turnCount("workspace-default"), 0)
+end
+
+-- ============================================================================
+-- Test 2 (b, c, e): Full UI Form -> Agent [REDACTED] -> API -> DO -> evict()
+--                   -> TransactionalOutbox alarm flush -> HTTP 409 -> field.Error
+-- ============================================================================
+
+test("b,c,e. UI validation, agent [REDACTED], valid submit -> DO persist across evict() -> outbox flush -> 409 SlugTaken mapped to field.Error") do
+    kit.resetKitIds()
+    testEnv = platform.newTestEnvAt(1_700_000_000_000, 2026)
+    outboxDelivered: Ref<List<String>> = Ref.new([])
+    ns = durable.TestNamespace.withStartTime(
+        projectDo.projectActorSpec(10, outboxDelivered),
+        1_700_000_000_000,
+    )
+    server = buildFullStackServer(testEnv, ns)
+    writerClient = api.TestApiClient.new(server).withBearerToken("tok-projects-writer")
+
+    ovMgr = overlays.createOverlayManager()
+    session = testing.createSessionWithToasts(ovMgr.toasts)
+    defer do session.dispose() end
+
+    console = uiApp.createProjectConsole(TestApiClientProjectsHandler(writerClient, Ref.new(0)), ovMgr)
+    session.mount(do |hUi|
+        use handle hUi
+        uiApp.ProjectWorkspaceApp(console)
+    end)
+
+    -- Open CreateProjectDialog
+    assert(not console.dialogCtrl.isOpen())
+    assert(session.clickByLabel("New Project"))
+    assert(console.dialogCtrl.isOpen())
+    assert(session.isModalPresented("create-project-dlg-content"))
+    session.assertAria("create-project-dlg-content", "role", "dialog")
+    session.assertAria("create-project-dlg-content", "aria-modal", "true")
+
+    -- (b) Client form validation via shared.ProjectCreate.decodeJson + SchemaError.fieldErrors()
+    --     catches empty name, bad slug, and short secret BEFORE hitting server!
+    badSet = session.act([
+        { label: "Project Name", action: "setValue", args: [""] },
+        { label: "Project Slug", action: "setValue", args: ["BAD SLUG!"] },
+        { label: "Webhook Secret", action: "setValue", args: ["short"] },
+    ])
+    assert(badSet.ok)
+    assert(session.clickByLabel("Submit Project"))
+    assertEq(writerClient.serverExecCount(), 0)
+    assert(console.formCtrl.getFieldError("name").isSome())
+    assert(console.formCtrl.getFieldError("slug").isSome())
+    assert(console.formCtrl.getFieldError("webhookSecret").isSome())
+    session.assertAria("Project Slug", "aria-invalid", "true")
+
+    -- Set valid fields including sensitive webhookSecret; select "fra" region via Select primitive
+    liveSecret = "whsec_live_never_leak_987654"
+    validSet = session.act([
+        { label: "Project Name", action: "setValue", args: ["Edge Billing"] },
+        { label: "Project Slug", action: "setValue", args: ["edge-billing"] },
+        { label: "Webhook Secret", action: "setValue", args: [liveSecret] },
+        { ref: "project-region", action: "setValue", args: ["fra"] },
+    ])
+    assert(validSet.ok)
+    assertEq(console.formCtrl.getField("webhookSecret"), liveSecret)
+    assertEq(console.regionCtrl.firstValue(), Some("fra"))
+
+    -- Agent snapshot() & snapshotJson() & traceJson() MUST mask webhookSecret as "[REDACTED]"!
+    snapJson = session.snapshotJson()
+    assert(not snapJson.contains(liveSecret))
+    assert(snapJson.contains("[REDACTED]"))
+    assert(not session.bridge.traceJson().contains(liveSecret))
+    secSnap = session.bridge.snapshotOf("Webhook Secret").unwrap()
+    assert(secSnap.sensitive)
+    assertEq(secSnap.state.get("value"), Some("[REDACTED]"))
+    formSnap = session.bridge.snapshotOf("create-project-form").unwrap()
+    assertEq(formSnap.state.get("field:webhookSecret"), Some("[REDACTED]"))
+    assertEq(formSnap.state.get("field:slug"), Some("edge-billing"))
+
+    -- (c) Valid UI submission creates project in Durable Object & announces toast.success!
+    assert(session.clickByLabel("Submit Project"))
+    assertEq(writerClient.serverExecCount(), 1)
+    assert(not console.dialogCtrl.isOpen())
+    assertEq(console.projects.get().len(), 1)
+    createdProj = console.projects.get()[0]
+    assertEq(createdProj.name, "Edge Billing")
+    assertEq(createdProj.slug.value(), "edge-billing")
+    assertEq(createdProj.region, "fra")
+    assertEq(session.toasts().len(), 1)
+    session.assertAnnounced("Project created: Edge Billing (edge-billing)")
+    assert(testEnv.hasLog(platform.LogLevel.Info, "creating project"))
+    assert(testEnv.allSpansEnded())
+    assertEq(ns.coldStarts("workspace-default"), 1)
+    assert(ns.isResident("workspace-default"))
+
+    -- Evict DO cold restart: ephemeral cache wiped, durable Project + SQL audit + schema v1 survive!
+    ns.evict("workspace-default")
+    assert(not ns.isResident("workspace-default"))
+
+    fetchedOut = apiClientCallNoTransport(
+        writerClient,
+        apiContract.getProjectEndpoint(),
+        createdProj.id.value(),
+        None,
+    )
+    match fetchedOut with
+        api.ApiOutcome.Ok(p) then
+            assertEq(p.id, createdProj.id)
+            assertEq(p.name, "Edge Billing")
+            assertEq(p.slug.value(), "edge-billing")
+        _ then assert(false)
+    end
+    assertEq(ns.coldStarts("workspace-default"), 2)
+    assert(ns.isResident("workspace-default"))
+
+    -- Inspect durable stats: schemaVersion == 1, auditRows == 1, outboxPending == 1 before alarm
+    match callDoUnwrap(ns, "workspace-default", projectDo.ProjectActorReq.InspectStats) with
+        durable.ActorOutcome.Ok(projectDo.ProjectActorReply.StatsOk(st)) then
+            assertEq(st.schemaVersion, 1)
+            assertEq(st.auditRows, 1)
+            assertEq(st.ephemeralHits, 0)
+            assertEq(st.outboxPending, 1)
+            assertEq(st.outboxDelivered, 0)
+        _ then assert(false)
+    end
+
+    -- Trigger TransactionalOutbox flush via virtual clock advanceTimeMs!
+    fired = ns.advanceTimeMs(10)
+    assertEq(fired, 1)
+    assertEq(outboxDelivered.get().len(), 1)
+    assert(outboxDelivered.get()[0].startsWith("project.created:evt-create-"))
+    match callDoUnwrap(ns, "workspace-default", projectDo.ProjectActorReq.InspectStats) with
+        durable.ActorOutcome.Ok(projectDo.ProjectActorReply.StatsOk(st)) then
+            assertEq(st.outboxPending, 0)
+            assertEq(st.outboxDelivered, 1)
+        _ then assert(false)
+    end
+
+    -- Advance UI timer to verify toast auto-dismisses cleanly
+    _ = session.advanceMs(4500)
+    assertEq(session.toasts().len(), 0)
+
+    -- (e) Duplicate slug submission returns HTTP 409 ProjectError.SlugTaken,
+    --     mapped directly onto field.Error for "slug" in the UI!
+    assert(session.clickByLabel("New Project"))
+    assert(console.dialogCtrl.isOpen())
+    dupSet = session.act([
+        { label: "Project Name", action: "setValue", args: ["Edge Billing Clone"] },
+        { label: "Project Slug", action: "setValue", args: ["edge-billing"] },
+        { label: "Webhook Secret", action: "setValue", args: ["whsec_another_secret_999"] },
+    ])
+    assert(dupSet.ok)
+    assert(session.clickByLabel("Submit Project"))
+    assert(console.dialogCtrl.isOpen())
+    assertEq(console.formCtrl.getFieldError("slug"), Some("Slug 'edge-billing' is already taken"))
+    session.assertAria("Project Slug", "aria-invalid", "true")
+    assertEq(console.projects.get().len(), 1)
+end
+
+-- ============================================================================
+-- Test 3 (d): Fault Injection DropReplyAfterCommit -> UnknownOutcome +
+--             IdempotencyKey Replay (No Duplicates) + CAS Patch + Wire Envelopes
+-- ============================================================================
+
+test("d. DropReplyAfterCommit -> UnknownOutcome followed by IdempotencyKey retry replays without duplicate + CAS + wire envelopes") do
+    outboxDelivered: Ref<List<String>> = Ref.new([])
+    ns = durable.TestNamespace.withStartTime(
+        projectDo.projectActorSpec(10, outboxDelivered),
+        1_700_000_000_000,
+    )
+    actorId = "workspace-default"
+
+    createReq = shared.ProjectCreate {
+        name: "Payments Core",
+        slug: shared.ProjectSlug("payments-core"),
+        region: "iad",
+        autoDeploy: true,
+        webhookSecret: schema.Secret.wrap("whsec_payments_secret_1234"),
+    }
+    idemKey = http.IdempotencyKey("idem-create-payments-001")
+    pid1 = shared.ProjectId("11111111-2222-4333-8444-555555555555")
+
+    -- Inject DropReplyAfterCommit: DO commits mutation + idempotency key + outbox, then drops reply!
+    ns.injectNextFault(actorId, durable.Fault.DropReplyAfterCommit("socket dropped after commit"))
+    gotUnknown = handle
+        _ = ns.call(
+            actorId,
+            projectDo.ProjectActorReq.Create(createReq, pid1, "2026-12-03T00:00:00Z", Some(idemKey)),
+        )
+        false
+    with
+        fail(http.TransportError.UnknownOutcome(msg)) => msg.contains("socket dropped")
+        fail(http.TransportError.Timeout(_)) => false
+        fail(http.TransportError.Reset(_)) => false
+        fail(http.TransportError.Evicted(_)) => false
+        fail(http.TransportError.Unreachable(_)) => false
+        fail(http.TransportError.Overloaded(_)) => false
+        fail(http.TransportError.DecodeError(_)) => false
+    end
+    assert(gotUnknown)
+
+    -- Even after an eviction cold restart, retrying with the SAME IdempotencyKey replays
+    -- the exact committed ProjectPublic WITHOUT creating a duplicate!
+    ns.evict(actorId)
+    pidRetry = shared.ProjectId("99999999-8888-4777-8666-555555555555")
+    match callDoUnwrap(
+        ns,
+        actorId,
+        projectDo.ProjectActorReq.Create(createReq, pidRetry, "2026-12-03T00:00:01Z", Some(idemKey)),
+    ) with
+        durable.ActorOutcome.Ok(projectDo.ProjectActorReply.ProjectOk(rep)) then
+            assert(rep.replayed)
+            assertEq(rep.project.id, pid1)
+            assertEq(rep.project.slug.value(), "payments-core")
+        _ then assert(false)
+    end
+
+    -- Verify ONLY 1 project exists in durable storage (zero duplicates!)
+    match callDoUnwrap(ns, actorId, projectDo.ProjectActorReq.List) with
+        durable.ActorOutcome.Ok(projectDo.ProjectActorReply.ListOk(list)) then
+            assertEq(list.items.len(), 1)
+            assertEq(list.items[0].id, pid1)
+        _ then assert(false)
+    end
+
+    -- Versioned<Project> CAS update: v1 -> v2 succeeds; stale v1 conflicts!
+    match callDoUnwrap(
+        ns,
+        actorId,
+        projectDo.ProjectActorReq.Patch(
+            pid1.value(),
+            shared.ProjectPatch { name: Some("Payments Core v2") },
+            Some(1),
+        ),
+    ) with
+        durable.ActorOutcome.Ok(projectDo.ProjectActorReply.ProjectOk(rep)) then
+            assertEq(rep.version, 2)
+            assertEq(rep.project.name, "Payments Core v2")
+        _ then assert(false)
+    end
+    match callDoUnwrap(
+        ns,
+        actorId,
+        projectDo.ProjectActorReq.Patch(
+            pid1.value(),
+            shared.ProjectPatch { name: Some("Stale") },
+            Some(1),
+        ),
+    ) with
+        durable.ActorOutcome.DomainErr(shared.ProjectError.SlugTaken(_)) then ()
+        _ then assert(false)
+    end
+
+    -- Wire-safe RPC envelope preserves Fail<ProjectError> separately from Fail<TransportError>
+    domainErrWire = durable.wrapRpcErr(shared.ProjectError.SlugTaken("payments-core").encodeJson())
+    gotDomain = handle
+        handle
+            _ = projectDo.unwrapProjectRpc(domainErrWire, apiContract.projectPublicCodec().decodeJson)
+            "ok"
+        with
+            fail(shared.ProjectError.SlugTaken(s)) => "domain:" ++ s
+            fail(shared.ProjectError.NotFound(_)) => "nf"
+            fail(shared.ProjectError.QuotaExceeded(_)) => "quota"
+        end
+    with
+        fail(http.TransportError.Unreachable(_)) => "transport"
+        fail(http.TransportError.Timeout(_)) => "transport"
+        fail(http.TransportError.Reset(_)) => "transport"
+        fail(http.TransportError.Evicted(_)) => "transport"
+        fail(http.TransportError.Overloaded(_)) => "transport"
+        fail(http.TransportError.UnknownOutcome(_)) => "transport"
+        fail(http.TransportError.DecodeError(_)) => "transport"
+    end
+    assertEq(gotDomain, "domain:payments-core")
+
+    gotTransport = handle
+        handle
+            _ = projectDo.unwrapProjectRpc("\{corrupt-envelope", apiContract.projectPublicCodec().decodeJson)
+            "ok"
+        with
+            fail(shared.ProjectError.SlugTaken(_)) => "domain"
+            fail(shared.ProjectError.NotFound(_)) => "domain"
+            fail(shared.ProjectError.QuotaExceeded(_)) => "domain"
+        end
+    with
+        fail(http.TransportError.DecodeError(_)) => "transport:decode"
+        fail(http.TransportError.Unreachable(_)) => "transport"
+        fail(http.TransportError.Timeout(_)) => "transport"
+        fail(http.TransportError.Reset(_)) => "transport"
+        fail(http.TransportError.Evicted(_)) => "transport"
+        fail(http.TransportError.Overloaded(_)) => "transport"
+        fail(http.TransportError.UnknownOutcome(_)) => "transport"
+    end
+    assertEq(gotTransport, "transport:decode")
+end

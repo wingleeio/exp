@@ -1,0 +1,723 @@
+-- exp/ui/kit/token_input: 100% portable TokenInput primitive mixing editable text with
+-- removable tokens (tags, people, files). Features lexical TokenInputScope, Backspace on
+-- empty input highlight-then-remove, ArrowLeft/Right across tokens, duplicate guard,
+-- FieldScope/FormScope wiring, and AgentBridge actions ("addToken", "removeToken",
+-- "setInput", "clear"). Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+import form = "./form"
+import field = "./field"
+
+export struct TokenItem
+    id: String
+    label: String
+    kind: String
+    removable: Bool
+end
+
+export fn tokenItem(id: String, label: String, kind: String, removable: Bool) -> TokenItem
+    tid = if id.len() > 0 then id else kit.nextKitId("token") end
+    TokenItem {
+        id: tid,
+        label: label,
+        kind: kind,
+        removable: removable,
+    }
+end
+
+export type TokenInputConfig = {
+    id: String = ""
+    name: String = ""
+    defaultTokens: List<TokenItem> = []
+    tokens: Option<ui.Signal<List<TokenItem>>> = None
+    controlledTokens: Option<() -> List<TokenItem>> = None
+    onTokensChange: Option<(List<TokenItem>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultInput: String = ""
+    allowDuplicates: Bool = false
+    defaultKind: String = "tag"
+    placeholder: String = ""
+    disabled: Bool = false
+    readOnly: Bool = false
+    label: String = ""
+}
+
+export struct TokenInputController
+    id: String
+    inputId: String
+    name: String
+    tokensState: kit.ControlledList<TokenItem>
+    inputValue: ui.Signal<String>
+    highlightedTokenId: ui.Signal<Option<String>>
+    allowDuplicates: Bool
+    defaultKind: String
+    placeholder: String
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    mut label: String
+    mut form: Option<form.FormController>
+end
+
+export fn tokenInputController(cfg: TokenInputConfig) -> TokenInputController
+    tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("token-input") end
+    st = kit.controlledList(
+        cfg.defaultTokens,
+        cfg.tokens,
+        cfg.controlledTokens,
+        cfg.onTokensChange,
+    )
+    TokenInputController {
+        id: tid,
+        inputId: "{tid}-input",
+        name: cfg.name,
+        tokensState: st,
+        inputValue: ui.signal(cfg.defaultInput),
+        highlightedTokenId: ui.signal(None),
+        allowDuplicates: cfg.allowDuplicates,
+        defaultKind: if cfg.defaultKind.len() > 0 then cfg.defaultKind else "tag" end,
+        placeholder: cfg.placeholder,
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        label: cfg.label,
+        form: None,
+    }
+end
+
+fn syncTokensToForm(ctrl: TokenInputController)
+    match ctrl.form with
+        Some(f) then
+            if ctrl.name.len() > 0 then
+                labels: List<String> = []
+                for t in ctrl.tokensState.peek() do
+                    labels = labels.push(t.label)
+                end
+                f.setField(ctrl.name, labels.join(","))
+            end
+        None then ()
+    end
+end
+
+fn findTokenIndex(xs: List<TokenItem>, id: String) -> Int
+    n = xs.len()
+    for i in 0..n do
+        match xs.get(i) with
+            Some(t) then
+                if t.id == id then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+export fn TokenInputController.tokens(self) -> List<TokenItem>
+    self.tokensState.get()
+end
+
+export fn TokenInputController.peekTokens(self) -> List<TokenItem>
+    self.tokensState.peek()
+end
+
+export fn TokenInputController.getInput(self) -> String
+    self.inputValue.get()
+end
+
+export fn TokenInputController.peekInput(self) -> String
+    self.inputValue.peek()
+end
+
+export fn TokenInputController.highlightedToken(self) -> Option<String>
+    self.highlightedTokenId.get()
+end
+
+export fn TokenInputController.isHighlighted(self, id: String) -> Bool
+    match self.highlightedTokenId.get() with
+        Some(cur) then cur == id
+        None then false
+    end
+end
+
+export fn TokenInputController.setInput(self, text: String)
+    if self.disabled.peek() or self.readOnly.peek() then
+        return ()
+    end
+    self.inputValue.set(text)
+    if text.len() > 0 then
+        self.highlightedTokenId.set(None)
+    end
+end
+
+export fn TokenInputController.addToken(
+    self,
+    item: TokenItem,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    lbl = item.label.trim()
+    if lbl.len() == 0 then
+        return false
+    end
+    cur = self.tokensState.peek()
+    if not self.allowDuplicates then
+        lowLbl = lbl.toLower()
+        for existing in cur do
+            if existing.id == item.id or existing.label.trim().toLower() == lowLbl then
+                return false
+            end
+        end
+    end
+    cleanItem = TokenItem {
+        id: if item.id.len() > 0 then item.id else kit.nextKitId("token") end,
+        label: lbl,
+        kind: if item.kind.len() > 0 then item.kind else self.defaultKind end,
+        removable: item.removable,
+    }
+    if not self.tokensState.request(cur.push(cleanItem), reason, source) then
+        return false
+    end
+    self.highlightedTokenId.set(None)
+    syncTokensToForm(self)
+    kit.notifyAgentEvent(self.id, "tokenAdded", cleanItem.label)
+    true
+end
+
+export fn TokenInputController.removeToken(
+    self,
+    idOrLabel: String,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    cur = self.tokensState.peek()
+    next: List<TokenItem> = []
+    removed = false
+    for t in cur do
+        if not removed and (t.id == idOrLabel or t.label == idOrLabel) then
+            if not t.removable then
+                return false
+            end
+            removed = true
+        else
+            next = next.push(t)
+        end
+    end
+    if not removed then
+        return false
+    end
+    if not self.tokensState.request(next, reason, source) then
+        return false
+    end
+    match self.highlightedTokenId.peek() with
+        Some(hid) then
+            if hid == idOrLabel or findTokenIndex(next, hid) < 0 then
+                self.highlightedTokenId.set(None)
+            end
+        None then ()
+    end
+    syncTokensToForm(self)
+    kit.notifyAgentEvent(self.id, "tokenRemoved", idOrLabel)
+    true
+end
+
+export fn TokenInputController.commitInput(self, source: bt.InputSource) -> Bool
+    raw = self.inputValue.peek().trim()
+    if raw.len() == 0 then
+        return false
+    end
+    added = self.addToken(tokenItem("", raw, self.defaultKind, true), "commit", source)
+    if added then
+        self.inputValue.set("")
+    end
+    added
+end
+
+export fn TokenInputController.clear(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    keep: List<TokenItem> = []
+    for t in self.tokensState.peek() do
+        if not t.removable then
+            keep = keep.push(t)
+        end
+    end
+    if not self.tokensState.request(keep, "clear", source) then
+        return false
+    end
+    self.inputValue.set("")
+    self.highlightedTokenId.set(None)
+    syncTokensToForm(self)
+    kit.notifyAgentEvent(self.id, "clear", "")
+    true
+end
+
+export fn TokenInputController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    xs = self.tokensState.peek()
+    n = xs.len()
+    emptyInput = self.inputValue.peek().len() == 0
+
+    if ev.key == "Escape" then
+        if self.highlightedTokenId.peek().isSome() then
+            ev.preventDefault()
+            self.highlightedTokenId.set(None)
+            return true
+        end
+        return false
+    end
+
+    if ev.key == "Enter" then
+        if not emptyInput then
+            ev.preventDefault()
+            return self.commitInput(bt.InputSource.Keyboard)
+        end
+        return false
+    end
+
+    if ev.key == "Backspace" and emptyInput then
+        if n == 0 then
+            return false
+        end
+        ev.preventDefault()
+        match self.highlightedTokenId.peek() with
+            Some(hid) then
+                return self.removeToken(hid, "backspace", bt.InputSource.Keyboard)
+            None then
+                -- Highlight the last token first; next Backspace removes it!
+                match xs.get(n - 1) with
+                    Some(last) then
+                        self.highlightedTokenId.set(Some(last.id))
+                        return true
+                    None then return false
+                end
+        end
+    end
+
+    if ev.key == "Delete" then
+        match self.highlightedTokenId.peek() with
+            Some(hid) then
+                ev.preventDefault()
+                return self.removeToken(hid, "delete", bt.InputSource.Keyboard)
+            None then return false
+        end
+    end
+
+    if ev.key == "ArrowLeft" and (emptyInput or self.highlightedTokenId.peek().isSome()) then
+        if n == 0 then
+            return false
+        end
+        ev.preventDefault()
+        match self.highlightedTokenId.peek() with
+            None then
+                match xs.get(n - 1) with
+                    Some(last) then
+                        self.highlightedTokenId.set(Some(last.id))
+                        return true
+                    None then return false
+                end
+            Some(hid) then
+                idx = findTokenIndex(xs, hid)
+                prevIdx = if idx > 0 then idx - 1 else 0 end
+                match xs.get(prevIdx) with
+                    Some(tok) then
+                        self.highlightedTokenId.set(Some(tok.id))
+                        return true
+                    None then return false
+                end
+        end
+    end
+
+    if ev.key == "ArrowRight" then
+        match self.highlightedTokenId.peek() with
+            None then return false
+            Some(hid) then
+                ev.preventDefault()
+                idx = findTokenIndex(xs, hid)
+                if idx < 0 or idx >= n - 1 then
+                    self.highlightedTokenId.set(None)
+                else
+                    match xs.get(idx + 1) with
+                        Some(tok) then self.highlightedTokenId.set(Some(tok.id))
+                        None then self.highlightedTokenId.set(None)
+                    end
+                end
+                return true
+        end
+    end
+
+    false
+end
+
+-- ============================================================================
+-- Lexical TokenInputScope Effect
+-- ============================================================================
+
+export effect TokenInputScope
+    controller() -> TokenInputController
+end
+
+handler TokenInputScopeHandler(ctrl: TokenInputController): TokenInputScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: TokenInputController) -> Handler<TokenInputScope>
+    TokenInputScopeHandler(ctrl)
+end
+
+fn performTokenInputAction(ctrl: TokenInputController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("token input is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("token input is readOnly")
+    end
+    if req.action == "addToken" then
+        lbl = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("addToken requires label")
+        end
+        kind = match req.args.get(1) with
+            Some(s) then s
+            None then ctrl.defaultKind
+        end
+        tid = match req.args.get(2) with
+            Some(s) then s
+            None then ""
+        end
+        if not ctrl.addToken(tokenItem(tid, lbl, kind, true), "agent", req.source) then
+            return kit.agentError("token rejected (duplicate or cancelled): {lbl}")
+        end
+        return kit.agentOk(lbl)
+    end
+    if req.action == "removeToken" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("removeToken requires id or label")
+        end
+        if not ctrl.removeToken(target, "agent", req.source) then
+            return kit.agentError("token not removable or not found: {target}")
+        end
+        return kit.agentOk(target)
+    end
+    if req.action == "setInput" then
+        txt = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        ctrl.setInput(txt)
+        return kit.agentOk(txt)
+    end
+    if req.action == "clear" then
+        if not ctrl.clear(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("")
+    end
+    kit.agentError("unknown token input action: {req.action}")
+end
+
+fn registerTokenInputAgent(ctrl: TokenInputController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "token-input",
+        label: ctrl.label,
+        role: "group",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            labels: List<String> = []
+            for t in ctrl.peekTokens() do
+                labels = labels.push(t.label)
+            end
+            hl = match ctrl.highlightedTokenId.peek() with
+                Some(h) then h
+                None then ""
+            end
+            [
+                "tokens": labels.join(","),
+                "count": "{labels.len()}",
+                "input": ctrl.peekInput(),
+                "highlighted": hl,
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "addToken", description: "Add a token", paramNames: ["label", "kind"] },
+            kit.ActionSpec { name: "removeToken", description: "Remove a token by id or label", paramNames: ["id"] },
+            kit.ActionSpec { name: "setInput", description: "Set editable input text", paramNames: ["text"] },
+            kit.ActionSpec { name: "clear", description: "Clear all removable tokens and input", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performTokenInputAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Token, TokenRemove, Input
+-- ============================================================================
+
+export type TokenInputRootProps<c> = {
+    id: String = ""
+    name: String = ""
+    controller: Option<TokenInputController> = None
+    defaultTokens: List<TokenItem> = []
+    tokens: Option<ui.Signal<List<TokenItem>>> = None
+    controlledTokens: Option<() -> List<TokenItem>> = None
+    onTokensChange: Option<(List<TokenItem>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultInput: String = ""
+    allowDuplicates: Bool = false
+    defaultKind: String = "tag"
+    placeholder: String = ""
+    disabled: Bool = false
+    readOnly: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<TokenInputScope>) -> c ! e
+}
+
+export fn Root<c>(props: TokenInputRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effName = if props.name.len() > 0 then
+        props.name
+    else
+        match fieldOpt with
+            Some(fc) then fc.name
+            None then ""
+        end
+    end
+    linkedForm = match fieldOpt with
+        Some(fc) then
+            match fc.form with
+                Some(f) then Some(f)
+                None then if effName.len() > 0 then form.currentForm() else None end
+            end
+        None then if effName.len() > 0 then form.currentForm() else None end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then if fc.labelText.len() > 0 then fc.labelText else effName end
+            None then effName
+        end
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then existing.disabled.set(true) end
+            if props.readOnly then existing.readOnly.set(true) end
+            if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
+            if linkedForm.isSome() then existing.form = linkedForm end
+            existing
+        None then
+            c = tokenInputController {
+                id: props.id,
+                name: effName,
+                defaultTokens: props.defaultTokens,
+                tokens: props.tokens,
+                controlledTokens: props.controlledTokens,
+                onTokensChange: props.onTokensChange,
+                defaultInput: props.defaultInput,
+                allowDuplicates: props.allowDuplicates,
+                defaultKind: props.defaultKind,
+                placeholder: props.placeholder,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                label: effLabel,
+            }
+            c.form = linkedForm
+            c
+    end
+
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "token-input",
+        id: ctrl.id,
+        className: props.class,
+        role: "group",
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
+    }
+    scopeH = TokenInputScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerTokenInputAgent(ctrl)
+    res
+end
+
+export type TokenPartProps<c> = {
+    token: TokenItem
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Token<c>(props: TokenPartProps<c>) -> c ! {Ui, TokenInputScope | e}
+    ctrl = TokenInputScope.controller()
+    tid = "{ctrl.id}-tok-{props.token.id}"
+    buildAttrs = do
+        hl = ctrl.isHighlighted(props.token.id)
+        extra: List<(String, String)> = [
+            ("data-token-id", props.token.id),
+            ("data-kind", props.token.kind),
+        ]
+        if not props.token.removable then
+            extra = extra.push(("data-locked", ""))
+        end
+        kit.PartAttrs {
+            tag: "span",
+            slot: "token-input-token",
+            id: tid,
+            className: props.class,
+            highlighted: hl,
+            disabled: ctrl.disabled.get(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not ctrl.disabled.peek() then
+                ctrl.highlightedTokenId.set(Some(props.token.id))
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type TokenRemoveProps<c> = {
+    tokenId: String
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn TokenRemove<c>(props: TokenRemoveProps<c>) -> c ! {Ui, TokenInputScope | e}
+    ctrl = TokenInputScope.controller()
+    rid = "{ctrl.id}-tok-rem-{props.tokenId}"
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or ctrl.readOnly.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "token-input-token-remove",
+            id: rid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: Some(-1),
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.removeToken(props.tokenId, "remove-button", bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type TokenInputControlProps = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Input(props: TokenInputControlProps) ! {Ui, TokenInputScope}
+    ctrl = TokenInputScope.controller()
+    fieldOpt = field.currentField()
+    if props.ariaLabel.len() > 0 and ctrl.label.len() == 0 then
+        ctrl.label = props.ariaLabel
+    end
+    effId = if props.id.len() > 0 then
+        props.id
+    else
+        match fieldOpt with
+            Some(fc) then fc.controlId
+            None then ctrl.inputId
+        end
+    end
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or match fieldOpt with
+            Some(fc) then fc.disabled.get()
+            None then false
+        end
+        extra: List<(String, String)> = [("type", "text")]
+        if ctrl.placeholder.len() > 0 then
+            extra = extra.push(("placeholder", ctrl.placeholder))
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("readonly", ""))
+        end
+        kit.PartAttrs {
+            tag: "input",
+            slot: "token-input-control",
+            id: effId,
+            className: props.class,
+            role: "textbox",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end,
+            ariaDescribedBy: match fieldOpt with
+                Some(fc) then fc.describedBy()
+                None then ""
+            end,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: Some(do |txt: String|
+            ctrl.setInput(txt)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

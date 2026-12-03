@@ -1,0 +1,876 @@
+-- exp/ui/kit/number_input: 100% portable NumberInput primitive with lexical NumberInputScope,
+-- NumberFormatConfig (decimals, prefix, suffix, thousandsSep), min/max/step/largeStep/smallStep,
+-- ArrowUp/Down/Shift/Alt/PageUp/PageDown/Home/End keyboard stepping, clamp-on-blur,
+-- Scrubber drag support, FieldScope/FormScope wiring, and AgentBridge actions
+-- ("setValue", "increment", "decrement"). Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+import form = "./form"
+import field = "./field"
+
+export struct NumberFormatConfig
+    decimals: Int = 0
+    prefix: String = ""
+    suffix: String = ""
+    thousandsSep: String = ""
+end
+
+export fn defaultNumberFormat() -> NumberFormatConfig
+    NumberFormatConfig {
+        decimals: 0,
+        prefix: "",
+        suffix: "",
+        thousandsSep: "",
+    }
+end
+
+fn pow10Int(n: Int) -> Int
+    acc = 1
+    for _i in 0..n do
+        acc = acc * 10
+    end
+    acc
+end
+
+fn insertThousands(intStr: String, sep: String) -> String
+    if sep.len() == 0 or intStr.lenChars() <= 3 then
+        return intStr
+    end
+    n = intStr.lenChars()
+    out = ""
+    rem = n % 3
+    i = 0
+    while i < n do
+        if i > 0 and (i - rem) % 3 == 0 then
+            out = out ++ sep
+        end
+        out = out ++ intStr.slice(i, i + 1)
+        i = i + 1
+    end
+    out
+end
+
+fn zeroPadLeft(s: String, width: Int) -> String
+    cur = s
+    while cur.lenChars() < width do
+        cur = "0" ++ cur
+    end
+    cur
+end
+
+fn roundFloatToInt(x: Float) -> Int
+    s = "{x:.0}"
+    match s.toInt() with
+        Some(n) then n
+        None then 0
+    end
+end
+
+fn isFiniteFloat(v: Float) -> Bool
+    v == v and v != (1.0 / 0.0) and v != (-1.0 / 0.0)
+end
+
+export fn formatNumber(value: Float, cfg: NumberFormatConfig) -> String
+    dec = if cfg.decimals < 0 then 0 else if cfg.decimals > 6 then 6 else cfg.decimals end
+    scale = pow10Int(dec)
+    scaled = roundFloatToInt(value * scale.toFloat())
+    neg = scaled < 0
+    absScaled = if neg then -scaled else scaled end
+    intPart = absScaled / scale
+    fracPart = absScaled % scale
+    intStr = insertThousands("{intPart}", cfg.thousandsSep)
+    sign = if neg then "-" else "" end
+    body = if dec > 0 then
+        "{intStr}.{zeroPadLeft("{fracPart}", dec)}"
+    else
+        intStr
+    end
+    "{sign}{cfg.prefix}{body}{cfg.suffix}"
+end
+
+export fn parseNumber(raw: String, cfg: NumberFormatConfig) -> Option<Float>
+    s = raw.trim()
+    if s.len() == 0 then
+        return None
+    end
+    neg = false
+    if s.startsWith("-") then
+        neg = true
+        s = s.slice(1, s.lenChars()).trim()
+    else if s.startsWith("+") then
+        s = s.slice(1, s.lenChars()).trim()
+    end
+    if cfg.prefix.len() > 0 and s.startsWith(cfg.prefix) then
+        s = s.slice(cfg.prefix.lenChars(), s.lenChars()).trim()
+    end
+    if cfg.suffix.len() > 0 and s.endsWith(cfg.suffix) then
+        s = s.slice(0, s.lenChars() - cfg.suffix.lenChars()).trim()
+    end
+    if s.startsWith("-") then
+        neg = not neg
+        s = s.slice(1, s.lenChars()).trim()
+    end
+    if cfg.thousandsSep.len() > 0 then
+        s = s.replace(cfg.thousandsSep, "")
+    end
+    s = s.replace(" ", "")
+    if s.len() == 0 then
+        return None
+    end
+    match s.toFloat() with
+        Some(v) then
+            if isFiniteFloat(v) then
+                Some(if neg then -v else v end)
+            else
+                None
+            end
+        None then None
+    end
+end
+
+export type NumberInputConfig = {
+    id: String = ""
+    name: String = ""
+    defaultValue: Option<Float> = None
+    value: Option<ui.Signal<Option<Float>>> = None
+    controlledValue: Option<() -> Option<Float>> = None
+    onValueChange: Option<(Option<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    min: Option<Float> = None
+    max: Option<Float> = None
+    step: Float = 1.0
+    largeStep: Float = 10.0
+    smallStep: Float = 0.1
+    clampOnBlur: Bool = true
+    format: NumberFormatConfig = defaultNumberFormat()
+    placeholder: String = ""
+    disabled: Bool = false
+    readOnly: Bool = false
+    label: String = ""
+}
+
+export struct NumberInputController
+    id: String
+    inputId: String
+    name: String
+    valueState: kit.ControlledOption<Float>
+    inputText: ui.Signal<String>
+    min: Option<Float>
+    max: Option<Float>
+    step: Float
+    largeStep: Float
+    smallStep: Float
+    clampOnBlur: Bool
+    format: NumberFormatConfig
+    placeholder: String
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    scrubbing: ui.Signal<Bool>
+    mut label: String
+    mut form: Option<form.FormController>
+end
+
+fn clampFloatOpt(v: Float, lo: Option<Float>, hi: Option<Float>) -> Float
+    res = v
+    match lo with
+        Some(mn) then
+            if res < mn then res = mn end
+        None then ()
+    end
+    match hi with
+        Some(mx) then
+            if res > mx then res = mx end
+        None then ()
+    end
+    res
+end
+
+export fn numberInputController(cfg: NumberInputConfig) -> NumberInputController
+    nid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("number-input") end
+    st = kit.controlledOption(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    initText = match st.peek() with
+        Some(v) then formatNumber(v, cfg.format)
+        None then ""
+    end
+    effStep = if cfg.step > 0.0 then cfg.step else 1.0 end
+    effLarge = if cfg.largeStep > 0.0 then cfg.largeStep else effStep * 10.0 end
+    effSmall = if cfg.smallStep > 0.0 then cfg.smallStep else effStep / 10.0 end
+    NumberInputController {
+        id: nid,
+        inputId: "{nid}-input",
+        name: cfg.name,
+        valueState: st,
+        inputText: ui.signal(initText),
+        min: cfg.min,
+        max: cfg.max,
+        step: effStep,
+        largeStep: effLarge,
+        smallStep: effSmall,
+        clampOnBlur: cfg.clampOnBlur,
+        format: cfg.format,
+        placeholder: cfg.placeholder,
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        scrubbing: ui.signal(false),
+        label: cfg.label,
+        form: None,
+    }
+end
+
+export fn NumberInputController.getValue(self) -> Option<Float>
+    self.valueState.get()
+end
+
+export fn NumberInputController.peekValue(self) -> Option<Float>
+    self.valueState.peek()
+end
+
+export fn NumberInputController.formattedValue(self) -> String
+    match self.valueState.get() with
+        Some(v) then formatNumber(v, self.format)
+        None then ""
+    end
+end
+
+export fn NumberInputController.clampValue(self, v: Float) -> Float
+    clampFloatOpt(v, self.min, self.max)
+end
+
+export fn NumberInputController.canIncrement(self) -> Bool
+    if self.disabled.get() or self.readOnly.get() then
+        return false
+    end
+    match (self.valueState.get(), self.max) with
+        (Some(v), Some(mx)) then v < mx
+        _ then true
+    end
+end
+
+export fn NumberInputController.canDecrement(self) -> Bool
+    if self.disabled.get() or self.readOnly.get() then
+        return false
+    end
+    match (self.valueState.get(), self.min) with
+        (Some(v), Some(mn)) then v > mn
+        _ then true
+    end
+end
+
+export fn NumberInputController.setValue(
+    self,
+    next: Option<Float>,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    clamped = match next with
+        Some(v) then Some(self.clampValue(v))
+        None then None
+    end
+    if not self.valueState.request(clamped, reason, source) then
+        return false
+    end
+    nowVal = self.valueState.peek()
+    formatted = match nowVal with
+        Some(v) then formatNumber(v, self.format)
+        None then ""
+    end
+    self.inputText.set(formatted)
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                f.setField(self.name, match nowVal with
+                    Some(v) then "{v}"
+                    None then ""
+                end)
+            end
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "valueChange", formatted)
+    true
+end
+
+export fn NumberInputController.stepBy(
+    self,
+    delta: Float,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    base = match self.valueState.peek() with
+        Some(v) then v
+        None then
+            match self.min with
+                Some(mn) then mn
+                None then 0.0
+            end
+    end
+    self.setValue(Some(base + delta), reason, source)
+end
+
+export fn NumberInputController.increment(self, source: bt.InputSource) -> Bool
+    self.stepBy(self.step, "increment", source)
+end
+
+export fn NumberInputController.decrement(self, source: bt.InputSource) -> Bool
+    self.stepBy(-self.step, "decrement", source)
+end
+
+export fn NumberInputController.incrementLarge(self, source: bt.InputSource) -> Bool
+    self.stepBy(self.largeStep, "increment-large", source)
+end
+
+export fn NumberInputController.decrementLarge(self, source: bt.InputSource) -> Bool
+    self.stepBy(-self.largeStep, "decrement-large", source)
+end
+
+export fn NumberInputController.setInputText(self, raw: String)
+    if self.disabled.peek() or self.readOnly.peek() then
+        return ()
+    end
+    self.inputText.set(raw)
+    if raw.trim().len() == 0 then
+        _ = self.setValue(None, "input-change", bt.InputSource.Keyboard)
+        return ()
+    end
+    match parseNumber(raw, self.format) with
+        Some(parsed) then
+            inBounds = match self.min with
+                Some(mn) then parsed >= mn
+                None then true
+            end and match self.max with
+                Some(mx) then parsed <= mx
+                None then true
+            end
+            if inBounds then
+                _ = self.valueState.request(Some(parsed), "input-change", bt.InputSource.Keyboard)
+            end
+        None then ()
+    end
+end
+
+export fn NumberInputController.commitInput(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    raw = self.inputText.peek()
+    if raw.trim().len() == 0 then
+        return self.setValue(None, "blur-commit", source)
+    end
+    match parseNumber(raw, self.format) with
+        Some(parsed) then
+            target = if self.clampOnBlur then self.clampValue(parsed) else parsed end
+            if not self.valueState.request(Some(target), "blur-commit", source) then
+                return false
+            end
+            nowVal = self.valueState.peek()
+            self.inputText.set(match nowVal with
+                Some(v) then formatNumber(v, self.format)
+                None then ""
+            end)
+            match self.form with
+                Some(f) then
+                    if self.name.len() > 0 then
+                        f.setField(self.name, match nowVal with
+                            Some(v) then "{v}"
+                            None then ""
+                        end)
+                    end
+                None then ()
+            end
+            true
+        None then
+            -- Revert invalid draft text to formatted current value
+            self.inputText.set(match self.valueState.peek() with
+                Some(v) then formatNumber(v, self.format)
+                None then ""
+            end)
+            false
+    end
+end
+
+export fn NumberInputController.blur(self) -> Bool
+    self.commitInput(bt.InputSource.Programmatic)
+end
+
+export fn NumberInputController.scrubDelta(
+    self,
+    deltaPx: Float,
+    pixelsPerStep: Float,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    pxStep = if pixelsPerStep > 0.0 then pixelsPerStep else 4.0 end
+    steps = roundFloatToInt(deltaPx / pxStep).toFloat()
+    if steps == 0.0 then
+        return false
+    end
+    self.stepBy(steps * self.step, "scrub", source)
+end
+
+export fn NumberInputController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if ev.ctrl or ev.meta then
+        return false
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        delta = if ev.shift then self.largeStep else if ev.alt then self.smallStep else self.step end
+        return self.stepBy(delta, "step-key", bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        delta = if ev.shift then self.largeStep else if ev.alt then self.smallStep else self.step end
+        return self.stepBy(-delta, "step-key", bt.InputSource.Keyboard)
+    end
+    if ev.key == "PageUp" then
+        ev.preventDefault()
+        return self.stepBy(self.largeStep, "step-key", bt.InputSource.Keyboard)
+    end
+    if ev.key == "PageDown" then
+        ev.preventDefault()
+        return self.stepBy(-self.largeStep, "step-key", bt.InputSource.Keyboard)
+    end
+    if ev.key == "Home" then
+        match self.min with
+            Some(mn) then
+                ev.preventDefault()
+                return self.setValue(Some(mn), "step-key", bt.InputSource.Keyboard)
+            None then return false
+        end
+    end
+    if ev.key == "End" then
+        match self.max with
+            Some(mx) then
+                ev.preventDefault()
+                return self.setValue(Some(mx), "step-key", bt.InputSource.Keyboard)
+            None then return false
+        end
+    end
+    if ev.key == "Enter" then
+        ev.preventDefault()
+        return self.commitInput(bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical NumberInputScope Effect
+-- ============================================================================
+
+export effect NumberInputScope
+    controller() -> NumberInputController
+end
+
+handler NumberInputScopeHandler(ctrl: NumberInputController): NumberInputScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: NumberInputController) -> Handler<NumberInputScope>
+    NumberInputScopeHandler(ctrl)
+end
+
+fn performNumberInputAction(ctrl: NumberInputController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("number input is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("number input is readOnly")
+    end
+    if req.action == "setValue" then
+        raw = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if raw.trim().len() == 0 then
+            if not ctrl.setValue(None, "agent", req.source) then
+                return kit.agentCancelled()
+            end
+            return kit.agentOk("")
+        end
+        parsed = match parseNumber(raw, ctrl.format) with
+            Some(v) then v
+            None then return kit.agentError("invalid number: {raw}")
+        end
+        if not ctrl.setValue(Some(parsed), "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.formattedValue())
+    end
+    if req.action == "increment" then
+        if not ctrl.increment(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.formattedValue())
+    end
+    if req.action == "decrement" then
+        if not ctrl.decrement(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.formattedValue())
+    end
+    kit.agentError("unknown number input action: {req.action}")
+end
+
+fn registerNumberInputAgent(ctrl: NumberInputController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "number-input",
+        label: ctrl.label,
+        role: "spinbutton",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            valStr = match ctrl.peekValue() with
+                Some(v) then "{v}"
+                None then ""
+            end
+            [
+                "value": valStr,
+                "formatted": match ctrl.peekValue() with
+                    Some(v) then formatNumber(v, ctrl.format)
+                    None then ""
+                end,
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setValue", description: "Set numeric value", paramNames: ["value"] },
+            kit.ActionSpec { name: "increment", description: "Increment by step", paramNames: [] },
+            kit.ActionSpec { name: "decrement", description: "Decrement by step", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performNumberInputAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Input, Increment, Decrement, Scrubber
+-- ============================================================================
+
+export type NumberInputRootProps<c> = {
+    id: String = ""
+    name: String = ""
+    controller: Option<NumberInputController> = None
+    defaultValue: Option<Float> = None
+    value: Option<ui.Signal<Option<Float>>> = None
+    controlledValue: Option<() -> Option<Float>> = None
+    onValueChange: Option<(Option<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    min: Option<Float> = None
+    max: Option<Float> = None
+    step: Float = 1.0
+    largeStep: Float = 10.0
+    smallStep: Float = 0.1
+    clampOnBlur: Bool = true
+    format: NumberFormatConfig = defaultNumberFormat()
+    placeholder: String = ""
+    disabled: Bool = false
+    readOnly: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<NumberInputScope>) -> c ! e
+}
+
+export fn Root<c>(props: NumberInputRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effName = if props.name.len() > 0 then
+        props.name
+    else
+        match fieldOpt with
+            Some(fc) then fc.name
+            None then ""
+        end
+    end
+    linkedForm = match fieldOpt with
+        Some(fc) then
+            match fc.form with
+                Some(f) then Some(f)
+                None then if effName.len() > 0 then form.currentForm() else None end
+            end
+        None then if effName.len() > 0 then form.currentForm() else None end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then if fc.labelText.len() > 0 then fc.labelText else effName end
+            None then effName
+        end
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then existing.disabled.set(true) end
+            if props.readOnly then existing.readOnly.set(true) end
+            if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
+            if linkedForm.isSome() then existing.form = linkedForm end
+            existing
+        None then
+            c = numberInputController {
+                id: props.id,
+                name: effName,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                min: props.min,
+                max: props.max,
+                step: props.step,
+                largeStep: props.largeStep,
+                smallStep: props.smallStep,
+                clampOnBlur: props.clampOnBlur,
+                format: props.format,
+                placeholder: props.placeholder,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                label: effLabel,
+            }
+            c.form = linkedForm
+            c
+    end
+
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "number-input",
+        id: ctrl.id,
+        className: props.class,
+        role: "group",
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
+    }
+    scopeH = NumberInputScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerNumberInputAgent(ctrl)
+    res
+end
+
+export type NumberInputControlProps = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Input(props: NumberInputControlProps) ! {Ui, NumberInputScope}
+    ctrl = NumberInputScope.controller()
+    fieldOpt = field.currentField()
+    if props.ariaLabel.len() > 0 and ctrl.label.len() == 0 then
+        ctrl.label = props.ariaLabel
+    end
+    effId = if props.id.len() > 0 then
+        props.id
+    else
+        match fieldOpt with
+            Some(fc) then fc.controlId
+            None then ctrl.inputId
+        end
+    end
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or match fieldOpt with
+            Some(fc) then fc.disabled.get()
+            None then false
+        end
+        lblBy = match fieldOpt with
+            Some(fc) then if fc.hasLabel then fc.labelId else "" end
+            None then ""
+        end
+        descBy = match fieldOpt with
+            Some(fc) then fc.describedBy()
+            None then ""
+        end
+        extra: List<(String, String)> = [("inputmode", "decimal"), ("autocomplete", "off")]
+        match ctrl.valueState.get() with
+            Some(v) then
+                extra = extra.push(("aria-valuenow", "{v}"))
+                extra = extra.push(("aria-valuetext", formatNumber(v, ctrl.format)))
+            None then ()
+        end
+        match ctrl.min with
+            Some(mn) then extra = extra.push(("aria-valuemin", "{mn}"))
+            None then ()
+        end
+        match ctrl.max with
+            Some(mx) then extra = extra.push(("aria-valuemax", "{mx}"))
+            None then ()
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("readonly", ""))
+            extra = extra.push(("data-readonly", ""))
+        end
+        if ctrl.placeholder.len() > 0 then
+            extra = extra.push(("placeholder", ctrl.placeholder))
+        end
+        match fieldOpt with
+            Some(fc) then
+                if fc.isInvalid() then
+                    extra = extra.push(("aria-invalid", "true"))
+                    extra = extra.push(("data-invalid", ""))
+                end
+                if fc.required.get() then
+                    extra = extra.push(("aria-required", "true"))
+                end
+            None then ()
+        end
+        kit.PartAttrs {
+            tag: "input",
+            slot: "number-input-control",
+            id: effId,
+            className: props.class,
+            role: "spinbutton",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: Some(do |raw: String|
+            ctrl.setInputText(raw)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type NumberInputButtonProps<c> = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Increment<c>(props: NumberInputButtonProps<c>) -> c ! {Ui, NumberInputScope | e}
+    ctrl = NumberInputScope.controller()
+    bid = if props.id.len() > 0 then props.id else "{ctrl.id}-inc" end
+    buildAttrs = do
+        isDis = not ctrl.canIncrement()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "number-input-increment",
+            id: bid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: Some(-1),
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.increment(bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export fn Decrement<c>(props: NumberInputButtonProps<c>) -> c ! {Ui, NumberInputScope | e}
+    ctrl = NumberInputScope.controller()
+    bid = if props.id.len() > 0 then props.id else "{ctrl.id}-dec" end
+    buildAttrs = do
+        isDis = not ctrl.canDecrement()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "number-input-decrement",
+            id: bid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: Some(-1),
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.decrement(bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type ScrubberProps<c> = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Scrubber<c>(props: ScrubberProps<c>) -> c ! {Ui, NumberInputScope | e}
+    ctrl = NumberInputScope.controller()
+    sid = if props.id.len() > 0 then props.id else "{ctrl.id}-scrubber" end
+    buildAttrs = do
+        extra: List<(String, String)> = []
+        if ctrl.scrubbing.get() then
+            extra = extra.push(("data-scrubbing", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "number-input-scrubber",
+            id: sid,
+            className: props.class,
+            ariaLabel: props.ariaLabel,
+            disabled: ctrl.disabled.get(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end

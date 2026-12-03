@@ -475,6 +475,15 @@ rel_path_is_clean :: proc(rel: string) -> bool {
 	return true
 }
 
+@(private = "file")
+strip_leading_dot_slash :: proc(p: string) -> string {
+	res := p
+	for strings.has_prefix(res, "./") {
+		res = res[2:]
+	}
+	return res
+}
+
 check_read_file_policy :: proc(
 	pol: ^Project_Policy,
 	module_name: string,
@@ -484,7 +493,8 @@ check_read_file_policy :: proc(
 	if pol == nil || pol.safe_mode || len(pol.workspace_root) == 0 {
 		return "", .Denied
 	}
-	if !rel_path_is_clean(rel_path) {
+	clean_rel := strip_leading_dot_slash(rel_path)
+	if !rel_path_is_clean(clean_rel) {
 		return "", .Denied
 	}
 	perms, ok := lookup_pkg_perms(pol, module_name)
@@ -493,7 +503,7 @@ check_read_file_policy :: proc(
 	}
 	matched := false
 	for g in perms.read_files_globs {
-		if glob_match(g, rel_path) {
+		if glob_match(strip_leading_dot_slash(g), clean_rel) {
 			matched = true
 			break
 		}
@@ -508,7 +518,7 @@ check_read_file_policy :: proc(
 		if rerr != nil {
 			return "", .Denied
 		}
-		joined := strings.concatenate({root_abs, "/", rel_path}, alloc)
+		joined := strings.concatenate({root_abs, "/", clean_rel}, alloc)
 		file_abs, ferr := os.get_absolute_path(joined, alloc)
 		if ferr != nil {
 			return "", .Not_Found

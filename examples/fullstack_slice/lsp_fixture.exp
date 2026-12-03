@@ -1,0 +1,25 @@
+-- lsp_fixture.exp: Intentional diagnostic fixture for live `exp lsp` verification.
+-- Verifies live LSP macro diagnostics catch:
+--   1. schema/max-len (ProjectCreate.name > 40 chars)
+--   2. schema/pattern (ProjectSlug violates ^[a-z0-9-]{3,40}$)
+--   3. workerd/unknown-binding (undeclared binding against wrangler.jsonc)
+
+import cf = "exp/runtime/workerd"
+import schema = "exp/schema"
+import shared = "./shared"
+
+#cf.env(wrangler: "wrangler.jsonc")
+export struct BadEnv
+    db: cf.D1
+    missingKv: cf.KV
+end
+
+export fn badProjectCreate() -> shared.ProjectCreate
+    shared.ProjectCreate {
+        name: "This project name is intentionally way longer than forty characters",
+        slug: shared.ProjectSlug("BAD SLUG!"),
+        region: "iad",
+        autoDeploy: true,
+        webhookSecret: schema.Secret.wrap("whsec_valid_secret_1234"),
+    }
+end

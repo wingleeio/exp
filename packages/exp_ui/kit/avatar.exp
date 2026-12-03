@@ -1,0 +1,330 @@
+-- exp/ui/kit/avatar: 100% portable Avatar primitive with lexical AvatarScope,
+-- ImageLoadStatus (Idle | Loading | Loaded | Error), Fallback display while loading or
+-- on error, and optional delayMs via TimerHost to prevent fallback flash on fast loads.
+-- Never fabricates fake alt text! Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import "../behaviors/hosts"
+import kit = "./common"
+
+export enum ImageLoadStatus
+    Idle
+    Loading
+    Loaded
+    Error
+end
+
+export fn imageLoadStatusName(s: ImageLoadStatus) -> String
+    match s with
+        ImageLoadStatus.Idle then "idle"
+        ImageLoadStatus.Loading then "loading"
+        ImageLoadStatus.Loaded then "loaded"
+        ImageLoadStatus.Error then "error"
+    end
+end
+
+export type AvatarConfig = {
+    id: String = ""
+    src: String = ""
+    delayMs: Int = 0
+    onStatusChange: Option<(ImageLoadStatus) -> Unit> = None
+    label: String = ""
+}
+
+export struct AvatarController
+    id: String
+    src: ui.Signal<String>
+    status: ui.Signal<ImageLoadStatus>
+    fallbackReady: ui.Signal<Bool>
+    delayMs: Int
+    mut generation: Int
+    mut cancelDelay: Option<() -> Unit>
+    mut onStatusChange: Option<(ImageLoadStatus) -> Unit>
+    mut label: String
+end
+
+export fn avatarController(cfg: AvatarConfig) -> AvatarController
+    aid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("avatar") end
+    initStatus = if cfg.src.len() > 0 then ImageLoadStatus.Loading else ImageLoadStatus.Idle end
+    initDelay = if cfg.delayMs > 0 then cfg.delayMs else 0 end
+    AvatarController {
+        id: aid,
+        src: ui.signal(cfg.src),
+        status: ui.signal(initStatus),
+        fallbackReady: ui.signal(initDelay == 0),
+        delayMs: initDelay,
+        generation: 0,
+        cancelDelay: None,
+        onStatusChange: cfg.onStatusChange,
+        label: cfg.label,
+    }
+end
+
+fn cancelPendingAvatarTimer(ctrl: AvatarController)
+    match ctrl.cancelDelay with
+        Some(cancel) then
+            ctrl.cancelDelay = None
+            cancel()
+        None then ()
+    end
+end
+
+fn notifyAvatarStatus(ctrl: AvatarController, next: ImageLoadStatus)
+    match ctrl.onStatusChange with
+        Some(cb) then cb(next)
+        None then ()
+    end
+end
+
+export fn AvatarController.loadStatus(self) -> ImageLoadStatus
+    self.status.get()
+end
+
+export fn AvatarController.shouldShowImage(self) -> Bool
+    self.status.get() == ImageLoadStatus.Loaded and self.src.get().len() > 0
+end
+
+export fn AvatarController.shouldShowFallback(self) -> Bool
+    self.status.get() != ImageLoadStatus.Loaded and self.fallbackReady.get()
+end
+
+export fn AvatarController.beginLoad(self, nextSrc: String) ! {TimerHost}
+    cancelPendingAvatarTimer(self)
+    self.generation = self.generation + 1
+    gen = self.generation
+    self.src.set(nextSrc)
+    if nextSrc.len() == 0 then
+        self.status.set(ImageLoadStatus.Idle)
+        self.fallbackReady.set(true)
+        notifyAvatarStatus(self, ImageLoadStatus.Idle)
+        return ()
+    end
+    self.status.set(ImageLoadStatus.Loading)
+    notifyAvatarStatus(self, ImageLoadStatus.Loading)
+    if self.delayMs > 0 then
+        self.fallbackReady.set(false)
+        cancel = TimerHost.scheduleMs(self.delayMs, do
+            if self.generation == gen and self.status.peek() != ImageLoadStatus.Loaded then
+                self.cancelDelay = None
+                self.fallbackReady.set(true)
+            end
+        end)
+        self.cancelDelay = Some(cancel)
+    else
+        self.fallbackReady.set(true)
+    end
+end
+
+export fn AvatarController.markLoaded(self)
+    cancelPendingAvatarTimer(self)
+    self.generation = self.generation + 1
+    self.status.set(ImageLoadStatus.Loaded)
+    self.fallbackReady.set(false)
+    notifyAvatarStatus(self, ImageLoadStatus.Loaded)
+end
+
+export fn AvatarController.markError(self)
+    cancelPendingAvatarTimer(self)
+    self.generation = self.generation + 1
+    self.status.set(ImageLoadStatus.Error)
+    self.fallbackReady.set(true)
+    notifyAvatarStatus(self, ImageLoadStatus.Error)
+end
+
+export fn AvatarController.reset(self)
+    cancelPendingAvatarTimer(self)
+    self.generation = self.generation + 1
+    self.status.set(ImageLoadStatus.Idle)
+    self.fallbackReady.set(self.delayMs == 0)
+    notifyAvatarStatus(self, ImageLoadStatus.Idle)
+end
+
+export fn AvatarController.dispose(self)
+    cancelPendingAvatarTimer(self)
+    self.generation = self.generation + 1
+end
+
+-- ============================================================================
+-- Lexical AvatarScope Effect
+-- ============================================================================
+
+export effect AvatarScope
+    controller() -> AvatarController
+end
+
+handler AvatarScopeHandler(ctrl: AvatarController): AvatarScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: AvatarController) -> Handler<AvatarScope>
+    AvatarScopeHandler(ctrl)
+end
+
+fn scheduleFallbackDelayWithActiveHost(ctrl: AvatarController, delayMs: Int)
+    if delayMs <= 0 then
+        ctrl.fallbackReady.set(true)
+        return ()
+    end
+    if ctrl.status.peek() == ImageLoadStatus.Loaded then
+        return ()
+    end
+    cancelPendingAvatarTimer(ctrl)
+    ctrl.generation = ctrl.generation + 1
+    gen = ctrl.generation
+    ctrl.fallbackReady.set(false)
+    use handle kit.activeTimerHost()
+    cancel = TimerHost.scheduleMs(delayMs, do
+        if ctrl.generation == gen and ctrl.status.peek() != ImageLoadStatus.Loaded then
+            ctrl.cancelDelay = None
+            ctrl.fallbackReady.set(true)
+        end
+    end)
+    ctrl.cancelDelay = Some(cancel)
+end
+
+-- ============================================================================
+-- Parts: Root, Image, Fallback
+-- ============================================================================
+
+export type AvatarRootProps<c> = {
+    id: String = ""
+    controller: Option<AvatarController> = None
+    src: String = ""
+    delayMs: Int = 0
+    onStatusChange: Option<(ImageLoadStatus) -> Unit> = None
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<AvatarScope>) -> c ! e
+}
+
+export fn Root<c>(props: AvatarRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.onStatusChange.isSome() then existing.onStatusChange = props.onStatusChange end
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            avatarController {
+                id: props.id,
+                src: props.src,
+                delayMs: props.delayMs,
+                onStatusChange: props.onStatusChange,
+                label: props.ariaLabel,
+            }
+    end
+
+    buildAttrs = do
+        stStr = imageLoadStatusName(ctrl.loadStatus())
+        kit.PartAttrs {
+            tag: "span",
+            slot: "avatar",
+            id: ctrl.id,
+            className: props.class,
+            ariaLabel: props.ariaLabel,
+            testId: props.testId,
+            extraAttrs: [("data-loading-status", stStr)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    scopeH = AvatarScopeHandler(ctrl)
+    kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+end
+
+export type AvatarImageProps = {
+    src: String = ""
+    alt: String = ""
+    decorative: Bool = false
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Image(props: AvatarImageProps) ! {Ui, AvatarScope}
+    ctrl = AvatarScope.controller()
+    if props.src.len() > 0 and ctrl.src.peek() != props.src then
+        ctrl.src.set(props.src)
+        if ctrl.status.peek() == ImageLoadStatus.Idle then
+            ctrl.status.set(ImageLoadStatus.Loading)
+        end
+    end
+    buildAttrs = do
+        stStr = imageLoadStatusName(ctrl.loadStatus())
+        effSrc = if props.src.len() > 0 then props.src else ctrl.src.get() end
+        extra: List<(String, String)> = [
+            ("data-loading-status", stStr),
+            ("alt", if props.decorative then "" else props.alt end),
+        ]
+        if effSrc.len() > 0 then
+            extra = extra.push(("src", effSrc))
+        end
+        kit.PartAttrs {
+            tag: "img",
+            slot: "avatar-image",
+            id: "{ctrl.id}-image",
+            className: props.class,
+            role: if props.decorative then "presentation" else "" end,
+            ariaHidden: props.decorative,
+            hidden: not ctrl.shouldShowImage(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type AvatarFallbackProps<c> = {
+    delayMs: Int = -1
+    class: String = ""
+    ariaHidden: Bool = false
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Fallback<c>(props: AvatarFallbackProps<c>) ! {Ui, AvatarScope | e}
+    ctrl = AvatarScope.controller()
+    effDelay = if props.delayMs >= 0 then props.delayMs else ctrl.delayMs end
+    if effDelay > 0 and ctrl.cancelDelay.isNone() and not ctrl.fallbackReady.peek() and ctrl.status.peek() != ImageLoadStatus.Loaded then
+        scheduleFallbackDelayWithActiveHost(ctrl, effDelay)
+    end
+    buildAttrs = do
+        stStr = imageLoadStatusName(ctrl.loadStatus())
+        kit.PartAttrs {
+            tag: "span",
+            slot: "avatar-fallback",
+            id: "{ctrl.id}-fallback",
+            className: props.class,
+            ariaHidden: props.ariaHidden,
+            hidden: not ctrl.shouldShowFallback(),
+            testId: props.testId,
+            extraAttrs: [("data-loading-status", stStr)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end

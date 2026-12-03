@@ -14,6 +14,18 @@ entry_ui_component :: proc "contextless" (req_ptr, req_len, out_len_ptr: u32) ->
 	return m.wasm_dispatch_entry(req_ptr, req_len, out_len_ptr, handle_ui_component)
 }
 
+@(export, link_name = "ui_kit_validate")
+entry_ui_kit_validate :: proc "contextless" (req_ptr, req_len, out_len_ptr: u32) -> u32 {
+	return m.wasm_dispatch_entry(req_ptr, req_len, out_len_ptr, handle_ui_kit_validate)
+}
+
+handle_ui_kit_validate :: proc(ctx: ^m.Context) {
+	if ctx.phase != .Semantic_Validate {
+		return
+	}
+	validate_module_kit_a11y(ctx, ctx.target_node)
+}
+
 handle_ui_component :: proc(ctx: ^m.Context) {
 	fv, ok := m.ast_fn_decl(ctx, ctx.target_node)
 	if !ok {

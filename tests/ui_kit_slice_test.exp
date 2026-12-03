@@ -1,0 +1,766 @@
+-- Comprehensive T0 test suite for Phase B4:
+-- 10 Core Portable UI Kit Primitives (Button, Toggle/ToggleGroup, Label, Field, Input,
+-- Form, Dialog, Select, OverlayHost, Toast), Semantic AgentBridge, and Headless Test Kit.
+
+import ui = "exp/ui"
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import kit = "exp/ui/kit/common"
+import label = "exp/ui/kit/label"
+import button = "exp/ui/kit/button"
+import toggle = "exp/ui/kit/toggle"
+import toast = "exp/ui/kit/toast"
+import overlays = "exp/ui/kit/overlays"
+import form = "exp/ui/kit/form"
+import field = "exp/ui/kit/field"
+import input = "exp/ui/kit/input"
+import dialog = "exp/ui/kit/dialog"
+import select = "exp/ui/kit/select"
+import ag = "exp/ui/agent"
+import testing = "exp/ui/testing"
+
+enum ServerAuthError
+    EmailTaken(String)
+end
+
+fn mockRegisterAccount(vals: Map<String, String>) -> Unit ! {Fail<ServerAuthError>}
+    email = match vals.get("email") with
+        Some(v) then v
+        None then ""
+    end
+    if email == "taken@example.com" then
+        fail(ServerAuthError.EmailTaken("Email is already registered"))
+    end
+    ()
+end
+
+test("1a. Toggle: controlled/uncontrolled, Space/Enter, aria-pressed, and details.cancel()") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    cancelToggle = Ref.new(false)
+    controlledSig = ui.signal(false)
+    uncontrolledCtrl = toggle.toggleController { id: "tog-mute", defaultPressed: false }
+    guardedCtrl = toggle.toggleController {
+        id: "tog-pin",
+        pressed: Some(controlledSig),
+        onPressedChange: Some(do |_next: Bool, details: bt.ChangeDetails<String>|
+            if cancelToggle.get() then details.cancel() end
+        end),
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        toggle.Root { controller: Some(uncontrolledCtrl), children: do Ui.emitText("Mute") end }
+        toggle.Root { controller: Some(guardedCtrl), children: do Ui.emitText("Pin") end }
+    end)
+
+    session.assertAria("Mute", "aria-pressed", "false")
+    assert(session.clickByLabel("Mute"))
+    assert(uncontrolledCtrl.isPressed())
+    session.assertAria("Mute", "aria-pressed", "true")
+    session.assertAria("Mute", "data-pressed", "")
+
+    assert(session.focusById("tog-mute"))
+    assert(session.pressKey(" "))
+    assert(not uncontrolledCtrl.isPressed())
+    session.assertAria("Mute", "aria-pressed", "false")
+    assert(session.pressKey("Enter"))
+    assert(uncontrolledCtrl.isPressed())
+
+    -- details.cancel() blocks user click & agent action
+    cancelToggle.set(true)
+    assert(session.clickByLabel("Pin"))
+    assert(not controlledSig.get())
+    cancelRes = session.act([{ ref: "tog-pin", action: "setPressed", args: ["true"] }])
+    assert(not cancelRes.ok)
+    assert(cancelRes.results[0].cancelled)
+    assert(not controlledSig.get())
+
+    cancelToggle.set(false)
+    okRes = session.act([{ ref: "tog-pin", action: "setPressed", args: ["true"] }])
+    assert(okRes.ok)
+    assert(controlledSig.get())
+end
+
+test("1b. ToggleGroup: single/multiple selection and RovingFocus disabled skipping") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    singleGroup = toggle.toggleGroupController {
+        id: "align-group",
+        mode: toggle.ToggleGroupMode.Single,
+        defaultValue: ["left"],
+        orientation: bt.Orientation.Horizontal,
+    }
+    multiGroup = toggle.toggleGroupController {
+        id: "fmt-group",
+        mode: toggle.ToggleGroupMode.Multiple,
+        defaultValue: ["bold"],
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        toggle.ToggleGroup {
+            controller: Some(singleGroup),
+            ariaLabel: "Text alignment",
+            children: do
+                toggle.Root { id: "al-left", value: "left", children: do Ui.emitText("Left") end }
+                toggle.Root { id: "al-mid", value: "center", disabled: true, children: do Ui.emitText("Center") end }
+                toggle.Root { id: "al-right", value: "right", children: do Ui.emitText("Right") end }
+            end,
+        }
+        toggle.ToggleGroup {
+            controller: Some(multiGroup),
+            ariaLabel: "Formatting",
+            children: do
+                toggle.Root { id: "fmt-b", value: "bold", children: do Ui.emitText("Bold") end }
+                toggle.Root { id: "fmt-i", value: "italic", children: do Ui.emitText("Italic") end }
+            end,
+        }
+    end)
+
+    assertEq(singleGroup.values(), ["left"])
+    session.assertAria("al-left", "tabindex", "0")
+    session.assertAria("al-mid", "tabindex", "-1")
+    session.assertAria("al-right", "tabindex", "-1")
+    assert(session.focusById("al-left"))
+    assert(session.pressKey("ArrowRight"))
+    session.assertFocused("al-right")
+    assert(session.pressKey(" "))
+    assertEq(singleGroup.values(), ["right"])
+
+    assert(session.clickByLabel("Italic"))
+    assertEq(multiGroup.values(), ["bold", "italic"])
+    assert(session.clickByLabel("Bold"))
+    assertEq(multiGroup.values(), ["italic"])
+end
+
+test("2a. Dialog: FocusScope Tab trap, detached payload, PresenceMachine, and top-layer inert") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    dlg: dialog.DialogController<String, Bool> = dialog.dialogController {
+        id: "confirm-dlg",
+        modal: true,
+        dismissible: true,
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        dialog.DetachedTrigger {
+            id: "ext-delete-trigger",
+            controller: dlg,
+            payload: Some("project-alpha"),
+            children: do Ui.emitText("Delete Project") end,
+        }
+        dialog.Root {
+            controller: Some(dlg),
+            children: do |dlgScope|
+                use handle dlgScope
+                dialog.Backdrop {}
+                dialog.Content {
+                    children: do
+                        dialog.Title { children: do Ui.emitText("Delete item?") end }
+                        dialog.Description { children: do Ui.emitText("This action cannot be undone.") end }
+                        input.Root { id: "confirm-input", ariaLabel: "Confirmation text" }
+                        button.Root { id: "confirm-ok", children: do Ui.emitText("Confirm") end }
+                        dialog.Close { id: "confirm-cancel", children: do Ui.emitText("Cancel") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(not dlg.isOpen())
+    assert(session.clickByLabel("Delete Project"))
+    assert(dlg.isOpen())
+    assertEq(dlg.payload.get(), Some("project-alpha"))
+    assert(session.isModalPresented("confirm-dlg-content"))
+    assert(session.isInertOutside("confirm-dlg"))
+    session.assertAria("confirm-dlg-content", "role", "dialog")
+    session.assertAria("confirm-dlg-content", "aria-modal", "true")
+    session.assertAria("confirm-dlg-content", "aria-labelledby", "confirm-dlg-title")
+    session.assertAria("confirm-dlg-content", "aria-describedby", "confirm-dlg-description")
+    session.assertAria("confirm-dlg-content", "data-starting-style", "")
+    _ = session.flushFrames()
+    assertEq(dlg.core.presence.phase.get(), bt.PresencePhase.Open)
+
+    -- Tab trapping wraps cleanly forward and backward
+    session.assertFocused("confirm-input")
+    assert(session.pressKey("Tab"))
+    session.assertFocused("confirm-ok")
+    assert(session.pressKey("Tab"))
+    session.assertFocused("confirm-cancel")
+    assert(session.pressKey("Tab"))
+    session.assertFocused("confirm-input")
+    assert(session.pressKeyWith("Tab", true, false, false, false))
+    session.assertFocused("confirm-cancel")
+
+    -- Escape closes and restores focus to trigger
+    assert(session.pressKey("Escape"))
+    assert(not dlg.isOpen())
+    assert(not session.isPresented("confirm-dlg-content"))
+    assert(not session.isInertOutside("confirm-dlg"))
+    session.assertFocused("ext-delete-trigger")
+end
+
+test("2b. Dialog: touch-aware initialFocus, dismissible: false, and onOpenChange details.cancel()") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    blockClose = Ref.new(false)
+    dismissAttempts = Ref.new(0)
+    dlg: dialog.DialogController<String, Bool> = dialog.dialogController {
+        id: "guard-dlg",
+        modal: true,
+        dismissible: true,
+        onOpenChange: Some(do |nextOpen: Bool, details: bt.ChangeDetails<String>|
+            if not nextOpen and blockClose.get() then details.cancel() end
+        end),
+        onDismissAttempt: Some(do |_d: bt.ChangeDetails<bt.DismissReason>|
+            dismissAttempts.set(dismissAttempts.get() + 1)
+        end),
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        dialog.Root {
+            controller: Some(dlg),
+            children: do |dlgScope|
+                use handle dlgScope
+                dialog.Trigger { id: "g-trig", children: do Ui.emitText("Open") end }
+                dialog.Backdrop {}
+                dialog.Content {
+                    children: do
+                        dialog.Title { children: do Ui.emitText("Guarded") end }
+                        input.Root { id: "g-input", ariaLabel: "Code" }
+                        dialog.Close { id: "g-close", children: do Ui.emitText("Close") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Touch opening focuses content container (not text input) to avoid virtual keyboard!
+    openedTouch = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.media, h.timer
+        dlg.openWithSource(Some("touch"), bt.InputSource.Touch, false)
+    end)
+    assert(openedTouch)
+    session.rerender()
+    session.assertFocused("guard-dlg-content")
+
+    -- onOpenChange details.cancel() blocks Escape close
+    blockClose.set(true)
+    _ = session.pressKey("Escape")
+    assert(dlg.isOpen())
+
+    -- dismissible: false blocks Escape, Backdrop outside press, and Agent close
+    blockClose.set(false)
+    dlg.setDismissible(false)
+    _ = session.pressKey("Escape")
+    assert(dlg.isOpen())
+    assertEq(dismissAttempts.get(), 1)
+    _ = session.clickBySlot("dialog-backdrop")
+    assert(dlg.isOpen())
+    assertEq(dismissAttempts.get(), 2)
+    agentCloseDenied = session.act([{ ref: "guard-dlg", action: "close" }])
+    assert(not agentCloseDenied.ok)
+    assert(dlg.isOpen())
+
+    -- Explicit Close button still closes and restores focus to trigger
+    assert(session.clickByLabel("Close"))
+    assert(not dlg.isOpen())
+    session.assertFocused("g-trig")
+end
+
+test("3. Dialog.openAsync: resolves via Channel AND auto-closes on Async.scope cancel & Async.timeout") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+    session.activateHosts()
+
+    -- A. Normal async resolve
+    dlg1: dialog.DialogController<String, Int> = dialog.dialogController { id: "async-resolve" }
+    outcome1 = Async.scope do
+        f = Async.spawn do
+            dlg1.openAsync(Some("pick-number"))
+        end
+        Async.sleep(5)
+        assert(dlg1.isOpen())
+        assertEq(dlg1.payload.get(), Some("pick-number"))
+        resolved = session.withHosts(do |h|
+            use handle h.focus, h.overlay, h.timer
+            dlg1.resolve(42)
+        end)
+        assert(resolved)
+        f.join()
+    end
+    resolvedVal = match outcome1 with
+        dialog.DialogOutcome.Resolved(v) then v
+        dialog.DialogOutcome.Dismissed(_) then -1
+    end
+    assertEq(resolvedVal, 42)
+    assert(not dlg1.isOpen())
+
+    -- B. Parent Async.scope fiber cancellation auto-closes non-dismissible dialog via Async.onCancel!
+    dlg2: dialog.DialogController<String, Bool> = dialog.dialogController {
+        id: "async-cancel",
+        dismissible: false,
+    }
+    Async.scope do
+        f = Async.spawn do
+            _ = dlg2.openAsync(Some("will-cancel"))
+            ()
+        end
+        Async.sleep(5)
+        assert(dlg2.isOpen())
+        assert(session.isModalPresented("async-cancel-content"))
+        f.cancel()
+    end
+    assert(not dlg2.isOpen())
+    assert(not session.isPresented("async-cancel-content"))
+
+    -- C. Async.timeout expiry auto-closes dialog via Async.onCancel!
+    dlg3: dialog.DialogController<String, Bool> = dialog.dialogController { id: "async-timeout" }
+    _ = Async.timeout(15) do
+        _ = dlg3.openAsync(Some("will-timeout"))
+        1
+    end
+    assert(not dlg3.isOpen())
+    assert(not session.isPresented("async-timeout-content"))
+end
+
+test("4a. Select: Arrow/Home/End/Enter/Escape, typeahead, disabled skip, and details.cancel()") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    fruits = [
+        select.option("apple", "Apple", false),
+        select.option("banana", "Banana", true),
+        select.option("cherry", "Cherry", false),
+        select.option("cranberry", "Cranberry", false),
+        select.option("date", "Date", false),
+    ]
+    cancelSelect = Ref.new(false)
+    singleSel = select.selectController {
+        id: "fruit-sel",
+        options: fruits,
+        multiple: false,
+        placeholder: "Choose fruit",
+        onValueChange: Some(do |_next: List<String>, details: bt.ChangeDetails<String>|
+            if cancelSelect.get() then details.cancel() end
+        end),
+    }
+
+    session.setRect("fruit-sel-trigger", bt.Rect { left: 20.0, top: 40.0, width: 220.0, height: 36.0 })
+    session.mount(do |hUi|
+        use handle hUi
+        select.Root {
+            controller: Some(singleSel),
+            children: do |selScope|
+                use handle selScope
+                select.Trigger { ariaLabel: "Favorite fruit", children: do select.Value {} end }
+                select.Content {
+                    children: do
+                        select.Group {
+                            children: do
+                                select.GroupLabel { children: do Ui.emitText("Produce") end }
+                                for opt in fruits do
+                                    select.Item {
+                                        value: opt.value,
+                                        label: opt.label,
+                                        disabled: opt.disabled,
+                                        children: do
+                                            Ui.emitText(opt.label)
+                                            select.ItemIndicator {
+                                                value: opt.value,
+                                                children: do Ui.emitText("*") end,
+                                            }
+                                        end,
+                                    }
+                                end
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(session.focusById("fruit-sel-trigger"))
+    assert(session.pressKey("ArrowDown"))
+    assert(singleSel.isOpen())
+    assert(singleSel.lastPlacement.get().isSome())
+    assertEq(singleSel.highlightedValue(), Some("apple"))
+
+    -- ArrowDown skips disabled "banana" -> "cherry"
+    assert(session.pressKey("ArrowDown"))
+    assertEq(singleSel.highlightedValue(), Some("cherry"))
+    assert(session.pressKey("End"))
+    assertEq(singleSel.highlightedValue(), Some("date"))
+    assert(session.pressKey("Home"))
+    assertEq(singleSel.highlightedValue(), Some("apple"))
+    assert(session.pressKey("ArrowUp"))
+    assertEq(singleSel.highlightedValue(), Some("date"))
+
+    -- Incremental typeahead "cr" -> "cranberry", timeout reset -> "ch" -> "cherry"
+    assert(session.typeText("cr"))
+    assertEq(singleSel.highlightedValue(), Some("cranberry"))
+    _ = session.advanceMs(500)
+    assert(session.typeText("ch"))
+    assertEq(singleSel.highlightedValue(), Some("cherry"))
+
+    -- Enter commits and restores focus to trigger
+    assert(session.pressKey("Enter"))
+    assertEq(singleSel.values(), ["cherry"])
+    assertEq(singleSel.displayLabel(), "Cherry")
+    assert(not singleSel.isOpen())
+    session.assertFocused("fruit-sel-trigger")
+
+    -- Escape closes without changing value
+    assert(session.pressKey("ArrowDown"))
+    assert(singleSel.isOpen())
+    assert(session.pressKey("Escape"))
+    assert(not singleSel.isOpen())
+    assertEq(singleSel.values(), ["cherry"])
+
+    -- Agent actions honor disabled option & onValueChange details.cancel()
+    disRes = session.act([{ ref: "fruit-sel", action: "setValue", args: ["banana"] }])
+    assert(not disRes.ok)
+    cancelSelect.set(true)
+    canRes = session.act([{ ref: "fruit-sel", action: "setValue", args: ["date"] }])
+    assert(not canRes.ok)
+    assert(canRes.results[0].cancelled)
+    cancelSelect.set(false)
+    assert(session.act([{ ref: "fruit-sel", action: "clear" }]).ok)
+    assertEq(singleSel.values().len(), 0)
+end
+
+test("4b. Select: multiple selection and adaptive Presentation Auto -> Sheet") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    multiSel = select.selectController {
+        id: "tag-sel",
+        options: [
+            select.option("ui", "UI", false),
+            select.option("net", "Network", false),
+            select.option("db", "Database", false),
+        ],
+        multiple: true,
+        presentation: bt.Presentation.Auto,
+    }
+
+    session.setMedia(false, true, false, "light", false)
+    session.setViewport(390.0, 844.0)
+    session.mount(do |hUi|
+        use handle hUi
+        select.Root {
+            controller: Some(multiSel),
+            children: do |selScope|
+                use handle selScope
+                select.Trigger { ariaLabel: "Tags", children: do select.Value {} end }
+                select.Content {
+                    children: do
+                        for opt in multiSel.options.get() do
+                            select.Item {
+                                value: opt.value,
+                                label: opt.label,
+                                disabled: opt.disabled,
+                                children: do Ui.emitText(opt.label) end,
+                            }
+                        end
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(session.focusById("tag-sel-trigger"))
+    assert(session.pressKey("Enter"))
+    assert(multiSel.isOpen())
+    assertEq(multiSel.resolvedPresentation, bt.Presentation.Sheet)
+    session.assertAria("tag-sel-content", "data-presentation", "sheet")
+    assert(session.pressKey("Enter"))
+    assert(multiSel.isOpen())
+    assert(session.pressKey("ArrowDown"))
+    assert(session.pressKey("Enter"))
+    assertEq(multiSel.values(), ["ui", "net"])
+end
+
+test("5a. Form + Field + Input: ARIA wiring, validation, Fail<E> mapping, and sensitive [REDACTED]") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    submittedEmails = Ref.new([])
+    authForm = form.formController {
+        id: "login-form",
+        label: "Sign in",
+        validate: Some(do |vals: Map<String, String>|
+            errs: Map<String, String> = [:]
+            em = match vals.get("email") with
+                Some(v) then v.trim()
+                None then ""
+            end
+            pw = match vals.get("password") with
+                Some(v) then v
+                None then ""
+            end
+            if em.len() == 0 or not em.contains("@") then
+                errs = errs.set("email", "Valid email is required")
+            end
+            if pw.len() < 8 then
+                errs = errs.set("password", "Password must be at least 8 characters")
+            end
+            errs
+        end),
+        onSubmit: Some(do |vals: Map<String, String>, f: form.FormController|
+            handle
+                mockRegisterAccount(vals)
+                em = match vals.get("email") with
+                    Some(v) then v
+                    None then ""
+                end
+                submittedEmails.set(submittedEmails.get().push(em))
+            with
+                fail(ServerAuthError.EmailTaken(msg)) => f.setFieldError("email", msg)
+            end
+        end),
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        form.Root {
+            controller: Some(authForm),
+            ariaLabel: "Sign in",
+            children: do |fScope|
+                use handle fScope
+                field.Root {
+                    id: "f-email",
+                    name: "email",
+                    required: true,
+                    children: do |fldScope|
+                        use handle fldScope
+                        field.Label { children: do Ui.emitText("Email") end }
+                        input.Root { clearable: true, placeholder: "you@example.com" }
+                        field.Description { children: do Ui.emitText("Work email address") end }
+                        field.Error {}
+                    end,
+                }
+                field.Root {
+                    id: "f-pass",
+                    name: "password",
+                    required: true,
+                    children: do |fldScope|
+                        use handle fldScope
+                        field.Label { children: do Ui.emitText("Password") end }
+                        input.Root { type: "password", sensitive: true }
+                        field.Error {}
+                    end,
+                }
+                form.Submit { id: "btn-signin", children: do Ui.emitText("Sign In") end }
+            end,
+        }
+    end)
+
+    -- FieldScope deterministic ARIA auto-wiring
+    session.assertAria("Email", "aria-labelledby", "f-email-label")
+    session.assertAria("Email", "aria-describedby", "f-email-desc")
+    session.assertAria("Email", "aria-required", "true")
+
+    -- Invalid submit populates FieldScope errors & aria-invalid
+    assert(session.clickByLabel("Sign In"))
+    assertEq(authForm.getFieldError("email"), Some("Valid email is required"))
+    assertEq(authForm.getFieldError("password"), Some("Password must be at least 8 characters"))
+    session.assertAria("Email", "aria-invalid", "true")
+    session.assertAria("Email", "aria-describedby", "f-email-desc f-email-error")
+
+    -- Sensitive password input MUST be masked as "[REDACTED]" in snapshots & trace!
+    setPassRes = session.act([
+        { label: "Password", action: "setValue", args: ["top-secret-password-99"] },
+        { label: "Email", action: "setValue", args: ["taken@example.com"] },
+    ])
+    assert(setPassRes.ok)
+    assertEq(authForm.getField("password"), "top-secret-password-99")
+
+    snapJson = session.snapshotJson()
+    assert(not snapJson.contains("top-secret-password-99"))
+    assert(snapJson.contains("[REDACTED]"))
+    assert(not session.bridge.traceJson().contains("top-secret-password-99"))
+    passSnap = session.bridge.snapshotOf("Password").unwrap()
+    assert(passSnap.sensitive)
+    assertEq(passSnap.state.get("value"), Some("[REDACTED]"))
+    formSnap = session.bridge.snapshotOf("login-form").unwrap()
+    assertEq(formSnap.state.get("field:password"), Some("[REDACTED]"))
+    assertEq(formSnap.state.get("field:email"), Some("taken@example.com"))
+
+    -- Server-side Fail<ServerAuthError> maps back onto form.setFieldError("email", ...)
+    assert(session.clickByLabel("Sign In"))
+    assertEq(authForm.getFieldError("email"), Some("Email is already registered"))
+    assertEq(submittedEmails.get().len(), 0)
+
+    -- Clearable input clears on Escape, then valid submit succeeds
+    assert(session.focusById("f-email-control"))
+    assert(session.pressKey("Escape"))
+    assertEq(authForm.getField("email"), "")
+    assert(session.act([{ label: "Email", action: "setValue", args: ["ada@example.com"] }]).ok)
+    assert(session.clickByLabel("Sign In"))
+    assertEq(submittedEmails.get(), ["ada@example.com"])
+end
+
+test("5b. Button (loading/readOnly) + Label + OverlayHost + Toast/AnnouncerHost + TimerHost") do
+    kit.resetKitIds()
+    ovMgr = overlays.createOverlayManager()
+    session = testing.createSessionWithToasts(ovMgr.toasts)
+    defer do session.dispose() end
+
+    roInput = input.inputController {
+        id: "readonly-id",
+        defaultValue: "USR-001",
+        readOnly: true,
+        label: "User ID",
+    }
+    loadingBtn = button.buttonController {
+        id: "btn-sync",
+        loading: true,
+        focusableWhenDisabled: true,
+        label: "Syncing",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        label.Root { htmlFor: "readonly-id", children: do Ui.emitText("User ID") end }
+        input.Root { controller: Some(roInput) }
+        button.Root {
+            controller: Some(loadingBtn),
+            loading: true,
+            focusableWhenDisabled: true,
+            children: do Ui.emitText("Syncing") end,
+        }
+        overlays.renderOverlayHost { manager: ovMgr }
+    end)
+
+    -- Loading button with focusableWhenDisabled keeps tabindex=0 but blocks click & agent press
+    session.assertAria("Syncing", "tabindex", "0")
+    session.assertAria("Syncing", "aria-disabled", "true")
+    assert(not session.clickByLabel("Syncing"))
+    assert(not session.act([{ ref: "btn-sync", action: "press" }]).ok)
+
+    -- ReadOnly input blocks agent edits
+    assert(not session.act([{ ref: "readonly-id", action: "setValue", args: ["hacked"] }]).ok)
+    assertEq(roInput.getValue(), "USR-001")
+
+    -- Toast + AnnouncerHost (Polite/Assertive) + TimerHost auto-dismiss + OverlayHost
+    _ = ovMgr.push(overlays.overlayItem(
+        "banner-1",
+        "sheet",
+        false,
+        "Welcome Sheet",
+        "Welcome Ada",
+        "Your workspace is ready.",
+    ))
+    tidInfo = session.withHosts(do |h|
+        use handle h.announcer, h.timer
+        toast.info(ovMgr.toasts, "Signed in", "Welcome back")
+    end)
+    _ = session.withHosts(do |h|
+        use handle h.announcer, h.timer
+        toast.error(ovMgr.toasts, "Quota low", "Upgrade plan")
+    end)
+    session.rerender()
+
+    assertEq(session.toasts().len(), 2)
+    session.assertAnnounced("Signed in: Welcome back")
+    session.assertAnnounced("Quota low: Upgrade plan")
+    anns = session.announcements()
+    assertEq(anns[0].politeness, bt.AnnouncePoliteness.Polite)
+    assertEq(anns[1].politeness, bt.AnnouncePoliteness.Assertive)
+
+    assertEq(ovMgr.count(), 1)
+    toast.dismiss(ovMgr.toasts, tidInfo)
+    assertEq(session.toasts().len(), 1)
+    _ = session.advanceMs(4000)
+    assertEq(session.toasts().len(), 0)
+    assertEq(ovMgr.dismissTop(), Some("banner-1"))
+    assertEq(ovMgr.count(), 0)
+end
+
+test("6. AgentBridge: policy allow/deny, disabled guard, details.cancel(), and clean batch stop") do
+    kit.resetKitIds()
+    deniedPolicy = ag.customPolicy(do |req: kit.AgentActionReq|
+        req.nodeId != "btn-nuke"
+    end)
+    session = testing.createSessionWithPolicy(deniedPolicy)
+    defer do session.dispose() end
+
+    nukeCount = Ref.new(0)
+    saveCount = Ref.new(0)
+    togBlock = Ref.new(true)
+
+    session.mount(do |hUi|
+        use handle hUi
+        button.Root {
+            id: "btn-save",
+            onClick: Some(do saveCount.set(saveCount.get() + 1) end),
+            children: do Ui.emitText("Save Draft") end,
+        }
+        button.Root {
+            id: "btn-nuke",
+            onClick: Some(do nukeCount.set(nukeCount.get() + 1) end),
+            children: do Ui.emitText("Delete All") end,
+        }
+        button.Root {
+            id: "btn-off",
+            disabled: true,
+            children: do Ui.emitText("Locked") end,
+        }
+        toggle.Root {
+            id: "tog-guard",
+            onPressedChange: Some(do |_n: Bool, d: bt.ChangeDetails<String>|
+                if togBlock.get() then d.cancel() end
+            end),
+            children: do Ui.emitText("Guard") end,
+        }
+    end)
+
+    -- Step 0 succeeds (by label), Step 1 denied by policy, Step 2 MUST NOT execute!
+    batch = session.act([
+        { label: "Save Draft", action: "press" },
+        { label: "Delete All", action: "press" },
+        { label: "Save Draft", action: "press" },
+    ])
+    assert(not batch.ok)
+    assertEq(batch.completed, 1)
+    assertEq(batch.stoppedAt, Some(1))
+    assert(batch.results[0].ok)
+    assert(batch.results[1].denied)
+    assertEq(saveCount.get(), 1)
+    assertEq(nukeCount.get(), 0)
+
+    -- Disabled button blocked cleanly
+    disBatch = session.act([{ ref: "btn-off", action: "press" }])
+    assert(not disBatch.ok)
+    assertEq(disBatch.stoppedAt, Some(0))
+
+    -- details.cancel() reported as cancelled in trace
+    canBatch = session.act([{ ref: "tog-guard", action: "toggle" }])
+    assert(not canBatch.ok)
+    assert(canBatch.results[0].cancelled)
+
+    -- Snapshot JSON has canonical ref/component/label/value/state/disabled/actions/src fields
+    sjson = session.snapshotJson()
+    assert(sjson.contains("\"ref\":\"btn-save\""))
+    assert(sjson.contains("\"component\":\"button\""))
+    assert(sjson.contains("\"label\":\"Save Draft\""))
+    assert(sjson.contains("\"actions\":[\"press\"]"))
+    assert(sjson.contains("\"src\":\"exp/ui/kit/button#btn-save\""))
+end

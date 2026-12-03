@@ -307,6 +307,11 @@ Prelude_Syms :: struct {
 	s_union3:         base.Str_Id,
 	s_union4:         base.Str_Id,
 	s_identity:       base.Str_Id,
+	s_export_default: base.Str_Id,
+	s_export_class:   base.Str_Id,
+	s_extends_module: base.Str_Id,
+	s_extends_name:   base.Str_Id,
+	s_init_field:     base.Str_Id,
 }
 
 @(private = "file")
@@ -497,6 +502,11 @@ prelude_syms_init_web :: proc(ps: ^Prelude_Syms, it: ^base.String_Interner, ok: 
 	ps.s_union3 = intern_req(it, "Union3", ok)
 	ps.s_union4 = intern_req(it, "Union4", ok)
 	ps.s_identity = intern_req(it, "identity", ok)
+	ps.s_export_default = intern_req(it, "export_default", ok)
+	ps.s_export_class = intern_req(it, "export_class", ok)
+	ps.s_extends_module = intern_req(it, "extends_module", ok)
+	ps.s_extends_name = intern_req(it, "extends_name", ok)
+	ps.s_init_field = intern_req(it, "__init", ok)
 }
 
 prelude_syms_init :: proc(ps: ^Prelude_Syms, it: ^base.String_Interner) -> bool {

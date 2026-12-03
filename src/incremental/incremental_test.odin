@@ -614,3 +614,54 @@ test_diff_error_handling_and_empty_format :: proc(t: ^testing.T) {
 	testing.expect_value(t, base.get_builder_string(&txt_bb), "no exported authority changes\n")
 	testing.expect_value(t, base.get_builder_string(&json_bb), "[]")
 }
+
+@(test)
+test_nested_exp_and_web_package_resolution :: proc(t: ^testing.T) {
+	env: Test_Env
+	test_env_init(&env)
+	defer test_env_check_leaks(t, &env)
+	p_alloc := base.counting_allocator(&env.persistent_ca)
+	w_alloc := base.counting_allocator(&env.workspace_ca)
+	s_alloc := base.counting_allocator(&env.scratch_ca)
+	ws: Workspace
+	testing.expect(t, workspace_init(&ws, p_alloc, w_alloc))
+	defer workspace_destroy(&ws)
+
+	testing.expect(t, workspace_set_source(
+		&ws, "/repo/packages/exp_schema/mod.exp",
+		"export fn schemaTag() -> Int\n    1\nend\n",
+	))
+	testing.expect(t, workspace_set_source(
+		&ws, "/repo/packages/exp_runtime/bun.exp",
+		"export fn bunTag() -> Int\n    2\nend\n",
+	))
+	testing.expect(t, workspace_set_source(
+		&ws, "/repo/packages/exp_ui/behaviors/mod.exp",
+		"export fn behaviorTag() -> Int\n    4\nend\n",
+	))
+	testing.expect(t, workspace_set_source(
+		&ws, "/repo/packages/exp_ui/kit/dialog.exp",
+		"export fn dialogTag() -> Int\n    8\nend\n",
+	))
+	testing.expect(t, workspace_set_source(
+		&ws, "/repo/stdlib/web/dom.exp",
+		"export fn domTag() -> Int\n    16\nend\n",
+	))
+	app_src := "import sch = \"exp/schema\"\n" +
+		"import bun = \"exp/runtime/bun\"\n" +
+		"import beh = \"exp/ui/behaviors\"\n" +
+		"import dlg = \"exp/ui/kit/dialog\"\n" +
+		"import dom = \"web/dom\"\n" +
+		"export fn total() -> Int\n" +
+		"    sch.schemaTag() + bun.bunTag() + beh.behaviorTag() + dlg.dialogTag() + dom.domTag()\n" +
+		"end\n"
+	testing.expect(t, workspace_set_source(&ws, "/repo/apps/web/app.exp", app_src))
+
+	saved := trap_enter(&env)
+	ok, _ := workspace_check_all(&ws, s_alloc)
+	trap_leave(saved)
+	testing.expect(t, ok)
+	app_idx, found := find_workspace_module(&ws, "/repo/apps/web/app.exp")
+	testing.expect(t, found)
+	testing.expect_value(t, len(get_module_diagnostics(&ws, app_idx)), 0)
+}

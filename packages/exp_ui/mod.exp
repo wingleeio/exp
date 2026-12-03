@@ -10,6 +10,10 @@ end
 export fn component()
 end
 
+#macro(package: "./macros", entry: "ui_kit_validate", kind: "validate_module", targets: ["module"], phases: ["validate"])
+export fn kitValidate()
+end
+
 #macro(kind: "inert", targets: ["effect_op"])
 export fn reactive()
 end

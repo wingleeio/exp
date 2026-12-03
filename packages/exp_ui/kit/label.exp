@@ -1,0 +1,30 @@
+-- exp/ui/kit/label: 100% portable Label primitive.
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import kit = "./common"
+
+export type LabelProps<c> = {
+    id: String = ""
+    htmlFor: String = ""
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Root<c>(props: LabelProps<c>) -> c ! {Ui | e}
+    extra: List<(String, String)> = if props.htmlFor.len() > 0 then
+        [("for", props.htmlFor)]
+    else
+        []
+    end
+    attrs = kit.PartAttrs {
+        tag: "label",
+        slot: "label",
+        id: props.id,
+        className: props.class,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+    kit.emitPart(attrs, props.children)
+end

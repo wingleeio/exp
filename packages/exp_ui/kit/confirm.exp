@@ -1,0 +1,215 @@
+-- exp/ui/kit/confirm: 100% portable imperative async confirmation built on
+-- AlertDialog + OverlayManager. Auto-dismisses cleanly when the caller's
+-- Async.scope cancels or Async.timeout expires via Async.onCancel!
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "./common"
+import overlays = "./overlays"
+import alertDialog = "./alert_dialog"
+
+export struct ConfirmOptions
+    title: String
+    description: String = ""
+    confirmLabel: String = "Confirm"
+    cancelLabel: String = "Cancel"
+    destructive: Bool = false
+end
+
+export fn confirmOptions(
+    title: String,
+    description: String,
+    confirmLabel: String,
+    cancelLabel: String,
+    destructive: Bool,
+) -> ConfirmOptions
+    ConfirmOptions {
+        title: title,
+        description: description,
+        confirmLabel: if confirmLabel.len() > 0 then confirmLabel else "Confirm" end,
+        cancelLabel: if cancelLabel.len() > 0 then cancelLabel else "Cancel" end,
+        destructive: destructive,
+    }
+end
+
+export struct ActiveConfirm
+    id: String
+    options: ConfirmOptions
+    dialog: alertDialog.AlertDialogController<ConfirmOptions, Bool>
+    manager: overlays.OverlayManager
+end
+
+export struct ConfirmService
+    manager: overlays.OverlayManager
+    active: ui.Signal<Option<ActiveConfirm>>
+end
+
+struct ConfirmRegistry
+    mut current: Option<ActiveConfirm>
+end
+
+confirmReg = ConfirmRegistry { current: None }
+
+export fn activeConfirm() -> Option<ActiveConfirm>
+    confirmReg.current
+end
+
+export fn activeConfirmId() -> Option<String>
+    match confirmReg.current with
+        Some(ac) then Some(ac.id)
+        None then None
+    end
+end
+
+fn confirmActiveWithHosts(ac: ActiveConfirm) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ac.dialog.confirm(true)
+end
+
+fn cancelActiveWithHosts(ac: ActiveConfirm) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ac.dialog.cancel()
+end
+
+export fn confirmCurrent() -> Bool
+    match confirmReg.current with
+        Some(ac) then confirmActiveWithHosts(ac)
+        None then false
+    end
+end
+
+export fn cancelCurrent() -> Bool
+    match confirmReg.current with
+        Some(ac) then cancelActiveWithHosts(ac)
+        None then false
+    end
+end
+
+export fn createConfirmService(mgr: overlays.OverlayManager) -> ConfirmService
+    ConfirmService {
+        manager: mgr,
+        active: ui.signal(None),
+    }
+end
+
+export fn ConfirmService.ask(self, opts: ConfirmOptions) -> kit.ConfirmResult ! {Async}
+    cid = kit.nextKitId("confirm")
+    dlg: alertDialog.AlertDialogController<ConfirmOptions, Bool> = alertDialog.alertDialogController {
+        id: cid,
+        dismissible: false,
+        closeOnEscape: true,
+        label: opts.title,
+    }
+    ac = ActiveConfirm {
+        id: cid,
+        options: opts,
+        dialog: dlg,
+        manager: self.manager,
+    }
+
+    -- Push onto OverlayManager so OverlayHost renders/tracks it
+    kind = if opts.destructive then "confirm-destructive" else "confirm" end
+    item = overlays.OverlayItem {
+        id: cid,
+        kind: kind,
+        modal: true,
+        label: opts.title,
+        title: opts.title,
+        description: opts.description,
+        onDismiss: Some(do
+            _ = cancelActiveWithHosts(ac)
+        end),
+    }
+    _ = self.manager.push(item)
+    self.active.setForce(Some(ac))
+    confirmReg.current = Some(ac)
+    alertDialog.registerAlertDialogAgent(dlg.core)
+
+    defer do
+        self.manager.dismiss(cid)
+        self.active.setForce(None)
+        match confirmReg.current with
+            Some(cur) then
+                if cur.id == cid then
+                    confirmReg.current = None
+                end
+            None then ()
+        end
+        kit.unregisterPrimitiveNode(cid)
+    end
+
+    dlg.confirmAsync(Some(opts))
+end
+
+export fn ConfirmService.confirm(self) -> Bool
+    match self.active.peek() with
+        Some(ac) then confirmActiveWithHosts(ac)
+        None then false
+    end
+end
+
+export fn ConfirmService.cancel(self) -> Bool
+    match self.active.peek() with
+        Some(ac) then cancelActiveWithHosts(ac)
+        None then false
+    end
+end
+
+-- Returns an imperative `confirm(opts) -> ConfirmResult ! {Async}` function
+-- bound to `mgr: OverlayManager` that auto-dismisses on Async.scope cancel/timeout!
+export fn createConfirm(mgr: overlays.OverlayManager) -> (ConfirmOptions) -> kit.ConfirmResult ! {Async}
+    svc = createConfirmService(mgr)
+    do |opts: ConfirmOptions|
+        svc.ask(opts)
+    end
+end
+
+export type ConfirmHostProps = {
+    service: ConfirmService
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Host(props: ConfirmHostProps) ! {Ui}
+    match props.service.active.get() with
+        None then ()
+        Some(ac) then
+            opts = ac.options
+            alertDialog.Root {
+                controller: Some(ac.dialog),
+                children: do |adScope|
+                    use handle adScope
+                    alertDialog.Backdrop {}
+                    alertDialog.Content {
+                        class: props.class,
+                        testId: props.testId,
+                        children: do
+                            alertDialog.Title { children: do Ui.emitText(opts.title) end }
+                            if opts.description.len() > 0 then
+                                alertDialog.Description {
+                                    children: do Ui.emitText(opts.description) end,
+                                }
+                            end
+                            alertDialog.Cancel {
+                                children: do Ui.emitText(opts.cancelLabel) end,
+                            }
+                            alertDialog.Action {
+                                destructive: opts.destructive,
+                                children: do Ui.emitText(opts.confirmLabel) end,
+                            }
+                        end,
+                    }
+                end,
+            }
+    end
+end

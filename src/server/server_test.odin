@@ -578,3 +578,110 @@ test_mcp_full_session_all_tools :: proc(t: ^testing.T) {
 	testing.expect_value(t, base.virtual_arena_stats(&srv.scratch_arena).committed_bytes, uint(0))
 	testing.expect_value(t, base.virtual_arena_stats(&srv.eval_arena).committed_bytes, uint(0))
 }
+
+@(private = "file")
+Mock_Macro_Cb_State :: struct {
+	calls: u32,
+}
+
+@(private = "file")
+mock_macro_diag_cb :: proc(
+	ud: rawptr,
+	path: string,
+	source: string,
+	out_diags: ^base.Diag_List,
+	alloc: mem.Allocator,
+) {
+	_ = path
+	st := (^Mock_Macro_Cb_State)(ud)
+	st.calls += 1
+	idx := strings.index(source, "bad_val")
+	if idx < 0 {
+		return
+	}
+	sp := base.make_byte_span(u32(idx), u32(idx + len("bad_val")))
+	edits, ok := srv_alloc_zero_slice(alloc, base.Text_Edit, 1)
+	if !ok {
+		return
+	}
+	edits[0] = base.Text_Edit{span = sp, replacement = "good_val"}
+	_ = base.push_diag(out_diags, base.Diagnostic{
+		code       = .E0078_Macro_Diagnostic,
+		severity   = .Error,
+		span       = sp,
+		message    = "value violates schema range",
+		macro_code = "schema/range",
+		edits      = edits,
+	})
+}
+
+@(test)
+test_lsp_and_mcp_live_macro_diagnostics_and_quick_fixes :: proc(t: ^testing.T) {
+	env: Srv_Test_Env
+	srv_test_env_init(&env)
+	defer srv_test_env_check_leaks(t, &env)
+	p_alloc := base.counting_allocator(&env.persistent_ca)
+	w_alloc := base.counting_allocator(&env.workspace_ca)
+	o_alloc := base.counting_allocator(&env.out_ca)
+
+	srv: Lsp_Server
+	testing.expect(t, lsp_server_init(&srv, p_alloc, w_alloc))
+	defer lsp_server_destroy(&srv)
+	cb_st := Mock_Macro_Cb_State{}
+	lsp_server_set_macro_callback(&srv, mock_macro_diag_cb, &cb_st)
+
+	p_bb, req_bb: base.Byte_Builder
+	base.builder_init(&p_bb, o_alloc)
+	base.builder_init(&req_bb, o_alloc)
+	defer base.builder_destroy(&p_bb)
+	defer base.builder_destroy(&req_bb)
+	msgs: Rpc_Message_List
+	rpc_message_list_init(&msgs, o_alloc)
+	defer rpc_message_list_destroy(&msgs)
+
+	bad_src := "export fn f() -> String\n    \"bad_val\"\nend\n"
+	open_p := build_did_open_params(&p_bb, "file:///app.exp", bad_src)
+	open_m := build_json_rpc_msg(&req_bb, "textDocument/didOpen", open_p)
+	testing.expect(t, run_lsp_send(&srv, &env, open_m, &msgs))
+	testing.expect_value(t, cb_st.calls, u32(1))
+	found_pub := false
+	for m in rpc_message_list_slice(&msgs) {
+		if strings.contains(m, "publishDiagnostics") &&
+			strings.contains(m, "schema/range") &&
+			strings.contains(m, "value violates schema range") {
+			found_pub = true
+		}
+	}
+	testing.expect(t, found_pub)
+
+	ca_p := `{"textDocument":{"uri":"file:///app.exp"},` +
+		`"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":12}}}`
+	ca_m := build_json_rpc_msg(&req_bb, "textDocument/codeAction", ca_p, 20)
+	testing.expect(t, run_lsp_send(&srv, &env, ca_m, &msgs))
+	testing.expect_value(t, cb_st.calls, u32(1))
+	ca_reply := rpc_message_list_slice(&msgs)[0]
+	testing.expect(t, strings.contains(ca_reply, "good_val"))
+
+	good_src := "export fn f() -> String\n    \"good_val\"\nend\n"
+	chg_p := build_did_change_params(&p_bb, "file:///app.exp", 2, good_src)
+	chg_m := build_json_rpc_msg(&req_bb, "textDocument/didChange", chg_p)
+	testing.expect(t, run_lsp_send(&srv, &env, chg_m, &msgs))
+	testing.expect_value(t, cb_st.calls, u32(2))
+	testing.expect(t, !strings.contains(rpc_message_list_slice(&msgs)[0], "schema/range"))
+
+	msrv: Mcp_Server
+	testing.expect(t, mcp_server_init(&msrv))
+	defer mcp_server_destroy(&msrv)
+	mcp_server_set_macro_callback(&msrv, mock_macro_diag_cb, &cb_st)
+	out_bb: base.Byte_Builder
+	base.builder_init(&out_bb, o_alloc)
+	defer base.builder_destroy(&out_bb)
+	chk := build_mcp_call(
+		&req_bb, 30, "exp_check",
+		`{"source":"export fn f() -> String\n    \"bad_val\"\nend\n"}`,
+	)
+	testing.expect(t, run_mcp_send(&msrv, &env, chk, &out_bb))
+	mrep := base.get_builder_string(&out_bb)
+	testing.expect(t, strings.contains(mrep, "schema/range"))
+	testing.expect(t, strings.contains(mrep, "good_val"))
+}

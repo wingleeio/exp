@@ -1,0 +1,396 @@
+-- ui_app.exp: Portable Full-Stack EXP UI Application (Form + Field + Label + Input +
+-- Dialog + Select + Button + Toggle + Overlays + Toast + Agent Bridge).
+-- ZERO `web_dom` or browser imports; ordinary `for`/`if`/`match` control flow.
+-- Compiles cleanly to BOTH Web JS (`--target=js`) AND Native C99 Aether (`--target=c --cfg ui=aether`).
+
+import ui = "exp/ui"
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import kit = "exp/ui/kit/common"
+import form = "exp/ui/kit/form"
+import field = "exp/ui/kit/field"
+import label = "exp/ui/kit/label"
+import input = "exp/ui/kit/input"
+import dialog = "exp/ui/kit/dialog"
+import select = "exp/ui/kit/select"
+import button = "exp/ui/kit/button"
+import toggle = "exp/ui/kit/toggle"
+import overlays = "exp/ui/kit/overlays"
+import toast = "exp/ui/kit/toast"
+import ag = "exp/ui/agent"
+import schema = "exp/schema"
+import shared = "./shared"
+import apiContract = "./api"
+
+-- ============================================================================
+-- 1. Region Options & Shared Schema-to-Form Validation Bridge
+-- ============================================================================
+
+export fn regionOptions() -> List<select.SelectOption>
+    [
+        select.option("iad", "US East (iad)", false),
+        select.option("fra", "EU Central (fra)", false),
+        select.option("sin", "Asia Pacific (sin)", false),
+        select.option("syd", "Australia (syd - Maintenance)", true),
+    ]
+end
+
+export fn buildCreatePayloadJson(
+    vals: Map<String, String>,
+    region: String,
+    autoDeploy: Bool,
+) -> String
+    name = match vals.get("name") with
+        Some(v) then v
+        None then ""
+    end
+    slug = match vals.get("slug") with
+        Some(v) then v
+        None then ""
+    end
+    secret = match vals.get("webhookSecret") with
+        Some(v) then v
+        None then ""
+    end
+    "\{\"name\":" ++ schema.encodeStr(name) ++
+        ",\"slug\":" ++ schema.encodeStr(slug) ++
+        ",\"region\":" ++ schema.encodeStr(region) ++
+        ",\"autoDeploy\":" ++ (if autoDeploy then "true" else "false" end) ++
+        ",\"webhookSecret\":" ++ schema.encodeStr(secret) ++ "\}"
+end
+
+fn resolveDialogWithHosts(
+    dlg: dialog.DialogController<String, shared.ProjectPublic>,
+    created: shared.ProjectPublic,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    dlg.resolve(created)
+end
+
+fn announceToastSuccess(store: toast.ToastStore, title: String, desc: String) -> String
+    use handle
+        kit.activeAnnouncerHost()
+        kit.activeTimerHost()
+    end
+    toast.success(store, title, desc)
+end
+
+fn announceToastError(store: toast.ToastStore, title: String, desc: String) -> String
+    use handle
+        kit.activeAnnouncerHost()
+        kit.activeTimerHost()
+    end
+    toast.error(store, title, desc)
+end
+
+-- ============================================================================
+-- 2. Application State & Controllers
+-- ============================================================================
+
+export struct ProjectConsoleState
+    projects: ui.Signal<List<shared.ProjectPublic>>
+    lastError: ui.Signal<Option<String>>
+    dialogCtrl: dialog.DialogController<String, shared.ProjectPublic>
+    formCtrl: form.FormController
+    regionCtrl: select.SelectController
+    autoDeployCtrl: toggle.ToggleController
+    overlayMgr: overlays.OverlayManager
+    apiHandler: Handler<ProjectsApi>
+end
+
+export fn createProjectConsole(
+    apiHandler: Handler<ProjectsApi>,
+    overlayMgr: overlays.OverlayManager,
+) -> ProjectConsoleState
+    projectsSig: ui.Signal<List<shared.ProjectPublic>> = ui.signal([])
+    lastErrSig: ui.Signal<Option<String>> = ui.signal(None)
+
+    dlgCtrl: dialog.DialogController<String, shared.ProjectPublic> = dialog.dialogController {
+        id: "create-project-dlg",
+        modal: true,
+        dismissible: true,
+        label: "Create Project",
+    }
+
+    regCtrl = select.selectController {
+        id: "project-region",
+        options: regionOptions(),
+        multiple: false,
+        defaultValue: ["iad"],
+        placeholder: "Choose deployment region",
+        label: "Region",
+    }
+
+    autoCtrl = toggle.toggleController {
+        id: "project-autodeploy",
+        defaultPressed: true,
+        label: "Auto-deploy on push",
+    }
+
+    currentRegion = do
+        match regCtrl.firstValue() with
+            Some(r) then r
+            None then "iad"
+        end
+    end
+
+    fCtrl = form.formController {
+        id: "create-project-form",
+        label: "Create Project Form",
+        initialValues: [
+            "name": "",
+            "slug": "",
+            "webhookSecret": "",
+        ],
+        -- Bind form validation directly to shared.ProjectCreate.decodeJson + SchemaError.fieldErrors()!
+        validate: Some(do |vals: Map<String, String>|
+            raw = buildCreatePayloadJson(vals, currentRegion(), autoCtrl.isPressed())
+            match schema.tryDecode(=> shared.ProjectCreate.decodeJson(raw)) with
+                schema.DecodeStep.OkVal(_) then [:]
+                schema.DecodeStep.ErrVal(err) then err.fieldErrors()
+            end
+        end),
+        onSubmit: Some(do |vals: Map<String, String>, f: form.FormController|
+            raw = buildCreatePayloadJson(vals, currentRegion(), autoCtrl.isPressed())
+            decoded = match schema.tryDecode(=> shared.ProjectCreate.decodeJson(raw)) with
+                schema.DecodeStep.OkVal(v) then Some(v)
+                schema.DecodeStep.ErrVal(err) then
+                    f.setErrors(err.fieldErrors())
+                    None
+            end
+            match decoded with
+                None then ()
+                Some(createReq) then
+                    use handle apiHandler
+                    handle
+                        created = ProjectsApi.create(createReq)
+                        projectsSig.setForce(projectsSig.peek().push(created))
+                        lastErrSig.set(None)
+                        f.reset()
+                        _ = resolveDialogWithHosts(dlgCtrl, created)
+                        _ = announceToastSuccess(
+                            overlayMgr.toasts,
+                            "Project created",
+                            created.name ++ " (" ++ created.slug.value() ++ ")",
+                        )
+                    with
+                        fail(shared.ProjectError.NotFound(id)) =>
+                            msg = "Project '" ++ id ++ "' was not found"
+                            f.setFieldError("name", msg)
+                            lastErrSig.set(Some(msg))
+                        fail(shared.ProjectError.SlugTaken(slugStr)) =>
+                            msg = "Slug '" ++ slugStr ++ "' is already taken"
+                            f.setFieldError("slug", msg)
+                            lastErrSig.set(Some(msg))
+                        fail(shared.ProjectError.QuotaExceeded(limit)) =>
+                            msg = "Project quota exceeded (max " ++ show(limit) ++ ")"
+                            f.setFieldError("name", msg)
+                            lastErrSig.set(Some(msg))
+                            _ = announceToastError(overlayMgr.toasts, "Quota exceeded", msg)
+                    end
+            end
+        end),
+    }
+
+    ProjectConsoleState {
+        projects: projectsSig,
+        lastError: lastErrSig,
+        dialogCtrl: dlgCtrl,
+        formCtrl: fCtrl,
+        regionCtrl: regCtrl,
+        autoDeployCtrl: autoCtrl,
+        overlayMgr: overlayMgr,
+        apiHandler: apiHandler,
+    }
+end
+
+export fn ProjectConsoleState.refreshProjects(self)
+    use handle self.apiHandler
+    listed = ProjectsApi.list()
+    self.projects.setForce(listed.items)
+end
+
+-- ============================================================================
+-- 3. CreateProjectDialog & Full Workspace View (Ordinary for/if/match, Zero web_dom)
+-- ============================================================================
+
+export fn CreateProjectDialog(state: ProjectConsoleState) ! {Ui}
+    dialog.Root {
+        controller: Some(state.dialogCtrl),
+        children: do |dlgScope|
+            use handle dlgScope
+            dialog.Trigger {
+                id: "btn-open-create-project",
+                children: do Ui.emitText("New Project") end,
+            }
+            dialog.Backdrop {}
+            dialog.Content {
+                children: do
+                    dialog.Title {
+                        children: do Ui.emitText("Create Project") end,
+                    }
+                    dialog.Description {
+                        children: do Ui.emitText("Configure project metadata, region, and webhook secret.") end,
+                    }
+                    form.Root {
+                        controller: Some(state.formCtrl),
+                        ariaLabel: "Create Project Form",
+                        children: do |fScope|
+                            use handle fScope
+                            field.Root {
+                                id: "fld-name",
+                                name: "name",
+                                required: true,
+                                children: do |fldScope|
+                                    use handle fldScope
+                                    field.Label { children: do Ui.emitText("Project Name") end }
+                                    input.Root {
+                                        clearable: true,
+                                        placeholder: "My Edge Service",
+                                    }
+                                    field.Description { children: do Ui.emitText("1 to 40 characters") end }
+                                    field.Error {}
+                                end,
+                            }
+                            field.Root {
+                                id: "fld-slug",
+                                name: "slug",
+                                required: true,
+                                children: do |fldScope|
+                                    use handle fldScope
+                                    field.Label { children: do Ui.emitText("Project Slug") end }
+                                    input.Root {
+                                        clearable: true,
+                                        placeholder: "edge-service",
+                                    }
+                                    field.Description { children: do Ui.emitText("Lowercase letters, numbers, and hyphens") end }
+                                    field.Error {}
+                                end,
+                            }
+                            field.Root {
+                                id: "fld-secret",
+                                name: "webhookSecret",
+                                required: true,
+                                children: do |fldScope|
+                                    use handle fldScope
+                                    field.Label { children: do Ui.emitText("Webhook Secret") end }
+                                    input.Root {
+                                        type: "password",
+                                        sensitive: true,
+                                        placeholder: "whsec_...",
+                                    }
+                                    field.Description { children: do Ui.emitText("At least 8 characters; never exposed in snapshots") end }
+                                    field.Error {}
+                                end,
+                            }
+                            label.Root {
+                                htmlFor: "project-region-trigger",
+                                children: do Ui.emitText("Deployment Region") end,
+                            }
+                            select.Root {
+                                controller: Some(state.regionCtrl),
+                                children: do |selScope|
+                                    use handle selScope
+                                    select.Trigger {
+                                        ariaLabel: "Deployment Region",
+                                        children: do select.Value {} end,
+                                    }
+                                    select.Content {
+                                        children: do
+                                            select.Group {
+                                                children: do
+                                                    select.GroupLabel { children: do Ui.emitText("Cloud Regions") end }
+                                                    for opt in state.regionCtrl.options.get() do
+                                                        select.Item {
+                                                            value: opt.value,
+                                                            label: opt.label,
+                                                            disabled: opt.disabled,
+                                                            children: do
+                                                                Ui.emitText(opt.label)
+                                                                select.ItemIndicator {
+                                                                    value: opt.value,
+                                                                    children: do Ui.emitText("*") end,
+                                                                }
+                                                            end,
+                                                        }
+                                                    end
+                                                end,
+                                            }
+                                        end,
+                                    }
+                                end,
+                            }
+                            toggle.Root {
+                                controller: Some(state.autoDeployCtrl),
+                                children: do Ui.emitText("Auto-deploy on push") end,
+                            }
+                            form.Submit {
+                                id: "btn-submit-project",
+                                children: do Ui.emitText("Submit Project") end,
+                            }
+                            dialog.Close {
+                                id: "btn-cancel-project",
+                                children: do Ui.emitText("Cancel") end,
+                            }
+                        end,
+                    }
+                end,
+            }
+        end,
+    }
+end
+
+export fn ProjectWorkspaceApp(state: ProjectConsoleState) ! {Ui}
+    kit.emitPart(
+        kit.PartAttrs {
+            tag: "main",
+            slot: "workspace-app",
+            id: "project-workspace",
+            role: "main",
+            ariaLabel: "Projects Workspace",
+        },
+        do
+            button.Root {
+                id: "btn-refresh-projects",
+                onClick: Some(do state.refreshProjects() end),
+                children: do Ui.emitText("Refresh Projects") end,
+            }
+            CreateProjectDialog(state)
+
+            curProjects = state.projects.get()
+            if curProjects.len() == 0 then
+                kit.emitPartText(
+                    kit.PartAttrs { tag: "p", slot: "empty-state", id: "projects-empty" },
+                    "No projects yet.",
+                )
+            else
+                kit.emitPart(
+                    kit.PartAttrs { tag: "ul", slot: "project-list", id: "projects-list" },
+                    do
+                        for proj in curProjects do
+                            kit.emitPartText(
+                                kit.PartAttrs {
+                                    tag: "li",
+                                    slot: "project-row",
+                                    id: "proj-" ++ proj.slug.value(),
+                                },
+                                proj.name ++ " (" ++ proj.slug.value() ++ ") [" ++ proj.region ++ "]",
+                            )
+                        end
+                    end,
+                )
+            end
+
+            overlays.renderOverlayHost { manager: state.overlayMgr }
+        end,
+    )
+end
+
+-- Agent Bridge helper for semantic inspection & scripted automation
+export fn createAppAgentBridge() -> ag.AgentBridge
+    ag.createAgentBridge(ag.allowAllPolicy())
+end

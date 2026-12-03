@@ -1,0 +1,633 @@
+-- exp/ui/targets/aether: Pure C99-compatible native Aether behavior host handlers.
+-- ZERO JS externs, ZERO browser imports, ZERO DOM/CSS emulation!
+-- Integrates directly with native responder focus chains, z-ordered top-layer surfaces,
+-- layout bounds, accessibility hooks, platform traits, and native frame/timer ticks.
+
+import t = "../behaviors/types"
+import "../behaviors/hosts"
+
+export struct AetherOverlayLayer
+    surfaceId: String
+    modal: Bool
+    zOrder: Int
+end
+
+export struct AetherA11yAnnouncement
+    message: String
+    politeness: t.AnnouncePoliteness
+end
+
+export struct AetherTimerTask
+    id: Int
+    dueMs: Int
+    cb: () -> Unit
+    mut cancelled: Bool
+end
+
+export struct AetherFrameTask
+    id: Int
+    cb: () -> Unit
+    mut cancelled: Bool
+end
+
+export struct AetherExitHook
+    surfaceId: String
+    onDone: () -> Unit
+    mut done: Bool
+end
+
+export struct AetherBehaviorHost
+    mut clockMs: Int
+    mut nextTaskId: Int
+    mut nextZOrder: Int
+    mut viewportWidth: Float
+    mut viewportHeight: Float
+    mut safeAreaHeight: Float
+    mut focusedResponder: Option<String>
+    mut responders: List<String>
+    mut scopeResponders: Map<String, List<String>>
+    mut inertScopes: List<String>
+    mut overlays: List<AetherOverlayLayer>
+    mut layoutBounds: Map<String, t.Rect>
+    mut pendingExits: List<AetherExitHook>
+    mut deferExits: Bool
+    mut a11yLog: List<AetherA11yAnnouncement>
+    mut a11yLogLimit: Int = 64
+    mut onA11yAnnounce: Option<(String, t.AnnouncePoliteness) -> Unit>
+    mut reducedMotion: Bool
+    mut touchDevice: Bool
+    mut applePlatform: Bool
+    mut colorScheme: String
+    mut highContrast: Bool
+    mut timers: List<AetherTimerTask>
+    mut frames: List<AetherFrameTask>
+end
+
+fn listHasStr(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn listAddStr(xs: List<String>, val: String) -> List<String>
+    n = xs.len()
+    if n == 0 then
+        return [val]
+    end
+    if n == 1 then
+        if xs[0] == val then
+            return xs
+        end
+        return [xs[0], val]
+    end
+    if listHasStr(xs, val) then xs else xs.push(val) end
+end
+
+fn listDelStr(xs: List<String>, needle: String) -> List<String>
+    n = xs.len()
+    if n == 0 then
+        return xs
+    end
+    if n == 1 then
+        if xs[0] == needle then
+            return []
+        end
+        return xs
+    end
+    if n == 2 then
+        if xs[1] == needle then
+            return [xs[0]]
+        end
+        if xs[0] == needle then
+            return [xs[1]]
+        end
+        return xs
+    end
+    if xs[n - 1] == needle then
+        return xs.slice(0, n - 1)
+    end
+    if not listHasStr(xs, needle) then
+        return xs
+    end
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+fn recordA11yLog(host: AetherBehaviorHost, ann: AetherA11yAnnouncement)
+    lim = host.a11yLogLimit
+    if lim <= 0 then
+        return ()
+    end
+    n = host.a11yLog.len()
+    if n == 0 then
+        host.a11yLog = [ann]
+    else if n < lim then
+        host.a11yLog = host.a11yLog.push(ann)
+    else
+        host.a11yLog = host.a11yLog.slice(n - lim + 1, n).push(ann)
+    end
+end
+
+fn compactAetherTimers(xs: List<AetherTimerTask>) -> List<AetherTimerTask>
+    out: List<AetherTimerTask> = []
+    for tm in xs do
+        if not tm.cancelled then
+            out = out.push(tm)
+        end
+    end
+    out
+end
+
+fn compactAetherFrames(xs: List<AetherFrameTask>) -> List<AetherFrameTask>
+    out: List<AetherFrameTask> = []
+    for fr in xs do
+        if not fr.cancelled then
+            out = out.push(fr)
+        end
+    end
+    out
+end
+
+export fn newAetherBehaviorHost(viewportWidth: Float, viewportHeight: Float) -> AetherBehaviorHost
+    AetherBehaviorHost {
+        clockMs: 0,
+        nextTaskId: 1,
+        nextZOrder: 100,
+        viewportWidth: viewportWidth,
+        viewportHeight: viewportHeight,
+        safeAreaHeight: viewportHeight,
+        focusedResponder: None,
+        responders: [],
+        scopeResponders: [:],
+        inertScopes: [],
+        overlays: [],
+        layoutBounds: [:],
+        pendingExits: [],
+        deferExits: false,
+        a11yLog: [],
+        a11yLogLimit: 64,
+        onA11yAnnounce: None,
+        reducedMotion: false,
+        touchDevice: false,
+        applePlatform: false,
+        colorScheme: "light",
+        highContrast: false,
+        timers: [],
+        frames: [],
+    }
+end
+
+export fn AetherBehaviorHost.setA11yLogLimit(self, limit: Int)
+    self.a11yLogLimit = if limit > 0 then limit else 0 end
+    if self.a11yLogLimit == 0 then
+        self.a11yLog = []
+    else if self.a11yLog.len() > self.a11yLogLimit then
+        n = self.a11yLog.len()
+        self.a11yLog = self.a11yLog.slice(n - self.a11yLogLimit, n)
+    end
+end
+
+export fn AetherBehaviorHost.registerResponder(self, id: String)
+    self.responders = listAddStr(self.responders, id)
+end
+
+export fn AetherBehaviorHost.unregisterResponder(self, id: String)
+    self.responders = listDelStr(self.responders, id)
+    match self.focusedResponder with
+        Some(cur) then
+            if cur == id then
+                self.focusedResponder = None
+            end
+        None then ()
+    end
+end
+
+export fn AetherBehaviorHost.registerScopeResponders(self, scopeId: String, ids: List<String>)
+    for id in ids do
+        self.responders = listAddStr(self.responders, id)
+    end
+    self.scopeResponders = self.scopeResponders.set(scopeId, ids)
+end
+
+export fn AetherBehaviorHost.setLayoutBounds(self, id: String, rect: t.Rect)
+    self.layoutBounds = self.layoutBounds.set(id, rect)
+end
+
+export fn AetherBehaviorHost.setSafeAreaHeight(self, height: Float)
+    self.safeAreaHeight = height
+end
+
+export fn AetherBehaviorHost.setPlatformTraits(
+    self,
+    reducedMotion: Bool,
+    touchDevice: Bool,
+    applePlatform: Bool,
+    colorScheme: String,
+    highContrast: Bool,
+)
+    self.reducedMotion = reducedMotion
+    self.touchDevice = touchDevice
+    self.applePlatform = applePlatform
+    self.colorScheme = colorScheme
+    self.highContrast = highContrast
+end
+
+export fn AetherBehaviorHost.setA11yCallback(
+    self,
+    cb: Option<(String, t.AnnouncePoliteness) -> Unit>,
+)
+    self.onA11yAnnounce = cb
+end
+
+export fn AetherBehaviorHost.setDeferExits(self, deferExit: Bool)
+    self.deferExits = deferExit
+end
+
+export fn AetherBehaviorHost.activeOverlayCount(self) -> Int
+    self.overlays.len()
+end
+
+export fn AetherBehaviorHost.hasOverlay(self, surfaceId: String) -> Bool
+    for layer in self.overlays do
+        if layer.surfaceId == surfaceId then
+            return true
+        end
+    end
+    false
+end
+
+export fn AetherBehaviorHost.completeExit(self, surfaceId: String) -> Bool
+    fired = false
+    for ex in self.pendingExits do
+        if not ex.done and ex.surfaceId == surfaceId then
+            ex.done = true
+            cb = ex.onDone
+            cb()
+            fired = true
+        end
+    end
+    next: List<AetherExitHook> = []
+    for ex in self.pendingExits do
+        if not ex.done then
+            next = next.push(ex)
+        end
+    end
+    self.pendingExits = next
+    fired
+end
+
+export fn AetherBehaviorHost.flushFrame(self) -> Int
+    if self.frames.isEmpty() then
+        return 0
+    end
+    batch = self.frames
+    self.frames = []
+    ran = 0
+    for fr in batch do
+        if not fr.cancelled then
+            cb = fr.cb
+            cb()
+            ran = ran + 1
+        end
+    end
+    ran
+end
+
+export fn AetherBehaviorHost.tickMs(self, deltaMs: Int) -> Int
+    if deltaMs < 0 then
+        return 0
+    end
+    target = self.clockMs + deltaMs
+    if self.timers.isEmpty() then
+        self.clockMs = target
+        return 0
+    end
+    ran = 0
+    loop do
+        n = self.timers.len()
+        if n == 0 then
+            break
+        end
+        bestIdx = -1
+        bestDue = target + 1
+        bestId = 0
+        for i in 0..n do
+            tm = self.timers[i]
+            if not tm.cancelled and tm.dueMs <= target then
+                if bestIdx < 0 or tm.dueMs < bestDue or (tm.dueMs == bestDue and tm.id < bestId) then
+                    bestIdx = i
+                    bestDue = tm.dueMs
+                    bestId = tm.id
+                end
+            end
+        end
+        if bestIdx < 0 then
+            break
+        end
+        picked = self.timers[bestIdx]
+        if n == 1 then
+            self.timers = []
+        else
+            rest: List<AetherTimerTask> = []
+            for i in 0..n do
+                if i != bestIdx then
+                    tm = self.timers[i]
+                    if not tm.cancelled then
+                        rest = rest.push(tm)
+                    end
+                end
+            end
+            self.timers = rest
+        end
+        if picked.dueMs > self.clockMs then
+            self.clockMs = picked.dueMs
+        end
+        cb = picked.cb
+        cb()
+        ran = ran + 1
+    end
+    self.clockMs = target
+    ran
+end
+
+export handler AetherFocusHost(host: AetherBehaviorHost): FocusHost
+    fn focusById(id)
+        if not listHasStr(host.responders, id) then
+            return false
+        end
+        host.focusedResponder = Some(id)
+        true
+    end
+
+    fn blurActive()
+        host.focusedResponder = None
+    end
+
+    fn activeId()
+        host.focusedResponder
+    end
+
+    fn focusFirstIn(scopeId)
+        match host.scopeResponders.get(scopeId) with
+            Some(ids) then
+                for id in ids do
+                    if listHasStr(host.responders, id) then
+                        host.focusedResponder = Some(id)
+                        return true
+                    end
+                end
+                false
+            None then false
+        end
+    end
+
+    fn focusLastIn(scopeId)
+        match host.scopeResponders.get(scopeId) with
+            Some(ids) then
+                i = ids.len() - 1
+                while i >= 0 do
+                    match ids.get(i) with
+                        Some(id) then
+                            if listHasStr(host.responders, id) then
+                                host.focusedResponder = Some(id)
+                                return true
+                            end
+                        None then ()
+                    end
+                    i = i - 1
+                end
+                false
+            None then false
+        end
+    end
+
+    fn setInertOutside(scopeId, inert)
+        if inert then
+            host.inertScopes = listAddStr(host.inertScopes, scopeId)
+        else
+            host.inertScopes = listDelStr(host.inertScopes, scopeId)
+        end
+    end
+end
+
+export handler AetherOverlayHost(host: AetherBehaviorHost): OverlayHost
+    fn presentTopLayer(surfaceId, modal)
+        z = host.nextZOrder
+        host.nextZOrder = z + 1
+        layer = AetherOverlayLayer {
+            surfaceId: surfaceId,
+            modal: modal,
+            zOrder: z,
+        }
+        n = host.overlays.len()
+        if n == 0 then
+            host.overlays = [layer]
+            return ()
+        end
+        if n == 1 then
+            if host.overlays[0].surfaceId == surfaceId then
+                host.overlays = [layer]
+            else
+                host.overlays = [host.overlays[0], layer]
+            end
+            return ()
+        end
+        exists = false
+        for l in host.overlays do
+            if l.surfaceId == surfaceId then
+                exists = true
+                break
+            end
+        end
+        if not exists then
+            host.overlays = host.overlays.push(layer)
+            return ()
+        end
+        next: List<AetherOverlayLayer> = []
+        for l in host.overlays do
+            if l.surfaceId != surfaceId then
+                next = next.push(l)
+            end
+        end
+        host.overlays = next.push(layer)
+    end
+
+    fn dismissTopLayer(surfaceId)
+        n = host.overlays.len()
+        if n == 0 then
+            return ()
+        end
+        if n == 1 then
+            if host.overlays[0].surfaceId == surfaceId then
+                host.overlays = []
+            end
+            return ()
+        end
+        if n == 2 then
+            if host.overlays[1].surfaceId == surfaceId then
+                host.overlays = [host.overlays[0]]
+                return ()
+            end
+            if host.overlays[0].surfaceId == surfaceId then
+                host.overlays = [host.overlays[1]]
+                return ()
+            end
+            return ()
+        end
+        if host.overlays[n - 1].surfaceId == surfaceId then
+            host.overlays = host.overlays.slice(0, n - 1)
+            return ()
+        end
+        found = false
+        for l in host.overlays do
+            if l.surfaceId == surfaceId then
+                found = true
+                break
+            end
+        end
+        if not found then
+            return ()
+        end
+        next: List<AetherOverlayLayer> = []
+        for l in host.overlays do
+            if l.surfaceId != surfaceId then
+                next = next.push(l)
+            end
+        end
+        host.overlays = next
+    end
+
+    fn measureRect(id)
+        host.layoutBounds.get(id)
+    end
+
+    fn viewportSize()
+        t.Size { width: host.viewportWidth, height: host.viewportHeight }
+    end
+
+    fn visualViewportHeight()
+        host.safeAreaHeight
+    end
+
+    fn waitExitTransition(surfaceId, onDone)
+        if host.deferExits then
+            host.pendingExits = host.pendingExits.push(AetherExitHook {
+                surfaceId: surfaceId,
+                onDone: onDone,
+                done: false,
+            })
+        else
+            onDone()
+        end
+    end
+end
+
+export handler AetherAnnouncerHost(host: AetherBehaviorHost): AnnouncerHost
+    fn announce(message, politeness)
+        recordA11yLog(host, AetherA11yAnnouncement {
+            message: message,
+            politeness: politeness,
+        })
+        match host.onA11yAnnounce with
+            Some(cb) then cb(message, politeness)
+            None then ()
+        end
+    end
+end
+
+export handler AetherMediaHost(host: AetherBehaviorHost): MediaHost
+    fn prefersReducedMotion() => host.reducedMotion
+    fn isCoarsePointer() => host.touchDevice
+    fn isMacPlatform() => host.applePlatform
+    fn colorScheme() => host.colorScheme
+    fn highContrast() => host.highContrast
+end
+
+export handler AetherTimerHost(host: AetherBehaviorHost): TimerHost
+    fn scheduleMs(ms, cb)
+        tid = host.nextTaskId
+        host.nextTaskId = tid + 1
+        delay = if ms > 0 then ms else 0 end
+        task = AetherTimerTask {
+            id: tid,
+            dueMs: host.clockMs + delay,
+            cb: cb,
+            cancelled: false,
+        }
+        if host.timers.isEmpty() then
+            host.timers = [task]
+        else
+            host.timers = host.timers.push(task)
+        end
+        do
+            if not task.cancelled then
+                task.cancelled = true
+                n = host.timers.len()
+                if n == 1 and host.timers[0].id == tid then
+                    host.timers = []
+                else if n > 1 and host.timers[n - 1].id == tid then
+                    host.timers = host.timers.slice(0, n - 1)
+                else if n > 0 then
+                    host.timers = compactAetherTimers(host.timers)
+                end
+            end
+        end
+    end
+
+    fn nextFrame(cb)
+        fid = host.nextTaskId
+        host.nextTaskId = fid + 1
+        task = AetherFrameTask {
+            id: fid,
+            cb: cb,
+            cancelled: false,
+        }
+        if host.frames.isEmpty() then
+            host.frames = [task]
+        else
+            host.frames = host.frames.push(task)
+        end
+        do
+            if not task.cancelled then
+                task.cancelled = true
+                n = host.frames.len()
+                if n == 1 and host.frames[0].id == fid then
+                    host.frames = []
+                else if n > 1 and host.frames[n - 1].id == fid then
+                    host.frames = host.frames.slice(0, n - 1)
+                else if n > 0 then
+                    host.frames = compactAetherFrames(host.frames)
+                end
+            end
+        end
+    end
+end
+
+-- Factory helpers for cross-module `use handle` composition
+export fn aetherFocusHost(host: AetherBehaviorHost) -> Handler<FocusHost>
+    AetherFocusHost(host)
+end
+
+export fn aetherOverlayHost(host: AetherBehaviorHost) -> Handler<OverlayHost>
+    AetherOverlayHost(host)
+end
+
+export fn aetherAnnouncerHost(host: AetherBehaviorHost) -> Handler<AnnouncerHost>
+    AetherAnnouncerHost(host)
+end
+
+export fn aetherMediaHost(host: AetherBehaviorHost) -> Handler<MediaHost>
+    AetherMediaHost(host)
+end
+
+export fn aetherTimerHost(host: AetherBehaviorHost) -> Handler<TimerHost>
+    AetherTimerHost(host)
+end

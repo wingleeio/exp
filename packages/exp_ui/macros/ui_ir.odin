@@ -198,12 +198,317 @@ unwrap_callback_body :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> (m.Node_Ref, b
 	return ref, false
 }
 
-// Phase 2B read-only validation: accessibility checks, unkeyed reactive loops, invalid children types
+// Phase 2B read-only validation: accessibility checks, unkeyed reactive loops, invalid children types,
+// and provable UI Kit A11y invariants (missing-dialog-title, missing-select-label, nested-interactive).
+Kit_Alias_Kind :: enum u8 {
+	None,
+	Ui,
+	Dialog,
+	Select,
+	Field,
+	Toggle,
+	Button,
+	Input,
+	Form,
+}
+
+Kit_Alias_Entry :: struct {
+	alias: string,
+	kind:  Kit_Alias_Kind,
+}
+
+Kit_Val_State :: struct {
+	aliases:           [dynamic]Kit_Alias_Entry,
+	has_import_map:    bool,
+	in_field:          bool,
+	interactive_outer: string,
+}
+
+classify_kit_import_path :: proc(path: string) -> Kit_Alias_Kind {
+	if path == "exp/ui" {
+		return .Ui
+	}
+	if strings.has_suffix(path, "/dialog") || path == "exp/ui/kit/dialog" {
+		return .Dialog
+	}
+	if strings.has_suffix(path, "/select") || path == "exp/ui/kit/select" {
+		return .Select
+	}
+	if strings.has_suffix(path, "/field") || path == "exp/ui/kit/field" {
+		return .Field
+	}
+	if strings.has_suffix(path, "/toggle") || path == "exp/ui/kit/toggle" {
+		return .Toggle
+	}
+	if strings.has_suffix(path, "/button") || path == "exp/ui/kit/button" {
+		return .Button
+	}
+	if strings.has_suffix(path, "/input") || path == "exp/ui/kit/input" {
+		return .Input
+	}
+	if strings.has_suffix(path, "/form") || path == "exp/ui/kit/form" {
+		return .Form
+	}
+	return .None
+}
+
+resolve_kit_alias :: proc(st: ^Kit_Val_State, alias: string) -> Kit_Alias_Kind {
+	if st != nil && st.has_import_map {
+		for e in st.aliases {
+			if e.alias == alias {
+				return e.kind
+			}
+		}
+		return .None
+	}
+	if alias == "ui" {
+		return .Ui
+	}
+	if alias == "dialog" || alias == "dlg" {
+		return .Dialog
+	}
+	if alias == "select" || alias == "sel" {
+		return .Select
+	}
+	if alias == "field" || alias == "fld" {
+		return .Field
+	}
+	if alias == "toggle" || alias == "tog" {
+		return .Toggle
+	}
+	if alias == "button" || alias == "btn" {
+		return .Button
+	}
+	if alias == "input" || alias == "inp" {
+		return .Input
+	}
+	if alias == "form" {
+		return .Form
+	}
+	return .None
+}
+
+match_mod_record_call :: proc(
+	ctx: ^m.Context,
+	ref: m.Node_Ref,
+) -> (alias: string, member: string, rec_ref: m.Node_Ref, ok: bool) {
+	if !m.ast_valid(ctx, ref) || m.ast_kind(ctx, ref) != .Call {
+		return "", "", m.INVALID_NODE_REF, false
+	}
+	ch := m.ast_children(ctx, ref)
+	if len(ch) < 2 {
+		return "", "", m.INVALID_NODE_REF, false
+	}
+	callee := ch[0]
+	if m.ast_kind(ctx, callee) != .Field_Access {
+		return "", "", m.INVALID_NODE_REF, false
+	}
+	cch := m.ast_children(ctx, callee)
+	if len(cch) < 1 || m.ast_kind(ctx, cch[0]) != .Ident_Lower {
+		return "", "", m.INVALID_NODE_REF, false
+	}
+	arg := ch[1]
+	if m.ast_kind(ctx, arg) != .Record_Lit {
+		return "", "", m.INVALID_NODE_REF, false
+	}
+	return m.ast_text(ctx, cch[0]), m.ast_text(ctx, callee), arg, true
+}
+
+has_non_empty_aria_label :: proc(ctx: ^m.Context, rec: m.Node_Ref) -> bool {
+	if ar, ok := find_record_field(ctx, rec, "ariaLabel"); ok {
+		if m.ast_kind(ctx, ar) != .Lit_String || len(strings.trim_space(m.ast_text(ctx, ar))) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+subtree_has_dialog_title :: proc(ctx: ^m.Context, st: ^Kit_Val_State, ref: m.Node_Ref) -> bool {
+	if !m.ast_valid(ctx, ref) {
+		return false
+	}
+	if alias, member, _, ok := match_mod_record_call(ctx, ref); ok {
+		ak := resolve_kit_alias(st, alias)
+		if ak == .Dialog && member == "Title" {
+			return true
+		}
+		if ak == .Dialog && member == "Content" {
+			return false
+		}
+	}
+	for c in m.ast_children(ctx, ref) {
+		if subtree_has_dialog_title(ctx, st, c) {
+			return true
+		}
+	}
+	return false
+}
+
+interactive_control_name :: proc(kind: Kit_Alias_Kind, member: string) -> (name: string, is_interactive: bool) {
+	switch kind {
+	case .Ui:
+		if member == "button" || member == "a" || member == "input" {
+			return member, true
+		}
+	case .Button:
+		if member == "Root" {
+			return "button", true
+		}
+	case .Input:
+		if member == "Root" {
+			return "input", true
+		}
+	case .Toggle:
+		if member == "Root" {
+			return "toggle.Root", true
+		}
+	case .Select:
+		if member == "Item" {
+			return "select.Item", true
+		}
+		if member == "Trigger" {
+			return "select.Trigger", true
+		}
+	case .Dialog:
+		if member == "Trigger" || member == "DetachedTrigger" || member == "Close" {
+			return "button", true
+		}
+	case .Form:
+		if member == "Submit" {
+			return "button", true
+		}
+	case .None, .Field:
+	}
+	return "", false
+}
+
+validate_kit_subtree :: proc(ctx: ^m.Context, st: ^Kit_Val_State, ref: m.Node_Ref) {
+	if !m.ast_valid(ctx, ref) {
+		return
+	}
+	if alias, member, rec, ok := match_mod_record_call(ctx, ref); ok {
+		ak := resolve_kit_alias(st, alias)
+		sp := m.ast_span(ctx, ref)
+
+		// Rule 1: ui/missing-dialog-title (NEVER fabricates fake placeholder ariaLabel!)
+		if ak == .Dialog && member == "Content" {
+			has_lbl := has_non_empty_aria_label(ctx, rec)
+			has_title := false
+			if ch_ref, cok := find_record_field(ctx, rec, "children"); cok {
+				has_title = subtree_has_dialog_title(ctx, st, ch_ref)
+			}
+			if !has_lbl && !has_title {
+				m.emit_error(
+					ctx, "ui/missing-dialog-title", sp,
+					"dialog.Content requires either a dialog.Title child or a non-empty 'ariaLabel' prop for accessibility",
+				)
+			}
+		}
+
+		// Rule 2: ui/missing-select-label (NEVER fabricates fake placeholder ariaLabel!)
+		if ak == .Select && member == "Trigger" {
+			if !st.in_field && !has_non_empty_aria_label(ctx, rec) {
+				m.emit_error(
+					ctx, "ui/missing-select-label", sp,
+					"select.Trigger requires either an enclosing field.Root or a non-empty 'ariaLabel' prop for accessibility",
+				)
+			}
+		}
+
+		// Rule 3: ui/nested-interactive
+		ctrl_name, is_inter := interactive_control_name(ak, member)
+		if is_inter && len(st.interactive_outer) > 0 {
+			msg := strings.concatenate(
+				{"interactive element '", ctrl_name, "' cannot be nested inside interactive control '", st.interactive_outer, "'"},
+				ctx.arena,
+			)
+			m.emit_error(ctx, "ui/nested-interactive", sp, msg)
+		}
+
+		// Descend into record fields with proper lexical context for `children`
+		next_in_field := st.in_field || (ak == .Field && member == "Root")
+		next_outer := st.interactive_outer
+		if is_inter {
+			next_outer = ctrl_name
+		}
+		for fc in m.ast_children(ctx, rec) {
+			if m.ast_kind(ctx, fc) == .Record_Field && m.ast_text(ctx, fc) == "children" {
+				saved_field := st.in_field
+				saved_outer := st.interactive_outer
+				st.in_field = next_in_field
+				st.interactive_outer = next_outer
+				validate_kit_subtree(ctx, st, fc)
+				st.in_field = saved_field
+				st.interactive_outer = saved_outer
+			} else {
+				validate_kit_subtree(ctx, st, fc)
+			}
+		}
+		return
+	}
+	for c in m.ast_children(ctx, ref) {
+		validate_kit_subtree(ctx, st, c)
+	}
+}
+
+fn_has_ui_component_attr :: proc(ctx: ^m.Context, fn_ref: m.Node_Ref) -> bool {
+	fv, ok := m.ast_fn_decl(ctx, fn_ref)
+	if !ok {
+		return false
+	}
+	for attr in fv.attrs {
+		src := m.ast_node_source(ctx, attr)
+		if strings.contains(src, "component") {
+			return true
+		}
+	}
+	return false
+}
+
+validate_module_kit_a11y :: proc(ctx: ^m.Context, mod_ref: m.Node_Ref) {
+	if !m.ast_valid(ctx, mod_ref) {
+		return
+	}
+	st := Kit_Val_State{
+		aliases        = make([dynamic]Kit_Alias_Entry, ctx.arena),
+		has_import_map = true,
+	}
+	for child in m.ast_children(ctx, mod_ref) {
+		if m.ast_kind(ctx, child) == .Import_Decl {
+			alias := m.ast_text(ctx, child)
+			ich := m.ast_children(ctx, child)
+			if len(alias) > 0 && len(ich) >= 1 && m.ast_kind(ctx, ich[0]) == .Lit_String {
+				path := m.ast_text(ctx, ich[0])
+				kind := classify_kit_import_path(path)
+				if kind != .None {
+					append(&st.aliases, Kit_Alias_Entry{alias = alias, kind = kind})
+				}
+			}
+		}
+	}
+	if len(st.aliases) == 0 {
+		return
+	}
+	for child in m.ast_children(ctx, mod_ref) {
+		k := m.ast_kind(ctx, child)
+		if k == .Import_Decl {
+			continue
+		}
+		// Skip #ui.component functions here because validate_component already validates them
+		if k == .Fn_Decl && fn_has_ui_component_attr(ctx, child) {
+			continue
+		}
+		validate_kit_subtree(ctx, &st, child)
+	}
+}
+
 validate_component :: proc(ctx: ^m.Context, fv: m.Fn_Decl_View) {
 	if !m.ast_valid(ctx, fv.body) {
 		return
 	}
 	validate_subtree(ctx, fv.body)
+	kit_st := Kit_Val_State{}
+	validate_kit_subtree(ctx, &kit_st, fv.body)
 }
 
 validate_subtree :: proc(ctx: ^m.Context, ref: m.Node_Ref) {

@@ -1,0 +1,768 @@
+-- exp/http/api: Declarative typed HTTP API contracts, ApiServer dispatcher,
+-- HttpApiClient, failure-injecting TestApiClient, OpenAPI 3.1 generator,
+-- and compile-time + live LSP route/contract validation macros.
+
+import http = "exp/http"
+
+-- ============================================================================
+-- 1. Compile-Time Macros & Inert Endpoint Attributes
+-- ============================================================================
+
+#macro(package: "./macros", entry: "api_group", kind: "attribute", targets: ["effect", "struct"], phases: ["syntax"])
+export fn group(prefix: String)
+end
+
+#macro(package: "./macros", entry: "api_server", kind: "attribute", targets: ["effect", "struct", "fn"], phases: ["syntax"])
+export fn server(prefix: String)
+end
+
+#macro(package: "./macros", entry: "api_validate_module", kind: "validate_module", targets: ["module"], phases: ["validate"])
+export fn api_validate_module()
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn"])
+export fn get(path: String, status: Int)
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn"])
+export fn post(path: String, status: Int)
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn"])
+export fn put(path: String, status: Int)
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn"])
+export fn patch(path: String, status: Int)
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn"])
+export fn delete(path: String, status: Int)
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn", "effect", "struct"])
+export fn auth(scope: String)
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn"])
+export fn idempotent()
+end
+
+#macro(kind: "inert", targets: ["effect_op", "field", "fn"])
+export fn non_idempotent()
+end
+
+#macro(kind: "inert", targets: ["ctor", "enum"])
+export fn status(code: Int)
+end
+
+#macro(kind: "inert", targets: ["effect_op", "fn", "enum"])
+export fn error_status(variant: String, status: Int)
+end
+
+-- ============================================================================
+-- 2. Declarative Endpoint, Group & API Descriptors + OpenAPI 3.1 Generator
+-- ============================================================================
+
+export struct ParamSchema
+    name: String
+    location: String = "path"
+    typeName: String = "String"
+    required: Bool = true
+    description: String = ""
+end
+
+export struct ErrorStatusSpec
+    variantName: String
+    status: Int
+    code: String
+    description: String = ""
+end
+
+export struct EndpointSpec
+    name: String
+    method: http.Method
+    path: String
+    successStatus: Int = 200
+    idempotency: http.RetrySafety = http.RetrySafety.Idempotent
+    requiresAuth: Bool = false
+    requiredScopes: List<String> = []
+    summary: String = ""
+    params: List<ParamSchema> = []
+    requestType: Option<String> = None
+    responseType: String = "Unit"
+    errors: List<ErrorStatusSpec> = []
+end
+
+export struct GroupSpec
+    name: String
+    prefix: String = ""
+    endpoints: List<EndpointSpec> = []
+    requiresAuth: Bool = false
+end
+
+export struct ApiSpec
+    title: String
+    version: String
+    description: String = ""
+    groups: List<GroupSpec> = []
+end
+
+export fn paramSchema(name: String, location: String, typeName: String) -> ParamSchema
+    ParamSchema { name: name, location: location, typeName: typeName }
+end
+
+export fn errorStatusSpec(variantName: String, status: Int, code: String) -> ErrorStatusSpec
+    ErrorStatusSpec { variantName: variantName, status: status, code: code }
+end
+
+fn openApiSchemaType(expType: String) -> String
+    if expType == "Int" then
+        "integer"
+    else if expType == "Float" then
+        "number"
+    else if expType == "Bool" then
+        "boolean"
+    else if expType == "String" then
+        "string"
+    else if expType.startsWith("List<") then
+        "array"
+    else
+        "object"
+    end
+end
+
+fn encodeOpenApiParam(p: ParamSchema) -> String
+    reqStr = if p.required then "true" else "false" end
+    "\{\"name\":" ++ http.jsonQuote(p.name) ++ ",\"in\":" ++ http.jsonQuote(p.location) ++
+        ",\"required\":" ++ reqStr ++ ",\"schema\":\{\"type\":" ++
+        http.jsonQuote(openApiSchemaType(p.typeName)) ++ "\}\}"
+end
+
+fn encodeOpenApiOperation(ep: EndpointSpec, groupAuth: Bool) -> String
+    parts: List<String> = []
+    parts = parts.push("\"operationId\":" ++ http.jsonQuote(ep.name))
+    if ep.summary.len() > 0 then
+        parts = parts.push("\"summary\":" ++ http.jsonQuote(ep.summary))
+    end
+    idemStr = match ep.idempotency with
+        http.RetrySafety.Idempotent then "true"
+        http.RetrySafety.NonIdempotent then "false"
+    end
+    parts = parts.push("\"x-idempotent\":" ++ idemStr)
+    if ep.requiresAuth or groupAuth then
+        scopesJson: List<String> = []
+        for sc in ep.requiredScopes do
+            scopesJson = scopesJson.push(http.jsonQuote(sc))
+        end
+        parts = parts.push("\"security\":[\{\"bearerAuth\":[" ++ scopesJson.join(",") ++ "]\}]")
+    end
+    if not ep.params.isEmpty() then
+        pJson: List<String> = []
+        for p in ep.params do
+            pJson = pJson.push(encodeOpenApiParam(p))
+        end
+        parts = parts.push("\"parameters\":[" ++ pJson.join(",") ++ "]")
+    end
+    match ep.requestType with
+        Some(reqTy) then
+            if reqTy != "Unit" and reqTy.len() > 0 then
+                parts = parts.push(
+                    "\"requestBody\":\{\"required\":true,\"content\":\{\"application/json\":\{\"schema\":\{\"type\":" ++
+                        http.jsonQuote(openApiSchemaType(reqTy)) ++ ",\"x-exp-type\":" ++
+                        http.jsonQuote(reqTy) ++ "\}\}\}\}",
+                )
+            end
+        None then ()
+    end
+    resps: List<String> = []
+    okDesc = if ep.summary.len() > 0 then ep.summary else "Success" end
+    okEntry = http.jsonQuote(show(ep.successStatus)) ++ ":\{\"description\":" ++
+        http.jsonQuote(okDesc) ++ ",\"content\":\{\"application/json\":\{\"schema\":\{\"type\":" ++
+        http.jsonQuote(openApiSchemaType(ep.responseType)) ++ ",\"x-exp-type\":" ++
+        http.jsonQuote(ep.responseType) ++ "\}\}\}\}"
+    resps = resps.push(okEntry)
+    seenStatuses: List<Int> = [ep.successStatus]
+    for errSpec in ep.errors do
+        if not seenStatuses.contains(errSpec.status) then
+            seenStatuses = seenStatuses.push(errSpec.status)
+            eDesc = if errSpec.description.len() > 0 then
+                errSpec.description
+            else
+                errSpec.variantName
+            end
+            eEntry = http.jsonQuote(show(errSpec.status)) ++ ":\{\"description\":" ++
+                http.jsonQuote(eDesc) ++ ",\"x-exp-error\":" ++
+                http.jsonQuote(errSpec.variantName) ++ "\}"
+            resps = resps.push(eEntry)
+        end
+    end
+    if (ep.requiresAuth or groupAuth) and not seenStatuses.contains(401) then
+        resps = resps.push("\"401\":\{\"description\":\"Unauthorized\"\}")
+    end
+    parts = parts.push("\"responses\":\{" ++ resps.join(",") ++ "\}")
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+-- Generate an OpenAPI 3.1.0 JSON specification from a declarative ApiSpec.
+export fn generateOpenApi(spec: ApiSpec) -> String
+    pathOrder: List<String> = []
+    pathOps: Map<String, List<String>> = [:]
+    needsBearer = false
+    for grp in spec.groups do
+        if grp.requiresAuth then
+            needsBearer = true
+        end
+        for ep in grp.endpoints do
+            if ep.requiresAuth then
+                needsBearer = true
+            end
+            fullPath = http.joinPaths(grp.prefix, ep.path)
+            if not pathOrder.contains(fullPath) then
+                pathOrder = pathOrder.push(fullPath)
+            end
+            opPair = http.jsonQuote(ep.method.asLower()) ++ ":" ++
+                encodeOpenApiOperation(ep, grp.requiresAuth)
+            existing = match pathOps.get(fullPath) with
+                Some(ops) then ops
+                None then []
+            end
+            pathOps = pathOps.set(fullPath, existing.push(opPair))
+        end
+    end
+    pathEntries: List<String> = []
+    for p in pathOrder do
+        ops = match pathOps.get(p) with
+            Some(list) then list
+            None then []
+        end
+        pathEntries = pathEntries.push(http.jsonQuote(p) ++ ":\{" ++ ops.join(",") ++ "\}")
+    end
+    infoParts = [
+        "\"title\":" ++ http.jsonQuote(spec.title),
+        "\"version\":" ++ http.jsonQuote(spec.version),
+    ]
+    if spec.description.len() > 0 then
+        infoParts = infoParts.push("\"description\":" ++ http.jsonQuote(spec.description))
+    end
+    topParts = [
+        "\"openapi\":\"3.1.0\"",
+        "\"info\":\{" ++ infoParts.join(",") ++ "\}",
+        "\"paths\":\{" ++ pathEntries.join(",") ++ "\}",
+    ]
+    if needsBearer then
+        topParts = topParts.push(
+            "\"components\":\{\"securitySchemes\":\{\"bearerAuth\":\{\"type\":\"http\",\"scheme\":\"bearer\"\}\}\}",
+        )
+    end
+    "\{" ++ topParts.join(",") ++ "\}"
+end
+
+-- ============================================================================
+-- 3. Typed Endpoint Contract & ApiOutcome (Strictly Separated from TransportError)
+-- ============================================================================
+
+export enum ApiOutcome<res, err>
+    Ok(res)
+    DomainErr(err)
+    AuthRejected(Int, String)
+end
+
+export struct TypedEndpoint<req, res, err>
+    spec: EndpointSpec
+    reqCodec: http.JsonCodec<req>
+    resCodec: http.JsonCodec<res>
+    errCodec: http.JsonCodec<err>
+    errToStatus: (err) -> Int
+    buildPath: (req) -> String
+end
+
+export fn typedEndpoint<req, res, err>(
+    spec: EndpointSpec,
+    reqCodec: http.JsonCodec<req>,
+    resCodec: http.JsonCodec<res>,
+    errCodec: http.JsonCodec<err>,
+    errToStatus: (err) -> Int,
+) -> TypedEndpoint<req, res, err>
+    TypedEndpoint {
+        spec: spec,
+        reqCodec: reqCodec,
+        resCodec: resCodec,
+        errCodec: errCodec,
+        errToStatus: errToStatus,
+        buildPath: _ => spec.path,
+    }
+end
+
+export fn typedPathEndpoint<req, res, err>(
+    spec: EndpointSpec,
+    reqCodec: http.JsonCodec<req>,
+    resCodec: http.JsonCodec<res>,
+    errCodec: http.JsonCodec<err>,
+    errToStatus: (err) -> Int,
+    buildPath: (req) -> String,
+) -> TypedEndpoint<req, res, err>
+    TypedEndpoint {
+        spec: spec,
+        reqCodec: reqCodec,
+        resCodec: resCodec,
+        errCodec: errCodec,
+        errToStatus: errToStatus,
+        buildPath: buildPath,
+    }
+end
+
+-- ============================================================================
+-- 4. ApiServer Dispatcher (Enforces Server-Side AuthGuard Before Handlers)
+-- ============================================================================
+
+export struct ApiServer
+    router: http.Router = http.Router.new()
+    authGuard: Option<http.AuthGuard> = None
+    specs: List<EndpointSpec> = []
+    prefix: String = ""
+end
+
+export fn ApiServer.new() -> ApiServer
+    ApiServer {}
+end
+
+export fn ApiServer.withPrefix(self: ApiServer, prefix: String) -> ApiServer
+    { ...self, prefix: prefix }
+end
+
+export fn ApiServer.withAuth(self: ApiServer, guard: http.AuthGuard) -> ApiServer
+    { ...self, authGuard: Some(guard) }
+end
+
+fn decodeReqBodyOrUnit<req>(
+    method: http.Method,
+    body: String,
+    codec: http.JsonCodec<req>,
+) -> Option<req>
+    payload = if method == http.Method.Get or method == http.Method.Delete or method == http.Method.Head then
+        if body.trim().len() == 0 then "null" else body end
+    else
+        body
+    end
+    handle
+        Some(codec.decodeJson(payload))
+    with
+        fail(http.WireDecodeError.InvalidJson(_)) => None
+        fail(http.WireDecodeError.MissingField(_)) => None
+        fail(http.WireDecodeError.InvalidFormat(_)) => None
+        fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+    end
+end
+
+fn encodeOutcomeResponse<res, err>(
+    ep: TypedEndpoint<req, res, err>,
+    outcome: ApiOutcome<res, err>,
+) -> http.HttpResponse
+    match outcome with
+        ApiOutcome.Ok(val) then
+            if ep.spec.successStatus == 204 then
+                http.noContent()
+            else
+                http.jsonResponse(ep.spec.successStatus, ep.resCodec.encodeJson(val))
+            end
+        ApiOutcome.DomainErr(err) then
+            st = ep.errToStatus(err)
+            http.jsonResponse(st, ep.errCodec.encodeJson(err))
+                .withHeader("X-Exp-Domain-Error", "1")
+        ApiOutcome.AuthRejected(st, msg) then
+            http.errorResponse(st, "auth_rejected", msg)
+    end
+end
+
+export fn ApiServer.register<req, res, err>(
+    self: ApiServer,
+    ep: TypedEndpoint<req, res, err>,
+    handlerFn: (req, Map<String, String>, Option<http.IdempotencyKey>) -> ApiOutcome<res, err>,
+) -> ApiServer
+    fullPath = http.joinPaths(self.prefix, ep.spec.path)
+    serverGuard = self.authGuard
+    routeFn: http.RouteHandler = do |req|
+        authReject: Option<http.HttpResponse> = if ep.spec.requiresAuth then
+            match serverGuard with
+                None then
+                    Some(
+                        http.errorResponse(
+                            401,
+                            "auth_unconfigured",
+                            "Endpoint requires authentication but server has no AuthGuard",
+                        ),
+                    )
+                Some(baseGuard) then
+                    effGuard = {
+                        ...baseGuard,
+                        requiredScopes: baseGuard.requiredScopes ++ ep.spec.requiredScopes,
+                    }
+                    handle
+                        _ = http.verifyRequestAuth(effGuard, req)
+                        None
+                    with
+                        fail(http.AuthError.MissingCredentials) =>
+                            Some(http.authErrorToResponse(http.AuthError.MissingCredentials, effGuard.realm))
+                        fail(http.AuthError.InvalidToken(r)) =>
+                            Some(http.authErrorToResponse(http.AuthError.InvalidToken(r), effGuard.realm))
+                        fail(http.AuthError.ExpiredToken) =>
+                            Some(http.authErrorToResponse(http.AuthError.ExpiredToken, effGuard.realm))
+                        fail(http.AuthError.InsufficientScope(sc)) =>
+                            Some(http.authErrorToResponse(http.AuthError.InsufficientScope(sc), effGuard.realm))
+                        fail(http.AuthError.Forbidden(r)) =>
+                            Some(http.authErrorToResponse(http.AuthError.Forbidden(r), effGuard.realm))
+                    end
+            end
+        else
+            None
+        end
+        match authReject with
+            Some(rejectResp) then rejectResp
+            None then
+                match decodeReqBodyOrUnit(ep.spec.method, req.body, ep.reqCodec) with
+                    None then
+                        http.errorResponse(400, "invalid_request_body", "Failed to decode request payload")
+                    Some(decodedReq) then
+                        outcome = handlerFn(decodedReq, req.params, req.idempotencyKey())
+                        encodeOutcomeResponse(ep, outcome)
+                end
+        end
+    end
+    {
+        ...self,
+        router: self.router.route(ep.spec.method, fullPath, routeFn),
+        specs: self.specs.push(ep.spec),
+    }
+end
+
+-- Register an endpoint whose handler receives the verified server-side Principal
+-- (and can lexically install `use handle http.WithPrincipal(principal)` for CurrentUser).
+-- ALWAYS executes AuthGuard on the server boundary before decoding or calling handlerFn.
+export fn ApiServer.registerAuthed<req, res, err>(
+    self: ApiServer,
+    ep: TypedEndpoint<req, res, err>,
+    handlerFn: (req, Map<String, String>, Option<http.IdempotencyKey>, http.Principal) -> ApiOutcome<res, err>,
+) -> ApiServer
+    fullPath = http.joinPaths(self.prefix, ep.spec.path)
+    serverGuard = self.authGuard
+    routeFn: http.RouteHandler = do |req|
+        match serverGuard with
+            None then
+                http.errorResponse(
+                    401,
+                    "auth_unconfigured",
+                    "Authenticated endpoint requires server AuthGuard",
+                )
+            Some(baseGuard) then
+                effGuard = {
+                    ...baseGuard,
+                    requiredScopes: baseGuard.requiredScopes ++ ep.spec.requiredScopes,
+                }
+                wrapped = http.guardRoute(
+                    effGuard,
+                    do |authedReq, principal|
+                        match decodeReqBodyOrUnit(ep.spec.method, authedReq.body, ep.reqCodec) with
+                            None then
+                                http.errorResponse(
+                                    400,
+                                    "invalid_request_body",
+                                    "Failed to decode request payload",
+                                )
+                            Some(decodedReq) then
+                                outcome = handlerFn(
+                                    decodedReq,
+                                    authedReq.params,
+                                    authedReq.idempotencyKey(),
+                                    principal,
+                                )
+                                encodeOutcomeResponse(ep, outcome)
+                        end
+                    end,
+                )
+                wrapped(req)
+        end
+    end
+    authedSpec = { ...ep.spec, requiresAuth: true }
+    {
+        ...self,
+        router: self.router.route(ep.spec.method, fullPath, routeFn),
+        specs: self.specs.push(authedSpec),
+    }
+end
+
+export fn ApiServer.dispatch(self: ApiServer, req: http.HttpRequest) -> http.HttpResponse
+    self.router.handleRequest(req)
+end
+
+export fn ApiServer.openApiSpec(self: ApiServer, title: String, version: String) -> ApiSpec
+    ApiSpec {
+        title: title,
+        version: version,
+        groups: [
+            GroupSpec {
+                name: title,
+                prefix: self.prefix,
+                endpoints: self.specs,
+                requiresAuth: self.authGuard.isSome(),
+            },
+        ],
+    }
+end
+
+-- ============================================================================
+-- 5. Typed HttpApiClient & Failure-Injecting TestApiClient
+-- ============================================================================
+
+export type HttpTransport = (http.HttpRequest) -> http.HttpResponse ! {Fail<http.TransportError>}
+
+export struct HttpApiClient
+    baseUrl: String = ""
+    defaultHeaders: http.Headers = http.Headers.empty()
+    transport: HttpTransport
+    retryPolicy: http.RetryPolicy = http.noRetryPolicy()
+end
+
+export fn HttpApiClient.new(baseUrl: String, transport: HttpTransport) -> HttpApiClient
+    HttpApiClient { baseUrl: baseUrl, transport: transport }
+end
+
+export fn HttpApiClient.withHeader(self: HttpApiClient, name: String, value: String) -> HttpApiClient
+    { ...self, defaultHeaders: self.defaultHeaders.set(name, value) }
+end
+
+export fn HttpApiClient.withBearerToken(self: HttpApiClient, token: String) -> HttpApiClient
+    self.withHeader("Authorization", "Bearer " ++ token)
+end
+
+export fn HttpApiClient.withRetryPolicy(self: HttpApiClient, policy: http.RetryPolicy) -> HttpApiClient
+    { ...self, retryPolicy: policy }
+end
+
+fn decodeWireOrTransport<t>(
+    label: String,
+    raw: String,
+    codec: http.JsonCodec<t>,
+) -> t ! {Fail<http.TransportError>}
+    handle
+        codec.decodeJson(raw)
+    with
+        fail(http.WireDecodeError.InvalidJson(m)) =>
+            fail(http.TransportError.DecodeError(label ++ ": " ++ m))
+        fail(http.WireDecodeError.MissingField(f)) =>
+            fail(http.TransportError.DecodeError(label ++ ": missing field " ++ f))
+        fail(http.WireDecodeError.InvalidFormat(m)) =>
+            fail(http.TransportError.DecodeError(label ++ ": " ++ m))
+        fail(http.WireDecodeError.UnexpectedStatus(st, m)) =>
+            fail(http.TransportError.DecodeError(label ++ ": status " ++ show(st) ++ " " ++ m))
+    end
+end
+
+fn executeSingleApiCall<req, res, err>(
+    client: HttpApiClient,
+    ep: TypedEndpoint<req, res, err>,
+    payload: req,
+    key: Option<http.IdempotencyKey>,
+) -> ApiOutcome<res, err> ! {Fail<http.TransportError>}
+    builtPath = http.joinPaths(client.baseUrl, ep.buildPath(payload))
+    bodyStr = if ep.spec.method == http.Method.Get or ep.spec.method == http.Method.Delete or ep.spec.method == http.Method.Head then
+        ""
+    else
+        ep.reqCodec.encodeJson(payload)
+    end
+    baseReq = http.makeRequest(ep.spec.method, builtPath, bodyStr)
+    reqHeaders = client.defaultHeaders.set("Accept", "application/json")
+    if bodyStr.len() > 0 then
+        reqHeaders = reqHeaders.set("Content-Type", "application/json")
+    end
+    req0 = { ...baseReq, headers: reqHeaders }
+    req1 = match key with
+        Some(k) then req0.withIdempotencyKey(k)
+        None then req0
+    end
+    resp = client.transport(req1)
+    if resp.status == ep.spec.successStatus then
+        if resp.status == 204 then
+            val = decodeWireOrTransport("response", "null", ep.resCodec)
+            ApiOutcome.Ok(val)
+        else
+            val = decodeWireOrTransport("response", resp.body, ep.resCodec)
+            ApiOutcome.Ok(val)
+        end
+    else if resp.status == 401 or resp.status == 403 then
+        ApiOutcome.AuthRejected(resp.status, resp.body)
+    else if resp.status == 429 then
+        fail(http.TransportError.Overloaded(1000))
+    else if resp.status >= 500 then
+        fail(http.TransportError.Reset("HTTP " ++ show(resp.status) ++ ": " ++ resp.body))
+    else
+        domainErr = decodeWireOrTransport("domain error", resp.body, ep.errCodec)
+        ApiOutcome.DomainErr(domainErr)
+    end
+end
+
+-- Execute a single typed API call (no retries).
+export fn HttpApiClient.call<req, res, err>(
+    self: HttpApiClient,
+    ep: TypedEndpoint<req, res, err>,
+    payload: req,
+    key: Option<http.IdempotencyKey>,
+) -> ApiOutcome<res, err> ! {Fail<http.TransportError>}
+    executeSingleApiCall(self, ep, payload, key)
+end
+
+-- Execute a typed API call honoring explicit idempotency rules:
+-- refuses to auto-retry NonIdempotent endpoints without an IdempotencyKey!
+export fn HttpApiClient.callWithRetry<req, res, err>(
+    self: HttpApiClient,
+    ep: TypedEndpoint<req, res, err>,
+    payload: req,
+    key: Option<http.IdempotencyKey>,
+) -> ApiOutcome<res, err> ! {Fail<http.TransportError>, Fail<http.RetryRefusal>}
+    http.executeGuarded(
+        ep.spec.idempotency,
+        key,
+        self.retryPolicy,
+        ep.spec.name,
+        (ik, _) => executeSingleApiCall(self, ep, payload, ik),
+    )
+end
+
+-- Fault injection model for TestApiClient.
+export enum HttpFault
+    Timeout(Int)
+    Reset(String)
+    Unreachable(String)
+    Evicted(String)
+    Overloaded(Int)
+    -- Executes & commits on server, THEN drops the response -> Fail<TransportError.UnknownOutcome>!
+    UnknownOutcome(String)
+    -- Strips Authorization header on wire to test server-side AuthGuard enforcement!
+    StripAuth
+    CorruptBody(String)
+end
+
+export struct TestApiClient
+    server: ApiServer
+    baseUrl: String = ""
+    headers: http.Headers = http.Headers.empty()
+    retryPolicy: http.RetryPolicy = http.noRetryPolicy()
+    faultQueue: Ref<List<HttpFault>>
+    recorded: Ref<List<http.HttpRequest>>
+    serverExecs: Ref<Int>
+end
+
+export fn TestApiClient.new(server: ApiServer) -> TestApiClient
+    TestApiClient {
+        server: server,
+        baseUrl: server.prefix,
+        faultQueue: Ref.new([]),
+        recorded: Ref.new([]),
+        serverExecs: Ref.new(0),
+    }
+end
+
+export fn TestApiClient.withBaseUrl(self: TestApiClient, baseUrl: String) -> TestApiClient
+    { ...self, baseUrl: baseUrl }
+end
+
+export fn TestApiClient.withBearerToken(self: TestApiClient, token: String) -> TestApiClient
+    { ...self, headers: self.headers.set("Authorization", "Bearer " ++ token) }
+end
+
+export fn TestApiClient.withoutAuth(self: TestApiClient) -> TestApiClient
+    { ...self, headers: self.headers.delete("Authorization") }
+end
+
+export fn TestApiClient.withRetryPolicy(self: TestApiClient, policy: http.RetryPolicy) -> TestApiClient
+    { ...self, retryPolicy: policy }
+end
+
+export fn TestApiClient.injectFault(self: TestApiClient, fault: HttpFault)
+    self.faultQueue.set(self.faultQueue.get().push(fault))
+end
+
+export fn TestApiClient.injectFaults(self: TestApiClient, faults: List<HttpFault>)
+    self.faultQueue.set(self.faultQueue.get() ++ faults)
+end
+
+export fn TestApiClient.recordedRequests(self: TestApiClient) -> List<http.HttpRequest>
+    self.recorded.get()
+end
+
+export fn TestApiClient.serverExecCount(self: TestApiClient) -> Int
+    self.serverExecs.get()
+end
+
+fn popNextFault(queue: Ref<List<HttpFault>>) -> Option<HttpFault>
+    cur = queue.get()
+    if cur.isEmpty() then
+        None
+    else
+        first = cur[0]
+        queue.set(cur.slice(1, cur.len()))
+        Some(first)
+    end
+end
+
+export fn TestApiClient.asClient(self: TestApiClient) -> HttpApiClient
+    srv = self.server
+    fq = self.faultQueue
+    rec = self.recorded
+    execs = self.serverExecs
+    transport: HttpTransport = do |req|
+        rec.set(rec.get().push(req))
+        match popNextFault(fq) with
+            None then
+                execs.set(execs.get() + 1)
+                srv.dispatch(req)
+            Some(HttpFault.Timeout(ms)) then
+                fail(http.TransportError.Timeout(ms))
+            Some(HttpFault.Reset(detail)) then
+                fail(http.TransportError.Reset(detail))
+            Some(HttpFault.Unreachable(detail)) then
+                fail(http.TransportError.Unreachable(detail))
+            Some(HttpFault.Evicted(detail)) then
+                fail(http.TransportError.Evicted(detail))
+            Some(HttpFault.Overloaded(ms)) then
+                fail(http.TransportError.Overloaded(ms))
+            Some(HttpFault.UnknownOutcome(detail)) then
+                -- REAL partial-failure semantics: server commits, response is lost in transit!
+                execs.set(execs.get() + 1)
+                _ = srv.dispatch(req)
+                fail(http.TransportError.UnknownOutcome(detail))
+            Some(HttpFault.StripAuth) then
+                execs.set(execs.get() + 1)
+                stripped = { ...req, headers: req.headers.delete("Authorization") }
+                srv.dispatch(stripped)
+            Some(HttpFault.CorruptBody(raw)) then
+                execs.set(execs.get() + 1)
+                resp = srv.dispatch(req)
+                { ...resp, body: raw }
+        end
+    end
+    HttpApiClient {
+        baseUrl: self.baseUrl,
+        defaultHeaders: self.headers,
+        transport: transport,
+        retryPolicy: self.retryPolicy,
+    }
+end
+
+export fn TestApiClient.call<req, res, err>(
+    self: TestApiClient,
+    ep: TypedEndpoint<req, res, err>,
+    payload: req,
+    key: Option<http.IdempotencyKey>,
+) -> ApiOutcome<res, err> ! {Fail<http.TransportError>}
+    self.asClient().call(ep, payload, key)
+end
+
+export fn TestApiClient.callWithRetry<req, res, err>(
+    self: TestApiClient,
+    ep: TypedEndpoint<req, res, err>,
+    payload: req,
+    key: Option<http.IdempotencyKey>,
+) -> ApiOutcome<res, err> ! {Fail<http.TransportError>, Fail<http.RetryRefusal>}
+    self.asClient().callWithRetry(ep, payload, key)
+end

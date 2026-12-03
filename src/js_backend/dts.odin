@@ -31,6 +31,7 @@ Dts_State :: struct {
 	poly_seen:            [64]bool,
 	poly_max:             u16,
 	has_poly:             bool,
+	allow_poly:           bool,
 }
 
 @(private = "file")
@@ -154,11 +155,11 @@ dts_scan_type_step :: proc(
 dts_scan_type_needs :: proc(st: ^Dts_State, root: base.Type_Id, collect_poly: bool) {
 	mod := st.mod
 	stack: [MAX_DTS_DEPTH]base.Type_Id
-	visited: [64]u64
+	visited: [256]u64
 	top: u32 = 0
 	dts_push_ty(&stack, &top, root)
 	steps: u32 = 0
-	for top > 0 && steps < 512 {
+	for top > 0 && steps < 2048 {
 		steps += 1
 		top -= 1
 		idx := u32(stack[top])
@@ -265,7 +266,13 @@ dts_emit_container_type :: proc(
 				dts_emit_type(st, td.elem_type, false, base.INVALID_TYPE, depth + 1) &&
 				base.push_byte(out, '>')
 		}
-		return dts_emit_type(st, td.elem_type, false, base.INVALID_TYPE, depth + 1) &&
+		eidx := u32(td.elem_type)
+		wrap_fn := eidx > 0 && int(eidx) < len(mod.types_table) &&
+			mod.types_table[eidx].kind == .Fn &&
+			st.exported_names[eidx] == base.INVALID_STR
+		return (!wrap_fn || base.push_byte(out, '(')) &&
+			dts_emit_type(st, td.elem_type, false, base.INVALID_TYPE, depth + 1) &&
+			(!wrap_fn || base.push_byte(out, ')')) &&
 			base.push_string(out, " | undefined")
 	case .List:
 		etd := mod.types_table[u32(td.elem_type)]
@@ -327,7 +334,11 @@ dts_emit_generic_ref :: proc(
 			return false
 		}
 		if td.generic_base == base.INVALID_TYPE {
-			if !base.push_byte(out, 'T') || !base.push_u64(out, u64(i)) {
+			if !st.allow_poly {
+				if !base.push_string(out, "unknown") {
+					return false
+				}
+			} else if !base.push_byte(out, 'T') || !base.push_u64(out, u64(i)) {
 				return false
 			}
 		} else if int(td.generic_args_start + i) < len(st.mod.extra) {
@@ -377,33 +388,25 @@ dts_emit_type :: proc(
 	case .Opaque_Extern:
 		return dts_emit_opaque_extern(st, td, depth)
 	case .Poly_Var:
+		if !st.allow_poly {
+			return base.push_string(out, "unknown")
+		}
 		return base.push_byte(out, 'T') && base.push_u64(out, u64(td.poly_var_index))
 	case .Option, .List, .Vector, .Map, .Ref, .Fiber, .Channel:
 		return dts_emit_container_type(st, td, depth)
-	case .Record, .Tuple:
+	case .Record, .Tuple, .Variant, .Error_Union:
 		if int(idx) < len(st.visiting) && st.visiting[idx] {
 			return base.push_string(out, "unknown")
 		}
 		if int(idx) < len(st.visiting) {
 			st.visiting[idx] = true
 		}
-		ok_rt := dts_emit_record_or_tuple(st, td, depth)
+		ok_cv := dts_emit_record_or_tuple(st, td, depth) if (td.kind == .Record ||
+			td.kind == .Tuple) else dts_emit_variant(st, td, depth)
 		if int(idx) < len(st.visiting) {
 			st.visiting[idx] = false
 		}
-		return ok_rt
-	case .Variant, .Error_Union:
-		if int(idx) < len(st.visiting) && st.visiting[idx] {
-			return base.push_string(out, "unknown")
-		}
-		if int(idx) < len(st.visiting) {
-			st.visiting[idx] = true
-		}
-		ok_vt := dts_emit_variant(st, td, depth)
-		if int(idx) < len(st.visiting) {
-			st.visiting[idx] = false
-		}
-		return ok_vt
+		return ok_cv
 	case .Fn:
 		return dts_emit_fn_type(st, td, depth)
 	case .Handler:
@@ -781,6 +784,14 @@ dts_emit_exported_type :: proc(st: ^Dts_State, ex: core_ir.Core_Export_Desc) -> 
 	st.has_poly = false
 	dts_scan_type_needs(st, ex.type_id, true)
 	td := mod.types_table[u32(ex.type_id)]
+	if td.generic_base == base.INVALID_TYPE && td.generic_args_len > 0 {
+		for i := u16(0); i < td.generic_args_len; i += 1 {
+			dts_mark_poly(st, i)
+		}
+	}
+	prev_allow := st.allow_poly
+	st.allow_poly = true
+	defer st.allow_poly = prev_allow
 	if td.kind == .Record && !td.is_erased_distinct {
 		if !base.push_string(out, "export interface ") || !base.push_string(out, name) ||
 			!dts_emit_poly_params(st, true) || !base.push_string(out, " {\n") {
@@ -821,6 +832,9 @@ dts_emit_exported_func :: proc(st: ^Dts_State, ex: core_ir.Core_Export_Desc) -> 
 		dts_scan_type_needs(st, mod.locals[fn.params_start + i].type_id, true)
 	}
 	dts_scan_type_needs(st, fn.ret_type, true)
+	prev_allow := st.allow_poly
+	st.allow_poly = true
+	defer st.allow_poly = prev_allow
 	if !base.push_string(out, "export declare function ") || !base.push_string(out, name) ||
 		!dts_emit_poly_params(st) || !base.push_byte(out, '(') {
 		return false
@@ -854,6 +868,200 @@ dts_emit_exported_func :: proc(st: ^Dts_State, ex: core_ir.Core_Export_Desc) -> 
 }
 
 @(private = "file")
+dts_scan_class_needs :: proc(st: ^Dts_State, fn: core_ir.Core_Func) {
+	mod := st.mod
+	fields, ok := class_desc_fields(mod, fn.ret_type)
+	if !ok {
+		return
+	}
+	for fld in fields {
+		ftd := mod.types_table[u32(unwrap_distinct_type(mod, fld.type_id))]
+		if ftd.kind != .Fn {
+			continue
+		}
+		is_init := get_str_from_mod(mod, fld.name) == "__init"
+		start_p := u32(0) if is_init else u32(1)
+		for pi := start_p; pi < u32(ftd.fn_params_len); pi += 1 {
+			if int(ftd.fn_params_start + pi) < len(mod.extra) {
+				dts_scan_type_needs(st, base.Type_Id(mod.extra[ftd.fn_params_start + pi]), false)
+			}
+		}
+		if !is_init {
+			if ftd.fn_abi_mode == .Fail || ftd.fn_abi_mode == .Async_Fail ||
+				.Fail in ftd.fn_effects {
+				st.needs += {.Result}
+			}
+			dts_scan_type_needs(st, ftd.fn_ret, false)
+		}
+	}
+}
+
+@(private = "file")
+dts_emit_class_params :: proc(
+	st: ^Dts_State,
+	ftd: core_ir.Core_Type_Desc,
+	start_p: u32,
+) -> bool {
+	mod := st.mod
+	out := st.out
+	for pi := start_p; pi < u32(ftd.fn_params_len); pi += 1 {
+		if pi > start_p && !base.push_string(out, ", ") {
+			return false
+		}
+		p_ty := base.Type_Id(mod.extra[ftd.fn_params_start + pi])
+		if !base.push_byte(out, 'p') || !base.push_u64(out, u64(pi - start_p)) ||
+			!base.push_string(out, ": ") ||
+			!dts_emit_type(st, p_ty, false, base.INVALID_TYPE, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+dts_emit_class_ctor :: proc(st: ^Dts_State, fields: []core_ir.Core_Type_Field) -> bool {
+	mod := st.mod
+	out := st.out
+	if !base.push_string(out, " {\n  constructor(") {
+		return false
+	}
+	has_init := false
+	for fld in fields {
+		if get_str_from_mod(mod, fld.name) != "__init" {
+			continue
+		}
+		ftd := mod.types_table[u32(unwrap_distinct_type(mod, fld.type_id))]
+		if ftd.kind != .Fn {
+			continue
+		}
+		has_init = true
+		if !dts_emit_class_params(st, ftd, 0) {
+			return false
+		}
+		break
+	}
+	if !has_init && !base.push_string(out, "...args: unknown[]") {
+		return false
+	}
+	return base.push_string(out, ");\n")
+}
+
+@(private = "file")
+dts_emit_class_method :: proc(
+	st: ^Dts_State,
+	mname: string,
+	ftd: core_ir.Core_Type_Desc,
+) -> bool {
+	mod := st.mod
+	out := st.out
+	st.poly_seen = {}
+	st.poly_max = 0
+	st.has_poly = false
+	for pi := u32(1); pi < u32(ftd.fn_params_len); pi += 1 {
+		if int(ftd.fn_params_start + pi) < len(mod.extra) {
+			dts_scan_type_needs(st, base.Type_Id(mod.extra[ftd.fn_params_start + pi]), true)
+		}
+	}
+	dts_scan_type_needs(st, ftd.fn_ret, true)
+	prev_allow := st.allow_poly
+	st.allow_poly = true
+	defer st.allow_poly = prev_allow
+	ret_abi := ftd.fn_abi_mode
+	if ret_abi == .Cps && .Fail in ftd.fn_effects {
+		ret_abi = .Fail
+	} else if ret_abi == .Async_Cps && .Fail in ftd.fn_effects {
+		ret_abi = .Async_Fail
+	}
+	return base.push_string(out, "  ") && base.push_string(out, mname) &&
+		dts_emit_poly_params(st) && base.push_byte(out, '(') &&
+		dts_emit_class_params(st, ftd, 1) && base.push_string(out, "): ") &&
+		dts_emit_return_abi(st, ftd.fn_ret, ret_abi, 0) && base.push_string(out, ";\n")
+}
+
+@(private = "file")
+dts_emit_exported_class :: proc(st: ^Dts_State, ex_idx: int) -> bool {
+	mod := st.mod
+	out := st.out
+	ex := mod.exports[ex_idx]
+	cls_name := get_str_from_mod(mod, ex.js_export.class_name)
+	fn := mod.funcs[u32(ex.func_id)]
+	fields, ok := class_desc_fields(mod, fn.ret_type)
+	if !ok {
+		return true
+	}
+	if !base.push_string(out, "export declare class ") || !base.push_string(out, cls_name) {
+		return false
+	}
+	if ex.js_export.extends_name != base.INVALID_STR {
+		if ex.js_export.extends_module != base.INVALID_STR {
+			alias, _ := class_extends_import_alias(mod, ex_idx)
+			if !base.push_string(out, " extends $__ext_cls_") || !base.push_u64(out, u64(alias)) {
+				return false
+			}
+		} else if !base.push_string(out, " extends ") ||
+			!base.push_string(out, get_str_from_mod(mod, ex.js_export.extends_name)) {
+			return false
+		}
+	}
+	if !dts_emit_class_ctor(st, fields) {
+		return false
+	}
+	for fld in fields {
+		mname := get_str_from_mod(mod, fld.name)
+		if mname == "__init" {
+			continue
+		}
+		ftd := mod.types_table[u32(unwrap_distinct_type(mod, fld.type_id))]
+		if ftd.kind != .Fn {
+			continue
+		}
+		if !dts_emit_class_method(st, mname, ftd) {
+			return false
+		}
+	}
+	return base.push_string(out, "}\n")
+}
+
+@(private = "file")
+dts_emit_class_extends_imports :: proc(st: ^Dts_State) -> bool {
+	mod := st.mod
+	dts_out := st.out
+	for ex, ei in mod.exports {
+		alias, is_first := class_extends_import_alias(mod, ei)
+		if !is_first {
+			continue
+		}
+		ename := get_str_from_mod(mod, ex.js_export.extends_name)
+		emod := get_str_from_mod(mod, ex.js_export.extends_module)
+		if !base.push_string(dts_out, "import type { ") || !base.push_string(dts_out, ename) ||
+			!base.push_string(dts_out, " as $__ext_cls_") || !base.push_u64(dts_out, u64(alias)) ||
+			!base.push_string(dts_out, " } from ") || !base.push_json_string(dts_out, emod) ||
+			!base.push_string(dts_out, ";\n") {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+dts_emit_default_exports :: proc(st: ^Dts_State) -> bool {
+	mod := st.mod
+	dts_out := st.out
+	for ex in mod.exports {
+		if !ex.js_export.export_default {
+			continue
+		}
+		sym := ex.js_export.class_name if ex.js_export.class_name != base.INVALID_STR else ex.name
+		dname := get_str_from_mod(mod, sym)
+		if len(dname) > 0 && (!base.push_string(dts_out, "export default ") ||
+			!base.push_string(dts_out, dname) || !base.push_string(dts_out, ";\n")) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
 dts_scan_exports_needs :: proc(st: ^Dts_State) {
 	mod := st.mod
 	for ex in mod.exports {
@@ -864,6 +1072,12 @@ dts_scan_exports_needs :: proc(st: ^Dts_State) {
 			dts_scan_type_needs(st, mod.globals[u32(ex.global_id)].type_id, false)
 		case .Func:
 			fn := mod.funcs[u32(ex.func_id)]
+			if ex.js_export.class_name != base.INVALID_STR {
+				dts_scan_class_needs(st, fn)
+				if ex.name == ex.js_export.class_name {
+					continue
+				}
+			}
 			if fn.abi_mode == .Fail || fn.abi_mode == .Async_Fail || .Fail in fn.effect_flags {
 				st.needs += {.Result}
 			}
@@ -873,6 +1087,43 @@ dts_scan_exports_needs :: proc(st: ^Dts_State) {
 			dts_scan_type_needs(st, fn.ret_type, false)
 		}
 	}
+}
+
+@(private = "file")
+dts_emit_all_exports :: proc(st: ^Dts_State) -> bool {
+	mod := st.mod
+	dts_out := st.out
+	for ex, ei in mod.exports {
+		switch ex.kind {
+		case .Type:
+			if !dts_emit_exported_type(st, ex) {
+				return false
+			}
+		case .Global:
+			gname := get_str_from_mod(mod, ex.name)
+			if len(gname) > 0 && gname[0] != '$' {
+				glb := mod.globals[u32(ex.global_id)]
+				if !base.push_string(dts_out, "export declare const ") ||
+					!base.push_string(dts_out, gname) || !base.push_string(dts_out, ": ") ||
+					!dts_emit_type(st, glb.type_id, false, base.INVALID_TYPE, 0) ||
+					!base.push_string(dts_out, ";\n") {
+					return false
+				}
+			}
+		case .Func:
+			if ex.js_export.class_name != base.INVALID_STR {
+				if ex.name != ex.js_export.class_name && !dts_emit_exported_func(st, ex) {
+					return false
+				}
+				if !dts_emit_exported_class(st, ei) {
+					return false
+				}
+			} else if !dts_emit_exported_func(st, ex) {
+				return false
+			}
+		}
+	}
+	return dts_emit_default_exports(st)
 }
 
 @(private = "package")
@@ -915,31 +1166,9 @@ emit_dts_module :: proc(
 	}
 	dts_scan_exports_needs(&st)
 	start_bytes := dts_out.len_bytes
-	if !dts_emit_prelude(&st) {
+	if !dts_emit_class_extends_imports(&st) || !dts_emit_prelude(&st) ||
+		!dts_emit_all_exports(&st) {
 		return false
-	}
-	for ex in mod.exports {
-		switch ex.kind {
-		case .Type:
-			if !dts_emit_exported_type(&st, ex) {
-				return false
-			}
-		case .Global:
-			gname := get_str_from_mod(mod, ex.name)
-			if len(gname) > 0 && gname[0] != '$' {
-				glb := mod.globals[u32(ex.global_id)]
-				if !base.push_string(dts_out, "export declare const ") ||
-					!base.push_string(dts_out, gname) || !base.push_string(dts_out, ": ") ||
-					!dts_emit_type(&st, glb.type_id, false, base.INVALID_TYPE, 0) ||
-					!base.push_string(dts_out, ";\n") {
-					return false
-				}
-			}
-		case .Func:
-			if !dts_emit_exported_func(&st, ex) {
-				return false
-			}
-		}
 	}
 	if dts_out.len_bytes == start_bytes {
 		return base.push_string(dts_out, "export {};\n")

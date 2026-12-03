@@ -1,0 +1,1612 @@
+-- Comprehensive T0 headless test suite for Phase D2 — Batch 2:
+-- All 15 Menus, Selection, Disclosure & Layout Primitives:
+-- menu, menubar, navigation_menu, trigger_menu, combobox, autocomplete, listbox,
+-- command, tabs, segmented_control, accordion, collapsible, separator, scroll_area, resizable.
+
+import ui = "exp/ui"
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import kit = "exp/ui/kit/common"
+import menu = "exp/ui/kit/menu"
+import menubar = "exp/ui/kit/menubar"
+import nav = "exp/ui/kit/navigation_menu"
+import trig = "exp/ui/kit/trigger_menu"
+import combobox = "exp/ui/kit/combobox"
+import autocomplete = "exp/ui/kit/autocomplete"
+import listbox = "exp/ui/kit/listbox"
+import command = "exp/ui/kit/command"
+import tabs = "exp/ui/kit/tabs"
+import seg = "exp/ui/kit/segmented_control"
+import accordion = "exp/ui/kit/accordion"
+import collapsible = "exp/ui/kit/collapsible"
+import separator = "exp/ui/kit/separator"
+import scrollArea = "exp/ui/kit/scroll_area"
+import resizable = "exp/ui/kit/resizable"
+import testing = "exp/ui/testing"
+
+fn approxEq(a: Float, b: Float, eps: Float) -> Bool
+    (a - b).abs() <= eps
+end
+
+-- ============================================================================
+-- 1. Menu: submenus, CheckboxItem, RadioGroup/RadioItem, Typeahead, ContextTrigger,
+--    Adaptive Auto -> Sheet, and AgentBridge actions
+-- ============================================================================
+
+test("1a. Menu: keyboard navigation, Typeahead, CheckboxItem, RadioGroup, and Submenu ArrowRight/ArrowLeft") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    lastAction = Ref.new("")
+    showGrid = ui.signal(false)
+    density = ui.signal("comfortable")
+
+    mainMenu = menu.menuController { id: "file-menu", label: "File Actions" }
+    exportSub = menu.menuController { id: "export-sub", isSubmenu: true }
+
+    session.mount(do |hUi|
+        use handle hUi
+        menu.Root {
+            controller: Some(mainMenu),
+            children: do |ms|
+                use handle ms
+                menu.Trigger { children: do Ui.emitText("File") end }
+                menu.Content {
+                    children: do
+                        menu.Group {
+                            children: do
+                                menu.GroupLabel { children: do Ui.emitText("Actions") end }
+                                menu.Item {
+                                    value: "new",
+                                    label: "New File",
+                                    shortcut: "mod+n",
+                                    onSelect: Some(do lastAction.set("new") end),
+                                    children: do Ui.emitText("New File") end,
+                                }
+                                menu.Item {
+                                    value: "save",
+                                    label: "Save",
+                                    disabled: true,
+                                    onSelect: Some(do lastAction.set("save") end),
+                                    children: do Ui.emitText("Save") end,
+                                }
+                                menu.CheckboxItem {
+                                    value: "grid",
+                                    label: "Show Grid",
+                                    checked: Some(showGrid),
+                                    children: do Ui.emitText("Show Grid") end,
+                                }
+                            end,
+                        }
+                        menu.Separator {}
+                        menu.RadioGroup {
+                            value: Some(density),
+                            children: do
+                                menu.RadioItem { value: "compact", label: "Compact", children: do Ui.emitText("Compact") end }
+                                menu.RadioItem { value: "comfortable", label: "Comfortable", children: do Ui.emitText("Comfortable") end }
+                            end,
+                        }
+                        menu.Sub {
+                            controller: Some(exportSub),
+                            children: do |subS|
+                                use handle subS
+                                menu.SubTrigger {
+                                    value: "export",
+                                    label: "Export",
+                                    children: do Ui.emitText("Export") end,
+                                }
+                                menu.SubContent {
+                                    children: do |innerMs|
+                                        use handle innerMs
+                                        menu.Item {
+                                            value: "pdf",
+                                            label: "Export PDF",
+                                            onSelect: Some(do lastAction.set("export-pdf") end),
+                                            children: do Ui.emitText("Export PDF") end,
+                                        }
+                                        menu.Item {
+                                            value: "csv",
+                                            label: "Export CSV",
+                                            onSelect: Some(do lastAction.set("export-csv") end),
+                                            children: do Ui.emitText("Export CSV") end,
+                                        }
+                                    end,
+                                }
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("file-menu-trigger", "aria-haspopup", "menu")
+    session.assertAria("file-menu-trigger", "aria-expanded", "false")
+
+    -- Open via keyboard ArrowDown on trigger -> focuses first enabled item ("new")
+    assert(session.focusById("file-menu-trigger"))
+    assert(session.pressKey("ArrowDown"))
+    assert(mainMenu.isOpen())
+    session.assertAria("file-menu-content", "role", "menu")
+    assertEq(mainMenu.highlightedValue(), Some("new"))
+    session.assertFocused("file-menu-item-new")
+
+    -- ArrowDown skips disabled "save" and lands on CheckboxItem "grid"
+    assert(session.pressKey("ArrowDown"))
+    assertEq(mainMenu.highlightedValue(), Some("grid"))
+    session.assertAria("file-menu-chk-grid", "role", "menuitemcheckbox")
+    session.assertAria("file-menu-chk-grid", "aria-checked", "false")
+
+    -- Enter toggles CheckboxItem and keeps menu OPEN
+    assert(session.pressKey("Enter"))
+    assert(showGrid.get())
+    assert(mainMenu.isOpen())
+    session.assertAria("file-menu-chk-grid", "aria-checked", "true")
+
+    -- ArrowDown to RadioItem "compact" and press Space -> selects radio, keeps menu open
+    assert(session.pressKey("ArrowDown"))
+    assertEq(mainMenu.highlightedValue(), Some("compact"))
+    session.assertAria("file-menu-radio-compact", "role", "menuitemradio")
+    assert(session.pressKey(" "))
+    assertEq(density.get(), "compact")
+    assert(mainMenu.isOpen())
+    session.assertAria("file-menu-radio-compact", "aria-checked", "true")
+    session.assertAria("file-menu-radio-comfortable", "aria-checked", "false")
+
+    -- Typeahead "e" jumps directly to "Export" SubTrigger!
+    assert(session.typeText("e"))
+    assertEq(mainMenu.highlightedValue(), Some("export"))
+
+    -- ArrowRight opens submenu and focuses its first item ("pdf")!
+    assert(session.pressKey("ArrowRight"))
+    assert(exportSub.isOpen())
+    assertEq(exportSub.highlightedValue(), Some("pdf"))
+    session.assertFocused("export-sub-item-pdf")
+
+    -- ArrowLeft closes submenu and returns focus to SubTrigger!
+    assert(session.pressKey("ArrowLeft"))
+    assert(not exportSub.isOpen())
+    assert(mainMenu.isOpen())
+    session.assertFocused("file-menu-subtrig-export")
+
+    -- Re-open submenu, move to CSV, press Enter -> activates & closes entire menu tree!
+    assert(session.pressKey("ArrowRight"))
+    assert(exportSub.isOpen())
+    assert(session.pressKey("ArrowDown"))
+    assertEq(exportSub.highlightedValue(), Some("csv"))
+    assert(session.pressKey("Enter"))
+    assertEq(lastAction.get(), "export-csv")
+    assert(not exportSub.isOpen())
+    assert(not mainMenu.isOpen())
+    session.assertFocused("file-menu-trigger")
+end
+
+test("1b. Menu: ContextTrigger position, adaptive Auto -> Sheet, and AgentBridge actions") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    session.setViewport(390.0, 844.0)
+    session.setMedia(false, true, false, "light", false)
+
+    ran = Ref.new("")
+    ctxMenu = menu.menuController {
+        id: "ctx-menu",
+        presentation: bt.Presentation.Auto,
+        label: "Canvas Context",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        menu.Root {
+            controller: Some(ctxMenu),
+            children: do |ms|
+                use handle ms
+                menu.ContextTrigger {
+                    x: 120.0,
+                    y: 200.0,
+                    ariaLabel: "Canvas",
+                    children: do Ui.emitText("Canvas Area") end,
+                }
+                menu.Content {
+                    children: do
+                        menu.Item {
+                            value: "paste",
+                            label: "Paste",
+                            onSelect: Some(do ran.set("paste") end),
+                            children: do Ui.emitText("Paste") end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(session.clickByLabel("Canvas"))
+    assert(ctxMenu.isOpen())
+    assertEq(ctxMenu.resolvedPresentation, bt.Presentation.Sheet)
+    session.assertAria("ctx-menu-content", "data-presentation", "sheet")
+    assert(session.isModalPresented("ctx-menu-content"))
+
+    -- AgentBridge close, open, activateItem
+    res = session.act([
+        { ref: "ctx-menu", action: "close", args: [] },
+        { ref: "ctx-menu", action: "open", args: [] },
+        { ref: "ctx-menu", action: "activateItem", args: ["paste"] },
+    ])
+    assert(res.ok)
+    assertEq(ran.get(), "paste")
+    assert(not ctxMenu.isOpen())
+end
+
+-- ============================================================================
+-- 2. Menubar: single tab stop, seamless ArrowRight/ArrowLeft across open menus,
+--    Escape returning focus to trigger, and AgentBridge actions
+-- ============================================================================
+
+test("2. Menubar: RovingFocus single tab stop, cross-menu Arrow switching, Escape & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    lastCmd = Ref.new("")
+    bar = menubar.menubarController { id: "app-menubar", label: "Application Menu" }
+
+    session.mount(do |hUi|
+        use handle hUi
+        menubar.Root {
+            controller: Some(bar),
+            ariaLabel: "Application Menu",
+            children: do |bs|
+                use handle bs
+                menubar.Menu {
+                    value: "file",
+                    children: do |ms|
+                        use handle ms
+                        menubar.Trigger { children: do Ui.emitText("File") end }
+                        menubar.Content {
+                            children: do
+                                menubar.Item {
+                                    value: "open",
+                                    label: "Open",
+                                    onSelect: Some(do lastCmd.set("file:open") end),
+                                    children: do Ui.emitText("Open") end,
+                                }
+                            end,
+                        }
+                    end,
+                }
+                menubar.Menu {
+                    value: "disabled-menu",
+                    disabled: true,
+                    children: do |ms|
+                        use handle ms
+                        menubar.Trigger { children: do Ui.emitText("Locked") end }
+                        menubar.Content { children: do () end }
+                    end,
+                }
+                menubar.Menu {
+                    value: "edit",
+                    children: do |ms|
+                        use handle ms
+                        menubar.Trigger { children: do Ui.emitText("Edit") end }
+                        menubar.Content {
+                            children: do
+                                menubar.Item {
+                                    value: "undo",
+                                    label: "Undo",
+                                    onSelect: Some(do lastCmd.set("edit:undo") end),
+                                    children: do Ui.emitText("Undo") end,
+                                }
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("app-menubar", "role", "menubar")
+    session.assertAria("app-menubar-menu-file-trigger", "tabindex", "0")
+    session.assertAria("app-menubar-menu-edit-trigger", "tabindex", "-1")
+
+    -- Open File via ArrowDown on trigger
+    assert(session.focusById("app-menubar-menu-file-trigger"))
+    assert(session.pressKey("ArrowDown"))
+    assertEq(bar.activeValue(), "file")
+    session.assertFocused("app-menubar-menu-file-item-open")
+
+    -- Pressing ArrowRight inside open File menu skips disabled menu & opens Edit seamlessly!
+    assert(session.pressKey("ArrowRight"))
+    session.rerender()
+    assertEq(bar.activeValue(), "edit")
+    session.assertFocused("app-menubar-menu-edit-item-undo")
+
+    -- Escape closes Edit menu and returns focus to Edit's trigger
+    assert(session.pressKey("Escape"))
+    assertEq(bar.activeValue(), "")
+    session.assertFocused("app-menubar-menu-edit-trigger")
+
+    -- AgentBridge openMenu & close
+    r = session.act([
+        { ref: "app-menubar", action: "openMenu", args: ["file"] },
+    ])
+    assert(r.ok)
+    assertEq(bar.activeValue(), "file")
+    r2 = session.act([
+        { ref: "app-menubar", action: "close", args: [] },
+    ])
+    assert(r2.ok)
+    assertEq(bar.activeValue(), "")
+end
+
+-- ============================================================================
+-- 3. NavigationMenu: hover delay via TimerHost, aria-current="page", Escape,
+--    focus-out dismissal, Indicator, and AgentBridge
+-- ============================================================================
+
+test("3. NavigationMenu: hover open/close delay via TimerHost, aria-current=page, Escape & focus-out") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    session.setRect("site-nav-trigger-products", bt.Rect { left: 40.0, top: 0.0, width: 110.0, height: 40.0 })
+    session.setRect("site-nav-trigger-docs", bt.Rect { left: 160.0, top: 0.0, width: 90.0, height: 40.0 })
+
+    navCtrl = nav.navMenuController {
+        id: "site-nav",
+        delayDuration: 200,
+        closeDelay: 150,
+        label: "Main Navigation",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        nav.Root {
+            controller: Some(navCtrl),
+            ariaLabel: "Main Navigation",
+            children: do |ns|
+                use handle ns
+                nav.List {
+                    children: do
+                        nav.Item {
+                            value: "products",
+                            children: do
+                                nav.Trigger { children: do Ui.emitText("Products") end }
+                                nav.Content {
+                                    children: do
+                                        nav.Link {
+                                            href: "/analytics",
+                                            active: true,
+                                            testId: "link-analytics",
+                                            children: do Ui.emitText("Analytics") end,
+                                        }
+                                    end,
+                                }
+                            end,
+                        }
+                        nav.Item {
+                            value: "docs",
+                            children: do
+                                nav.Trigger { children: do Ui.emitText("Docs") end }
+                                nav.Content {
+                                    children: do
+                                        nav.Link {
+                                            href: "/guides",
+                                            testId: "link-guides",
+                                            children: do Ui.emitText("Guides") end,
+                                        }
+                                    end,
+                                }
+                            end,
+                        }
+                    end,
+                }
+                nav.Indicator {}
+                nav.Viewport { children: do () end }
+            end,
+        }
+    end)
+
+    -- Hover trigger: respects 200ms delayDuration via TimerHost
+    session.withHosts(do |h|
+        use handle h.overlay
+        use handle h.timer
+        navCtrl.hoverEnterTrigger("products")
+    end)
+    assertEq(navCtrl.activeValue(), "")
+    _ = session.advanceMs(100)
+    assertEq(navCtrl.activeValue(), "")
+    _ = session.advanceMs(100)
+    assertEq(navCtrl.activeValue(), "products")
+    session.rerender()
+    session.assertAria("link-analytics", "aria-current", "page")
+    session.assertAria("site-nav-indicator", "data-indicator-x", "40.0")
+    session.assertAria("site-nav-indicator", "data-indicator-width", "110.0")
+
+    -- Hovering another trigger while open switches IMMEDIATELY (no delay!)
+    session.withHosts(do |h|
+        use handle h.overlay
+        use handle h.timer
+        navCtrl.hoverEnterTrigger("docs")
+    end)
+    assertEq(navCtrl.activeValue(), "docs")
+
+    -- Leave trigger schedules closeDelay (150ms), entering content cancels close!
+    session.withHosts(do |h|
+        use handle h.timer
+        navCtrl.hoverLeaveTrigger()
+    end)
+    _ = session.advanceMs(80)
+    navCtrl.hoverEnterContent()
+    _ = session.advanceMs(200)
+    assertEq(navCtrl.activeValue(), "docs")
+
+    -- Escape closes panel and restores focus to trigger
+    assert(session.focusById("site-nav-trigger-docs"))
+    assert(session.pressKey("Escape"))
+    assertEq(navCtrl.activeValue(), "")
+    session.assertFocused("site-nav-trigger-docs")
+
+    -- AgentBridge openItem + focus-out dismissal
+    r = session.act([{ ref: "site-nav", action: "openItem", args: ["products"] }])
+    assert(r.ok)
+    assertEq(navCtrl.activeValue(), "products")
+    closedOut = session.withHosts(do |h|
+        use handle h.focus
+        use handle h.overlay
+        use handle h.timer
+        navCtrl.handleFocusOut(bt.InputSource.Keyboard)
+    end)
+    assert(closedOut)
+    assertEq(navCtrl.activeValue(), "")
+end
+
+-- ============================================================================
+-- 4. TriggerMenu: detectTriggerAtCaret, textMatch filtering, Arrow/Enter/Tab
+--    insertion returning { nextText, nextCaret }, Escape dismissal, AgentBridge
+-- ============================================================================
+
+test("4. TriggerMenu: detectTriggerAtCaret (@, /, #), caret insertion, Escape & AgentBridge") do
+    kit.resetKitIds()
+    rules = [trig.defaultMentionRule(), trig.defaultSlashRule(), trig.defaultTagRule()]
+
+    -- Pure detectTriggerAtCaret edge cases
+    m1 = trig.detectTriggerAtCaret("Hello @al", 9, rules)
+    assert(m1.isSome())
+    match m1 with
+        Some(m) then
+            assertEq(m.trigger, "@")
+            assertEq(m.query, "al")
+            assertEq(m.startIndex, 6)
+            assertEq(m.endIndex, 9)
+        None then assert(false)
+    end
+
+    -- Mid-word email does NOT trigger, space after trigger does NOT trigger
+    assert(trig.detectTriggerAtCaret("user@example", 12, rules).isNone())
+    assert(trig.detectTriggerAtCaret("Hi @ ", 5, rules).isNone())
+    -- Slash rule is startOfLineOnly: leading space escapes it, newline allows it
+    assert(trig.detectTriggerAtCaret(" /help", 6, rules).isNone())
+    mSlash = trig.detectTriggerAtCaret("/he", 3, rules)
+    assert(mSlash.isSome())
+    mNewlineSlash = trig.detectTriggerAtCaret("line1\n/de", 9, rules)
+    assert(mNewlineSlash.isSome())
+
+    -- Full interactive TriggerMenu session
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    tmCtrl = trig.triggerMenuController {
+        id: "composer-tm",
+        triggers: rules,
+        options: [
+            trig.triggerOption("@", "alice", "Alice Rivera", "@alice", false),
+            trig.triggerOption("@", "alex", "Alex Chen", "@alex", false),
+            trig.triggerOption("/", "deploy", "Deploy Release", "/deploy", false),
+            trig.triggerOption("/", "draft", "Save Draft", "/draft", true),
+            trig.triggerOption("#", "urgent", "Urgent", "#urgent", false),
+        ],
+        label: "Message Composer",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        trig.Root {
+            controller: Some(tmCtrl),
+            children: do |ts|
+                use handle ts
+                trig.Input { ariaLabel: "Message Composer" }
+                trig.Content {
+                    children: do
+                        for opt in tmCtrl.filteredOptions() do
+                            trig.Item {
+                                value: opt.value,
+                                trigger: opt.trigger,
+                                label: opt.label,
+                                insertText: opt.insertText,
+                                disabled: opt.disabled,
+                                children: do Ui.emitText(opt.label) end,
+                            }
+                        end
+                        trig.Empty { children: do Ui.emitText("No matches") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Mid-sentence @ mention insertion returns exact { nextText, nextCaret }
+    _ = tmCtrl.updateInput("Hey @al please review", 7, bt.InputSource.Keyboard)
+    assert(tmCtrl.isOpen())
+    assertEq(tmCtrl.filteredOptions().len(), 2)
+    session.rerender()
+    session.assertAria("composer-tm-input", "aria-expanded", "true")
+
+    -- "Alex Chen" scores higher than "Alice Rivera" for "al" (shorter exact prefix);
+    -- ArrowDown moves to second match ("alice") and Tab inserts it cleanly!
+    assert(session.focusById("composer-tm-input"))
+    assertEq(tmCtrl.highlightedValue(), Some("alex"))
+    assert(session.pressKey("ArrowDown"))
+    assertEq(tmCtrl.highlightedValue(), Some("alice"))
+    assert(session.pressKey("Tab"))
+    assert(not tmCtrl.isOpen())
+    match tmCtrl.lastInsertion.get() with
+        Some(ins) then
+            assertEq(ins.nextText, "Hey @alice  please review")
+            assertEq(ins.nextCaret, 11)
+        None then assert(false)
+    end
+
+    -- Slash command + Escape dismissal stays dismissed until Ctrl+Space or new trigger
+    _ = tmCtrl.updateInput("/dep", 4, bt.InputSource.Keyboard)
+    assert(tmCtrl.isOpen())
+    assert(session.pressKey("Escape"))
+    assert(not tmCtrl.isOpen())
+    _ = tmCtrl.updateInput("/depl", 5, bt.InputSource.Keyboard)
+    assert(not tmCtrl.isOpen())
+
+    -- Ctrl+Space reopens dismissed match, then AgentBridge selects suggestion
+    assert(session.pressKeyWith(" ", false, true, false, false))
+    assert(tmCtrl.isOpen())
+    res = session.act([{ ref: "composer-tm", action: "selectSuggestion", args: ["deploy"] }])
+    assert(res.ok)
+    assertEq(tmCtrl.getText(), "/deploy ")
+    assertEq(tmCtrl.getCaret(), 8)
+end
+
+-- ============================================================================
+-- 5. Combobox: fuzzy textMatch, single/multiple, AsyncOptionsState stale-cancel
+--    & pagination, adaptive Auto -> Sheet, and AgentBridge actions
+-- ============================================================================
+
+test("5a. Combobox: textMatch filtering, aria-activedescendant, multiple + Backspace, and AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    cb = combobox.comboboxController {
+        id: "lang-cb",
+        multiple: true,
+        options: [
+            combobox.comboboxOption("exp", "EXP Language", false),
+            combobox.comboboxOption("rust", "Rust", false),
+            combobox.comboboxOption("ruby", "Ruby", true),
+            combobox.comboboxOption("ts", "TypeScript", false),
+        ],
+        label: "Languages",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        combobox.Root {
+            controller: Some(cb),
+            children: do |cs|
+                use handle cs
+                combobox.Input { ariaLabel: "Languages" }
+                combobox.Trigger { ariaLabel: "Toggle list", children: do Ui.emitText("v") end }
+                combobox.Clear { ariaLabel: "Clear languages", children: do Ui.emitText("x") end }
+                combobox.Content {
+                    children: do
+                        combobox.Group {
+                            children: do
+                                combobox.GroupLabel { children: do Ui.emitText("Programming") end }
+                                for opt in cb.filteredOptions() do
+                                    combobox.Item {
+                                        value: opt.value,
+                                        label: opt.label,
+                                        disabled: opt.disabled,
+                                        children: do Ui.emitText(opt.label) end,
+                                    }
+                                end
+                            end,
+                        }
+                        combobox.Empty { children: do Ui.emitText("No language found") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("lang-cb-input", "aria-autocomplete", "list")
+    assert(session.focusById("lang-cb-input"))
+    assert(session.typeText("ts"))
+    assert(cb.isOpen())
+    assertEq(cb.highlightedValue(), Some("ts"))
+    session.assertAria("lang-cb-input", "aria-activedescendant", "lang-cb-opt-ts")
+
+    -- Enter selects TypeScript and keeps popup open in multiple mode
+    assert(session.pressKey("Enter"))
+    assertEq(cb.values(), ["ts"])
+    assert(cb.isOpen())
+
+    -- AgentBridge select + Backspace removes last chip + clear
+    r = session.act([
+        { ref: "lang-cb", action: "select", args: ["exp"] },
+    ])
+    assert(r.ok)
+    assertEq(cb.values(), ["ts", "exp"])
+
+    assert(session.pressKey("Backspace"))
+    assertEq(cb.values(), ["ts"])
+
+    r2 = session.act([
+        { ref: "lang-cb", action: "clear", args: [] },
+        { ref: "lang-cb", action: "close", args: [] },
+    ])
+    assert(r2.ok)
+    assertEq(cb.values(), [])
+    assert(not cb.isOpen())
+end
+
+test("5b. Combobox: AsyncOptionsState stale-request cancellation, cursor pagination, and Auto -> Sheet") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    session.setViewport(375.0, 812.0)
+    session.setMedia(false, true, false, "light", false)
+
+    cb = combobox.comboboxController {
+        id: "async-cb",
+        asyncMode: true,
+        presentation: bt.Presentation.Auto,
+    }
+
+    -- Fire request 1 ("al"), then immediately supersede with request 2 ("bo")
+    g1 = cb.beginAsyncSearch("al", false)
+    assert(cb.isLoading())
+    g2 = cb.beginAsyncSearch("bo", false)
+
+    -- Stale response from g1 MUST be rejected!
+    assert(not cb.commitAsyncPage(g1, [combobox.comboboxOption("alice", "Alice", false)], Some("c1"), false))
+    assert(cb.isLoading())
+    assertEq(cb.filteredOptions().len(), 0)
+
+    -- Current response from g2 commits page 1 with nextCursor
+    assert(cb.commitAsyncPage(g2, [combobox.comboboxOption("bob", "Bob", false)], Some("page-2"), false))
+    assert(not cb.isLoading())
+    assert(cb.hasMore())
+    assertEq(cb.filteredOptions().len(), 1)
+
+    -- Load page 2 with append=true
+    g3 = cb.beginAsyncSearch("bo", true)
+    assert(cb.commitAsyncPage(g3, [combobox.comboboxOption("bonnie", "Bonnie", false)], None, true))
+    assert(not cb.hasMore())
+    assertEq(cb.filteredOptions().len(), 2)
+
+    -- Opening on narrow coarse-pointer screen resolves Auto -> Sheet
+    opened = session.withHosts(do |h|
+        use handle h.focus
+        use handle h.overlay
+        use handle h.media
+        use handle h.timer
+        cb.open(bt.InputSource.Touch)
+    end)
+    assert(opened)
+    assertEq(cb.resolvedPresentation, bt.Presentation.Sheet)
+end
+
+-- ============================================================================
+-- 6. Autocomplete: free-text non-restrictive input, inline completion, Escape,
+--    and AgentBridge actions
+-- ============================================================================
+
+test("6. Autocomplete: free-text custom value, inline completion, Escape restore & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    submitted = Ref.new("")
+    ac = autocomplete.autocompleteController {
+        id: "city-ac",
+        inlineComplete: true,
+        suggestions: [
+            autocomplete.suggestion("sf", "San Francisco", false),
+            autocomplete.suggestion("sj", "San Jose", false),
+            autocomplete.suggestion("sea", "Seattle", false),
+        ],
+        onSubmit: Some(do |v: String| submitted.set(v) end),
+        label: "City",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        autocomplete.Root {
+            controller: Some(ac),
+            children: do |as|
+                use handle as
+                autocomplete.Input { ariaLabel: "City" }
+                autocomplete.Content {
+                    children: do
+                        for s in ac.filteredSuggestions() do
+                            autocomplete.Item {
+                                value: s.value,
+                                label: s.label,
+                                disabled: s.disabled,
+                                children: do Ui.emitText(s.label) end,
+                            }
+                        end
+                        autocomplete.Empty { children: do Ui.emitText("No suggestions") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("city-ac-input", "aria-autocomplete", "both")
+
+    -- Typing "San F" computes inline completion "San Francisco"
+    assert(session.focusById("city-ac-input"))
+    assert(session.typeText("San F"))
+    assertEq(ac.getValue(), "San F")
+    assertEq(ac.inlineCompletion.get(), Some("San Francisco"))
+    assert(ac.isOpen())
+
+    -- First Escape strips inline completion while keeping typed text; second closes popup
+    assert(session.pressKey("Escape"))
+    assertEq(ac.inlineCompletion.get(), None)
+    assertEq(ac.getValue(), "San F")
+    assert(session.pressKey("Escape"))
+    assert(not ac.isOpen())
+    assertEq(ac.getValue(), "San F")
+
+    -- Free-text value NOT in suggestion list is accepted & submitted!
+    r1 = session.act([{ ref: "city-ac", action: "setValue", args: ["Atlantis"] }])
+    assert(r1.ok)
+    assertEq(ac.getValue(), "Atlantis")
+    assert(session.pressKey("Enter"))
+    assertEq(submitted.get(), "Atlantis")
+
+    -- AgentBridge selectSuggestion fills suggestion label
+    r2 = session.act([{ ref: "city-ac", action: "selectSuggestion", args: ["sea"] }])
+    assert(r2.ok)
+    assertEq(ac.getValue(), "Seattle")
+end
+
+-- ============================================================================
+-- 7. Listbox: always-visible single/multi/shift-range, RovingFocus, Typeahead,
+--    and AgentBridge actions
+-- ============================================================================
+
+test("7. Listbox: multi + Shift-range disabled skip, RovingFocus, Typeahead & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    lb = listbox.listboxController {
+        id: "fruits-lb",
+        multiple: true,
+        label: "Fruits",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        listbox.Root {
+            controller: Some(lb),
+            ariaLabel: "Fruits",
+            children: do |ls|
+                use handle ls
+                listbox.Group {
+                    children: do
+                        listbox.GroupLabel { children: do Ui.emitText("Fresh") end }
+                        listbox.Option { value: "apple", label: "Apple", children: do Ui.emitText("Apple") end }
+                        listbox.Option { value: "banana", label: "Banana", disabled: true, children: do Ui.emitText("Banana") end }
+                        listbox.Option { value: "cherry", label: "Cherry", children: do Ui.emitText("Cherry") end }
+                        listbox.Option { value: "date", label: "Date", children: do Ui.emitText("Date") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("fruits-lb", "role", "listbox")
+    session.assertAria("fruits-lb", "aria-multiselectable", "true")
+    session.assertAria("fruits-lb-opt-apple", "tabindex", "0")
+    session.assertAria("fruits-lb-opt-cherry", "tabindex", "-1")
+
+    -- Focus Apple, Space selects Apple; Shift+ArrowDown skips disabled Banana & extends range to Cherry!
+    assert(session.focusById("fruits-lb-opt-apple"))
+    assert(session.pressKey(" "))
+    assertEq(lb.values(), ["apple"])
+    assert(session.pressKeyWith("ArrowDown", true, false, false, false))
+    session.assertFocused("fruits-lb-opt-cherry")
+    assertEq(lb.values(), ["apple", "cherry"])
+
+    -- Typeahead "d" moves focus to Date!
+    assert(session.typeText("d"))
+    session.assertFocused("fruits-lb-opt-date")
+
+    -- AgentBridge toggle, select, clear
+    r = session.act([
+        { ref: "fruits-lb", action: "toggle", args: ["date"] },
+        { ref: "fruits-lb", action: "toggle", args: ["apple"] },
+    ])
+    assert(r.ok)
+    assertEq(lb.values(), ["cherry", "date"])
+
+    r2 = session.act([{ ref: "fruits-lb", action: "clear", args: [] }])
+    assert(r2.ok)
+    assertEq(lb.values(), [])
+end
+
+-- ============================================================================
+-- 8. Command: multi-page push/pop + Backspace pop, fuzzy textMatch ranking,
+--    shortcut display/execution, and AgentBridge actions
+-- ============================================================================
+
+test("8. Command: multi-page push/pop, Backspace pop, fuzzy textMatch ranking, shortcuts & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ran = Ref.new("")
+    cmd = command.commandController {
+        id: "cmdk",
+        isMac: true,
+        items: [
+            command.commandItem("open-settings", "Open Settings", "General", "", ["prefs"], "mod+,", false, Some(do ran.set("open-settings") end)),
+            command.commandItem("switch-theme", "Switch Theme", "Appearance", "", ["dark", "light"], "mod+shift+t", false, Some(do ran.set("switch-theme") end)),
+            command.commandItem("set-dark", "Dark Theme", "Themes", "theme", [], "", false, Some(do ran.set("dark") end)),
+            command.commandItem("set-light", "Light Theme", "Themes", "theme", [], "", false, Some(do ran.set("light") end)),
+        ],
+        label: "Command Palette",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        command.Root {
+            controller: Some(cmd),
+            ariaLabel: "Command Palette",
+            children: do |cs|
+                use handle cs
+                command.Input { ariaLabel: "Search commands" }
+                command.List {
+                    children: do
+                        command.Page {
+                            id: "",
+                            children: do
+                                command.Group {
+                                    heading: "General",
+                                    children: do
+                                        command.Item { id: "open-settings", label: "Open Settings", shortcut: "mod+,", children: do Ui.emitText("Open Settings") end }
+                                        command.Item { id: "switch-theme", label: "Switch Theme", shortcut: "mod+shift+t", children: do Ui.emitText("Switch Theme") end }
+                                    end,
+                                }
+                            end,
+                        }
+                        command.Page {
+                            id: "theme",
+                            children: do
+                                command.Item { id: "set-dark", label: "Dark Theme", children: do Ui.emitText("Dark Theme") end }
+                                command.Item { id: "set-light", label: "Light Theme", children: do Ui.emitText("Light Theme") end }
+                            end,
+                        }
+                        command.Empty { children: do Ui.emitText("No commands found") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Mac shortcut formatting check
+    assertEq(cmd.formatItemShortcut("mod+shift+t"), "⇧⌘T")
+    session.assertAria("cmdk-item-switch-theme", "data-shortcut", "⇧⌘T")
+
+    -- Fuzzy query "sth" matches "Switch Theme" and highlights it
+    assert(session.focusById("cmdk-input"))
+    assert(session.typeText("sth"))
+    assertEq(cmd.rankedResults().len(), 1)
+    assertEq(cmd.highlightedId(), Some("switch-theme"))
+
+    -- Direct shortcut runs hidden command ("open-settings" is filtered out by "sth", still runs via Cmd+,!)
+    assert(session.pressKeyWith(",", false, false, true, false))
+    assertEq(ran.get(), "open-settings")
+
+    -- Multi-page navigation: pushPage saves query "sth" & clears query; Backspace on empty pops page & restores "sth"!
+    r = session.act([{ ref: "cmdk", action: "pushPage", args: ["theme"] }])
+    assert(r.ok)
+    assertEq(cmd.currentPage(), "theme")
+    assertEq(cmd.query(), "")
+    assertEq(cmd.rankedResults().len(), 2)
+
+    -- Run command on nested page via Enter
+    assert(session.pressKey("Enter"))
+    assertEq(ran.get(), "dark")
+
+    -- Backspace on empty query pops back to root page and restores previous query!
+    assert(session.pressKey("Backspace"))
+    assertEq(cmd.currentPage(), "")
+    assertEq(cmd.query(), "sth")
+
+    -- Escape clears query first
+    assert(session.pressKey("Escape"))
+    assertEq(cmd.query(), "")
+
+    -- AgentBridge setQuery, runCommand, pushPage, popPage
+    r2 = session.act([
+        { ref: "cmdk", action: "setQuery", args: ["theme"] },
+        { ref: "cmdk", action: "runCommand", args: ["switch-theme"] },
+        { ref: "cmdk", action: "pushPage", args: ["theme"] },
+        { ref: "cmdk", action: "popPage", args: [] },
+    ])
+    assert(r2.ok)
+    assertEq(ran.get(), "switch-theme")
+    assertEq(cmd.currentPage(), "")
+end
+
+-- ============================================================================
+-- 9. Tabs: Automatic vs Manual activation, RTL, keepMounted, ARIA, AgentBridge
+-- ============================================================================
+
+test("9. Tabs: Automatic vs Manual activation, RTL mirroring, keepMounted & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    autoTabs = tabs.tabsController {
+        id: "auto-tabs",
+        activation: tabs.TabsActivation.Automatic,
+        dir: bt.Direction.Rtl,
+        keepMounted: true,
+        label: "Settings Tabs",
+    }
+    manualTabs = tabs.tabsController {
+        id: "manual-tabs",
+        activation: tabs.TabsActivation.Manual,
+        defaultValue: "a",
+        label: "Manual Tabs",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        tabs.Root {
+            controller: Some(autoTabs),
+            children: do |ts|
+                use handle ts
+                tabs.List {
+                    ariaLabel: "Settings Tabs",
+                    children: do
+                        tabs.Trigger { value: "profile", children: do Ui.emitText("Profile") end }
+                        tabs.Trigger { value: "billing", disabled: true, children: do Ui.emitText("Billing") end }
+                        tabs.Trigger { value: "security", children: do Ui.emitText("Security") end }
+                        tabs.Indicator {}
+                    end,
+                }
+                tabs.Content { value: "profile", children: do Ui.emitText("Profile Body") end }
+                tabs.Content { value: "security", children: do Ui.emitText("Security Body") end }
+            end,
+        }
+        tabs.Root {
+            controller: Some(manualTabs),
+            children: do |ts|
+                use handle ts
+                tabs.List {
+                    ariaLabel: "Manual Tabs",
+                    children: do
+                        tabs.Trigger { value: "a", children: do Ui.emitText("Tab A") end }
+                        tabs.Trigger { value: "b", children: do Ui.emitText("Tab B") end }
+                    end,
+                }
+                tabs.Content { value: "a", children: do Ui.emitText("Panel A") end }
+                tabs.Content { value: "b", children: do Ui.emitText("Panel B") end }
+            end,
+        }
+    end)
+
+    -- First enabled tab auto-selected, ARIA wired, keepMounted hides inactive panel with hidden=""
+    assertEq(autoTabs.value(), "profile")
+    session.assertAria("auto-tabs-tab-profile", "aria-selected", "true")
+    session.assertAria("auto-tabs-tab-profile", "aria-controls", "auto-tabs-panel-profile")
+    session.assertAria("auto-tabs-panel-profile", "aria-labelledby", "auto-tabs-tab-profile")
+    session.assertAria("auto-tabs-panel-security", "hidden", "")
+
+    -- In RTL Automatic mode, ArrowLeft moves forward (skipping disabled billing) & activates security!
+    assert(session.focusById("auto-tabs-tab-profile"))
+    assert(session.pressKey("ArrowLeft"))
+    session.assertFocused("auto-tabs-tab-security")
+    assertEq(autoTabs.value(), "security")
+
+    -- Manual activation: ArrowRight moves focus to Tab B WITHOUT changing selected tab until Enter!
+    assert(session.focusById("manual-tabs-tab-a"))
+    assert(session.pressKey("ArrowRight"))
+    session.assertFocused("manual-tabs-tab-b")
+    assertEq(manualTabs.value(), "a")
+    assert(session.pressKey("Enter"))
+    assertEq(manualTabs.value(), "b")
+
+    -- AgentBridge setValue
+    r = session.act([{ ref: "manual-tabs", action: "setValue", args: ["a"] }])
+    assert(r.ok)
+    assertEq(manualTabs.value(), "a")
+end
+
+-- ============================================================================
+-- 10. SegmentedControl: IndicatorGeometry via OverlayHost.measureRect,
+--     RovingFocus, role="radiogroup", and AgentBridge
+-- ============================================================================
+
+test("10. SegmentedControl: IndicatorGeometry measurement, RovingFocus & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    session.setRect("view-seg", bt.Rect { left: 100.0, top: 20.0, width: 300.0, height: 40.0 })
+    session.setRect("view-seg-item-day", bt.Rect { left: 100.0, top: 20.0, width: 100.0, height: 40.0 })
+    session.setRect("view-seg-item-week", bt.Rect { left: 200.0, top: 20.0, width: 100.0, height: 40.0 })
+    session.setRect("view-seg-item-month", bt.Rect { left: 300.0, top: 20.0, width: 100.0, height: 40.0 })
+
+    sc = seg.segmentedController {
+        id: "view-seg",
+        defaultValue: "day",
+        label: "Calendar View",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        seg.Root {
+            controller: Some(sc),
+            ariaLabel: "Calendar View",
+            children: do |ss|
+                use handle ss
+                seg.Indicator {}
+                seg.Item { value: "day", children: do Ui.emitText("Day") end }
+                seg.Item { value: "week", disabled: true, children: do Ui.emitText("Week") end }
+                seg.Item { value: "month", children: do Ui.emitText("Month") end }
+            end,
+        }
+    end)
+
+    session.assertAria("view-seg", "role", "radiogroup")
+    session.assertAria("view-seg-item-day", "role", "radio")
+    session.assertAria("view-seg-item-day", "aria-checked", "true")
+    session.assertAria("view-seg-indicator", "--indicator-x", "0.0px")
+    session.assertAria("view-seg-indicator", "--indicator-width", "100.0px")
+
+    -- ArrowRight skips disabled "week" and selects "month", updating indicator geometry!
+    assert(session.focusById("view-seg-item-day"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(sc.value(), "month")
+    session.assertFocused("view-seg-item-month")
+    match sc.indicatorGeometry() with
+        Some(g) then
+            assert(approxEq(g.x, 200.0, 0.01))
+            assert(approxEq(g.width, 100.0, 0.01))
+        None then assert(false)
+    end
+    session.assertAria("view-seg-indicator", "--indicator-x", "200.0px")
+    session.assertAria("view-seg-indicator", "data-direction", "forward")
+
+    -- AgentBridge setValue moves back to day
+    r = session.act([{ ref: "view-seg", action: "setValue", args: ["day"] }])
+    assert(r.ok)
+    assertEq(sc.value(), "day")
+    session.assertAria("view-seg-indicator", "data-direction", "backward")
+    session.assertAria("view-seg-indicator", "--indicator-x", "0.0px")
+end
+
+-- ============================================================================
+-- 11. Accordion: Single (collapsible vs non-collapsible), Multiple, RovingFocus,
+--     PresenceMachine, and AgentBridge actions
+-- ============================================================================
+
+test("11. Accordion: Single/Multiple modes, collapsible guard, RovingFocus, Presence & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    singleAcc = accordion.accordionController {
+        id: "faq-single",
+        mode: accordion.AccordionMode.Single,
+        collapsible: false,
+        defaultValue: ["q1"],
+        label: "FAQ Single",
+    }
+    multiAcc = accordion.accordionController {
+        id: "faq-multi",
+        mode: accordion.AccordionMode.Multiple,
+        defaultValue: ["m1"],
+        label: "FAQ Multiple",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        accordion.Root {
+            controller: Some(singleAcc),
+            children: do |accS|
+                use handle accS
+                accordion.Item {
+                    value: "q1",
+                    children: do
+                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Question 1") end } end }
+                        accordion.Content { children: do Ui.emitText("Answer 1") end }
+                    end,
+                }
+                accordion.Item {
+                    value: "q2",
+                    children: do
+                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Question 2") end } end }
+                        accordion.Content { children: do Ui.emitText("Answer 2") end }
+                    end,
+                }
+            end,
+        }
+        accordion.Root {
+            controller: Some(multiAcc),
+            children: do |accS|
+                use handle accS
+                accordion.Item {
+                    value: "m1",
+                    children: do
+                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Multi 1") end } end }
+                        accordion.Content { children: do Ui.emitText("Body 1") end }
+                    end,
+                }
+                accordion.Item {
+                    value: "m2",
+                    children: do
+                        accordion.Header { children: do accordion.Trigger { children: do Ui.emitText("Multi 2") end } end }
+                        accordion.Content { children: do Ui.emitText("Body 2") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Single non-collapsible: q1 cannot be collapsed, ArrowDown focuses q2, Enter expands q2 & collapses q1!
+    assertEq(singleAcc.values(), ["q1"])
+    session.assertAria("faq-single-trigger-q1", "aria-expanded", "true")
+    session.assertAria("faq-single-trigger-q1", "aria-controls", "faq-single-content-q1")
+    session.assertAria("faq-single-content-q1", "role", "region")
+    session.assertAria("faq-single-content-q1", "aria-labelledby", "faq-single-trigger-q1")
+
+    assert(session.focusById("faq-single-trigger-q1"))
+    assert(not session.pressKey("Enter"))
+    assertEq(singleAcc.values(), ["q1"])
+
+    assert(session.pressKey("ArrowDown"))
+    session.assertFocused("faq-single-trigger-q2")
+    assert(session.pressKey("Enter"))
+    assertEq(singleAcc.values(), ["q2"])
+    assertEq(singleAcc.itemPresence("q2").phase.get(), bt.PresencePhase.Entering)
+    _ = session.flushFrames()
+    assertEq(singleAcc.itemPresence("q2").phase.get(), bt.PresencePhase.Open)
+
+    -- Multiple mode + AgentBridge expand / toggle / collapse
+    r = session.act([
+        { ref: "faq-multi", action: "expand", args: ["m2"] },
+    ])
+    assert(r.ok)
+    assertEq(multiAcc.values(), ["m1", "m2"])
+    r2 = session.act([
+        { ref: "faq-multi", action: "collapse", args: ["m1"] },
+        { ref: "faq-multi", action: "toggle", args: ["m2"] },
+    ])
+    assert(r2.ok)
+    assertEq(multiAcc.values(), [])
+end
+
+-- ============================================================================
+-- 12. Collapsible: controlled/uncontrolled, hiddenUntilFound, PresenceMachine,
+--     and AgentBridge actions
+-- ============================================================================
+
+test("12. Collapsible: hiddenUntilFound, PresenceMachine lifecycle, module close & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    col = collapsible.collapsibleController {
+        id: "details-col",
+        hiddenUntilFound: true,
+        label: "Advanced Settings",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        collapsible.Root {
+            controller: Some(col),
+            children: do |cs|
+                use handle cs
+                collapsible.Trigger { children: do Ui.emitText("Advanced Settings") end }
+                collapsible.Content { children: do Ui.emitText("Hidden Secret Text") end }
+            end,
+        }
+    end)
+
+    -- Closed with hiddenUntilFound: mounted with hidden="until-found"!
+    assert(not col.isOpen())
+    session.assertAria("details-col-trigger", "aria-expanded", "false")
+    session.assertAria("details-col-content", "hidden", "until-found")
+
+    -- Find-in-page beforematch reveal opens immediately (no Entering delay!)
+    assert(col.revealFromFind())
+    assert(col.isOpen())
+    assertEq(col.presence.phase.get(), bt.PresencePhase.Open)
+
+    -- Module-level collapsible.close closes cleanly
+    closed = session.withHosts(do |h|
+        use handle h.focus
+        use handle h.overlay
+        use handle h.timer
+        collapsible.close(col, bt.InputSource.Programmatic)
+    end)
+    assert(closed)
+    assert(not col.isOpen())
+
+    -- AgentBridge open, toggle, close
+    r = session.act([
+        { ref: "details-col", action: "open", args: [] },
+    ])
+    assert(r.ok)
+    assert(col.isOpen())
+    assertEq(col.presence.phase.get(), bt.PresencePhase.Entering)
+    _ = session.flushFrames()
+    assertEq(col.presence.phase.get(), bt.PresencePhase.Open)
+
+    r2 = session.act([
+        { ref: "details-col", action: "toggle", args: [] },
+    ])
+    assert(r2.ok)
+    assert(not col.isOpen())
+end
+
+-- ============================================================================
+-- 13. Separator: Horizontal/Vertical, decorative vs semantic ARIA
+-- ============================================================================
+
+test("13. Separator: semantic role=separator + aria-orientation vs decorative role=none") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    session.mount(do |hUi|
+        use handle hUi
+        separator.Root { id: "sep-h", orientation: bt.Orientation.Horizontal, decorative: false }
+        separator.Root { id: "sep-v", orientation: bt.Orientation.Vertical, decorative: false }
+        separator.Root { id: "sep-dec", orientation: bt.Orientation.Horizontal, decorative: true }
+    end)
+
+    session.assertAria("sep-h", "role", "separator")
+    session.assertAria("sep-h", "aria-orientation", "horizontal")
+    session.assertAria("sep-h", "data-orientation", "horizontal")
+
+    session.assertAria("sep-v", "role", "separator")
+    session.assertAria("sep-v", "aria-orientation", "vertical")
+    session.assertAria("sep-v", "data-orientation", "vertical")
+
+    session.assertAria("sep-dec", "role", "none")
+    assertEq(session.getAria("sep-dec", "aria-orientation"), None)
+    assert(not session.focusById("sep-h"))
+    assert(not session.focusById("sep-dec"))
+end
+
+-- ============================================================================
+-- 14. ScrollArea: ScrollEdgeState, followToEnd chat/log auto-scroll, thumb math,
+--     Corner visibility, and AgentBridge actions
+-- ============================================================================
+
+test("14. ScrollArea: ScrollEdgeState, followToEnd auto-scroll, thumb math & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    sa = scrollArea.scrollAreaController {
+        id: "chat-log",
+        viewportWidth: 400.0,
+        viewportHeight: 200.0,
+        contentWidth: 800.0,
+        contentHeight: 1000.0,
+        followToEnd: true,
+        role: "log",
+        label: "Chat History",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        scrollArea.Root {
+            controller: Some(sa),
+            children: do |sas|
+                use handle sas
+                scrollArea.Viewport {
+                    ariaLabel: "Chat History",
+                    children: do Ui.emitText("Messages") end,
+                }
+                scrollArea.Scrollbar {
+                    orientation: bt.Orientation.Vertical,
+                    trackSize: 200.0,
+                    children: do scrollArea.Thumb {} end,
+                }
+                scrollArea.Scrollbar {
+                    orientation: bt.Orientation.Horizontal,
+                    trackSize: 400.0,
+                    children: do scrollArea.Thumb {} end,
+                }
+                scrollArea.Corner {}
+            end,
+        }
+    end)
+
+    -- Initially pinned at bottom (maxScrollTop = 800) with both overflows & Corner mounted
+    assert(approxEq(sa.scrollTop.get(), 800.0, 0.01))
+    e0 = sa.edgeState()
+    assert(not e0.atTop)
+    assert(e0.atBottom)
+    assert(e0.atLeft)
+    assert(not e0.atRight)
+    assert(sa.isFollowingEnd())
+    session.assertAria("chat-log-corner", "aria-hidden", "true")
+
+    -- Thumb metrics: ratio = 200/1000 = 0.2, size = 40px, at bottom offset = 160px!
+    tm = sa.thumbMetrics(bt.Orientation.Vertical, 200.0)
+    assert(tm.visible)
+    assert(approxEq(tm.ratio, 0.2, 0.001))
+    assert(approxEq(tm.sizePx, 40.0, 0.01))
+    assert(approxEq(tm.offsetPx, 160.0, 0.01))
+    assert(approxEq(tm.progress, 1.0, 0.001))
+
+    -- New log line arrives while followingEnd == true -> auto-scrolls to new bottom (1000)!
+    sa.notifyContentHeight(1200.0)
+    assert(approxEq(sa.scrollTop.get(), 1000.0, 0.01))
+    assert(sa.edgeState().atBottom)
+
+    -- User scrolls UP away from bottom -> disengages followToEnd!
+    sa.setScrollPosition(0.0, 300.0)
+    assert(not sa.isFollowingEnd())
+    assert(not sa.edgeState().atBottom)
+
+    -- More messages arrive -> DOES NOT yank user away from scrollTop = 300!
+    sa.notifyContentHeight(1600.0)
+    assert(approxEq(sa.scrollTop.get(), 300.0, 0.01))
+
+    -- Dragging thumb down by 20px adjusts scrollTop proportionally
+    beforeDrag = sa.scrollTop.get()
+    sa.dragThumbBy(bt.Orientation.Vertical, 20.0, 200.0)
+    assert(sa.scrollTop.get() > beforeDrag)
+
+    -- AgentBridge scrollToTop and scrollToBottom (re-engages followToEnd!)
+    r = session.act([
+        { ref: "chat-log", action: "scrollToTop", args: [] },
+    ])
+    assert(r.ok)
+    assert(approxEq(sa.scrollTop.get(), 0.0, 0.01))
+    assert(sa.edgeState().atTop)
+
+    r2 = session.act([
+        { ref: "chat-log", action: "scrollToBottom", args: [] },
+    ])
+    assert(r2.ok)
+    assert(approxEq(sa.scrollTop.get(), 1400.0, 0.01))
+    assert(sa.isFollowingEnd())
+end
+
+-- ============================================================================
+-- 15. Resizable: 100%-sum layout math, drag & keyboard (Arrows/Shift/Home/End/Enter),
+--     collapse/expand, layout persistence (serializeLayout/restoreLayout), ARIA & AgentBridge
+-- ============================================================================
+
+test("15. Resizable: 100%-sum math, keyboard/drag, collapse persistence, ARIA & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    rz = resizable.resizableController {
+        id: "ide-split",
+        orientation: bt.Orientation.Horizontal,
+        step: 5.0,
+        largeStep: 15.0,
+        panels: [
+            resizable.panelSpec("sidebar", 25.0, 15.0, 50.0, true, 0.0),
+            resizable.panelSpec("editor", 0.0, 20.0, 85.0, false, 0.0),
+            resizable.panelSpec("inspector", 25.0, 10.0, 40.0, true, 0.0),
+        ],
+        label: "IDE Workspace Split",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        resizable.Group {
+            controller: Some(rz),
+            ariaLabel: "IDE Workspace Split",
+            children: do |rs|
+                use handle rs
+                resizable.Panel { id: "sidebar", defaultSize: 25.0, minSize: 15.0, maxSize: 50.0, collapsible: true, children: do Ui.emitText("Sidebar") end }
+                resizable.Handle { index: 0, ariaLabel: "Resize sidebar" }
+                resizable.Panel { id: "editor", minSize: 20.0, maxSize: 85.0, children: do Ui.emitText("Editor") end }
+                resizable.Handle { index: 1, ariaLabel: "Resize inspector" }
+                resizable.Panel { id: "inspector", defaultSize: 25.0, minSize: 10.0, maxSize: 40.0, collapsible: true, children: do Ui.emitText("Inspector") end }
+            end,
+        }
+    end)
+
+    -- Default sizes: 25 / 50 (auto-filled remainder) / 25 -> exact 100% sum!
+    assert(approxEq(rz.sizeOf("sidebar"), 25.0, 0.01))
+    assert(approxEq(rz.sizeOf("editor"), 50.0, 0.01))
+    assert(approxEq(rz.sizeOf("inspector"), 25.0, 0.01))
+    assert(approxEq(rz.sizeOf("sidebar") + rz.sizeOf("editor") + rz.sizeOf("inspector"), 100.0, 0.01))
+
+    -- WAI-ARIA window splitter attributes on handle 0
+    session.assertAria("ide-split-handle-0", "role", "separator")
+    session.assertAria("ide-split-handle-0", "aria-orientation", "vertical")
+    session.assertAria("ide-split-handle-0", "aria-controls", "sidebar")
+    session.assertAria("ide-split-handle-0", "aria-valuenow", "25")
+    session.assertAria("ide-split-handle-0", "aria-valuemin", "0")
+    session.assertAria("ide-split-handle-0", "aria-valuemax", "50")
+
+    -- Keyboard: ArrowRight (+5) and Shift+ArrowRight (+15) grow sidebar & shrink editor keeping 100% sum
+    assert(session.focusById("ide-split-handle-0"))
+    assert(session.pressKey("ArrowRight"))
+    assert(approxEq(rz.sizeOf("sidebar"), 30.0, 0.01))
+    assert(approxEq(rz.sizeOf("editor"), 45.0, 0.01))
+    assert(session.pressKeyWith("ArrowRight", true, false, false, false))
+    assert(approxEq(rz.sizeOf("sidebar"), 45.0, 0.01))
+    assert(approxEq(rz.sizeOf("editor"), 30.0, 0.01))
+
+    -- Enter toggles collapse on collapsible sidebar (45 -> 0, editor absorbs +45 -> 75), then Enter restores 45!
+    assert(session.pressKey("Enter"))
+    assert(rz.isCollapsed("sidebar"))
+    assert(approxEq(rz.sizeOf("sidebar"), 0.0, 0.01))
+    assert(approxEq(rz.sizeOf("editor"), 75.0, 0.01))
+    assert(approxEq(rz.sizeOf("sidebar") + rz.sizeOf("editor") + rz.sizeOf("inspector"), 100.0, 0.01))
+
+    assert(session.pressKey("Enter"))
+    assert(not rz.isCollapsed("sidebar"))
+    assert(approxEq(rz.sizeOf("sidebar"), 45.0, 0.01))
+    assert(approxEq(rz.sizeOf("editor"), 30.0, 0.01))
+
+    -- Dragging handle 0 with Escape cancel restores start layout; finishDrag commits!
+    assert(rz.beginDrag(0, 450.0, 0.0))
+    assert(rz.updateDrag(350.0, 1000.0, 16.0))
+    assert(approxEq(rz.sizeOf("sidebar"), 35.0, 0.01))
+    assert(session.pressKey("Escape"))
+    assert(approxEq(rz.sizeOf("sidebar"), 45.0, 0.01))
+
+    assert(rz.beginDrag(0, 450.0, 0.0))
+    assert(rz.finishDrag(300.0, 1000.0, 32.0))
+    assert(approxEq(rz.sizeOf("sidebar"), 30.0, 0.01))
+    assert(approxEq(rz.sizeOf("editor"), 45.0, 0.01))
+
+    -- Layout persistence round-trip: serializeLayout -> mutate -> restoreLayout
+    saved = resizable.serializeLayout(rz)
+    assert(rz.collapse("inspector", bt.InputSource.Programmatic))
+    assert(rz.isCollapsed("inspector"))
+    assert(approxEq(rz.sizeOf("sidebar") + rz.sizeOf("editor") + rz.sizeOf("inspector"), 100.0, 0.01))
+
+    assert(resizable.restoreLayout(rz, saved))
+    assert(not rz.isCollapsed("inspector"))
+    assert(approxEq(rz.sizeOf("sidebar"), 30.0, 0.01))
+    assert(approxEq(rz.sizeOf("editor"), 45.0, 0.01))
+    assert(approxEq(rz.sizeOf("inspector"), 25.0, 0.01))
+
+    -- AgentBridge actions: resize, collapse, expand
+    r = session.act([
+        { ref: "ide-split", action: "resize", args: ["sidebar", "20"] },
+        { ref: "ide-split", action: "collapse", args: ["inspector"] },
+        { ref: "ide-split", action: "expand", args: ["inspector"] },
+    ])
+    assert(r.ok)
+    assert(approxEq(rz.sizeOf("sidebar"), 20.0, 0.01))
+    assert(not rz.isCollapsed("inspector"))
+    assert(approxEq(rz.sizeOf("sidebar") + rz.sizeOf("editor") + rz.sizeOf("inspector"), 100.0, 0.01))
+end
+
+test("16. Cross-cutting: details.cancel() guards, Resizable vertical + disabled handle barrier") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    blockTabs = Ref.new(true)
+    tCtrl = tabs.tabsController {
+        id: "guard-tabs",
+        defaultValue: "t1",
+        onValueChange: Some(do |_v: String, d: bt.ChangeDetails<String>|
+            if blockTabs.get() then d.cancel() end
+        end),
+    }
+
+    blockCol = Ref.new(true)
+    cCtrl = collapsible.collapsibleController {
+        id: "guard-col",
+        onOpenChange: Some(do |_o: Bool, d: bt.ChangeDetails<String>|
+            if blockCol.get() then d.cancel() end
+        end),
+    }
+
+    blockResize = Ref.new(true)
+    vSplit = resizable.resizableController {
+        id: "vert-split",
+        orientation: bt.Orientation.Vertical,
+        step: 10.0,
+        panels: [
+            resizable.panelSpec("top", 30.0, 10.0, 80.0, false, 0.0),
+            resizable.panelSpec("mid", 40.0, 10.0, 80.0, false, 0.0),
+            resizable.panelSpec("bot", 30.0, 10.0, 80.0, false, 0.0),
+        ],
+        onLayoutChange: Some(do |_l: List<Float>, d: bt.ChangeDetails<String>|
+            if blockResize.get() then d.cancel() end
+        end),
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        tabs.Root {
+            controller: Some(tCtrl),
+            children: do |ts|
+                use handle ts
+                tabs.List {
+                    children: do
+                        tabs.Trigger { value: "t1", children: do Ui.emitText("T1") end }
+                        tabs.Trigger { value: "t2", children: do Ui.emitText("T2") end }
+                    end,
+                }
+            end,
+        }
+        collapsible.Root {
+            controller: Some(cCtrl),
+            children: do |cs|
+                use handle cs
+                collapsible.Trigger { children: do Ui.emitText("Guard Col") end }
+                collapsible.Content { children: do Ui.emitText("Body") end }
+            end,
+        }
+        resizable.Group {
+            controller: Some(vSplit),
+            children: do |rs|
+                use handle rs
+                resizable.Panel { id: "top", defaultSize: 30.0, minSize: 10.0, maxSize: 80.0, children: do Ui.emitText("Top") end }
+                resizable.Handle { index: 0, ariaLabel: "Top handle" }
+                resizable.Panel { id: "mid", defaultSize: 40.0, minSize: 10.0, maxSize: 80.0, children: do Ui.emitText("Mid") end }
+                resizable.Handle { index: 1, disabled: true, ariaLabel: "Locked bottom handle" }
+                resizable.Panel { id: "bot", defaultSize: 30.0, minSize: 10.0, maxSize: 80.0, children: do Ui.emitText("Bot") end }
+            end,
+        }
+    end)
+
+    -- details.cancel() blocks Tabs, Collapsible, and Resizable transitions
+    assert(not session.act([{ ref: "guard-tabs", action: "setValue", args: ["t2"] }]).ok)
+    assertEq(tCtrl.value(), "t1")
+    blockTabs.set(false)
+    assert(session.act([{ ref: "guard-tabs", action: "setValue", args: ["t2"] }]).ok)
+    assertEq(tCtrl.value(), "t2")
+
+    assert(not session.act([{ ref: "guard-col", action: "open", args: [] }]).ok)
+    assert(not cCtrl.isOpen())
+    blockCol.set(false)
+    assert(session.act([{ ref: "guard-col", action: "open", args: [] }]).ok)
+    assert(cCtrl.isOpen())
+
+    -- Vertical handle 0 uses ArrowDown/ArrowUp; disabled handle 1 keeps bot locked at 30%!
+    assert(session.focusById("vert-split-handle-0"))
+    assert(not session.pressKey("ArrowDown"))
+    assert(approxEq(vSplit.sizeOf("top"), 30.0, 0.01))
+
+    blockResize.set(false)
+    session.assertAria("vert-split-handle-0", "aria-orientation", "horizontal")
+    assert(session.pressKey("End"))
+    -- Because handle 1 is disabled, bot stays locked at 30%, mid shrinks to min=10%, top grows to 60%!
+    assert(approxEq(vSplit.sizeOf("top"), 60.0, 0.01))
+    assert(approxEq(vSplit.sizeOf("mid"), 10.0, 0.01))
+    assert(approxEq(vSplit.sizeOf("bot"), 30.0, 0.01))
+    assert(approxEq(vSplit.sizeOf("top") + vSplit.sizeOf("mid") + vSplit.sizeOf("bot"), 100.0, 0.01))
+end

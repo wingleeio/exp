@@ -1,0 +1,317 @@
+-- exp/ui/behaviors/types: 100% platform-independent behavior data types.
+-- Zero browser/DOM/CSS assumptions: portable across T0, JS, and C99.
+
+export enum InputSource
+    Keyboard
+    Mouse
+    Touch
+    Pen
+    Virtual
+    Programmatic
+    Agent
+end
+
+export enum Side
+    Top
+    Bottom
+    Left
+    Right
+    Start
+    End
+end
+
+export enum Align
+    Start
+    Center
+    End
+end
+
+export enum Orientation
+    Horizontal
+    Vertical
+end
+
+export enum Direction
+    Ltr
+    Rtl
+end
+
+export enum Presentation
+    Auto
+    Popup
+    Sheet
+end
+
+export enum DismissReason
+    TriggerPress
+    ClosePress
+    EscapeKey
+    OutsidePress
+    FocusOut
+    BackButton
+    SwipeDismiss
+    ItemSelect
+    Programmatic
+    Agent
+end
+
+export enum InitialFocus
+    AutoFocus
+    ContentFocus
+    NoFocus
+    ById(id: String)
+end
+
+export enum FinalFocus
+    RestoreFocus
+    NoRestore
+    ReturnToId(id: String)
+end
+
+export struct Rect
+    left: Float
+    top: Float
+    width: Float
+    height: Float
+end
+
+export fn zeroRect() -> Rect
+    Rect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 }
+end
+
+export fn Rect.right(self) -> Float
+    self.left + self.width
+end
+
+export fn Rect.bottom(self) -> Float
+    self.top + self.height
+end
+
+export fn Rect.centerX(self) -> Float
+    self.left + self.width / 2.0
+end
+
+export fn Rect.centerY(self) -> Float
+    self.top + self.height / 2.0
+end
+
+export struct Size
+    width: Float
+    height: Float
+end
+
+export fn zeroSize() -> Size
+    Size { width: 0.0, height: 0.0 }
+end
+
+export struct ChangeDetails<r>
+    reason: r
+    source: InputSource
+    mut cancelled: Bool
+end
+
+export fn changeDetails<r>(reason: r, source: InputSource) -> ChangeDetails<r>
+    ChangeDetails { reason: reason, source: source, cancelled: false }
+end
+
+export fn ChangeDetails.cancel<r>(self)
+    self.cancelled = true
+end
+
+export fn ChangeDetails.isCancelled<r>(self) -> Bool
+    self.cancelled
+end
+
+export struct PlacementConfig
+    side: Side = Side.Bottom
+    align: Align = Align.Start
+    sideOffset: Float = 4.0
+    alignOffset: Float = 0.0
+    collisionPadding: Float = 8.0
+    arrowPadding: Float = 0.0
+    dir: Direction = Direction.Ltr
+    flip: Bool = true
+    shift: Bool = true
+end
+
+export fn defaultPlacementConfig() -> PlacementConfig
+    PlacementConfig {
+        side: Side.Bottom,
+        align: Align.Start,
+        sideOffset: 4.0,
+        alignOffset: 0.0,
+        collisionPadding: 8.0,
+        arrowPadding: 0.0,
+        dir: Direction.Ltr,
+        flip: true,
+        shift: true,
+    }
+end
+
+export struct PlacementResult
+    side: Side
+    align: Align
+    x: Float
+    y: Float
+    availableWidth: Float
+    availableHeight: Float
+    anchorWidth: Float
+    anchorHeight: Float
+    transformOrigin: String
+end
+
+export enum PresencePhase
+    Unmounted
+    Entering
+    Open
+    Exiting
+end
+
+export enum AnnouncePoliteness
+    Polite
+    Assertive
+end
+
+export struct KeyEvent
+    key: String
+    code: String
+    ctrl: Bool
+    meta: Bool
+    alt: Bool
+    shift: Bool
+    mut defaultPrevented: Bool
+end
+
+export fn makeKeyEvent(
+    key: String,
+    code: String,
+    ctrl: Bool,
+    meta: Bool,
+    alt: Bool,
+    shift: Bool,
+) -> KeyEvent
+    KeyEvent {
+        key: key,
+        code: code,
+        ctrl: ctrl,
+        meta: meta,
+        alt: alt,
+        shift: shift,
+        defaultPrevented: false,
+    }
+end
+
+export fn simpleKeyEvent(key: String) -> KeyEvent
+    KeyEvent {
+        key: key,
+        code: key,
+        ctrl: false,
+        meta: false,
+        alt: false,
+        shift: false,
+        defaultPrevented: false,
+    }
+end
+
+export fn KeyEvent.preventDefault(self)
+    self.defaultPrevented = true
+end
+
+export fn KeyEvent.isDefaultPrevented(self) -> Bool
+    self.defaultPrevented
+end
+
+export fn isTouchSource(s: InputSource) -> Bool
+    match s with
+        InputSource.Touch then true
+        _ then false
+    end
+end
+
+export fn inputSourceName(s: InputSource) -> String
+    match s with
+        InputSource.Keyboard then "keyboard"
+        InputSource.Mouse then "mouse"
+        InputSource.Touch then "touch"
+        InputSource.Pen then "pen"
+        InputSource.Virtual then "virtual"
+        InputSource.Programmatic then "programmatic"
+        InputSource.Agent then "agent"
+    end
+end
+
+export fn sideName(s: Side) -> String
+    match s with
+        Side.Top then "top"
+        Side.Bottom then "bottom"
+        Side.Left then "left"
+        Side.Right then "right"
+        Side.Start then "start"
+        Side.End then "end"
+    end
+end
+
+export fn alignName(a: Align) -> String
+    match a with
+        Align.Start then "start"
+        Align.Center then "center"
+        Align.End then "end"
+    end
+end
+
+export fn orientationName(o: Orientation) -> String
+    match o with
+        Orientation.Horizontal then "horizontal"
+        Orientation.Vertical then "vertical"
+    end
+end
+
+export fn directionName(d: Direction) -> String
+    match d with
+        Direction.Ltr then "ltr"
+        Direction.Rtl then "rtl"
+    end
+end
+
+export fn presentationName(p: Presentation) -> String
+    match p with
+        Presentation.Auto then "auto"
+        Presentation.Popup then "popup"
+        Presentation.Sheet then "sheet"
+    end
+end
+
+export fn dismissReasonName(r: DismissReason) -> String
+    match r with
+        DismissReason.TriggerPress then "trigger-press"
+        DismissReason.ClosePress then "close-press"
+        DismissReason.EscapeKey then "escape-key"
+        DismissReason.OutsidePress then "outside-press"
+        DismissReason.FocusOut then "focus-out"
+        DismissReason.BackButton then "back-button"
+        DismissReason.SwipeDismiss then "swipe-dismiss"
+        DismissReason.ItemSelect then "item-select"
+        DismissReason.Programmatic then "programmatic"
+        DismissReason.Agent then "agent"
+    end
+end
+
+export fn presencePhaseName(p: PresencePhase) -> String
+    match p with
+        PresencePhase.Unmounted then "unmounted"
+        PresencePhase.Entering then "entering"
+        PresencePhase.Open then "open"
+        PresencePhase.Exiting then "exiting"
+    end
+end
+
+export fn isAmbientDismissReason(r: DismissReason) -> Bool
+    match r with
+        DismissReason.EscapeKey then true
+        DismissReason.OutsidePress then true
+        DismissReason.FocusOut then true
+        DismissReason.BackButton then true
+        DismissReason.SwipeDismiss then true
+        _ then false
+    end
+end

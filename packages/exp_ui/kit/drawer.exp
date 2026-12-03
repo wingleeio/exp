@@ -1,0 +1,1204 @@
+-- exp/ui/kit/drawer: 100% portable Drawer (edge sheet) primitive with lexical
+-- DrawerScope, typed DrawerController<p, r> + openAsync(payload) with Async.onCancel
+-- auto-close, DrawerEdge (Bottom | Top | Left | Right), DragState swipe-to-dismiss
+-- velocity threshold, snap points (List<Float>, activeSnap), FocusScope,
+-- PresenceMachine, DismissController, Handle keyboard & click snap stepping,
+-- and AgentBridge actions ("open", "close", "snapTo").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import bo = "../behaviors/overlay"
+import bi = "../behaviors/interaction"
+import kit = "./common"
+
+export enum DrawerEdge
+    Bottom
+    Top
+    Left
+    Right
+end
+
+export fn drawerEdgeName(edge: DrawerEdge) -> String
+    match edge with
+        DrawerEdge.Bottom then "bottom"
+        DrawerEdge.Top then "top"
+        DrawerEdge.Left then "left"
+        DrawerEdge.Right then "right"
+    end
+end
+
+export enum DrawerOutcome<r>
+    Resolved(value: r)
+    Dismissed(reason: bt.DismissReason)
+end
+
+fn sortFloatsAsc(xs: List<Float>) -> List<Float>
+    out: List<Float> = []
+    for x in xs do
+        inserted = false
+        next: List<Float> = []
+        for y in out do
+            if not inserted and x < y then
+                next = next.push(x)
+                inserted = true
+            end
+            next = next.push(y)
+        end
+        if not inserted then
+            next = next.push(x)
+        end
+        out = next
+    end
+    out
+end
+
+fn indexOfSnap(snaps: List<Float>, target: Float) -> Int
+    n = snaps.len()
+    for i in 0..n do
+        match snaps.get(i) with
+            Some(s) then
+                if (s - target).abs() < 0.0001 then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+fn appendUniqueStr(xs: List<String>, val: String) -> List<String>
+    for x in xs do
+        if x == val then
+            return xs
+        end
+    end
+    xs.push(val)
+end
+
+export type DrawerConfig = {
+    id: String = ""
+    edge: DrawerEdge = DrawerEdge.Bottom
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    snapPoints: List<Float> = []
+    defaultSnap: Option<Float> = None
+    snap: Option<ui.Signal<Float>> = None
+    controlledSnap: Option<() -> Float> = None
+    onSnapChange: Option<(Float, bt.ChangeDetails<String>) -> Unit> = None
+    swipeDismissDistancePx: Float = 100.0
+    swipeVelocityThreshold: Float = 0.5
+    modal: Bool = true
+    dismissible: Bool = true
+    keepMounted: Bool = false
+    initialFocus: bt.InitialFocus = bt.InitialFocus.AutoFocus
+    finalFocus: bt.FinalFocus = bt.FinalFocus.RestoreFocus
+    autofocusId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+    label: String = ""
+}
+
+export struct DrawerCore
+    id: String
+    contentId: String
+    titleId: String
+    descriptionId: String
+    edge: DrawerEdge
+    modal: Bool
+    mut dismissible: Bool
+    snapPoints: List<Float>
+    swipeDismissDistancePx: Float
+    swipeVelocityThreshold: Float
+    openState: kit.ControlledBool
+    activeSnap: kit.ControlledFloat
+    presence: bo.PresenceMachine
+    focusScope: bf.FocusScope
+    dismissCtrl: bo.DismissController
+    drag: bi.DragState
+    dragging: ui.Signal<Bool>
+    dragOffsetPx: ui.Signal<Float>
+    mut triggerId: Option<String>
+    mut titleText: String
+    mut ariaLabel: String
+    mut hasTitle: Bool
+    mut hasDescription: Bool
+    mut focusableIds: List<String>
+    mut pendingFocusSource: Option<bt.InputSource>
+    mut pendingOpenedByController: Bool
+    mut onCloseHook: Option<(bt.DismissReason) -> Unit>
+end
+
+export struct DrawerController<p, r>
+    core: DrawerCore
+    payload: ui.Signal<Option<p>>
+    mut pendingWaiter: Option<Channel<Bool>>
+    mut pendingOutcome: Option<DrawerOutcome<r>>
+end
+
+export fn drawerController<p, r>(cfg: DrawerConfig) -> DrawerController<p, r>
+    did = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("drawer") end
+    cid = "{did}-content"
+    tid = "{did}-title"
+    descId = "{did}-description"
+
+    snaps = sortFloatsAsc(cfg.snapPoints)
+    initSnap = match cfg.defaultSnap with
+        Some(v) then
+            if snaps.len() > 0 then bi.nearestSnap(v, snaps) else v end
+        None then
+            match snaps.get(0) with
+                Some(first) then first
+                None then 1.0
+            end
+    end
+
+    openSt = kit.controlledBool(
+        cfg.defaultOpen,
+        cfg.open,
+        cfg.controlledOpen,
+        cfg.onOpenChange,
+    )
+    snapSt = kit.controlledFloat(
+        initSnap,
+        cfg.snap,
+        cfg.controlledSnap,
+        cfg.onSnapChange,
+    )
+    pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
+    fscope = bf.createFocusScope {
+        scopeId: did,
+        contentId: cid,
+        triggerId: None,
+        parentReturnId: cfg.parentReturnId,
+        fallbackIds: cfg.fallbackIds,
+        autofocusId: cfg.autofocusId,
+        focusableIds: [],
+        modal: cfg.modal,
+        trapFocus: cfg.modal,
+        initialFocus: cfg.initialFocus,
+        finalFocus: cfg.finalFocus,
+    }
+    dctrl = bo.createDismissController(
+        cfg.dismissible,
+        do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
+        cfg.onDismissAttempt,
+    )
+    dragAxis = match cfg.edge with
+        DrawerEdge.Bottom then bi.DragAxis.AxisY
+        DrawerEdge.Top then bi.DragAxis.AxisY
+        DrawerEdge.Left then bi.DragAxis.AxisX
+        DrawerEdge.Right then bi.DragAxis.AxisX
+    end
+
+    core = DrawerCore {
+        id: did,
+        contentId: cid,
+        titleId: tid,
+        descriptionId: descId,
+        edge: cfg.edge,
+        modal: cfg.modal,
+        dismissible: cfg.dismissible,
+        snapPoints: snaps,
+        swipeDismissDistancePx: if cfg.swipeDismissDistancePx > 0.0 then cfg.swipeDismissDistancePx else 100.0 end,
+        swipeVelocityThreshold: if cfg.swipeVelocityThreshold > 0.0 then cfg.swipeVelocityThreshold else 0.5 end,
+        openState: openSt,
+        activeSnap: snapSt,
+        presence: pres,
+        focusScope: fscope,
+        dismissCtrl: dctrl,
+        drag: bi.createDragState(dragAxis),
+        dragging: ui.signal(false),
+        dragOffsetPx: ui.signal(0.0),
+        triggerId: None,
+        titleText: cfg.label,
+        ariaLabel: "",
+        hasTitle: false,
+        hasDescription: false,
+        focusableIds: [],
+        pendingFocusSource: None,
+        pendingOpenedByController: false,
+        onCloseHook: None,
+    }
+
+    ctrl: DrawerController<p, r> = DrawerController {
+        core: core,
+        payload: ui.signal(None),
+        pendingWaiter: None,
+        pendingOutcome: None,
+    }
+
+    core.onCloseHook = Some(do |reason: bt.DismissReason|
+        if ctrl.pendingOutcome.isNone() then
+            ctrl.pendingOutcome = Some(DrawerOutcome.Dismissed(reason: reason))
+        end
+        match ctrl.pendingWaiter with
+            Some(ch) then
+                ctrl.pendingWaiter = None
+                ch.close()
+            None then ()
+        end
+    end)
+
+    ctrl
+end
+
+export fn DrawerCore.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn DrawerCore.peekOpen(self) -> Bool
+    self.openState.peek()
+end
+
+export fn DrawerCore.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn DrawerCore.currentSnap(self) -> Float
+    self.activeSnap.get()
+end
+
+export fn DrawerCore.peekSnap(self) -> Float
+    self.activeSnap.peek()
+end
+
+export fn DrawerCore.setDismissible(self, v: Bool)
+    self.dismissible = v
+    self.dismissCtrl.setDismissible(v)
+end
+
+export fn DrawerCore.registerFocusable(self, fid: String)
+    if fid.len() == 0 then
+        return ()
+    end
+    self.focusableIds = appendUniqueStr(self.focusableIds, fid)
+    self.focusScope.setFocusableIds(self.focusableIds)
+end
+
+export fn DrawerCore.registerTrigger(self, trigId: String)
+    if trigId.len() > 0 then
+        self.triggerId = Some(trigId)
+        self.focusScope.setTriggerId(Some(trigId))
+    end
+end
+
+export fn DrawerCore.snapTo(
+    self,
+    target: Float,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    snapped = if self.snapPoints.len() > 0 then
+        bi.nearestSnap(target, self.snapPoints)
+    else
+        target
+    end
+    ok = self.activeSnap.request(snapped, reason, source)
+    if ok then
+        kit.notifyAgentEvent(self.id, "snapChange", "{self.activeSnap.peek()}")
+    end
+    ok
+end
+
+export fn DrawerCore.stepSnap(self, delta: Int, wrap: Bool, source: bt.InputSource) -> Bool
+    n = self.snapPoints.len()
+    if n == 0 then
+        return false
+    end
+    cur = self.activeSnap.peek()
+    idx = indexOfSnap(self.snapPoints, cur)
+    if idx < 0 then
+        idx = 0
+    end
+    nextIdx = idx + delta
+    if nextIdx < 0 then
+        if wrap then nextIdx = n - 1 else nextIdx = 0 end
+    else if nextIdx >= n then
+        if wrap then nextIdx = 0 else nextIdx = n - 1 end
+    else
+        ()
+    end
+    match self.snapPoints.get(nextIdx) with
+        Some(pt) then self.snapTo(pt, "snap-step", source)
+        None then false
+    end
+end
+
+export fn DrawerCore.canExpand(self) -> Bool
+    n = self.snapPoints.len()
+    if n <= 1 then
+        return false
+    end
+    idx = indexOfSnap(self.snapPoints, self.activeSnap.get())
+    idx >= 0 and idx < n - 1
+end
+
+export fn DrawerCore.canCollapse(self) -> Bool
+    n = self.snapPoints.len()
+    if n <= 1 then
+        return false
+    end
+    idx = indexOfSnap(self.snapPoints, self.activeSnap.get())
+    idx > 0
+end
+
+export fn DrawerCore.openCore(
+    self,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    reason = if openedByController then
+        "programmatic"
+    else if source == bt.InputSource.Agent then
+        "agent"
+    else
+        "trigger-press"
+    end
+    if not self.openState.request(true, reason, source) then
+        return false
+    end
+    self.dragOffsetPx.set(0.0)
+    self.dragging.set(false)
+    OverlayHost.presentTopLayer(self.contentId, self.modal)
+    self.presence.setOpen(true)
+    activated = if self.focusableIds.len() > 0 then
+        self.focusScope.activateWithMode(source, openedByController)
+    else
+        false
+    end
+    if not activated then
+        self.pendingFocusSource = Some(source)
+        self.pendingOpenedByController = openedByController
+    else
+        self.pendingFocusSource = None
+    end
+    kit.notifyAgentEvent(self.id, "open", bt.inputSourceName(source))
+    true
+end
+
+export fn DrawerCore.closeCore(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    if not self.dismissCtrl.attemptDismiss(reason, source) then
+        return false
+    end
+    if not self.openState.requestDismiss(false, reason, source) then
+        return false
+    end
+    self.drag.cancel()
+    self.dragging.set(false)
+    self.dragOffsetPx.set(0.0)
+    self.presence.setOpen(false)
+    OverlayHost.dismissTopLayer(self.contentId)
+    _ = self.focusScope.deactivate(reason)
+    match self.onCloseHook with
+        Some(cb) then cb(reason)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+-- Directed dismissal displacement (+ means moving toward the dismiss edge)
+fn dismissDeltaForEdge(core: DrawerCore) -> Float
+    match core.edge with
+        DrawerEdge.Bottom then core.drag.deltaY()
+        DrawerEdge.Top then -core.drag.deltaY()
+        DrawerEdge.Right then core.drag.deltaX()
+        DrawerEdge.Left then -core.drag.deltaX()
+    end
+end
+
+fn dismissVelocityForEdge(core: DrawerCore) -> Float
+    match core.edge with
+        DrawerEdge.Bottom then core.drag.velocityY
+        DrawerEdge.Top then -core.drag.velocityY
+        DrawerEdge.Right then core.drag.velocityX
+        DrawerEdge.Left then -core.drag.velocityX
+    end
+end
+
+export fn DrawerCore.beginDrag(self, x: Float, y: Float, timeMs: Float) -> Bool
+    if not self.openState.peek() then
+        return false
+    end
+    self.drag.begin(x, y, timeMs)
+    self.dragging.set(true)
+    self.dragOffsetPx.set(0.0)
+    true
+end
+
+export fn DrawerCore.updateDrag(self, x: Float, y: Float, timeMs: Float) -> Float
+    if not self.drag.active then
+        return 0.0
+    end
+    self.drag.update(x, y, timeMs)
+    off = dismissDeltaForEdge(self)
+    self.dragOffsetPx.set(off)
+    off
+end
+
+-- Finishes a swipe/drag gesture. Returns true if the drawer dismissed via SwipeDismiss,
+-- or false if it settled onto a snap point (or sprang back because dismiss was cancelled).
+export fn DrawerCore.endDrag(
+    self,
+    x: Float,
+    y: Float,
+    timeMs: Float,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.drag.active then
+        return false
+    end
+    self.drag.finish(x, y, timeMs)
+    delta = dismissDeltaForEdge(self)
+    vel = dismissVelocityForEdge(self)
+    self.dragging.set(false)
+    self.dragOffsetPx.set(0.0)
+
+    wantsDismiss = delta >= self.swipeDismissDistancePx or vel >= self.swipeVelocityThreshold
+    -- If there are multiple snap points and we're above the smallest snap point,
+    -- dragging down should settle to a lower snap point unless velocity/distance exceeds threshold
+    if wantsDismiss then
+        if self.snapPoints.len() <= 1 or delta >= self.swipeDismissDistancePx * 1.5 or vel >= self.swipeVelocityThreshold then
+            if self.closeCore(bt.DismissReason.SwipeDismiss, bt.InputSource.Touch) then
+                return true
+            end
+        end
+    end
+
+    if self.snapPoints.len() > 0 then
+        vp = OverlayHost.viewportSize()
+        axisSize = match self.edge with
+            DrawerEdge.Bottom then if vp.height > 0.0 then vp.height else 720.0 end
+            DrawerEdge.Top then if vp.height > 0.0 then vp.height else 720.0 end
+            DrawerEdge.Left then if vp.width > 0.0 then vp.width else 1280.0 end
+            DrawerEdge.Right then if vp.width > 0.0 then vp.width else 1280.0 end
+        end
+        curFrac = self.activeSnap.peek()
+        -- Moving toward dismiss edge shrinks fraction; moving opposite expands fraction
+        movedFrac = curFrac - (delta / axisSize)
+        velFracPerMs = -vel / axisSize
+        chosen = bi.nearestSnapWithVelocity(movedFrac, velFracPerMs, self.snapPoints, 120.0)
+        _ = self.snapTo(chosen, "swipe-snap", bt.InputSource.Touch)
+    end
+    false
+end
+
+export fn DrawerCore.handleKeyDown(
+    self,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    if ev.key == "Tab" then
+        return self.focusScope.handleKeyDown(ev)
+    end
+    if ev.key == "Escape" then
+        if ev.isDefaultPrevented() then
+            return false
+        end
+        if self.closeCore(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+        return false
+    end
+    false
+end
+
+export fn DrawerCore.handleHandleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.snapPoints.len() <= 1 or ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == "Enter" or ev.key == " " then
+        ev.preventDefault()
+        return self.stepSnap(1, true, bt.InputSource.Keyboard)
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        return match self.snapPoints.get(0) with
+            Some(pt) then self.snapTo(pt, "keyboard", bt.InputSource.Keyboard)
+            None then false
+        end
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        n = self.snapPoints.len()
+        return match self.snapPoints.get(n - 1) with
+            Some(pt) then self.snapTo(pt, "keyboard", bt.InputSource.Keyboard)
+            None then false
+        end
+    end
+    delta = match self.edge with
+        DrawerEdge.Bottom then
+            if ev.key == "ArrowUp" then 1 else if ev.key == "ArrowDown" then -1 else 0 end
+        DrawerEdge.Top then
+            if ev.key == "ArrowDown" then 1 else if ev.key == "ArrowUp" then -1 else 0 end
+        DrawerEdge.Left then
+            if ev.key == "ArrowRight" then 1 else if ev.key == "ArrowLeft" then -1 else 0 end
+        DrawerEdge.Right then
+            if ev.key == "ArrowLeft" then 1 else if ev.key == "ArrowRight" then -1 else 0 end
+    end
+    if delta == 0 then
+        return false
+    end
+    ev.preventDefault()
+    self.stepSnap(delta, false, bt.InputSource.Keyboard)
+end
+
+-- Typed DrawerController<p, r> methods
+export fn DrawerController.isOpen<p, r>(self) -> Bool
+    self.core.isOpen()
+end
+
+export fn DrawerController.isMounted<p, r>(self) -> Bool
+    self.core.isMounted()
+end
+
+export fn DrawerController.activeSnap<p, r>(self) -> Float
+    self.core.currentSnap()
+end
+
+export fn DrawerController.setDismissible<p, r>(self, v: Bool)
+    self.core.setDismissible(v)
+end
+
+export fn DrawerController.snapTo<p, r>(self, target: Float) -> Bool
+    self.core.snapTo(target, "programmatic", bt.InputSource.Programmatic)
+end
+
+export fn DrawerController.openWithSource<p, r>(
+    self,
+    payload: Option<p>,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.payload.setForce(payload)
+    self.core.openCore(source, openedByController)
+end
+
+export fn DrawerController.open<p, r>(
+    self,
+    payload: Option<p>,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.openWithSource(payload, bt.InputSource.Programmatic, true)
+end
+
+export fn DrawerController.dismissWithSource<p, r>(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.core.closeCore(reason, source)
+end
+
+export fn DrawerController.dismiss<p, r>(
+    self,
+    reason: bt.DismissReason,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+-- Module-level close helper (instance method `.close` is reserved for affine resources in EXP)
+export fn close<p, r>(
+    ctrl: DrawerController<p, r>,
+    reason: bt.DismissReason,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    ctrl.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+export fn DrawerController.resolve<p, r>(
+    self,
+    value: r,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.pendingOutcome = Some(DrawerOutcome.Resolved(value: value))
+    closed = self.core.closeCore(bt.DismissReason.ClosePress, bt.InputSource.Programmatic)
+    if not closed then
+        match self.pendingWaiter with
+            Some(ch) then
+                self.pendingWaiter = None
+                ch.close()
+            None then ()
+        end
+    end
+    closed
+end
+
+fn openDrawerWithActiveHosts<p, r>(
+    ctrl: DrawerController<p, r>,
+    payload: Option<p>,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.openWithSource(payload, source, openedByController)
+end
+
+fn openDrawerCoreWithActiveHosts(
+    core: DrawerCore,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.openCore(source, openedByController)
+end
+
+fn closeDrawerCoreWithActiveHosts(
+    core: DrawerCore,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.closeCore(reason, source)
+end
+
+fn handleDrawerKeyWithActiveHosts(core: DrawerCore, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.handleKeyDown(ev)
+end
+
+fn activateDrawerFocusWithActiveHosts(
+    core: DrawerCore,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle kit.activeFocusHost()
+    core.focusScope.activateWithMode(source, openedByController)
+end
+
+export fn DrawerController.openAsync<p, r>(
+    self,
+    payload: Option<p>,
+) -> DrawerOutcome<r> ! {Async}
+    ch: Channel<Bool> = Channel.new()
+    self.pendingOutcome = None
+    self.pendingWaiter = Some(ch)
+    opened = openDrawerWithActiveHosts(self, payload, bt.InputSource.Programmatic, true)
+    if not opened then
+        self.pendingWaiter = None
+        return DrawerOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+    unsub = Async.onCancel do
+        if self.core.peekOpen() then
+            _ = closeDrawerCoreWithActiveHosts(
+                self.core,
+                bt.DismissReason.Programmatic,
+                bt.InputSource.Programmatic,
+            )
+        end
+        self.pendingWaiter = None
+        ch.close()
+    end
+    defer do
+        unsub()
+        self.pendingWaiter = None
+    end
+    _ = ch.receive()
+    match self.pendingOutcome with
+        Some(out) then out
+        None then DrawerOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+end
+
+-- ============================================================================
+-- Lexical DrawerScope Effect & AgentBridge Integration
+-- ============================================================================
+
+export effect DrawerScope
+    core() -> DrawerCore
+end
+
+handler DrawerScopeHandler(core: DrawerCore): DrawerScope
+    fn core() => core
+end
+
+export fn scope<p, r>(ctrl: DrawerController<p, r>) -> Handler<DrawerScope>
+    DrawerScopeHandler(ctrl.core)
+end
+
+fn performDrawerAction(core: DrawerCore, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if req.action == "open" then
+        ok = openDrawerCoreWithActiveHosts(core, req.source, false)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("open")
+    end
+    if req.action == "close" then
+        if not core.peekOpen() then
+            return kit.agentOk("closed")
+        end
+        if not core.dismissible then
+            return kit.agentError("drawer is not dismissible")
+        end
+        ok = closeDrawerCoreWithActiveHosts(core, bt.DismissReason.Agent, req.source)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("closed")
+    end
+    if req.action == "snapTo" then
+        argStr = match req.args.get(0) with
+            Some(s) then s.trim()
+            None then return kit.agentError("snapTo requires numeric snap point")
+        end
+        target = match argStr.toFloat() with
+            Some(f) then f
+            None then return kit.agentError("invalid snap point: {argStr}")
+        end
+        if not core.snapTo(target, "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("{core.peekSnap()}")
+    end
+    kit.agentError("unknown drawer action: {req.action}")
+end
+
+fn registerDrawerAgent(core: DrawerCore)
+    lbl = if core.titleText.len() > 0 then core.titleText else core.ariaLabel end
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: core.id,
+        component: "drawer",
+        label: lbl,
+        role: "dialog",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            [
+                "open": if core.peekOpen() then "true" else "false" end,
+                "edge": drawerEdgeName(core.edge),
+                "activeSnap": "{core.peekSnap()}",
+                "phase": bt.presencePhaseName(core.presence.phase.peek()),
+                "modal": if core.modal then "true" else "false" end,
+                "dismissible": if core.dismissible then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "open", description: "Open drawer", paramNames: [] },
+            kit.ActionSpec { name: "close", description: "Close drawer", paramNames: [] },
+            kit.ActionSpec { name: "snapTo", description: "Snap drawer to snap point", paramNames: ["snap"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performDrawerAction(core, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Drawer Parts: Root, Trigger, Backdrop, Content, Handle, Title, Description, Close
+-- ============================================================================
+
+export type DrawerRootProps<p, r, c> = {
+    id: String = ""
+    controller: Option<DrawerController<p, r>> = None
+    edge: DrawerEdge = DrawerEdge.Bottom
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    snapPoints: List<Float> = []
+    defaultSnap: Option<Float> = None
+    snap: Option<ui.Signal<Float>> = None
+    controlledSnap: Option<() -> Float> = None
+    onSnapChange: Option<(Float, bt.ChangeDetails<String>) -> Unit> = None
+    swipeDismissDistancePx: Float = 100.0
+    swipeVelocityThreshold: Float = 0.5
+    modal: Bool = true
+    dismissible: Bool = true
+    keepMounted: Bool = false
+    initialFocus: bt.InitialFocus = bt.InitialFocus.AutoFocus
+    finalFocus: bt.FinalFocus = bt.FinalFocus.RestoreFocus
+    autofocusId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+    label: String = ""
+    children: (Handler<DrawerScope>) -> c ! e
+}
+
+export fn Root<p, r, c>(props: DrawerRootProps<p, r, c>) -> c ! {Ui | e}
+    ctrl: DrawerController<p, r> = match props.controller with
+        Some(existing) then existing
+        None then
+            drawerController {
+                id: props.id,
+                edge: props.edge,
+                defaultOpen: props.defaultOpen,
+                open: props.open,
+                controlledOpen: props.controlledOpen,
+                onOpenChange: props.onOpenChange,
+                onDismissAttempt: props.onDismissAttempt,
+                snapPoints: props.snapPoints,
+                defaultSnap: props.defaultSnap,
+                snap: props.snap,
+                controlledSnap: props.controlledSnap,
+                onSnapChange: props.onSnapChange,
+                swipeDismissDistancePx: props.swipeDismissDistancePx,
+                swipeVelocityThreshold: props.swipeVelocityThreshold,
+                modal: props.modal,
+                dismissible: props.dismissible,
+                keepMounted: props.keepMounted,
+                initialFocus: props.initialFocus,
+                finalFocus: props.finalFocus,
+                autofocusId: props.autofocusId,
+                parentReturnId: props.parentReturnId,
+                fallbackIds: props.fallbackIds,
+                label: props.label,
+            }
+    end
+    scopeH = DrawerScopeHandler(ctrl.core)
+    res = props.children(scopeH)
+    registerDrawerAgent(ctrl.core)
+    res
+end
+
+export type TriggerProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, DrawerScope | e}
+    core = DrawerScope.core()
+    trigId = if props.id.len() > 0 then props.id else "{core.id}-trigger" end
+    core.registerTrigger(trigId)
+
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "button",
+            slot: "drawer-trigger",
+            id: trigId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaControls: core.contentId,
+            ariaExpanded: Some(core.isOpen()),
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            open: core.isOpen(),
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = openDrawerCoreWithActiveHosts(core, bt.InputSource.Mouse, false)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                _ = openDrawerCoreWithActiveHosts(core, bt.InputSource.Keyboard, false)
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not props.disabled,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type BackdropProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Backdrop(props: BackdropProps) ! {Ui, DrawerScope}
+    core = DrawerScope.core()
+    if not core.isMounted() then
+        return ()
+    end
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "drawer-backdrop",
+            id: "{core.id}-backdrop",
+            className: props.class,
+            ariaHidden: true,
+            open: core.isOpen(),
+            startingStyle: core.presence.isStartingStyle(),
+            endingStyle: core.presence.isEndingStyle(),
+            hidden: core.presence.isHidden(),
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = closeDrawerCoreWithActiveHosts(core, bt.DismissReason.OutsidePress, bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type ContentProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: ContentProps<c>) ! {Ui, DrawerScope | e}
+    core = DrawerScope.core()
+    if props.ariaLabel.len() > 0 then
+        core.ariaLabel = props.ariaLabel
+    end
+    if not core.isMounted() then
+        return ()
+    end
+    buildAttrs = do
+        extra: List<(String, String)> = [("data-snap", "{core.currentSnap()}")]
+        if core.dragging.get() then
+            extra = extra.push(("data-dragging", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "drawer-content",
+            id: core.contentId,
+            className: props.class,
+            role: "dialog",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
+            ariaDescribedBy: if core.hasDescription then core.descriptionId else "" end,
+            ariaModal: core.modal,
+            tabIndex: Some(-1),
+            open: core.isOpen(),
+            startingStyle: core.presence.isStartingStyle(),
+            endingStyle: core.presence.isEndingStyle(),
+            hidden: core.presence.isHidden(),
+            side: drawerEdgeName(core.edge),
+            presentation: "sheet",
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleDrawerKeyWithActiveHosts(core, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: "",
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
+        kit.withFocusableSink(
+            do |fid: String|
+                if fid != core.contentId then
+                    core.registerFocusable(fid)
+                end
+            end,
+            props.children,
+        )
+    end)
+    match core.pendingFocusSource with
+        Some(src) then
+            core.pendingFocusSource = None
+            _ = activateDrawerFocusWithActiveHosts(core, src, core.pendingOpenedByController)
+        None then ()
+    end
+    registerDrawerAgent(core)
+end
+
+export type HandleProps = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Handle(props: HandleProps) ! {Ui, DrawerScope}
+    core = DrawerScope.core()
+    hid = if props.id.len() > 0 then props.id else "{core.id}-handle" end
+    interactive = core.snapPoints.len() > 1
+    if interactive then
+        core.registerFocusable(hid)
+    end
+    buildAttrs = do
+        extra: List<(String, String)> = [
+            ("data-snap", "{core.currentSnap()}"),
+        ]
+        if interactive then
+            extra = extra.push(("type", "button"))
+        end
+        if core.dragging.get() then
+            extra = extra.push(("data-dragging", ""))
+        end
+        kit.PartAttrs {
+            tag: if interactive then "button" else "div" end,
+            slot: "drawer-handle",
+            id: hid,
+            className: props.class,
+            role: if interactive then "button" else "" end,
+            ariaLabel: props.ariaLabel,
+            ariaHidden: not interactive,
+            tabIndex: if interactive then Some(0) else None end,
+            side: drawerEdgeName(core.edge),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: if interactive then
+            Some(do
+                _ = core.stepSnap(1, true, bt.InputSource.Mouse)
+            end)
+        else
+            None
+        end,
+        onKeyDown: if interactive then
+            Some(do |ev: bt.KeyEvent|
+                core.handleHandleKeyDown(ev)
+            end)
+        else
+            None
+        end,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: interactive,
+        scopeId: if interactive then core.id else "" end,
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type TitleProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Title<c>(props: TitleProps<c>) -> c ! {Ui, DrawerScope | e}
+    core = DrawerScope.core()
+    core.hasTitle = true
+    attrs = kit.PartAttrs {
+        tag: "h2",
+        slot: "drawer-title",
+        id: core.titleId,
+        className: props.class,
+        testId: props.testId,
+    }
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitPart(attrs, props.children) end,
+    )
+    if captured.get().len() > 0 then
+        core.titleText = captured.get().trim()
+    end
+    res
+end
+
+export type DescriptionProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Description<c>(props: DescriptionProps<c>) -> c ! {Ui, DrawerScope | e}
+    core = DrawerScope.core()
+    core.hasDescription = true
+    attrs = kit.PartAttrs {
+        tag: "p",
+        slot: "drawer-description",
+        id: core.descriptionId,
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type CloseProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Close<c>(props: CloseProps<c>) -> c ! {Ui, DrawerScope | e}
+    core = DrawerScope.core()
+    cid = if props.id.len() > 0 then props.id else "{core.id}-close" end
+    if not props.disabled then
+        core.registerFocusable(cid)
+    end
+    attrs = kit.PartAttrs {
+        tag: "button",
+        slot: "drawer-close",
+        id: cid,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: props.disabled,
+        tabIndex: if props.disabled then None else Some(0) end,
+        disabled: props.disabled,
+        testId: props.testId,
+        extraAttrs: [("type", "button")],
+    }
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = closeDrawerCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                _ = closeDrawerCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Keyboard)
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: None,
+        focusable: not props.disabled,
+        scopeId: core.id,
+    }
+    kit.emitInteractivePart(attrs, cbs, props.children)
+end

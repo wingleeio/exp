@@ -222,6 +222,11 @@ find_imported_type :: proc(
 	mod_id: base.Module_Id,
 	name: base.Str_Id,
 ) -> (Type_Def_Id, bool) {
+	for b in buf_slice(&s.imported_type_bindings) {
+		if b.module_id == mod_id && b.name == name {
+			return b.type_def, true
+		}
+	}
 	for i := u32(1); i < s.type_defs.count; i += 1 {
 		td := s.type_defs.items[i]
 		if td.is_imported && td.origin_module == mod_id && td.name == name {
@@ -322,6 +327,120 @@ find_existing_type_for_import :: proc(
 	return INVALID_TYPE_DEF, false
 }
 
+clone_attr_metas :: proc(
+	dst: ^Sema,
+	src: ^Sema,
+	start: u32,
+	count: u16,
+) -> (u32, bool) {
+	dst_start := dst.attr_metas.count
+	if count == 0 || start + u32(count) > src.attr_metas.count {
+		return dst_start, true
+	}
+	same_interner := dst.interner == src.interner
+	for i := u32(0); i < u32(count); i += 1 {
+		am := src.attr_metas.items[start + i]
+		nam := am
+		if !same_interner {
+			if am.name != base.INVALID_STR {
+				nam.name, _ = base.intern_string(dst.interner, get_sym_text(src, am.name))
+			}
+			if am.raw_args != base.INVALID_STR {
+				nam.raw_args, _ = base.intern_string(dst.interner, get_sym_text(src, am.raw_args))
+			}
+		}
+		if _, ok := buf_push(&dst.attr_metas, dst.comp_alloc, nam); !ok {
+			return dst_start, false
+		}
+	}
+	return dst_start, true
+}
+
+@(private = "file")
+extract_attr_raw_args :: proc(s: ^Sema, attr_node: base.Node_Id) -> base.Str_Id {
+	sp := ast.ast_get_span(s.ast_mod, attr_node)
+	if int(sp.end_bytes) > len(s.source) || sp.start_bytes > sp.end_bytes {
+		return base.INVALID_STR
+	}
+	txt := s.source[sp.start_bytes:sp.end_bytes]
+	lp := -1
+	for i := 0; i < len(txt); i += 1 {
+		if txt[i] == '(' {
+			lp = i
+			break
+		}
+	}
+	if lp < 0 {
+		return base.INVALID_STR
+	}
+	rp := -1
+	for i := len(txt) - 1; i > lp; i -= 1 {
+		if txt[i] == ')' {
+			rp = i
+			break
+		}
+	}
+	if rp <= lp {
+		return base.INVALID_STR
+	}
+	lo := lp + 1
+	hi := rp
+	for lo < hi && (txt[lo] == ' ' || txt[lo] == '\t' || txt[lo] == '\n' || txt[lo] == '\r') {
+		lo += 1
+	}
+	for hi > lo && (txt[hi - 1] == ' ' || txt[hi - 1] == '\t' || txt[hi - 1] == '\n' ||
+		txt[hi - 1] == '\r') {
+		hi -= 1
+	}
+	if lo >= hi {
+		return base.INVALID_STR
+	}
+	sym, _ := base.intern_string(s.interner, txt[lo:hi])
+	return sym
+}
+
+@(private = "file")
+record_attr_node_meta :: proc(s: ^Sema, attr_node: base.Node_Id) {
+	ad := ast.ast_get_data(s.ast_mod, attr_node)
+	aitems := ast.ast_get_extra_slice(s.ast_mod, ad.a, ad.b)
+	if len(aitems) == 0 {
+		return
+	}
+	name_sym := map_ast_str(s, base.Str_Id(aitems[0]))
+	raw_args := extract_attr_raw_args(s, attr_node)
+	_, _ = buf_push(&s.attr_metas, s.comp_alloc, Attr_Meta{name = name_sym, raw_args = raw_args})
+}
+
+@(private = "file")
+record_member_attrs_for_node :: proc(s: ^Sema, owner_node: base.Node_Id) -> (u32, u16) {
+	start := s.attr_metas.count
+	for entry in ast.ast_get_member_attrs(s.ast_mod) {
+		if entry.owner_node == owner_node {
+			record_attr_node_meta(s, entry.attr_node)
+		}
+	}
+	return start, u16(s.attr_metas.count - start)
+}
+
+@(private = "file")
+record_imported_type_binding :: proc(
+	dst: ^Sema,
+	mod_id: base.Module_Id,
+	name: base.Str_Id,
+	did: Type_Def_Id,
+) {
+	for b in buf_slice(&dst.imported_type_bindings) {
+		if b.module_id == mod_id && b.name == name {
+			return
+		}
+	}
+	_, _ = buf_push(&dst.imported_type_bindings, dst.comp_alloc, Imported_Type_Binding{
+		module_id = mod_id,
+		name      = name,
+		type_def  = did,
+	})
+}
+
 @(private = "file")
 import_types_from_mod :: proc(
 	dst: ^Sema,
@@ -329,6 +448,8 @@ import_types_from_mod :: proc(
 	mod_id: base.Module_Id,
 	type_map: []Type_Def_Id,
 ) {
+	newly_added := make([]bool, src.type_defs.count, dst.scratch_alloc)
+	defer delete(newly_added, dst.scratch_alloc)
 	for i := u32(1); i < src.type_defs.count; i += 1 {
 		st := src.type_defs.items[i]
 		if !st.is_exported && !st.is_imported && !st.is_builtin {
@@ -337,6 +458,9 @@ import_types_from_mod :: proc(
 		orig := st.origin_module if (st.is_imported || st.is_builtin) else mod_id
 		if existing, found := find_existing_type_for_import(dst, orig, st); found {
 			type_map[i] = existing
+			if st.is_exported && !st.is_imported {
+				record_imported_type_binding(dst, mod_id, st.name, existing)
+			}
 			continue
 		}
 		new_idx, ok := buf_push(&dst.type_defs, dst.comp_alloc, Type_Def{
@@ -357,6 +481,10 @@ import_types_from_mod :: proc(
 		did := Type_Def_Id(new_idx)
 		dst.type_defs.items[new_idx].id = did
 		type_map[i] = did
+		newly_added[i] = true
+		if st.is_exported && !st.is_imported {
+			record_imported_type_binding(dst, mod_id, st.name, did)
+		}
 	}
 	for i := u32(1); i < src.type_defs.count; i += 1 {
 		did := type_map[i]
@@ -371,7 +499,7 @@ import_types_from_mod :: proc(
 				dst.type_defs.items[u32(did)].super_type = mapped_sup
 			}
 		}
-		if st.is_exported && !st.is_imported {
+		if (st.is_exported && !st.is_imported) || (newly_added[i] && !st.is_builtin) {
 			import_type_body_from_mod(dst, src, st, did, type_map)
 		}
 	}
@@ -387,12 +515,18 @@ import_type_body_from_mod :: proc(
 ) {
 	dt := &dst.type_defs.items[u32(did)]
 	dt.underlying_type = clone_type_from_sema(dst, src, st.underlying_type, type_map)
+	ta_start, _ := clone_attr_metas(dst, src, st.attrs_start, st.attrs_len)
+	dt.attrs_start = ta_start
+	dt.attrs_len = st.attrs_len
 	dt.fields_start = dst.field_defs.count
 	for f := u32(0); f < u32(st.fields_len); f += 1 {
 		sf := src.field_defs.items[st.fields_start + f]
 		nf := sf
 		nf.default_node = base.INVALID_NODE
 		nf.type_id = clone_type_from_sema(dst, src, sf.type_id, type_map)
+		fa_start, _ := clone_attr_metas(dst, src, sf.attrs_start, sf.attrs_len)
+		nf.attrs_start = fa_start
+		nf.attrs_len = sf.attrs_len
 		_, _ = buf_push(&dst.field_defs, dst.comp_alloc, nf)
 	}
 	dt.fields_len = st.fields_len
@@ -405,6 +539,9 @@ import_type_body_from_mod :: proc(
 			nf := sf
 			nf.default_node = base.INVALID_NODE
 			nf.type_id = clone_type_from_sema(dst, src, sf.type_id, type_map)
+			fa_start, _ := clone_attr_metas(dst, src, sf.attrs_start, sf.attrs_len)
+			nf.attrs_start = fa_start
+			nf.attrs_len = sf.attrs_len
 			_, _ = buf_push(&dst.field_defs, dst.comp_alloc, nf)
 		}
 		c_idx, ok := buf_push(&dst.ctor_defs, dst.comp_alloc, Ctor_Def{
@@ -423,6 +560,53 @@ import_type_body_from_mod :: proc(
 	dt.ctors_len = st.ctors_len
 }
 
+find_existing_eff_for_import :: proc(
+	dst: ^Sema,
+	orig_mod: base.Module_Id,
+	name: base.Str_Id,
+) -> (Eff_Def_Id, bool) {
+	for i := u32(1); i < dst.eff_defs.count; i += 1 {
+		de := dst.eff_defs.items[i]
+		if de.origin_module == orig_mod && de.name == name {
+			return de.id, true
+		}
+	}
+	return INVALID_EFF_DEF, false
+}
+
+@(private = "file")
+clone_eff_ops_from_mod :: proc(
+	dst: ^Sema,
+	src: ^Sema,
+	se: Eff_Def,
+	type_map: []Type_Def_Id,
+) -> (u32, u16) {
+	ops_start := dst.eff_ops.count
+	for oi := u32(0); oi < u32(se.ops_len); oi += 1 {
+		so := src.eff_ops.items[se.ops_start + oi]
+		ps_start := dst.eff_op_params.count
+		for pi := u32(0); pi < u32(so.params_len); pi += 1 {
+			pt := clone_type_from_sema(
+				dst, src, src.eff_op_params.items[so.params_start + pi], type_map,
+			)
+			_, _ = buf_push(&dst.eff_op_params, dst.comp_alloc, pt)
+		}
+		rt := clone_type_from_sema(dst, src, so.ret_type, type_map)
+		er := clone_row_from_sema(dst, src, so.effect_row, type_map, 0)
+		fr := clone_row_from_sema(dst, src, so.error_row, type_map, 0)
+		_, _ = buf_push(&dst.eff_ops, dst.comp_alloc, Eff_Op_Def{
+			name         = so.name,
+			op_index     = so.op_index,
+			params_start = ps_start,
+			params_len   = so.params_len,
+			ret_type     = rt,
+			effect_row   = er,
+			error_row    = fr,
+		})
+	}
+	return ops_start, se.ops_len
+}
+
 @(private = "file")
 import_effects_from_mod :: proc(
 	dst: ^Sema,
@@ -432,43 +616,25 @@ import_effects_from_mod :: proc(
 ) {
 	for i := u32(1); i < src.eff_defs.count; i += 1 {
 		se := src.eff_defs.items[i]
-		if !se.is_exported || se.is_builtin {
-			continue
-		}
-		if _, exists := find_eff_def(dst, se.name); exists {
+		if (!se.is_exported && !se.is_imported) || se.is_builtin {
 			continue
 		}
 		orig := se.origin_module if se.is_imported else mod_id
-		ops_start := dst.eff_ops.count
-		for oi := u32(0); oi < u32(se.ops_len); oi += 1 {
-			so := src.eff_ops.items[se.ops_start + oi]
-			ps_start := dst.eff_op_params.count
-			for pi := u32(0); pi < u32(so.params_len); pi += 1 {
-				pt := clone_type_from_sema(
-					dst, src, src.eff_op_params.items[so.params_start + pi], type_map,
-				)
-				_, _ = buf_push(&dst.eff_op_params, dst.comp_alloc, pt)
+		if existing, exists := find_existing_eff_for_import(dst, orig, se.name); exists {
+			de := &dst.eff_defs.items[u32(existing)]
+			if de.ops_len == 0 && se.ops_len > 0 {
+				de.ops_start, de.ops_len = clone_eff_ops_from_mod(dst, src, se, type_map)
 			}
-			rt := clone_type_from_sema(dst, src, so.ret_type, type_map)
-			er := clone_row_from_sema(dst, src, so.effect_row, type_map, 0)
-			fr := clone_row_from_sema(dst, src, so.error_row, type_map, 0)
-			_, _ = buf_push(&dst.eff_ops, dst.comp_alloc, Eff_Op_Def{
-				name         = so.name,
-				op_index     = so.op_index,
-				params_start = ps_start,
-				params_len   = so.params_len,
-				ret_type     = rt,
-				effect_row   = er,
-				error_row    = fr,
-			})
+			continue
 		}
+		ops_start, ops_len := clone_eff_ops_from_mod(dst, src, se, type_map)
 		e_idx, eok := buf_push(&dst.eff_defs, dst.comp_alloc, Eff_Def{
 			name          = se.name,
 			origin_module = orig,
 			is_imported   = true,
 			tparams_len   = se.tparams_len,
 			ops_start     = ops_start,
-			ops_len       = se.ops_len,
+			ops_len       = ops_len,
 		})
 		if eok {
 			dst.eff_defs.items[e_idx].id = Eff_Def_Id(e_idx)
@@ -706,13 +872,47 @@ collect_type_decl_header :: proc(s: ^Sema, node: base.Node_Id) {
 		td.is_exported = is_exp
 		return
 	}
+	ta_start := s.attr_metas.count
+	for i := u32(0); i < attr_cnt && int(4 + i) < len(extra); i += 1 {
+		record_attr_node_meta(s, base.Node_Id(extra[4 + i]))
+	}
+	ta_len := u16(s.attr_metas.count - ta_start)
 	idx, ok := buf_push(&s.type_defs, s.comp_alloc, Type_Def{
 		name = name, kind = td_kind, ast_node = node, span = span, origin_module = s.module_id,
 		is_exported = is_exp, tparams_start = tp_start, tparams_len = u16(tp_cnt),
+		attrs_start = ta_start, attrs_len = ta_len,
 	})
 	if ok {
 		s.type_defs.items[idx].id = Type_Def_Id(idx)
 	}
+}
+
+@(private = "file")
+is_js_export_extern_attr :: proc(s: ^Sema, aitems: []u32) -> bool {
+	if len(aitems) < 3 {
+		return false
+	}
+	tnode := base.Node_Id(aitems[1])
+	if ast.ast_get_kind(s.ast_mod, tnode) != .Ident_Lower {
+		return false
+	}
+	tsym := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, tnode).a))
+	if tsym != s.prelude.s_js {
+		return false
+	}
+	ps := &s.prelude
+	for raw in aitems[2:] {
+		an := base.Node_Id(raw)
+		if ast.ast_get_kind(s.ast_mod, an) != .Named_Arg {
+			continue
+		}
+		key := map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, an).a))
+		if key == ps.s_export_default || key == ps.s_export_class ||
+			key == ps.s_extends_module || key == ps.s_extends_name {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -731,7 +931,11 @@ parse_fn_attrs :: proc(s: ^Sema, extra: []u32, attr_cnt: u32) -> Fn_Attr_Flags {
 		} else if asym == s.prelude.s_inline_blocks {
 			res += {.Inline_Blocks}
 		} else if asym == s.prelude.s_extern {
-			res += {.Extern}
+			if is_js_export_extern_attr(s, aitems) {
+				res += {.Js_Export}
+			} else {
+				res += {.Extern}
+			}
 		} else if asym == s.prelude.s_macro {
 			res += {.Macro}
 		}
@@ -952,6 +1156,7 @@ populate_record_fields :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, 
 		rfty := resolve_type_root(&s.tp, fty)
 		is_opt := rfty != base.INVALID_TYPE && s.tp.kinds.items[u32(rfty)] == .Option
 		prefix := compute_sort_prefix(get_sym_text(s, fname))
+		fa_start, fa_len := record_member_attrs_for_node(s, fnode)
 		_, _ = buf_push(&s.field_defs, s.comp_alloc, Field_Def{
 			name         = fname,
 			sort_prefix  = prefix,
@@ -960,6 +1165,8 @@ populate_record_fields :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, 
 			has_default  = def_expr != base.INVALID_NODE,
 			is_opt_auto  = is_opt && def_expr == base.INVALID_NODE,
 			is_mut       = ast.FIELD_FLAG_MUT in ast.ast_get_flags(s.ast_mod, fnode),
+			attrs_start  = fa_start,
+			attrs_len    = fa_len,
 		})
 	}
 	td := &s.type_defs.items[u32(def_id)]
@@ -1004,10 +1211,10 @@ populate_variant_ctors :: proc(s: ^Sema, def_id: Type_Def_Id, bd: ast.Ast_Data, 
 				}
 				pair := ast.ast_get_extra_slice(s.ast_mod, fd.b, fd.b + 2)
 				fty := lower_type_node(s, base.Node_Id(pair[0]), env)
+				fa_start, fa_len := record_member_attrs_for_node(s, sub)
 				_, _ = buf_push(&s.field_defs, s.comp_alloc, Field_Def{
-					name        = fname,
-					sort_prefix = compute_sort_prefix(get_sym_text(s, fname)),
-					type_id     = fty,
+					name = fname, sort_prefix = compute_sort_prefix(get_sym_text(s, fname)),
+					type_id = fty, attrs_start = fa_start, attrs_len = fa_len,
 				})
 			} else {
 				fty := lower_type_node(s, sub, env)

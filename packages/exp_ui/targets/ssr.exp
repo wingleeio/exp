@@ -1,0 +1,90 @@
+-- exp/ui/targets/ssr: Deterministic, request-isolated SSR behavior host handlers.
+-- Zero browser globals, zero DOM, zero async side effects: 100% pure EXP (T0, JS, C99).
+-- Per adaptive presentation contract, SSR reports coarsePointer = false so Auto -> Popup.
+
+import t = "../behaviors/types"
+import "../behaviors/hosts"
+
+export struct SsrBehaviorConfig
+    viewportWidth: Float = 1280.0
+    viewportHeight: Float = 720.0
+    reducedMotion: Bool = false
+    coarsePointer: Bool = false
+    isMac: Bool = false
+    colorScheme: String = "light"
+    highContrast: Bool = false
+end
+
+export fn defaultSsrConfig() -> SsrBehaviorConfig
+    SsrBehaviorConfig {
+        viewportWidth: 1280.0,
+        viewportHeight: 720.0,
+        reducedMotion: false,
+        coarsePointer: false,
+        isMac: false,
+        colorScheme: "light",
+        highContrast: false,
+    }
+end
+
+fn noopCancel()
+    ()
+end
+
+export handler SsrFocusHost: FocusHost
+    fn focusById(_id) => false
+    fn blurActive() => ()
+    fn activeId() => None
+    fn focusFirstIn(_scopeId) => false
+    fn focusLastIn(_scopeId) => false
+    fn setInertOutside(_scopeId, _inert) => ()
+end
+
+export handler SsrOverlayHost(cfg: SsrBehaviorConfig): OverlayHost
+    fn presentTopLayer(_surfaceId, _modal) => ()
+    fn dismissTopLayer(_surfaceId) => ()
+    fn measureRect(_id) => None
+    fn viewportSize() => t.Size { width: cfg.viewportWidth, height: cfg.viewportHeight }
+    fn visualViewportHeight() => cfg.viewportHeight
+    fn waitExitTransition(_surfaceId, onDone)
+        onDone()
+    end
+end
+
+export handler SsrAnnouncerHost: AnnouncerHost
+    fn announce(_message, _politeness) => ()
+end
+
+export handler SsrMediaHost(cfg: SsrBehaviorConfig): MediaHost
+    fn prefersReducedMotion() => cfg.reducedMotion
+    fn isCoarsePointer() => cfg.coarsePointer
+    fn isMacPlatform() => cfg.isMac
+    fn colorScheme() => cfg.colorScheme
+    fn highContrast() => cfg.highContrast
+end
+
+export handler SsrTimerHost: TimerHost
+    fn scheduleMs(_ms, _cb) => noopCancel
+    fn nextFrame(_cb) => noopCancel
+end
+
+-- Factory helpers for cross-module `use handle` composition
+export fn ssrFocusHost() -> Handler<FocusHost>
+    SsrFocusHost
+end
+
+export fn ssrOverlayHost(cfg: SsrBehaviorConfig) -> Handler<OverlayHost>
+    SsrOverlayHost(cfg)
+end
+
+export fn ssrAnnouncerHost() -> Handler<AnnouncerHost>
+    SsrAnnouncerHost
+end
+
+export fn ssrMediaHost(cfg: SsrBehaviorConfig) -> Handler<MediaHost>
+    SsrMediaHost(cfg)
+end
+
+export fn ssrTimerHost() -> Handler<TimerHost>
+    SsrTimerHost
+end

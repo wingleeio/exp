@@ -478,6 +478,46 @@ check_default_field_exprs :: proc(s: ^Sema) {
 }
 
 @(private = "file")
+expr_refs_unchecked_local_fn :: proc(s: ^Sema, root: base.Node_Id) -> bool {
+	if root == base.INVALID_NODE {
+		return false
+	}
+	stack: [256]base.Node_Id
+	sp: u32 = 1
+	stack[0] = root
+	for sp > 0 {
+		sp -= 1
+		cur := stack[sp]
+		if cur == base.INVALID_NODE {
+			continue
+		}
+		k := ast.ast_get_kind(s.ast_mod, cur)
+		d := ast.ast_get_data(s.ast_mod, cur)
+		if k == .Ident_Lower || k == .Ident_Upper {
+			sym := map_ast_str(s, base.Str_Id(d.a))
+			if fid, found := find_local_fn_def(s, sym); found {
+				if s.fn_defs.items[u32(fid)].fn_type == base.INVALID_TYPE {
+					return true
+				}
+			}
+			continue
+		}
+		if k == .Field_Access {
+			msym := map_ast_str(s, base.Str_Id(d.b))
+			for i := u32(1); i < s.fn_defs.count; i += 1 {
+				fd := s.fn_defs.items[i]
+				if !fd.is_imported && (fd.is_method || fd.is_static_fn) &&
+					fd.name == msym && fd.fn_type == base.INVALID_TYPE {
+					return true
+				}
+			}
+		}
+		push_ast_children_for_scan(s.ast_mod, cur, stack[:], &sp)
+	}
+	return false
+}
+
+@(private = "file")
 check_top_level_bindings :: proc(s: ^Sema) {
 	for i := u32(1); i < s.bind_defs.count; i += 1 {
 		bd := &s.bind_defs.items[i]
@@ -492,6 +532,15 @@ check_top_level_bindings :: proc(s: ^Sema) {
 		ty_node := base.Node_Id(ex[1])
 		init_node := base.Node_Id(ex[2])
 		annot := lower_type_node(s, ty_node, nil) if ty_node != base.INVALID_NODE else base.INVALID_TYPE
+		if expr_refs_unchecked_local_fn(s, init_node) {
+			if annot != base.INVALID_TYPE {
+				bd.type_id = annot
+			} else {
+				bd.type_id, _ = tp_new_var(&s.tp, 0)
+			}
+			bd.is_deferred = true
+			continue
+		}
 		s.current_level = 1
 		ity := infer_expr(s, init_node, annot)
 		if annot != base.INVALID_TYPE {
@@ -501,6 +550,29 @@ check_top_level_bindings :: proc(s: ^Sema) {
 			default_int_lit_vars(&s.uc, 1)
 			bd.type_id = resolve_type_root(&s.tp, ity)
 		}
+		s.current_level = 0
+	}
+}
+
+@(private = "file")
+check_deferred_top_level_bindings :: proc(s: ^Sema) {
+	for i := u32(1); i < s.bind_defs.count; i += 1 {
+		bd := &s.bind_defs.items[i]
+		if !bd.is_deferred || bd.ast_node == base.INVALID_NODE {
+			continue
+		}
+		bd.is_deferred = false
+		d := ast.ast_get_data(s.ast_mod, bd.ast_node)
+		ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(ex) < 3 {
+			continue
+		}
+		init_node := base.Node_Id(ex[2])
+		s.current_level = 1
+		ity := infer_expr(s, init_node, bd.type_id)
+		emit_unify_diag(s, unify_assignable(s, ity, bd.type_id), bd.span)
+		default_int_lit_vars(&s.uc, 1)
+		bd.type_id = resolve_type_root(&s.tp, bd.type_id)
 		s.current_level = 0
 	}
 }
@@ -1285,6 +1357,7 @@ check_module :: proc(s: ^Sema, compute_hashes := true) -> bool {
 	check_default_field_exprs(s)
 	check_top_level_bindings(s)
 	check_fn_sccs(s)
+	check_deferred_top_level_bindings(s)
 	check_all_handler_bodies(s)
 	for expr in buf_slice(&s.top_exprs) {
 		_ = infer_stmt(s, expr, base.INVALID_TYPE)
@@ -1293,6 +1366,7 @@ check_module :: proc(s: ^Sema, compute_hashes := true) -> bool {
 	check_all_ability_tasks(s)
 	solve_escape_modes(s)
 	finalize_effects_and_escapes(s)
+	validate_js_export_decls(s)
 	aff_mark := base.scratch_mark_save(s.scratch_alloc)
 	check_affine_and_defer(s)
 	base.scratch_mark_restore(aff_mark)

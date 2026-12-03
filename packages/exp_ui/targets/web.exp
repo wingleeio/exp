@@ -1,0 +1,277 @@
+-- exp/ui/targets/web: Native Web DOM / CSS / Popover API / ARIA behavior host handlers.
+-- Exploits browser top-layer Popover API, native `inert`, getBoundingClientRect,
+-- visualViewport, Web Animations getAnimations(), matchMedia, rAF/setTimeout, and live regions.
+
+import dom = "web/dom"
+import wdom = "../web_dom"
+import t = "../behaviors/types"
+import "../behaviors/hosts"
+
+struct InertRecord
+    scopeId: String
+    elements: List<dom.Element>
+end
+
+struct WebHostRuntime
+    mut inertRecords: List<InertRecord>
+    mut modalBackdropCount: Int
+end
+
+webRt = WebHostRuntime {
+    inertRecords: [],
+    modalBackdropCount: 0,
+}
+
+fn findInertIndex(scopeId: String) -> Int
+    n = webRt.inertRecords.len()
+    for i in 0..n do
+        match webRt.inertRecords.get(i) with
+            Some(rec) then
+                if rec.scopeId == scopeId then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+fn removeInertAt(idx: Int)
+    out: List<InertRecord> = []
+    n = webRt.inertRecords.len()
+    for i in 0..n do
+        if i != idx then
+            match webRt.inertRecords.get(i) with
+                Some(r) then out = out.push(r)
+                None then ()
+            end
+        end
+    end
+    webRt.inertRecords = out
+end
+
+fn applyInertOutside(scopeId: String, inert: Bool)
+    if not inert then
+        idx = findInertIndex(scopeId)
+        if idx >= 0 then
+            match webRt.inertRecords.get(idx) with
+                Some(rec) then
+                    for el in rec.elements do
+                        wdom.setInert(el, false)
+                    end
+                None then ()
+            end
+            removeInertAt(idx)
+        end
+        return ()
+    end
+    if findInertIndex(scopeId) >= 0 then
+        return ()
+    end
+    scopeEl = match wdom.getElementById(scopeId) with
+        Some(el) then el
+        None then return ()
+    end
+    bodyEl = match dom.document().body with
+        Some(b) then b
+        None then return ()
+    end
+    toggled: List<dom.Element> = []
+    for child in wdom.childElements(bodyEl) do
+        same = refEq(child, scopeEl)
+        containsScope = child.contains(Some(scopeEl))
+        if not same and not containsScope and not wdom.getInert(child) then
+            wdom.setInert(child, true)
+            toggled = toggled.push(child)
+        end
+    end
+    webRt.inertRecords = webRt.inertRecords.push(InertRecord {
+        scopeId: scopeId,
+        elements: toggled,
+    })
+end
+
+fn setBodyScrollLock(locked: Bool)
+    match dom.document().body with
+        Some(b) then
+            if locked then
+                wdom.setDataFlag(b, "exp-scroll-locked", true)
+            else
+                wdom.setDataFlag(b, "exp-scroll-locked", false)
+            end
+        None then ()
+    end
+end
+
+export handler WebFocusHost: FocusHost
+    fn focusById(id)
+        match wdom.getElementById(id) with
+            Some(el) then
+                wdom.focusEl(el)
+                true
+            None then false
+        end
+    end
+
+    fn blurActive()
+        match wdom.activeElement() with
+            Some(el) then wdom.blurEl(el)
+            None then ()
+        end
+    end
+
+    fn activeId()
+        match wdom.activeElement() with
+            Some(el) then
+                eid = wdom.elementId(el)
+                if eid.len() > 0 then Some(eid) else None end
+            None then None
+        end
+    end
+
+    fn focusFirstIn(scopeId)
+        match wdom.getElementById(scopeId) with
+            Some(el) then wdom.focusFirstFocusable(el)
+            None then false
+        end
+    end
+
+    fn focusLastIn(scopeId)
+        match wdom.getElementById(scopeId) with
+            Some(el) then wdom.focusLastFocusable(el)
+            None then false
+        end
+    end
+
+    fn setInertOutside(scopeId, inert)
+        applyInertOutside(scopeId, inert)
+    end
+end
+
+export handler WebOverlayHost: OverlayHost
+    fn presentTopLayer(surfaceId, modal)
+        match wdom.getElementById(surfaceId) with
+            Some(el) then
+                wdom.setPopoverAttr(el, "manual")
+                _ = wdom.showPopover(el)
+                wdom.setDataFlag(el, "open", true)
+                if modal then
+                    wdom.setDataFlag(el, "modal", true)
+                    webRt.modalBackdropCount = webRt.modalBackdropCount + 1
+                    setBodyScrollLock(true)
+                end
+            None then ()
+        end
+    end
+
+    fn dismissTopLayer(surfaceId)
+        match wdom.getElementById(surfaceId) with
+            Some(el) then
+                _ = wdom.hidePopover(el)
+                wdom.setDataFlag(el, "open", false)
+                if webRt.modalBackdropCount > 0 then
+                    webRt.modalBackdropCount = webRt.modalBackdropCount - 1
+                    if webRt.modalBackdropCount == 0 then
+                        setBodyScrollLock(false)
+                    end
+                end
+            None then ()
+        end
+    end
+
+    fn measureRect(id)
+        match wdom.getElementById(id) with
+            Some(el) then
+                r = wdom.getBoundingClientRect(el)
+                Some(t.Rect {
+                    left: wdom.rectLeft(r),
+                    top: wdom.rectTop(r),
+                    width: wdom.rectWidth(r),
+                    height: wdom.rectHeight(r),
+                })
+            None then None
+        end
+    end
+
+    fn viewportSize()
+        t.Size {
+            width: wdom.windowInnerWidth(),
+            height: wdom.windowInnerHeight(),
+        }
+    end
+
+    fn visualViewportHeight()
+        wdom.visualViewportHeight()
+    end
+
+    fn waitExitTransition(surfaceId, onDone)
+        match wdom.getElementById(surfaceId) with
+            Some(el) then wdom.waitElementAnimations(el, onDone)
+            None then onDone()
+        end
+    end
+end
+
+export handler WebAnnouncerHost: AnnouncerHost
+    fn announce(message, politeness)
+        assertive = politeness == t.AnnouncePoliteness.Assertive
+        wdom.announceLiveRegion(message, assertive)
+    end
+end
+
+export handler WebMediaHost: MediaHost
+    fn prefersReducedMotion()
+        wdom.matchMediaMatches("(prefers-reduced-motion: reduce)")
+    end
+
+    fn isCoarsePointer()
+        wdom.matchMediaMatches("(pointer: coarse)")
+    end
+
+    fn isMacPlatform()
+        wdom.isMacPlatform()
+    end
+
+    fn colorScheme()
+        if wdom.matchMediaMatches("(prefers-color-scheme: dark)") then
+            "dark"
+        else
+            "light"
+        end
+    end
+
+    fn highContrast()
+        wdom.matchMediaMatches("(prefers-contrast: more)") or wdom.matchMediaMatches("(forced-colors: active)")
+    end
+end
+
+export handler WebTimerHost: TimerHost
+    fn scheduleMs(ms, cb)
+        wdom.scheduleTimeout(ms, cb)
+    end
+
+    fn nextFrame(cb)
+        wdom.scheduleAnimationFrame(cb)
+    end
+end
+
+-- Factory helpers for cross-module `use handle` composition
+export fn webFocusHost() -> Handler<FocusHost>
+    WebFocusHost
+end
+
+export fn webOverlayHost() -> Handler<OverlayHost>
+    WebOverlayHost
+end
+
+export fn webAnnouncerHost() -> Handler<AnnouncerHost>
+    WebAnnouncerHost
+end
+
+export fn webMediaHost() -> Handler<MediaHost>
+    WebMediaHost
+end
+
+export fn webTimerHost() -> Handler<TimerHost>
+    WebTimerHost
+end

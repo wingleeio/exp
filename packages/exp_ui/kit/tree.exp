@@ -1,0 +1,875 @@
+-- exp/ui/kit/tree: 100% portable WAI-ARIA TreeView primitive with lexical TreeScope,
+-- TreeNodeSpec / VisibleTreeItem flattening, ArrowDown/Up visible traversal, ArrowRight
+-- expand-or-enter-first-child, ArrowLeft collapse-or-jump-to-parent, Home/End, incremental
+-- TypeaheadBuffer, single/multiple selection, aria-expanded/aria-level/aria-selected,
+-- and AgentBridge actions ("expand", "collapse", "select"). Zero browser/DOM/CSS imports.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bs = "../behaviors/selection"
+import kit = "./common"
+
+export enum TreeSelectionMode
+    Single
+    Multiple
+    None
+end
+
+export struct TreeNodeSpec
+    id: String
+    label: String
+    children: List<TreeNodeSpec>
+    disabled: Bool
+end
+
+export fn treeNode(
+    id: String,
+    label: String,
+    children: List<TreeNodeSpec>,
+    disabled: Bool,
+) -> TreeNodeSpec
+    TreeNodeSpec {
+        id: id,
+        label: label,
+        children: children,
+        disabled: disabled,
+    }
+end
+
+export fn treeLeaf(id: String, label: String, disabled: Bool) -> TreeNodeSpec
+    TreeNodeSpec {
+        id: id,
+        label: label,
+        children: [],
+        disabled: disabled,
+    }
+end
+
+export struct VisibleTreeItem
+    id: String
+    label: String
+    parentId: Option<String>
+    level: Int
+    hasChildren: Bool
+    expanded: Bool
+    disabled: Bool
+    posInSet: Int
+    setSize: Int
+end
+
+fn strListHas(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn strListAdd(xs: List<String>, val: String) -> List<String>
+    if strListHas(xs, val) then xs else xs.push(val) end
+end
+
+fn strListRemove(xs: List<String>, needle: String) -> List<String>
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+fn flattenNodesRec(
+    nodes: List<TreeNodeSpec>,
+    parentId: Option<String>,
+    level: Int,
+    expandedIds: List<String>,
+    acc: List<VisibleTreeItem>,
+) -> List<VisibleTreeItem>
+    out = acc
+    sz = nodes.len()
+    pos = 1
+    for node in nodes do
+        hasCh = node.children.len() > 0
+        isExp = hasCh and strListHas(expandedIds, node.id)
+        out = out.push(VisibleTreeItem {
+            id: node.id,
+            label: node.label,
+            parentId: parentId,
+            level: level,
+            hasChildren: hasCh,
+            expanded: isExp,
+            disabled: node.disabled,
+            posInSet: pos,
+            setSize: sz,
+        })
+        if isExp then
+            out = flattenNodesRec(node.children, Some(node.id), level + 1, expandedIds, out)
+        end
+        pos = pos + 1
+    end
+    out
+end
+
+export fn flattenVisibleTree(
+    nodes: List<TreeNodeSpec>,
+    expandedIds: List<String>,
+) -> List<VisibleTreeItem>
+    flattenNodesRec(nodes, None, 1, expandedIds, [])
+end
+
+fn findSpecById(nodes: List<TreeNodeSpec>, id: String) -> Option<TreeNodeSpec>
+    for n in nodes do
+        if n.id == id then
+            return Some(n)
+        end
+        match findSpecById(n.children, id) with
+            Some(found) then return Some(found)
+            None then ()
+        end
+    end
+    None
+end
+
+export type TreeConfig = {
+    id: String = ""
+    nodes: List<TreeNodeSpec> = []
+    selectionMode: TreeSelectionMode = TreeSelectionMode.Single
+    defaultExpanded: List<String> = []
+    expanded: Option<ui.Signal<List<String>>> = None
+    controlledExpanded: Option<() -> List<String>> = None
+    onExpandedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultSelected: List<String> = []
+    selected: Option<ui.Signal<List<String>>> = None
+    controlledSelected: Option<() -> List<String>> = None
+    onSelectedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    typeaheadTimeoutMs: Int = 500
+    label: String = ""
+}
+
+export struct TreeController
+    id: String
+    nodes: ui.Signal<List<TreeNodeSpec>>
+    selectionMode: TreeSelectionMode
+    expandedState: kit.ControlledList<String>
+    selectedState: kit.ControlledList<String>
+    focusedId: ui.Signal<Option<String>>
+    typeahead: bs.TypeaheadBuffer
+    disabled: ui.Signal<Bool>
+    mut label: String
+end
+
+fn firstEnabledVisible(items: List<VisibleTreeItem>) -> Option<String>
+    for it in items do
+        if not it.disabled then
+            return Some(it.id)
+        end
+    end
+    None
+end
+
+export fn treeController(cfg: TreeConfig) -> TreeController
+    tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("tree") end
+    expSt = kit.controlledList(
+        cfg.defaultExpanded,
+        cfg.expanded,
+        cfg.controlledExpanded,
+        cfg.onExpandedChange,
+    )
+    selSt = kit.controlledList(
+        cfg.defaultSelected,
+        cfg.selected,
+        cfg.controlledSelected,
+        cfg.onSelectedChange,
+    )
+    vis = flattenVisibleTree(cfg.nodes, expSt.peek())
+    initFocus = match selSt.peek().get(0) with
+        Some(s) then Some(s)
+        None then firstEnabledVisible(vis)
+    end
+    TreeController {
+        id: tid,
+        nodes: ui.signal(cfg.nodes),
+        selectionMode: cfg.selectionMode,
+        expandedState: expSt,
+        selectedState: selSt,
+        focusedId: ui.signal(initFocus),
+        typeahead: bs.createTypeahead(cfg.typeaheadTimeoutMs),
+        disabled: ui.signal(cfg.disabled),
+        label: cfg.label,
+    }
+end
+
+export fn TreeController.itemDomId(self, nodeId: String) -> String
+    "{self.id}-item-{nodeId}"
+end
+
+export fn TreeController.visibleItems(self) -> List<VisibleTreeItem>
+    flattenVisibleTree(self.nodes.get(), self.expandedState.get())
+end
+
+export fn TreeController.peekVisibleItems(self) -> List<VisibleTreeItem>
+    flattenVisibleTree(self.nodes.peek(), self.expandedState.peek())
+end
+
+export fn TreeController.isExpanded(self, nodeId: String) -> Bool
+    strListHas(self.expandedState.get(), nodeId)
+end
+
+export fn TreeController.isSelected(self, nodeId: String) -> Bool
+    strListHas(self.selectedState.get(), nodeId)
+end
+
+export fn TreeController.isFocused(self, nodeId: String) -> Bool
+    match self.focusedId.get() with
+        Some(cur) then cur == nodeId
+        None then false
+    end
+end
+
+export fn TreeController.selectedIds(self) -> List<String>
+    self.selectedState.get()
+end
+
+export fn TreeController.expandedIds(self) -> List<String>
+    self.expandedState.get()
+end
+
+export fn TreeController.focusItem(self, nodeId: String) -> Bool
+    vis = self.peekVisibleItems()
+    for it in vis do
+        if it.id == nodeId and not it.disabled then
+            self.focusedId.set(Some(nodeId))
+            return true
+        end
+    end
+    false
+end
+
+export fn TreeController.expand(
+    self,
+    nodeId: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    spec = match findSpecById(self.nodes.peek(), nodeId) with
+        Some(n) then n
+        None then return false
+    end
+    if spec.disabled or spec.children.len() == 0 then
+        return false
+    end
+    cur = self.expandedState.peek()
+    if strListHas(cur, nodeId) then
+        return true
+    end
+    if not self.expandedState.request(strListAdd(cur, nodeId), "expand", source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "expand", nodeId)
+    true
+end
+
+export fn TreeController.collapse(
+    self,
+    nodeId: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    cur = self.expandedState.peek()
+    if not strListHas(cur, nodeId) then
+        return true
+    end
+    if not self.expandedState.request(strListRemove(cur, nodeId), "collapse", source) then
+        return false
+    end
+    -- If focus was inside the collapsed subtree, pull focus up to the collapsed node
+    visAfter = self.peekVisibleItems()
+    curFocus = self.focusedId.peek()
+    stillVisible = match curFocus with
+        Some(fid) then
+            found = false
+            for it in visAfter do
+                if it.id == fid then
+                    found = true
+                    break
+                end
+            end
+            found
+        None then false
+    end
+    if not stillVisible then
+        self.focusedId.set(Some(nodeId))
+    end
+    kit.notifyAgentEvent(self.id, "collapse", nodeId)
+    true
+end
+
+export fn TreeController.toggleExpand(
+    self,
+    nodeId: String,
+    source: bt.InputSource,
+) -> Bool
+    if strListHas(self.expandedState.peek(), nodeId) then
+        self.collapse(nodeId, source)
+    else
+        self.expand(nodeId, source)
+    end
+end
+
+export fn TreeController.select(
+    self,
+    nodeId: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.selectionMode == TreeSelectionMode.None then
+        return false
+    end
+    spec = match findSpecById(self.nodes.peek(), nodeId) with
+        Some(n) then n
+        None then return false
+    end
+    if spec.disabled then
+        return false
+    end
+    self.focusedId.set(Some(nodeId))
+    cur = self.selectedState.peek()
+    next = match self.selectionMode with
+        TreeSelectionMode.Single then [nodeId]
+        TreeSelectionMode.Multiple then
+            if strListHas(cur, nodeId) then strListRemove(cur, nodeId) else cur.push(nodeId) end
+        TreeSelectionMode.None then cur
+    end
+    if not self.selectedState.request(next, "select", source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "select", self.selectedState.peek().join(","))
+    true
+end
+
+fn findVisibleIndex(vis: List<VisibleTreeItem>, id: String) -> Int
+    for i in 0..vis.len() do
+        match vis.get(i) with
+            Some(it) then
+                if it.id == id then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+fn moveVisibleFocus(ctrl: TreeController, delta: Int) -> Option<String>
+    vis = ctrl.peekVisibleItems()
+    n = vis.len()
+    if n == 0 then
+        return None
+    end
+    curIdx = match ctrl.focusedId.peek() with
+        Some(fid) then findVisibleIndex(vis, fid)
+        None then if delta > 0 then -1 else n end
+    end
+    idx = curIdx + delta
+    while idx >= 0 and idx < n do
+        match vis.get(idx) with
+            Some(it) then
+                if not it.disabled then
+                    ctrl.focusedId.set(Some(it.id))
+                    return Some(it.id)
+                end
+            None then ()
+        end
+        idx = idx + delta
+    end
+    None
+end
+
+fn runTreeTypeahead(ctrl: TreeController, ch: String) -> Option<String> ! {TimerHost}
+    vis = ctrl.peekVisibleItems()
+    enabledItems: List<VisibleTreeItem> = []
+    labels: List<String> = []
+    curIdx = -1
+    curF = ctrl.focusedId.peek()
+    for it in vis do
+        if not it.disabled then
+            match curF with
+                Some(fid) then
+                    if fid == it.id then curIdx = enabledItems.len() end
+                None then ()
+            end
+            enabledItems = enabledItems.push(it)
+            labels = labels.push(it.label)
+        end
+    end
+    match ctrl.typeahead.pushChar(ch, labels, curIdx) with
+        Some(idx) then
+            match enabledItems.get(idx) with
+                Some(it) then
+                    ctrl.focusedId.set(Some(it.id))
+                    Some(it.id)
+                None then None
+            end
+        None then None
+    end
+end
+
+export fn TreeController.handleKeyDown(
+    self,
+    ev: bt.KeyEvent,
+) -> Bool ! {TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    vis = self.peekVisibleItems()
+    if vis.len() == 0 then
+        return false
+    end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        return moveVisibleFocus(self, 1).isSome()
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        return moveVisibleFocus(self, -1).isSome()
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        match firstEnabledVisible(vis) with
+            Some(fid) then
+                self.focusedId.set(Some(fid))
+                return true
+            None then return false
+        end
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        i = vis.len() - 1
+        while i >= 0 do
+            match vis.get(i) with
+                Some(it) then
+                    if not it.disabled then
+                        self.focusedId.set(Some(it.id))
+                        return true
+                    end
+                None then ()
+            end
+            i = i - 1
+        end
+        return false
+    end
+    curItemOpt = match self.focusedId.peek() with
+        Some(fid) then
+            idx = findVisibleIndex(vis, fid)
+            if idx >= 0 then vis.get(idx) else None end
+        None then None
+    end
+    if ev.key == "ArrowRight" then
+        match curItemOpt with
+            None then return false
+            Some(cur) then
+                if not cur.hasChildren then
+                    return false
+                end
+                ev.preventDefault()
+                if not cur.expanded then
+                    return self.expand(cur.id, bt.InputSource.Keyboard)
+                end
+                -- Already expanded: move focus to first enabled child!
+                for it in vis do
+                    match it.parentId with
+                        Some(pid) then
+                            if pid == cur.id and not it.disabled then
+                                self.focusedId.set(Some(it.id))
+                                return true
+                            end
+                        None then ()
+                    end
+                end
+                return false
+        end
+    end
+    if ev.key == "ArrowLeft" then
+        match curItemOpt with
+            None then return false
+            Some(cur) then
+                if cur.hasChildren and cur.expanded then
+                    ev.preventDefault()
+                    return self.collapse(cur.id, bt.InputSource.Keyboard)
+                end
+                -- Jump to parent node if present!
+                match cur.parentId with
+                    Some(pid) then
+                        ev.preventDefault()
+                        return self.focusItem(pid)
+                    None then return false
+                end
+        end
+    end
+    if ev.key == "Enter" or (ev.key == " " and not self.typeahead.isActive()) then
+        match curItemOpt with
+            None then return false
+            Some(cur) then
+                ev.preventDefault()
+                if self.selectionMode == TreeSelectionMode.None then
+                    if cur.hasChildren then
+                        return self.toggleExpand(cur.id, bt.InputSource.Keyboard)
+                    end
+                    return false
+                end
+                return self.select(cur.id, bt.InputSource.Keyboard)
+        end
+    end
+    if bs.isTypeaheadKey(ev, self.typeahead.isActive()) then
+        ev.preventDefault()
+        return runTreeTypeahead(self, ev.key).isSome()
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical TreeScope Effect
+-- ============================================================================
+
+export effect TreeScope
+    controller() -> TreeController
+end
+
+handler TreeScopeHandler(ctrl: TreeController): TreeScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: TreeController) -> Handler<TreeScope>
+    TreeScopeHandler(ctrl)
+end
+
+fn handleTreeKeyWithActiveHosts(ctrl: TreeController, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeTimerHost()
+        kit.activeFocusHost()
+    end
+    handled = ctrl.handleKeyDown(ev)
+    if handled then
+        match ctrl.focusedId.peek() with
+            Some(fid) then _ = FocusHost.focusById(ctrl.itemDomId(fid))
+            None then ()
+        end
+    end
+    handled
+end
+
+fn performTreeAction(ctrl: TreeController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("tree is disabled")
+    end
+    target = match req.args.get(0) with
+        Some(s) then s
+        None then return kit.agentError("{req.action} requires node id")
+    end
+    if req.action == "expand" then
+        if not ctrl.expand(target, req.source) then
+            return kit.agentError("cannot expand node: {target}")
+        end
+        return kit.agentOk(target)
+    end
+    if req.action == "collapse" then
+        if not ctrl.collapse(target, req.source) then
+            return kit.agentError("cannot collapse node: {target}")
+        end
+        return kit.agentOk(target)
+    end
+    if req.action == "select" then
+        if not ctrl.select(target, req.source) then
+            return kit.agentError("cannot select node: {target}")
+        end
+        return kit.agentOk(ctrl.selectedState.peek().join(","))
+    end
+    kit.agentError("unknown tree action: {req.action}")
+end
+
+fn registerTreeAgent(ctrl: TreeController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "tree",
+        label: ctrl.label,
+        role: "tree",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            foc = match ctrl.focusedId.peek() with
+                Some(f) then f
+                None then ""
+            end
+            [
+                "expanded": ctrl.expandedState.peek().join(","),
+                "selected": ctrl.selectedState.peek().join(","),
+                "focused": foc,
+                "visibleCount": "{ctrl.peekVisibleItems().len()}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "expand", description: "Expand tree branch node", paramNames: ["id"] },
+            kit.ActionSpec { name: "collapse", description: "Collapse tree branch node", paramNames: ["id"] },
+            kit.ActionSpec { name: "select", description: "Select tree node", paramNames: ["id"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performTreeAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Item, Branch, BranchTrigger, BranchContent
+-- ============================================================================
+
+export type TreeRootProps<c> = {
+    id: String = ""
+    controller: Option<TreeController> = None
+    nodes: List<TreeNodeSpec> = []
+    selectionMode: TreeSelectionMode = TreeSelectionMode.Single
+    defaultExpanded: List<String> = []
+    expanded: Option<ui.Signal<List<String>>> = None
+    controlledExpanded: Option<() -> List<String>> = None
+    onExpandedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultSelected: List<String> = []
+    selected: Option<ui.Signal<List<String>>> = None
+    controlledSelected: Option<() -> List<String>> = None
+    onSelectedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<TreeScope>) -> c ! e
+}
+
+export fn Root<c>(props: TreeRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.nodes.len() > 0 then existing.nodes.setForce(props.nodes) end
+            if props.disabled then existing.disabled.set(true) end
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            treeController {
+                id: props.id,
+                nodes: props.nodes,
+                selectionMode: props.selectionMode,
+                defaultExpanded: props.defaultExpanded,
+                expanded: props.expanded,
+                controlledExpanded: props.controlledExpanded,
+                onExpandedChange: props.onExpandedChange,
+                defaultSelected: props.defaultSelected,
+                selected: props.selected,
+                controlledSelected: props.controlledSelected,
+                onSelectedChange: props.onSelectedChange,
+                disabled: props.disabled,
+                label: props.ariaLabel,
+            }
+    end
+    extra: List<(String, String)> = []
+    if ctrl.selectionMode == TreeSelectionMode.Multiple then
+        extra = extra.push(("aria-multiselectable", "true"))
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "tree",
+        id: ctrl.id,
+        className: props.class,
+        role: "tree",
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+    scopeH = TreeScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerTreeAgent(ctrl)
+    res
+end
+
+export type TreeItemProps<c> = {
+    item: VisibleTreeItem
+    class: String = ""
+    testId: String = ""
+    children: Option<() -> c ! e> = None
+}
+
+export fn Item<c>(props: TreeItemProps<c>) ! {Ui, TreeScope | e}
+    ctrl = TreeScope.controller()
+    it = props.item
+    domId = ctrl.itemDomId(it.id)
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or it.disabled
+        isSel = ctrl.isSelected(it.id)
+        isFoc = ctrl.isFocused(it.id)
+        isExp = if it.hasChildren then Some(ctrl.isExpanded(it.id)) else None end
+        extra: List<(String, String)> = [
+            ("aria-level", "{it.level}"),
+            ("aria-posinset", "{it.posInSet}"),
+            ("aria-setsize", "{it.setSize}"),
+            ("data-node-id", it.id),
+        ]
+        kit.PartAttrs {
+            tag: "div",
+            slot: "tree-item",
+            id: domId,
+            className: props.class,
+            role: "treeitem",
+            ariaExpanded: isExp,
+            ariaSelected: Some(isSel),
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(if isFoc then 0 else -1 end) end,
+            disabled: isDis,
+            selected: isSel,
+            highlighted: isFoc,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not ctrl.disabled.peek() and not it.disabled then
+                _ = ctrl.focusItem(it.id)
+                _ = ctrl.select(it.id, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            _ = ctrl.focusItem(it.id)
+            handleTreeKeyWithActiveHosts(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not (ctrl.disabled.peek() or it.disabled),
+        scopeId: ctrl.id,
+    }
+    match props.children with
+        Some(ch) then
+            _ = kit.emitInteractivePart(buildAttrs(), cbs, ch)
+        None then
+            kit.emitInteractivePart(buildAttrs(), cbs, do
+                Ui.emitText(it.label)
+            end)
+    end
+end
+
+export type TreeBranchProps<c> = {
+    nodeId: String
+    level: Int = 1
+    disabled: Bool = false
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Branch<c>(props: TreeBranchProps<c>) -> c ! {Ui, TreeScope | e}
+    ctrl = TreeScope.controller()
+    buildAttrs = do
+        isExp = ctrl.isExpanded(props.nodeId)
+        isSel = ctrl.isSelected(props.nodeId)
+        isDis = ctrl.disabled.get() or props.disabled
+        kit.PartAttrs {
+            tag: "div",
+            slot: "tree-branch",
+            id: ctrl.itemDomId(props.nodeId),
+            className: props.class,
+            role: "treeitem",
+            ariaExpanded: Some(isExp),
+            ariaSelected: Some(isSel),
+            ariaDisabled: isDis,
+            disabled: isDis,
+            selected: isSel,
+            open: isExp,
+            testId: props.testId,
+            extraAttrs: [("aria-level", "{props.level}"), ("data-node-id", props.nodeId)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            _ = ctrl.focusItem(props.nodeId)
+            handleTreeKeyWithActiveHosts(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not (ctrl.disabled.peek() or props.disabled),
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type TreeBranchTriggerProps<c> = {
+    nodeId: String
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn BranchTrigger<c>(props: TreeBranchTriggerProps<c>) -> c ! {Ui, TreeScope | e}
+    ctrl = TreeScope.controller()
+    buildAttrs = do
+        isExp = ctrl.isExpanded(props.nodeId)
+        isDis = ctrl.disabled.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "tree-branch-trigger",
+            id: "{ctrl.id}-trigger-{props.nodeId}",
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaExpanded: Some(isExp),
+            ariaDisabled: isDis,
+            tabIndex: Some(-1),
+            disabled: isDis,
+            open: isExp,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.toggleExpand(props.nodeId, bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type TreeBranchContentProps<c> = {
+    nodeId: String
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn BranchContent<c>(props: TreeBranchContentProps<c>) ! {Ui, TreeScope | e}
+    ctrl = TreeScope.controller()
+    if not ctrl.isExpanded(props.nodeId) then
+        return ()
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "tree-branch-content",
+        id: "{ctrl.id}-group-{props.nodeId}",
+        className: props.class,
+        role: "group",
+        open: true,
+        testId: props.testId,
+    }
+    _ = kit.emitPart(attrs, props.children)
+end

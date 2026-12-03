@@ -278,7 +278,7 @@ rt_emit_list_bytes :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool
 			return false
 		}
 	}
-	if .List_Bounds in n || .Bytes_Helpers in n || .Str_Helpers in n || .Vector_Rt in n {
+	if .List_Bounds in n || .Bytes_Helpers in n || .Vector_Rt in n {
 		if !js_parts(em, []string{
 			"const $cl=(n,s,e)=>{const l=s<0?0:s>n?n:Number(s);",
 			"return[l,e<l?l:e>n?n:Number(e)];};\n",
@@ -404,18 +404,37 @@ rt_emit_str_fmt :: proc(em: ^Js_Emitter, n: Runtime_Needs, cnt: ^u32) -> bool {
 	if .Str_Helpers in n {
 		cnt^ += 8
 		if !js_parts(em, []string{
-			"const $strLenBytes=s=>new TextEncoder().encode(s).length,",
-			"$strLenChars=s=>Array.from(s).length,",
-			"$strIndexOf=(s,u)=>{const i=s.indexOf(u);return i<0?void 0:[...s.slice(0,i)].length;},",
+			"let $sc0=\"\",$sa0=1,$sl0=0,$sm0=null,$sc1=\"\",$sa1=1,$sl1=0,$sm1=null;\n",
+			"const $scInit=s=>{if(s===$sc0)return;if(s===$sc1){let t=$sc0;$sc0=$sc1;$sc1=t;",
+			"t=$sa0;$sa0=$sa1;$sa1=t;t=$sl0;$sl0=$sl1;$sl1=t;t=$sm0;$sm0=$sm1;$sm1=t;return;}",
+			"const n=s.length;let a=1,l=n,m=null;for(let i=0;i<n;i++){",
+			"if((s.charCodeAt(i)&0xFC00)===0xD800){a=0;m=[];for(let j=0;j<n;j++){m.push(j);",
+			"if((s.charCodeAt(j)&0xFC00)===0xD800&&j+1<n&&(s.charCodeAt(j+1)&0xFC00)===0xDC00)",
+			"j++;}m.push(n);l=m.length-1;break;}}",
+			"$sc1=$sc0;$sa1=$sa0;$sl1=$sl0;$sm1=$sm0;$sc0=s;$sa0=a;$sl0=l;$sm0=m;},",
+			"$strLenBytes=s=>{const n=s.length;let b=0;for(let i=0;i<n;i++){",
+			"const c=s.charCodeAt(i);if(c<128)b++;else if(c<2048)b+=2;",
+			"else if((c&0xFC00)===0xD800&&i+1<n&&(s.charCodeAt(i+1)&0xFC00)===0xDC00){b+=4;i++;}",
+			"else b+=3;}return b;},",
+			"$strLenChars=s=>s.length<2?s.length:($scInit(s),$sl0),",
+			"$strIndexOf=(s,u)=>{const i=s.indexOf(u);if(i<0)return;if(!i)return 0;$scInit(s);",
+			"if($sa0)return i;let c=0;for(let k=0;k<i;k++){c++;",
+			"if((s.charCodeAt(k)&0xFC00)===0xD800&&k+1<i&&(s.charCodeAt(k+1)&0xFC00)===0xDC00)",
+			"k++;}return c;},",
 			"$strRep=(s,a,b)=>a?s.replaceAll(a,()=>b):s,",
-			"$strSlice=(s,a,b)=>{const c=Array.from(s);return c.slice(...$cl(c.length,a,b)).join(\"\");},",
+			"$strSlice=(s,a,b)=>{const k=s.length;if(!k)return\"\";",
+			"if(k===1)return a<=0&&b>=1?s:\"\";$scInit(s);const n=$sl0,",
+			"i=a<0?0:a>n?n:$U(a),j=b<i?i:b>n?n:$U(b);",
+			"return j<=i?\"\":$sa0?s.slice(i,j):s.slice($sm0[i],$sm0[j]);},",
 			"$strToInt=s=>{if(!/^[+-]?\\d+$/.test(s))return;",
 			"const b=$B(s);return $I(b)===b?$n64(b):void 0;},",
-			"$strToFloat=s=>{if(!s||/\\s|^[+-]?0[bo]/i.test(s))return;if(/^[+-]?nan$/i.test(s))return NaN;",
+			"$strToFloat=s=>{if(!s||/\\s|^[+-]?0[bo]/i.test(s))return;",
+			"if(/^[+-]?nan$/i.test(s))return NaN;",
 			"if(/^[+-]?inf(inity)?$/i.test(s))return s[0]===\"-\"?-1/0:1/0;",
 			"if(/^[+-]0x[0-9a-f]+$/i.test(s))return(s[0]===\"-\"?-1:1)*+s.slice(1);",
 			"const v=+s;return Number.isNaN(v)?void 0:v;},",
-			"$strFromBytes=b=>{try{return new TextDecoder(\"utf-8\",{fatal:true}).decode(b);}catch{}};\n",
+			"$strTd=typeof TextDecoder!==\"undefined\"?new TextDecoder(\"utf-8\",{fatal:true}):null,",
+			"$strFromBytes=b=>{try{return $strTd.decode(b);}catch{}};\n",
 		}) {
 			return false
 		}

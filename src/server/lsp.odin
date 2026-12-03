@@ -13,12 +13,26 @@ LSP_REQ_ARENA_RESERVE     :: uint(8 * 1024 * 1024)
 LSP_COMP_ARENA_RESERVE    :: uint(32 * 1024 * 1024)
 LSP_SCRATCH_ARENA_RESERVE :: uint(16 * 1024 * 1024)
 LSP_IO_ARENA_RESERVE      :: uint(16 * 1024 * 1024)
+LSP_MACRO_CACHE_RESERVE   :: uint(2 * 1024 * 1024)
+
+Macro_Diag_Callback :: proc(
+	user_data: rawptr,
+	path: string,
+	source: string,
+	out_diags: ^base.Diag_List,
+	alloc: mem.Allocator,
+)
 
 Lsp_Open_Doc :: struct {
-	uri:               string,
-	path:              string,
-	idiom_clean_hash:  u64,
-	idiom_clean_valid: bool,
+	uri:                string,
+	path:               string,
+	idiom_clean_hash:   u64,
+	idiom_clean_valid:  bool,
+	macro_cache_hash:   u64,
+	macro_cache_valid:  bool,
+	macro_cache_arena:  base.Virtual_Arena,
+	has_macro_arena:    bool,
+	macro_cached_diags: []base.Diagnostic,
 }
 
 Lsp_Memory_Stats :: struct {
@@ -39,6 +53,8 @@ Lsp_Server :: struct {
 	req_scratch_arena: base.Virtual_Arena,
 	open_docs:         []Lsp_Open_Doc,
 	open_doc_count:    u32,
+	macro_diag_cb:     Macro_Diag_Callback,
+	macro_diag_ud:     rawptr,
 	initialized:       bool,
 	shutdown_seen:     bool,
 	should_exit:       bool,
@@ -87,12 +103,29 @@ lsp_server_init :: proc(
 	return true
 }
 
+lsp_server_set_macro_callback :: proc(
+	srv: ^Lsp_Server,
+	cb: Macro_Diag_Callback,
+	ud: rawptr,
+) {
+	assert(srv != nil)
+	srv.macro_diag_cb = cb
+	srv.macro_diag_ud = ud
+	for i := u32(0); i < srv.open_doc_count; i += 1 {
+		srv.open_docs[i].macro_cache_valid = false
+		srv.open_docs[i].macro_cached_diags = nil
+	}
+}
+
 lsp_server_destroy :: proc(srv: ^Lsp_Server) {
 	assert(srv != nil)
 	if !srv.ready {
 		return
 	}
 	for i := u32(0); i < srv.open_doc_count; i += 1 {
+		if srv.open_docs[i].has_macro_arena {
+			base.virtual_arena_destroy(&srv.open_docs[i].macro_cache_arena)
+		}
 		srv_free_str(srv.workspace_alloc, srv.open_docs[i].uri)
 		srv_free_str(srv.workspace_alloc, srv.open_docs[i].path)
 	}
@@ -221,6 +254,9 @@ unregister_open_doc :: proc(srv: ^Lsp_Server, uri: string) {
 	if !found {
 		return
 	}
+	if srv.open_docs[idx].has_macro_arena {
+		base.virtual_arena_destroy(&srv.open_docs[idx].macro_cache_arena)
+	}
 	srv_free_str(srv.workspace_alloc, srv.open_docs[idx].uri)
 	srv_free_str(srv.workspace_alloc, srv.open_docs[idx].path)
 	last := srv.open_doc_count - 1
@@ -229,6 +265,66 @@ unregister_open_doc :: proc(srv: ^Lsp_Server, uri: string) {
 	}
 	srv.open_docs[last] = {}
 	srv.open_doc_count -= 1
+}
+
+@(private = "package")
+push_diag_dedup :: proc(list: ^base.Diag_List, dg: base.Diagnostic) {
+	existing := base.get_diagnostics(list)
+	for i := 0; i < len(existing); i += 1 {
+		ex := &list.items[i]
+		if ex.span == dg.span && ex.message == dg.message &&
+			ex.code == dg.code && ex.macro_code == dg.macro_code {
+			if len(ex.edits) == 0 && len(dg.edits) > 0 {
+				ex.edits = dg.edits
+			}
+			return
+		}
+	}
+	_ = base.push_diag(list, dg)
+}
+
+@(private = "file")
+merge_doc_macro_diags :: proc(
+	srv: ^Lsp_Server,
+	m: ^incremental.Workspace_Module,
+	doc_idx: u32,
+	has_doc: bool,
+	out_diags: ^base.Diag_List,
+	scratch: mem.Allocator,
+) {
+	if srv.macro_diag_cb == nil {
+		return
+	}
+	if !has_doc {
+		tmp: base.Diag_List
+		base.diag_list_init(&tmp, scratch)
+		srv.macro_diag_cb(srv.macro_diag_ud, m.path, m.source, &tmp, scratch)
+		for dg in base.get_diagnostics(&tmp) {
+			push_diag_dedup(out_diags, dg)
+		}
+		return
+	}
+	doc := &srv.open_docs[doc_idx]
+	if !doc.macro_cache_valid || doc.macro_cache_hash != m.content_hash {
+		if !doc.has_macro_arena {
+			if base.virtual_arena_init(&doc.macro_cache_arena, LSP_MACRO_CACHE_RESERVE) != nil {
+				return
+			}
+			doc.has_macro_arena = true
+		} else {
+			base.virtual_arena_reset(&doc.macro_cache_arena)
+		}
+		c_alloc := base.virtual_arena_allocator(&doc.macro_cache_arena)
+		cached: base.Diag_List
+		base.diag_list_init(&cached, c_alloc)
+		srv.macro_diag_cb(srv.macro_diag_ud, m.path, m.source, &cached, c_alloc)
+		doc.macro_cached_diags = base.get_diagnostics(&cached)
+		doc.macro_cache_hash = m.content_hash
+		doc.macro_cache_valid = true
+	}
+	for dg in doc.macro_cached_diags {
+		push_diag_dedup(out_diags, dg)
+	}
 }
 
 @(private = "file")
@@ -269,15 +365,16 @@ build_doc_diags_with_edits :: proc(
 			break
 		}
 	}
-	if has_doc && before_cnt == 0 && srv.open_docs[doc_idx].idiom_clean_valid &&
-		srv.open_docs[doc_idx].idiom_clean_hash == m.content_hash {
-		return
+	skip_idioms := has_doc && before_cnt == 0 && srv.open_docs[doc_idx].idiom_clean_valid &&
+		srv.open_docs[doc_idx].idiom_clean_hash == m.content_hash
+	if !skip_idioms {
+		_ = exp_fmt.collect_foreign_idiom_edits(m.source, out_diags, scratch)
+		if has_doc {
+			srv.open_docs[doc_idx].idiom_clean_hash = m.content_hash
+			srv.open_docs[doc_idx].idiom_clean_valid = (before_cnt == 0 && out_diags.count == 0)
+		}
 	}
-	_ = exp_fmt.collect_foreign_idiom_edits(m.source, out_diags, scratch)
-	if has_doc {
-		srv.open_docs[doc_idx].idiom_clean_hash = m.content_hash
-		srv.open_docs[doc_idx].idiom_clean_valid = (before_cnt == 0 && out_diags.count == 0)
-	}
+	merge_doc_macro_diags(srv, m, doc_idx, has_doc, out_diags, scratch)
 }
 
 @(private = "file")
@@ -307,7 +404,8 @@ push_publish_diagnostics :: proc(
 			_ = base.push_string(&params_bb, ",\"severity\":")
 			_ = base.push_u64(&params_bb, lsp_severity_num(dg.severity))
 			_ = base.push_string(&params_bb, ",\"code\":")
-			_ = base.push_json_string(&params_bb, base.get_diag_code_string(dg.code))
+			code_str := dg.macro_code if len(dg.macro_code) > 0 else base.get_diag_code_string(dg.code)
+			_ = base.push_json_string(&params_bb, code_str)
 			_ = base.push_string(&params_bb, ",\"source\":\"exp\",\"message\":")
 			_ = base.push_json_string(&params_bb, dg.message)
 			_ = base.push_byte(&params_bb, '}')
@@ -862,7 +960,7 @@ lsp_handle_message :: proc(
 	return true
 }
 
-run_lsp_stdio :: proc() -> int {
+run_lsp_stdio :: proc(macro_cb: Macro_Diag_Callback = nil, macro_ud: rawptr = nil) -> int {
 	io_arena: base.Virtual_Arena
 	if base.virtual_arena_init(&io_arena, LSP_IO_ARENA_RESERVE) != nil {
 		return 1
@@ -875,6 +973,9 @@ run_lsp_stdio :: proc() -> int {
 		return 1
 	}
 	defer lsp_server_destroy(&srv)
+	if macro_cb != nil {
+		lsp_server_set_macro_callback(&srv, macro_cb, macro_ud)
+	}
 
 	reader: Stdio_Reader
 	stdio_reader_init(&reader, os.stdin)

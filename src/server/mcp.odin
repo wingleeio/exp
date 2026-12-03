@@ -24,6 +24,8 @@ Mcp_Server :: struct {
 	comp_arena:    base.Virtual_Arena,
 	scratch_arena: base.Virtual_Arena,
 	eval_arena:    base.Virtual_Arena,
+	macro_diag_cb: Macro_Diag_Callback,
+	macro_diag_ud: rawptr,
 	initialized:   bool,
 	shutdown_seen: bool,
 	should_exit:   bool,
@@ -67,6 +69,16 @@ mcp_server_init :: proc(srv: ^Mcp_Server) -> bool {
 	}
 	srv.ready = true
 	return true
+}
+
+mcp_server_set_macro_callback :: proc(
+	srv: ^Mcp_Server,
+	cb: Macro_Diag_Callback,
+	ud: rawptr,
+) {
+	assert(srv != nil)
+	srv.macro_diag_cb = cb
+	srv.macro_diag_ud = ud
 }
 
 mcp_server_destroy :: proc(srv: ^Mcp_Server) {
@@ -254,6 +266,14 @@ mcp_tool_check :: proc(
 	check_ok := run_single_check(&env, src, comp, scratch)
 	defer single_check_destroy(&env)
 	_ = exp_fmt.collect_foreign_idiom_edits(src, &env.diags, comp)
+	if srv.macro_diag_cb != nil {
+		m_diags: base.Diag_List
+		base.diag_list_init(&m_diags, comp)
+		srv.macro_diag_cb(srv.macro_diag_ud, label, src, &m_diags, comp)
+		for dg in base.get_diagnostics(&m_diags) {
+			push_diag_dedup(&env.diags, dg)
+		}
+	}
 	jb: base.Byte_Builder
 	base.builder_init(&jb, scratch)
 	_ = base.push_string(&jb, "{\"ok\":")
@@ -614,7 +634,7 @@ mcp_handle_message :: proc(
 	return false
 }
 
-run_mcp_stdio :: proc() -> int {
+run_mcp_stdio :: proc(macro_cb: Macro_Diag_Callback = nil, macro_ud: rawptr = nil) -> int {
 	io_arena: base.Virtual_Arena
 	if base.virtual_arena_init(&io_arena, MCP_IO_ARENA_RESERVE) != nil {
 		return 1
@@ -626,6 +646,9 @@ run_mcp_stdio :: proc() -> int {
 		return 1
 	}
 	defer mcp_server_destroy(&srv)
+	if macro_cb != nil {
+		mcp_server_set_macro_callback(&srv, macro_cb, macro_ud)
+	}
 
 	reader: Stdio_Reader
 	stdio_reader_init(&reader, os.stdin)

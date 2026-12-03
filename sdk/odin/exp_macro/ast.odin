@@ -105,9 +105,42 @@ Ast_Kind :: enum u8 {
 	Type_Param,
 }
 
-NODE_FLAG_EXPORTED :: u16(1 << 0)
-NODE_FLAG_IS_METHOD :: u16(1 << 10)
-NODE_FLAG_FIELD_MUT :: u16(1 << 13)
+NODE_FLAG_EXPORTED     :: u16(1 << 0)
+NODE_FLAG_RECORD_CALL  :: u16(1 << 6)
+NODE_FLAG_IS_METHOD    :: u16(1 << 10)
+NODE_FLAG_NEGATIVE_LIT :: u16(1 << 11)
+NODE_FLAG_FIELD_MUT    :: u16(1 << 13)
+
+Op_Kind :: enum u8 {
+	Or,
+	And,
+	Not,
+	Eq,
+	Neq,
+	Lt,
+	Lte,
+	Gt,
+	Gte,
+	Concat,
+	Range_Half,
+	Range_Closed,
+	Bit_Or,
+	Bit_Xor,
+	Bit_And,
+	Shl,
+	Shr,
+	Ushr,
+	Add,
+	Sub,
+	Add_Wrap,
+	Sub_Wrap,
+	Mul,
+	Div,
+	Mod,
+	Mul_Wrap,
+	Neg,
+	Bit_Not,
+}
 
 ast_valid :: proc(ctx: ^Context, ref: Node_Ref) -> bool {
 	return u32(ref) < u32(len(ctx.nodes))
@@ -407,6 +440,272 @@ ast_node_source :: proc(ctx: ^Context, ref: Node_Ref) -> string {
 		return ctx.target_source[rel_s:rel_e]
 	}
 	return ""
+}
+
+Record_Field_View :: struct {
+	ref:   Node_Ref,
+	name:  string,
+	value: Node_Ref,
+	span:  Span,
+}
+
+Record_Lit_View :: struct {
+	ref:     Node_Ref,
+	fields:  []Record_Field_View,
+	spreads: []Node_Ref,
+	span:    Span,
+}
+
+Call_Arg_View :: struct {
+	ref:      Node_Ref,
+	name:     string,
+	is_named: bool,
+	value:    Node_Ref,
+	span:     Span,
+}
+
+Call_View :: struct {
+	ref:            Node_Ref,
+	callee:         Node_Ref,
+	callee_name:    string,
+	is_record_call: bool,
+	record_ref:     Node_Ref,
+	args:           []Call_Arg_View,
+	span:           Span,
+}
+
+ast_record_lit :: proc(ctx: ^Context, ref: Node_Ref) -> (Record_Lit_View, bool) {
+	if !ast_valid(ctx, ref) || ctx.nodes[ref].kind != .Record_Lit {
+		return {}, false
+	}
+	ch := ast_children(ctx, ref)
+	f_out := make([dynamic]Record_Field_View, 0, len(ch), ctx.arena)
+	s_out := make([dynamic]Node_Ref, ctx.arena)
+	for c in ch {
+		if !ast_valid(ctx, c) {
+			continue
+		}
+		ck := ctx.nodes[c].kind
+		if ck == .Record_Field {
+			fch := ast_children(ctx, c)
+			val := fch[0] if len(fch) > 0 else INVALID_NODE_REF
+			append(&f_out, Record_Field_View{
+				ref   = c,
+				name  = ctx.nodes[c].text,
+				value = val,
+				span  = ctx.nodes[c].span,
+			})
+		} else if ck == .Record_Spread {
+			sch := ast_children(ctx, c)
+			if len(sch) > 0 {
+				append(&s_out, sch[0])
+			}
+		}
+	}
+	return Record_Lit_View{
+		ref     = ref,
+		fields  = f_out[:],
+		spreads = s_out[:],
+		span    = ctx.nodes[ref].span,
+	}, true
+}
+
+ast_call :: proc(ctx: ^Context, ref: Node_Ref) -> (Call_View, bool) {
+	if !ast_valid(ctx, ref) || ctx.nodes[ref].kind != .Call {
+		return {}, false
+	}
+	n := ctx.nodes[ref]
+	ch := ast_children(ctx, ref)
+	if len(ch) < 1 {
+		return {}, false
+	}
+	callee := ch[0]
+	cname := strings.trim_space(ast_node_source(ctx, callee))
+	if len(cname) == 0 {
+		cname = ast_text(ctx, callee)
+	}
+	is_rec := (n.flags & NODE_FLAG_RECORD_CALL) != 0
+	view := Call_View{
+		ref            = ref,
+		callee         = callee,
+		callee_name    = cname,
+		is_record_call = is_rec,
+		record_ref     = INVALID_NODE_REF,
+		span           = n.span,
+	}
+	if is_rec && len(ch) >= 2 && ast_valid(ctx, ch[1]) && ctx.nodes[ch[1]].kind == .Record_Lit {
+		view.record_ref = ch[1]
+		if rv, rok := ast_record_lit(ctx, ch[1]); rok && len(rv.fields) > 0 {
+			args := make([]Call_Arg_View, len(rv.fields), ctx.arena)
+			for f, i in rv.fields {
+				args[i] = Call_Arg_View{
+					ref      = f.ref,
+					name     = f.name,
+					is_named = true,
+					value    = f.value,
+					span     = f.span,
+				}
+			}
+			view.args = args
+		}
+		return view, true
+	}
+	if len(ch) > 1 {
+		args := make([]Call_Arg_View, len(ch) - 1, ctx.arena)
+		for i := 1; i < len(ch); i += 1 {
+			a := ch[i]
+			if ast_valid(ctx, a) && ctx.nodes[a].kind == .Named_Arg {
+				ach := ast_children(ctx, a)
+				val := ach[0] if len(ach) > 0 else INVALID_NODE_REF
+				args[i - 1] = Call_Arg_View{
+					ref      = a,
+					name     = ctx.nodes[a].text,
+					is_named = true,
+					value    = val,
+					span     = ctx.nodes[a].span,
+				}
+			} else {
+				args[i - 1] = Call_Arg_View{
+					ref      = a,
+					is_named = false,
+					value    = a,
+					span     = ast_span(ctx, a),
+				}
+			}
+		}
+		view.args = args
+	}
+	return view, true
+}
+
+@(private = "file")
+ast_unwrap_paren :: proc(ctx: ^Context, ref: Node_Ref) -> Node_Ref {
+	cur := ref
+	for step := 0; step < 16 && ast_valid(ctx, cur) && ctx.nodes[cur].kind == .Paren_Expr; step += 1 {
+		ch := ast_children(ctx, cur)
+		if len(ch) == 0 {
+			break
+		}
+		cur = ch[0]
+	}
+	return cur
+}
+
+ast_unary_op :: proc(ctx: ^Context, ref: Node_Ref) -> (op: Op_Kind, operand: Node_Ref, ok: bool) {
+	u := ast_unwrap_paren(ctx, ref)
+	if !ast_valid(ctx, u) || ctx.nodes[u].kind != .Unary_Op {
+		return .Or, INVALID_NODE_REF, false
+	}
+	ch := ast_children(ctx, u)
+	if len(ch) < 1 {
+		return .Or, INVALID_NODE_REF, false
+	}
+	return Op_Kind(ctx.nodes[u].aux_u32), ch[0], true
+}
+
+ast_lit_int :: proc(ctx: ^Context, ref: Node_Ref) -> (i64, bool) {
+	u := ast_unwrap_paren(ctx, ref)
+	if !ast_valid(ctx, u) {
+		return 0, false
+	}
+	k := ctx.nodes[u].kind
+	if k == .Lit_Int || k == .Pat_Lit_Int {
+		return ctx.nodes[u].int_val, true
+	}
+	if k == .Unary_Op && Op_Kind(ctx.nodes[u].aux_u32) == .Neg {
+		ch := ast_children(ctx, u)
+		if len(ch) >= 1 {
+			if iv, ok := ast_lit_int(ctx, ch[0]); ok {
+				return -iv, true
+			}
+		}
+	}
+	return 0, false
+}
+
+ast_lit_float :: proc(ctx: ^Context, ref: Node_Ref) -> (f64, bool) {
+	u := ast_unwrap_paren(ctx, ref)
+	if !ast_valid(ctx, u) {
+		return 0, false
+	}
+	k := ctx.nodes[u].kind
+	if k == .Lit_Float || k == .Pat_Lit_Float {
+		return ctx.nodes[u].float_val, true
+	}
+	if k == .Unary_Op && Op_Kind(ctx.nodes[u].aux_u32) == .Neg {
+		ch := ast_children(ctx, u)
+		if len(ch) >= 1 {
+			if fv, ok := ast_lit_float(ctx, ch[0]); ok {
+				return -fv, true
+			}
+		}
+	}
+	return 0, false
+}
+
+ast_lit_bool :: proc(ctx: ^Context, ref: Node_Ref) -> (bool, bool) {
+	u := ast_unwrap_paren(ctx, ref)
+	if !ast_valid(ctx, u) {
+		return false, false
+	}
+	k := ctx.nodes[u].kind
+	if k == .Lit_Bool || k == .Pat_Lit_Bool {
+		return ctx.nodes[u].int_val != 0, true
+	}
+	return false, false
+}
+
+ast_lit_string :: proc(ctx: ^Context, ref: Node_Ref) -> (string, bool) {
+	u := ast_unwrap_paren(ctx, ref)
+	if !ast_valid(ctx, u) {
+		return "", false
+	}
+	k := ctx.nodes[u].kind
+	if k == .Lit_String || k == .Pat_Lit_String {
+		return ctx.nodes[u].text, true
+	}
+	return "", false
+}
+
+ast_node_count :: proc(ctx: ^Context) -> u32 {
+	return u32(len(ctx.nodes))
+}
+
+ast_walk :: proc(
+	ctx: ^Context,
+	root: Node_Ref,
+	visit: proc(ctx: ^Context, ref: Node_Ref, ud: rawptr),
+	ud: rawptr = nil,
+) {
+	if !ast_valid(ctx, root) || visit == nil {
+		return
+	}
+	stack := make([dynamic]Node_Ref, 0, 64, ctx.arena)
+	append(&stack, root)
+	for len(stack) > 0 {
+		cur := stack[len(stack) - 1]
+		pop(&stack)
+		if !ast_valid(ctx, cur) {
+			continue
+		}
+		visit(ctx, cur, ud)
+		ch := ast_children(ctx, cur)
+		for i := len(ch) - 1; i >= 0; i -= 1 {
+			if ast_valid(ctx, ch[i]) {
+				append(&stack, ch[i])
+			}
+		}
+	}
+}
+
+ast_find_all_kind :: proc(ctx: ^Context, kind: Ast_Kind) -> []Node_Ref {
+	out := make([dynamic]Node_Ref, ctx.arena)
+	for n, idx in ctx.nodes {
+		if n.kind == kind {
+			append(&out, Node_Ref(idx))
+		}
+	}
+	return out[:]
 }
 
 Code_Builder :: struct {

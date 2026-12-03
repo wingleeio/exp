@@ -1,0 +1,1459 @@
+-- Comprehensive headless test suite for Phase D1 (Batch 1: 12 UI Kit Primitives):
+-- Toolbar, Checkbox/CheckboxGroup, Switch, Radio, Slider, Rating,
+-- AlertDialog, Confirm, Drawer, Popover, HoverCard, Tooltip/TooltipGroup.
+-- 100% pure portable EXP (ZERO web_dom / web/* imports).
+
+import ui = "exp/ui"
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import kit = "exp/ui/kit/common"
+import field = "exp/ui/kit/field"
+import button = "exp/ui/kit/button"
+import overlays = "exp/ui/kit/overlays"
+import toolbar = "exp/ui/kit/toolbar"
+import checkbox = "exp/ui/kit/checkbox"
+import sw = "exp/ui/kit/switch"
+import radio = "exp/ui/kit/radio"
+import slider = "exp/ui/kit/slider"
+import rating = "exp/ui/kit/rating"
+import alertDialog = "exp/ui/kit/alert_dialog"
+import confirm = "exp/ui/kit/confirm"
+import drawer = "exp/ui/kit/drawer"
+import popover = "exp/ui/kit/popover"
+import hoverCard = "exp/ui/kit/hover_card"
+import tooltip = "exp/ui/kit/tooltip"
+import testing = "exp/ui/testing"
+
+-- ============================================================================
+-- 1. Toolbar
+-- ============================================================================
+
+test("1a. Toolbar: single tab stop, Horizontal LTR/RTL arrows, Home/End, disabled skip, Separator & Group") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    boldClicks = Ref.new(0)
+    linkClicks = Ref.new(0)
+    tb = toolbar.toolbarController {
+        id: "fmt-tb",
+        orientation: bt.Orientation.Horizontal,
+        dir: bt.Direction.Ltr,
+        label: "Formatting",
+    }
+    rtlTb = toolbar.toolbarController {
+        id: "rtl-tb",
+        orientation: bt.Orientation.Horizontal,
+        dir: bt.Direction.Rtl,
+        label: "RTL Actions",
+    }
+    vertTb = toolbar.toolbarController {
+        id: "vert-tb",
+        orientation: bt.Orientation.Vertical,
+        label: "Tools",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        toolbar.Root {
+            controller: Some(tb),
+            ariaLabel: "Formatting",
+            children: do |tbScope|
+                use handle tbScope
+                toolbar.Button {
+                    id: "tb-bold",
+                    onClick: Some(do boldClicks.set(boldClicks.get() + 1) end),
+                    children: do Ui.emitText("Bold") end,
+                }
+                toolbar.Button { id: "tb-italic", disabled: true, children: do Ui.emitText("Italic") end }
+                toolbar.Separator { testId: "tb-sep" }
+                toolbar.Group {
+                    disabled: true,
+                    ariaLabel: "History",
+                    children: do
+                        toolbar.Button { id: "tb-undo", children: do Ui.emitText("Undo") end }
+                    end,
+                }
+                toolbar.Link {
+                    id: "tb-docs",
+                    href: "https://example.com/docs",
+                    onClick: Some(do linkClicks.set(linkClicks.get() + 1) end),
+                    children: do Ui.emitText("Docs") end,
+                }
+            end,
+        }
+        toolbar.Root {
+            controller: Some(rtlTb),
+            ariaLabel: "RTL Actions",
+            children: do |tbScope|
+                use handle tbScope
+                toolbar.Button { id: "rtl-1", children: do Ui.emitText("First") end }
+                toolbar.Button { id: "rtl-2", children: do Ui.emitText("Second") end }
+                toolbar.Button { id: "rtl-3", children: do Ui.emitText("Third") end }
+            end,
+        }
+        toolbar.Root {
+            controller: Some(vertTb),
+            ariaLabel: "Tools",
+            children: do |tbScope|
+                use handle tbScope
+                toolbar.Button { id: "v-pen", children: do Ui.emitText("Pen") end }
+                toolbar.Separator { testId: "v-sep" }
+                toolbar.Button { id: "v-erase", children: do Ui.emitText("Eraser") end }
+            end,
+        }
+    end)
+
+    -- Single tab stop & ARIA attributes
+    session.assertAria("fmt-tb", "role", "toolbar")
+    session.assertAria("fmt-tb", "aria-orientation", "horizontal")
+    session.assertAria("tb-sep", "role", "separator")
+    session.assertAria("tb-sep", "aria-orientation", "vertical")
+    session.assertAria("v-sep", "aria-orientation", "horizontal")
+    session.assertAria("tb-bold", "tabindex", "0")
+    session.assertAria("tb-docs", "tabindex", "-1")
+
+    -- ArrowRight skips both directly disabled button AND disabled Group button -> lands on Docs link!
+    assert(session.focusById("tb-bold"))
+    assert(session.pressKey("ArrowRight"))
+    session.assertFocused("tb-docs")
+    assert(session.pressKey("Enter"))
+    assertEq(linkClicks.get(), 1)
+    assert(session.pressKey("Home"))
+    session.assertFocused("tb-bold")
+    assert(session.pressKey(" "))
+    assertEq(boldClicks.get(), 1)
+    assert(session.pressKey("End"))
+    session.assertFocused("tb-docs")
+
+    -- RTL Horizontal: ArrowLeft advances forward (rtl-1 -> rtl-2 -> rtl-3), ArrowRight goes backward
+    assert(session.focusById("rtl-1"))
+    assert(session.pressKey("ArrowLeft"))
+    session.assertFocused("rtl-2")
+    assert(session.pressKey("ArrowLeft"))
+    session.assertFocused("rtl-3")
+    assert(session.pressKey("ArrowRight"))
+    session.assertFocused("rtl-2")
+
+    -- Vertical: ArrowDown / ArrowUp
+    assert(session.focusById("v-pen"))
+    assert(session.pressKey("ArrowDown"))
+    session.assertFocused("v-erase")
+    assert(session.pressKey("ArrowUp"))
+    session.assertFocused("v-pen")
+
+    -- AgentBridge actions: press enabled, block disabled
+    assert(session.act([{ ref: "tb-bold", action: "press" }]).ok)
+    assertEq(boldClicks.get(), 2)
+    assert(not session.act([{ ref: "tb-undo", action: "press" }]).ok)
+end
+
+-- ============================================================================
+-- 2. Checkbox & CheckboxGroup
+-- ============================================================================
+
+test("2. Checkbox: tri-state Indeterminate, Space toggle, FieldScope, CheckboxGroup parent sync & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    blockSingle = Ref.new(false)
+    singleCb = checkbox.checkboxController {
+        id: "cb-mixed",
+        defaultChecked: checkbox.CheckState.Indeterminate,
+        onCheckedChange: Some(do |_n: checkbox.CheckState, d: bt.ChangeDetails<String>|
+            if blockSingle.get() then d.cancel() end
+        end),
+    }
+    roCb = checkbox.checkboxController {
+        id: "cb-ro",
+        defaultChecked: checkbox.CheckState.Checked,
+        readOnly: true,
+        label: "Two-factor",
+    }
+    grpCtrl = checkbox.checkboxGroupController {
+        id: "folders-grp",
+        defaultValue: ["desktop", "projects"],
+        allValues: ["desktop", "projects", "downloads"],
+        label: "Sync folders",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        field.Root {
+            id: "f-terms",
+            children: do |fScope|
+                use handle fScope
+                field.Label { children: do Ui.emitText("Accept terms") end }
+                checkbox.Root {
+                    controller: Some(singleCb),
+                    children: do
+                        checkbox.Indicator {
+                            testId: "cb-ind",
+                            children: do Ui.emitText("*") end,
+                        }
+                    end,
+                }
+                field.Description { children: do Ui.emitText("Required to continue") end }
+            end,
+        }
+        checkbox.Root {
+            controller: Some(roCb),
+            children: do Ui.emitText("Two-factor") end,
+        }
+        checkbox.CheckboxGroup {
+            controller: Some(grpCtrl),
+            ariaLabel: "Sync folders",
+            children: do |cgScope|
+                use handle cgScope
+                checkbox.Root {
+                    id: "cb-all",
+                    parent: true,
+                    ariaLabel: "Select all folders",
+                    children: do Ui.emitText("Select all") end,
+                }
+                checkbox.Root { id: "cb-desk", value: "desktop", disabled: true, children: do Ui.emitText("Desktop") end }
+                checkbox.Root { id: "cb-proj", value: "projects", children: do Ui.emitText("Projects") end }
+                checkbox.Root { id: "cb-dl", value: "downloads", children: do Ui.emitText("Downloads") end }
+            end,
+        }
+    end)
+
+    -- Indeterminate -> Checked -> Unchecked via Space
+    session.assertAria("cb-mixed", "role", "checkbox")
+    session.assertAria("cb-mixed", "aria-checked", "mixed")
+    session.assertAria("cb-mixed", "data-indeterminate", "")
+    session.assertAria("cb-mixed", "aria-labelledby", "f-terms-label")
+    session.assertAria("cb-mixed", "aria-describedby", "f-terms-desc")
+    assert(session.focusById("cb-mixed"))
+    assert(session.pressKey(" "))
+    assertEq(singleCb.checkState(), checkbox.CheckState.Checked)
+    session.assertAria("cb-mixed", "aria-checked", "true")
+    assert(session.pressKey(" "))
+    assertEq(singleCb.checkState(), checkbox.CheckState.Unchecked)
+    session.assertAria("cb-mixed", "aria-checked", "false")
+
+    -- details.cancel() blocks user & agent
+    blockSingle.set(true)
+    assert(session.clickByLabel("cb-mixed"))
+    assertEq(singleCb.checkState(), checkbox.CheckState.Unchecked)
+    canRes = session.act([{ ref: "cb-mixed", action: "setChecked", args: ["true"] }])
+    assert(not canRes.ok)
+    assert(canRes.results[0].cancelled)
+    blockSingle.set(false)
+    assert(session.act([{ ref: "cb-mixed", action: "setChecked", args: ["indeterminate"] }]).ok)
+    assertEq(singleCb.checkState(), checkbox.CheckState.Indeterminate)
+
+    -- readOnly keeps tabindex=0 but blocks mutations
+    session.assertAria("cb-ro", "tabindex", "0")
+    session.assertAria("cb-ro", "aria-readonly", "true")
+    assert(not session.act([{ ref: "cb-ro", action: "toggle" }]).ok)
+    assert(roCb.isChecked())
+
+    -- CheckboxGroup parent "Select all": starts Indeterminate (2 of 3 checked), controls children
+    assertEq(grpCtrl.parentState(), checkbox.CheckState.Indeterminate)
+    session.assertAria("cb-all", "aria-checked", "mixed")
+    session.assertAria("cb-all", "aria-controls", "cb-desk cb-proj cb-dl")
+
+    -- Clicking parent checks all enabled children -> Checked (all 3)
+    assert(session.clickByLabel("Select all folders"))
+    assertEq(grpCtrl.values(), ["desktop", "projects", "downloads"])
+    assertEq(grpCtrl.parentState(), checkbox.CheckState.Checked)
+    session.assertAria("cb-all", "aria-checked", "true")
+
+    -- Clicking parent again unchecks ONLY enabled children, keeping disabled "desktop" checked!
+    assert(session.clickByLabel("Select all folders"))
+    assertEq(grpCtrl.values(), ["desktop"])
+    assertEq(grpCtrl.parentState(), checkbox.CheckState.Indeterminate)
+    session.assertAria("cb-all", "aria-checked", "mixed")
+
+    -- Agent toggle on child & parent
+    assert(session.act([{ ref: "cb-dl", action: "toggle" }]).ok)
+    assertEq(grpCtrl.values(), ["desktop", "downloads"])
+end
+
+-- ============================================================================
+-- 3. Switch
+-- ============================================================================
+
+test("3. Switch: role=switch, Space/Enter, FieldScope, Thumb, details.cancel(), and AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    blockSw = Ref.new(false)
+    swCtrl = sw.switchController {
+        id: "sw-air",
+        defaultChecked: false,
+        onCheckedChange: Some(do |_n: Bool, d: bt.ChangeDetails<String>|
+            if blockSw.get() then d.cancel() end
+        end),
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        field.Root {
+            id: "f-air",
+            required: true,
+            children: do |fScope|
+                use handle fScope
+                field.Label { children: do Ui.emitText("Airplane mode") end }
+                sw.Root {
+                    controller: Some(swCtrl),
+                    children: do sw.Thumb { testId: "sw-thumb" } end,
+                }
+                field.Description { children: do Ui.emitText("Disable all wireless radios") end }
+            end,
+        }
+    end)
+
+    session.assertAria("sw-air", "role", "switch")
+    session.assertAria("sw-air", "aria-checked", "false")
+    session.assertAria("sw-air", "aria-labelledby", "f-air-label")
+    session.assertAria("sw-air", "aria-describedby", "f-air-desc")
+    session.assertAria("sw-air", "aria-required", "true")
+    session.assertAria("sw-thumb", "data-unchecked", "")
+
+    assert(session.focusById("sw-air"))
+    assert(session.pressKey(" "))
+    assert(swCtrl.isChecked())
+    session.assertAria("sw-air", "aria-checked", "true")
+    session.assertAria("sw-thumb", "data-checked", "")
+
+    assert(session.pressKey("Enter"))
+    assert(not swCtrl.isChecked())
+
+    -- details.cancel() blocks click and agent setChecked
+    blockSw.set(true)
+    assert(session.clickByLabel("Airplane mode"))
+    assert(not swCtrl.isChecked())
+    canRes = session.act([{ ref: "sw-air", action: "setChecked", args: ["true"] }])
+    assert(not canRes.ok)
+    assert(canRes.results[0].cancelled)
+
+    blockSw.set(false)
+    assert(session.act([{ ref: "sw-air", action: "toggle" }]).ok)
+    assert(swCtrl.isChecked())
+    assert(session.act([{ ref: "sw-air", action: "setChecked", args: ["false"] }]).ok)
+    assert(not swCtrl.isChecked())
+end
+
+-- ============================================================================
+-- 4. Radio
+-- ============================================================================
+
+test("4. Radio: single tab stop, arrow keys move selection skipping disabled, Indicator & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    blockRadio = Ref.new(false)
+    rgCtrl = radio.radioGroupController {
+        id: "plan-rg",
+        defaultValue: Some("hobby"),
+        onValueChange: Some(do |_n: Option<String>, d: bt.ChangeDetails<String>|
+            if blockRadio.get() then d.cancel() end
+        end),
+        label: "Plan",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        radio.Group {
+            controller: Some(rgCtrl),
+            ariaLabel: "Plan",
+            children: do |rgScope|
+                use handle rgScope
+                radio.Item {
+                    id: "rad-hobby",
+                    value: "hobby",
+                    children: do
+                        Ui.emitText("Hobby")
+                        radio.Indicator { testId: "ind-hobby" }
+                    end,
+                }
+                radio.Item {
+                    id: "rad-pro",
+                    value: "pro",
+                    disabled: true,
+                    children: do Ui.emitText("Pro") end,
+                }
+                radio.Item {
+                    id: "rad-ent",
+                    value: "enterprise",
+                    children: do
+                        Ui.emitText("Enterprise")
+                        radio.Indicator { testId: "ind-ent" }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("plan-rg", "role", "radiogroup")
+    session.assertAria("rad-hobby", "role", "radio")
+    session.assertAria("rad-hobby", "aria-checked", "true")
+    session.assertAria("rad-hobby", "tabindex", "0")
+    session.assertAria("rad-ent", "tabindex", "-1")
+
+    -- ArrowDown skips disabled "pro" -> selects & focuses "enterprise"!
+    assert(session.focusById("rad-hobby"))
+    assert(session.pressKey("ArrowDown"))
+    session.assertFocused("rad-ent")
+    assertEq(rgCtrl.value(), Some("enterprise"))
+    session.assertAria("rad-ent", "aria-checked", "true")
+    session.assertAria("rad-ent", "tabindex", "0")
+    session.assertAria("rad-hobby", "tabindex", "-1")
+
+    -- End/Home navigation
+    assert(session.pressKey("Home"))
+    session.assertFocused("rad-hobby")
+    assertEq(rgCtrl.value(), Some("hobby"))
+
+    -- details.cancel() blocks keyboard arrow AND agent setValue
+    blockRadio.set(true)
+    _ = session.pressKey("ArrowDown")
+    assertEq(rgCtrl.value(), Some("hobby"))
+    canRes = session.act([{ ref: "plan-rg", action: "setValue", args: ["enterprise"] }])
+    assert(not canRes.ok)
+    assert(canRes.results[0].cancelled)
+
+    -- Disabled option blocked by agent; valid option succeeds
+    blockRadio.set(false)
+    assert(not session.act([{ ref: "plan-rg", action: "setValue", args: ["pro"] }]).ok)
+    assert(session.act([{ ref: "plan-rg", action: "setValue", args: ["enterprise"] }]).ok)
+    assertEq(rgCtrl.value(), Some("enterprise"))
+end
+
+-- ============================================================================
+-- 5. Slider
+-- ============================================================================
+
+test("5. Slider: single & multi-thumb range, keyboard steps, DragState dragging, ARIA & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    committed = Ref.new([])
+    blockSlider = Ref.new(false)
+    rangeCtrl = slider.sliderController {
+        id: "price-slider",
+        min: 0.0,
+        max: 100.0,
+        step: 5.0,
+        largeStep: 20.0,
+        minStepsBetweenThumbs: 2,
+        defaultValue: [25.0, 75.0],
+        onValueChange: Some(do |_v: List<Float>, d: bt.ChangeDetails<String>|
+            if blockSlider.get() then d.cancel() end
+        end),
+        onValueCommit: Some(do |vals: List<Float>, _d: bt.ChangeDetails<String>|
+            committed.set(vals)
+        end),
+        label: "Price range",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        slider.Root {
+            controller: Some(rangeCtrl),
+            ariaLabel: "Price range",
+            children: do |sScope|
+                use handle sScope
+                slider.Track {
+                    children: do
+                        slider.Range { testId: "price-range" }
+                        slider.Thumb { id: "thumb-min", index: 0, ariaLabel: "Minimum price" }
+                        slider.Thumb { id: "thumb-max", index: 1, ariaLabel: "Maximum price" }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    session.assertAria("thumb-min", "role", "slider")
+    session.assertAria("thumb-min", "aria-valuemin", "0")
+    session.assertAria("thumb-min", "aria-valuemax", "100")
+    session.assertAria("thumb-min", "aria-valuenow", "25")
+    session.assertAria("thumb-max", "aria-valuenow", "75")
+    session.assertAria("price-range", "data-start-percent", "25")
+    session.assertAria("price-range", "data-end-percent", "75")
+
+    -- Keyboard ArrowRight (+5), PageUp (+20), End (clamped by thumb-max - 2*5 = 65!), Home (0)
+    assert(session.focusById("thumb-min"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(rangeCtrl.valueAt(0), 30.0)
+    assert(session.pressKey("PageUp"))
+    assertEq(rangeCtrl.valueAt(0), 50.0)
+    assert(session.pressKey("End"))
+    assertEq(rangeCtrl.valueAt(0), 65.0)
+    assert(session.pressKey("Home"))
+    assertEq(rangeCtrl.valueAt(0), 0.0)
+
+    -- DragState pointer drag on track picks nearest thumb (thumb-max at 75 -> pointer at 90% = 90)
+    trackRect = bt.Rect { left: 0.0, top: 0.0, width: 200.0, height: 20.0 }
+    dragIdx = rangeCtrl.pointerDownOnTrack(180.0, 10.0, trackRect, 0.0)
+    assertEq(dragIdx, 1)
+    assert(rangeCtrl.dragging.get())
+    assertEq(rangeCtrl.valueAt(1), 90.0)
+    assert(rangeCtrl.updateDrag(160.0, 10.0, trackRect, 16.0))
+    assertEq(rangeCtrl.valueAt(1), 80.0)
+    assert(rangeCtrl.endDrag(170.0, 10.0, trackRect, 32.0))
+    assert(not rangeCtrl.dragging.get())
+    assertEq(rangeCtrl.valueAt(1), 85.0)
+    assertEq(committed.get(), [0.0, 85.0])
+
+    -- details.cancel() & AgentBridge setValue
+    blockSlider.set(true)
+    canRes = session.act([{ ref: "price-slider", action: "setValue", args: ["10,60"] }])
+    assert(not canRes.ok)
+    assert(canRes.results[0].cancelled)
+    blockSlider.set(false)
+    assert(session.act([{ ref: "price-slider", action: "setValue", args: ["20,60"] }]).ok)
+    assertEq(rangeCtrl.values(), [20.0, 60.0])
+    session.assertAria("price-range", "data-start-percent", "20")
+    session.assertAria("price-range", "data-end-percent", "60")
+end
+
+-- ============================================================================
+-- 6. Rating
+-- ============================================================================
+
+test("6. Rating: half-star, hover preview, Arrow/Home/End/clear keyboard nav, radiogroup & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ratCtrl = rating.ratingController {
+        id: "stay-rating",
+        max: 5,
+        allowHalf: true,
+        deselectable: true,
+        defaultValue: Some(3.5),
+        label: "Stay rating",
+    }
+
+    steps = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
+    session.mount(do |hUi|
+        use handle hUi
+        rating.Root {
+            controller: Some(ratCtrl),
+            ariaLabel: "Stay rating",
+            children: do |rScope|
+                use handle rScope
+                for v in steps do
+                    rating.Item {
+                        value: v,
+                        ariaLabel: "{rating.formatRatingValue(v)} stars",
+                        children: do Ui.emitText("*") end,
+                    }
+                end
+            end,
+        }
+    end)
+
+    session.assertAria("stay-rating", "role", "radiogroup")
+    session.assertAria("stay-rating-star-3.5", "role", "radio")
+    session.assertAria("stay-rating-star-3.5", "aria-checked", "true")
+    session.assertAria("stay-rating-star-3.5", "tabindex", "0")
+    assertEq(ratCtrl.starFill(3), 1.0)
+    assertEq(ratCtrl.starFill(4), 0.5)
+    assertEq(ratCtrl.starFill(5), 0.0)
+
+    -- Hover preview overrides displayValue without mutating committed value
+    ratCtrl.pointerEnter(4.5)
+    assertEq(ratCtrl.displayValue(), 4.5)
+    assertEq(ratCtrl.value(), Some(3.5))
+    session.assertAria("stay-rating-star-4.5", "data-highlighted", "")
+    ratCtrl.pointerLeave()
+    assertEq(ratCtrl.displayValue(), 3.5)
+
+    -- Keyboard ArrowRight (+0.5 -> 4.0), End (5.0), Home (0.5), Backspace (clear!)
+    assert(session.focusById("stay-rating-star-3.5"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(ratCtrl.value(), Some(4.0))
+    session.assertFocused("stay-rating-star-4")
+    assert(session.pressKey("End"))
+    assertEq(ratCtrl.value(), Some(5.0))
+    assert(session.pressKey("Home"))
+    assertEq(ratCtrl.value(), Some(0.5))
+    assert(session.pressKey("Backspace"))
+    assertEq(ratCtrl.value(), None)
+
+    -- AgentBridge setValue & clear
+    assert(session.act([{ ref: "stay-rating", action: "setValue", args: ["2.5"] }]).ok)
+    assertEq(ratCtrl.value(), Some(2.5))
+    assert(session.act([{ ref: "stay-rating", action: "clear" }]).ok)
+    assertEq(ratCtrl.value(), None)
+end
+
+-- ============================================================================
+-- 7. AlertDialog
+-- ============================================================================
+
+test("7. AlertDialog: role=alertdialog, dismissible=false default, Cancel initial focus, openAsync & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    outsideAttempts = Ref.new(0)
+    confirmHits = Ref.new(0)
+    ad: alertDialog.AlertDialogController<String, Bool> = alertDialog.alertDialogController {
+        id: "del-alert",
+        onDismissAttempt: Some(do |_d: bt.ChangeDetails<bt.DismissReason>|
+            outsideAttempts.set(outsideAttempts.get() + 1)
+        end),
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        alertDialog.Root {
+            controller: Some(ad),
+            children: do |adScope|
+                use handle adScope
+                alertDialog.Trigger { id: "ad-trig", children: do Ui.emitText("Delete Project") end }
+                alertDialog.Backdrop {}
+                alertDialog.Content {
+                    children: do
+                        alertDialog.Title { children: do Ui.emitText("Delete project?") end }
+                        alertDialog.Description { children: do Ui.emitText("Cannot be undone.") end }
+                        -- Put Action BEFORE Cancel to prove initial focus explicitly prioritizes Cancel!
+                        alertDialog.Action {
+                            id: "ad-confirm",
+                            destructive: true,
+                            onConfirm: Some(do confirmHits.set(confirmHits.get() + 1) end),
+                            children: do Ui.emitText("Delete") end,
+                        }
+                        alertDialog.Cancel {
+                            id: "ad-cancel",
+                            children: do Ui.emitText("Cancel") end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(not ad.core.dismissible)
+    assert(session.clickByLabel("Delete Project"))
+    assert(ad.isOpen())
+    assert(session.isModalPresented("del-alert-content"))
+    session.assertAria("del-alert-content", "role", "alertdialog")
+    session.assertAria("del-alert-content", "aria-modal", "true")
+    session.assertAria("del-alert-content", "aria-labelledby", "del-alert-title")
+    session.assertAria("del-alert-content", "aria-describedby", "del-alert-description")
+
+    -- Initial focus MUST prioritize Cancel even though Action came first!
+    session.assertFocused("ad-cancel")
+
+    -- Outside press (Backdrop click) MUST NOT dismiss when dismissible defaults to false!
+    _ = session.clickBySlot("alert-dialog-backdrop")
+    assert(ad.isOpen())
+    assertEq(outsideAttempts.get(), 1)
+
+    -- Tab cycles inside AlertDialog; Escape closes and restores focus to trigger
+    assert(session.pressKey("Tab"))
+    session.assertFocused("ad-confirm")
+    assert(session.pressKey("Tab"))
+    session.assertFocused("ad-cancel")
+    assert(session.pressKey("Escape"))
+    assert(not ad.isOpen())
+    session.assertFocused("ad-trig")
+
+    -- AgentBridge actions: open -> confirm
+    assert(session.act([{ ref: "del-alert", action: "open" }]).ok)
+    assert(ad.isOpen())
+    assert(session.act([{ ref: "del-alert", action: "confirm" }]).ok)
+    assert(not ad.isOpen())
+    assertEq(confirmHits.get(), 1)
+
+    -- openAsync resolves & auto-closes on Async.scope cancellation / Async.timeout
+    adAsync: alertDialog.AlertDialogController<String, Int> = alertDialog.alertDialogController {
+        id: "ad-async",
+    }
+    res1 = Async.scope do
+        f = Async.spawn do adAsync.openAsync(Some("item-1")) end
+        Async.sleep(5)
+        assert(adAsync.isOpen())
+        _ = session.withHosts(do |h|
+            use handle h.focus, h.overlay, h.timer
+            adAsync.confirm(99)
+        end)
+        f.join()
+    end
+    val1 = match res1 with
+        alertDialog.AlertDialogOutcome.Confirmed(v) then v
+        alertDialog.AlertDialogOutcome.Cancelled(_) then -1
+    end
+    assertEq(val1, 99)
+
+    adTimeout: alertDialog.AlertDialogController<String, Bool> = alertDialog.alertDialogController {
+        id: "ad-timeout",
+    }
+    _ = Async.timeout(15) do
+        _ = adTimeout.openAsync(Some("expiring"))
+        1
+    end
+    assert(not adTimeout.isOpen())
+    assert(not session.isPresented("ad-timeout-content"))
+end
+
+-- ============================================================================
+-- 8. Confirm (Imperative Async Confirmation)
+-- ============================================================================
+
+test("8. Confirm: imperative createConfirm(mgr), AgentBridge confirm/cancel, Async.scope cancel & timeout") do
+    kit.resetKitIds()
+    mgr = overlays.createOverlayManager()
+    session = testing.createSessionWithToasts(mgr.toasts)
+    defer do session.dispose() end
+    session.activateHosts()
+
+    askConfirm = confirm.createConfirm(mgr)
+
+    -- A. Confirmed via AgentBridge
+    resA = Async.scope do
+        f = Async.spawn do
+            askConfirm(confirm.ConfirmOptions {
+                title: "Archive workspace?",
+                description: "You can restore it later.",
+                confirmLabel: "Archive",
+                cancelLabel: "Keep",
+                destructive: false,
+            })
+        end
+        Async.sleep(5)
+        assertEq(mgr.count(), 1)
+        cid = confirm.activeConfirmId().unwrap()
+        assert(session.isModalPresented("{cid}-content"))
+        actRes = session.act([{ ref: "", label: "Archive workspace?", action: "confirm" }])
+        assert(actRes.ok)
+        f.join()
+    end
+    isConfirmedA = match resA with
+        kit.ConfirmResult.Confirmed then true
+        kit.ConfirmResult.Dismissed(_) then false
+    end
+    assert(isConfirmedA)
+    assertEq(mgr.count(), 0)
+
+    -- B. Cancelled via confirm.cancelCurrent()
+    resB = Async.scope do
+        f = Async.spawn do
+            askConfirm(confirm.ConfirmOptions {
+                title: "Delete database?",
+                destructive: true,
+            })
+        end
+        Async.sleep(5)
+        assertEq(mgr.count(), 1)
+        assert(confirm.cancelCurrent())
+        f.join()
+    end
+    isDismissedB = match resB with
+        kit.ConfirmResult.Confirmed then false
+        kit.ConfirmResult.Dismissed(_) then true
+    end
+    assert(isDismissedB)
+    assertEq(mgr.count(), 0)
+
+    -- C. Auto-dismisses cleanly on Async.scope fiber cancellation AND Async.timeout!
+    Async.scope do
+        f = Async.spawn do
+            _ = askConfirm(confirm.ConfirmOptions { title: "Will cancel", destructive: true })
+            ()
+        end
+        Async.sleep(5)
+        assertEq(mgr.count(), 1)
+        f.cancel()
+    end
+    assertEq(mgr.count(), 0)
+    assert(confirm.activeConfirmId().isNone())
+
+    _ = Async.timeout(15) do
+        _ = askConfirm(confirm.ConfirmOptions { title: "Will timeout" })
+        1
+    end
+    assertEq(mgr.count(), 0)
+end
+
+-- ============================================================================
+-- 9. Drawer
+-- ============================================================================
+
+test("9. Drawer: edges, snap points, Handle stepping, DragState swipe velocity dismiss, openAsync & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    dr: drawer.DrawerController<String, String> = drawer.drawerController {
+        id: "places-drawer",
+        edge: drawer.DrawerEdge.Bottom,
+        snapPoints: [0.25, 0.5, 1.0],
+        defaultSnap: Some(0.5),
+        swipeDismissDistancePx: 120.0,
+        swipeVelocityThreshold: 0.5,
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        drawer.Root {
+            controller: Some(dr),
+            children: do |drScope|
+                use handle drScope
+                drawer.Trigger { id: "dr-trig", children: do Ui.emitText("Find Places") end }
+                drawer.Backdrop {}
+                drawer.Content {
+                    children: do
+                        drawer.Handle { id: "dr-handle", ariaLabel: "Resize drawer" }
+                        drawer.Title { children: do Ui.emitText("Nearby") end }
+                        drawer.Description { children: do Ui.emitText("Drag or press handle.") end }
+                        drawer.Close { id: "dr-close", children: do Ui.emitText("Done") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    assert(session.clickByLabel("Find Places"))
+    assert(dr.isOpen())
+    assertEq(dr.activeSnap(), 0.5)
+    session.assertAria("places-drawer-content", "data-side", "bottom")
+    session.assertAria("places-drawer-content", "data-presentation", "sheet")
+    session.assertAria("places-drawer-content", "data-starting-style", "")
+    _ = session.flushFrames()
+    assertEq(dr.core.presence.phase.get(), bt.PresencePhase.Open)
+
+    -- Handle click cycles 0.5 -> 1.0 -> 0.25; keyboard ArrowUp/End/Home steps snap points
+    assert(session.clickByLabel("Resize drawer"))
+    assertEq(dr.activeSnap(), 1.0)
+    assert(session.clickByLabel("Resize drawer"))
+    assertEq(dr.activeSnap(), 0.25)
+    assert(session.focusById("dr-handle"))
+    assert(session.pressKey("ArrowUp"))
+    assertEq(dr.activeSnap(), 0.5)
+    assert(session.pressKey("End"))
+    assertEq(dr.activeSnap(), 1.0)
+    assert(session.pressKey("Home"))
+    assertEq(dr.activeSnap(), 0.25)
+
+    -- AgentBridge snapTo
+    assert(session.act([{ ref: "places-drawer", action: "snapTo", args: ["0.5"] }]).ok)
+    assertEq(dr.activeSnap(), 0.5)
+
+    -- Gentle drag settles to snap point (does NOT dismiss)
+    assert(dr.core.beginDrag(100.0, 300.0, 0.0))
+    _ = dr.core.updateDrag(100.0, 340.0, 500.0)
+    dismissedSlow = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.timer
+        dr.core.endDrag(100.0, 350.0, 1000.0)
+    end)
+    assert(not dismissedSlow)
+    assert(dr.isOpen())
+
+    -- Fast downward fling (velocity >= 0.5 px/ms) triggers SwipeDismiss!
+    assert(dr.core.beginDrag(100.0, 300.0, 0.0))
+    _ = dr.core.updateDrag(100.0, 360.0, 40.0)
+    dismissedFast = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.timer
+        dr.core.endDrag(100.0, 420.0, 80.0)
+    end)
+    assert(dismissedFast)
+    assert(not dr.isOpen())
+    session.assertFocused("dr-trig")
+
+    -- openAsync resolves & cancels cleanly
+    drAsync: drawer.DrawerController<String, String> = drawer.drawerController {
+        id: "dr-async",
+        edge: drawer.DrawerEdge.Right,
+    }
+    _ = Async.timeout(15) do
+        _ = drAsync.openAsync(Some("filters"))
+        1
+    end
+    assert(not drAsync.isOpen())
+end
+
+-- ============================================================================
+-- 10. Popover
+-- ============================================================================
+
+test("10. Popover: non-modal, DetachedTrigger payload, PositionSolver flip, Auto->Sheet, openAsync & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    pop: popover.PopoverController<String, Bool> = popover.popoverController {
+        id: "row-pop",
+        side: bt.Side.Bottom,
+        align: bt.Align.Start,
+        sideOffset: 6.0,
+        collisionPadding: 8.0,
+        presentation: bt.Presentation.Auto,
+    }
+
+    -- Place trig-b near bottom edge of 1280x720 viewport so PositionSolver flips Bottom -> Top!
+    session.setRect("trig-a", bt.Rect { left: 40.0, top: 60.0, width: 100.0, height: 32.0 })
+    session.setRect("trig-b", bt.Rect { left: 40.0, top: 660.0, width: 100.0, height: 32.0 })
+
+    session.mount(do |hUi|
+        use handle hUi
+        popover.DetachedTrigger {
+            id: "trig-a",
+            controller: pop,
+            payload: Some("row-alpha"),
+            children: do Ui.emitText("Edit Alpha") end,
+        }
+        popover.DetachedTrigger {
+            id: "trig-b",
+            controller: pop,
+            payload: Some("row-beta"),
+            children: do Ui.emitText("Edit Beta") end,
+        }
+        popover.Root {
+            controller: Some(pop),
+            children: do |pScope|
+                use handle pScope
+                popover.Content {
+                    children: do
+                        popover.Arrow { testId: "pop-arrow" }
+                        popover.Title { children: do Ui.emitText("Row Editor") end }
+                        popover.Description { children: do Ui.emitText("Update fields.") end }
+                        popover.Close { id: "pop-close", children: do Ui.emitText("Done") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Click DetachedTrigger A -> opens non-modally on Bottom with payload "row-alpha"
+    assert(session.clickByLabel("Edit Alpha"))
+    assert(pop.isOpen())
+    assertEq(pop.payload.get(), Some("row-alpha"))
+    assert(not session.isInertOutside("row-pop"))
+    session.assertAria("row-pop-content", "role", "dialog")
+    session.assertAria("row-pop-content", "data-side", "bottom")
+    session.assertAria("pop-arrow", "data-side", "bottom")
+    session.assertAria("row-pop-content", "data-presentation", "popup")
+
+    -- Click DetachedTrigger B -> switches payload to "row-beta" and flips to Top near viewport bottom!
+    assert(session.clickByLabel("Edit Beta"))
+    assert(pop.isOpen())
+    assertEq(pop.payload.get(), Some("row-beta"))
+    session.assertAria("row-pop-content", "data-side", "top")
+    session.assertAria("pop-arrow", "data-side", "top")
+
+    -- Escape closes and restores focus to active trigger B
+    assert(session.pressKey("Escape"))
+    assert(not pop.isOpen())
+    session.assertFocused("trig-b")
+
+    -- Adaptive Presentation Auto -> Sheet on small touch viewport
+    session.setMedia(false, true, false, "light", false)
+    session.setViewport(390.0, 844.0)
+    assert(session.act([{ ref: "row-pop", action: "open" }]).ok)
+    assertEq(pop.core.resolvedPresentation, bt.Presentation.Sheet)
+    session.assertAria("row-pop-content", "data-presentation", "sheet")
+    assert(session.act([{ ref: "row-pop", action: "close" }]).ok)
+    assert(not pop.isOpen())
+end
+
+-- ============================================================================
+-- 11. HoverCard
+-- ============================================================================
+
+test("11. HoverCard: TimerHost openDelayMs/closeDelayMs, re-enter timer cancel, never steals focus & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    linkNavs = Ref.new(0)
+    hc: hoverCard.HoverCardController<String> = hoverCard.hoverCardController {
+        id: "profile-hc",
+        openDelayMs: 400,
+        closeDelayMs: 200,
+        label: "Profile card",
+    }
+
+    session.mount(do |hUi|
+        use handle hUi
+        button.Root { id: "outside-btn", children: do Ui.emitText("Outside") end }
+        hoverCard.Root {
+            controller: Some(hc),
+            children: do |hcScope|
+                use handle hcScope
+                hoverCard.Trigger {
+                    id: "hc-link",
+                    href: "https://example.com/hollis",
+                    onClick: Some(do linkNavs.set(linkNavs.get() + 1) end),
+                    children: do Ui.emitText("@hollis") end,
+                }
+                hoverCard.Content {
+                    children: do
+                        hoverCard.Arrow { testId: "hc-arrow" }
+                        Ui.emitText("Hollis Grant")
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Focus starts on outside button; hovering link must NEVER move focus!
+    assert(session.focusById("outside-btn"))
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        hc.pointerEnterTrigger()
+    end)
+    _ = session.advanceMs(350)
+    assert(not hc.isOpen())
+    _ = session.advanceMs(50)
+    assert(hc.isOpen())
+    session.assertFocused("outside-btn")
+
+    -- Pointer leaves trigger -> closeDelayMs=200 starts; pointer enters content at 100ms -> cancels close!
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        hc.pointerLeaveTrigger()
+    end)
+    _ = session.advanceMs(100)
+    assert(hc.isOpen())
+    hc.pointerEnterContent()
+    _ = session.advanceMs(500)
+    assert(hc.isOpen())
+
+    -- Pointer leaves content -> closes after 200ms
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        hc.pointerLeaveContent()
+    end)
+    _ = session.advanceMs(150)
+    assert(hc.isOpen())
+    _ = session.advanceMs(50)
+    assert(not hc.isOpen())
+
+    -- Link click navigation stays intact; focus + Escape works without moving focus away from link
+    assert(session.clickByLabel("@hollis"))
+    assertEq(linkNavs.get(), 1)
+    assert(session.focusById("hc-link"))
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        hc.focusTrigger()
+    end)
+    _ = session.advanceMs(400)
+    assert(hc.isOpen())
+    session.assertFocused("hc-link")
+    assert(session.pressKey("Escape"))
+    assert(not hc.isOpen())
+    session.assertFocused("hc-link")
+
+    -- AgentBridge open & close
+    assert(session.act([{ ref: "profile-hc", action: "open" }]).ok)
+    assert(hc.isOpen())
+    assert(session.act([{ ref: "profile-hc", action: "close" }]).ok)
+    assert(not hc.isOpen())
+end
+
+-- ============================================================================
+-- 12. Tooltip & TooltipGroup
+-- ============================================================================
+
+test("12. Tooltip: role=tooltip, aria-describedby, TooltipGroup warmup/cooldown instant switch, Escape & AgentBridge") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    ttGrp = tooltip.tooltipGroupController {
+        id: "bar-tips",
+        openDelayMs: 400,
+        closeDelayMs: 0,
+        cooldownMs: 300,
+    }
+    ttA = tooltip.tooltipController { id: "tip-a", group: Some(ttGrp), label: "Bold" }
+    ttB = tooltip.tooltipController { id: "tip-b", group: Some(ttGrp), label: "Italic" }
+
+    session.mount(do |hUi|
+        use handle hUi
+        tooltip.Group {
+            controller: Some(ttGrp),
+            children: do |gScope|
+                use handle gScope
+                tooltip.Root {
+                    controller: Some(ttA),
+                    children: do |tScope|
+                        use handle tScope
+                        tooltip.Trigger { id: "btn-a", children: do Ui.emitText("B") end }
+                        tooltip.Content {
+                            children: do
+                                tooltip.Arrow { testId: "arr-a" }
+                                Ui.emitText("Bold")
+                            end,
+                        }
+                    end,
+                }
+                tooltip.Root {
+                    controller: Some(ttB),
+                    children: do |tScope|
+                        use handle tScope
+                        tooltip.Trigger { id: "btn-b", children: do Ui.emitText("I") end }
+                        tooltip.Content {
+                            children: do
+                                tooltip.Arrow { testId: "arr-b" }
+                                Ui.emitText("Italic")
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- aria-describedby wired on triggers
+    session.assertAria("btn-a", "aria-describedby", "tip-a-content")
+    session.assertAria("btn-b", "aria-describedby", "tip-b-content")
+
+    -- Hover A: waits full openDelayMs=400 (cold group)
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        ttA.pointerEnterTrigger()
+    end)
+    _ = session.advanceMs(350)
+    assert(not ttA.isOpen())
+    _ = session.advanceMs(50)
+    assert(ttA.isOpen())
+    assert(not ttA.isInstant())
+    assert(ttGrp.isWarm())
+    session.rerender()
+    session.assertAria("tip-a-content", "role", "tooltip")
+
+    -- Move from A to B while warm: closes A and opens B INSTANTLY (0ms delay, data-instant)!
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        ttA.pointerLeaveTrigger()
+        ttB.pointerEnterTrigger()
+    end)
+    assert(not ttA.isOpen())
+    assert(ttB.isOpen())
+    assert(ttB.isInstant())
+    session.rerender()
+    session.assertAria("tip-b-content", "data-instant", "")
+
+    -- Leave B -> cooldown starts (300ms); wait past cooldown -> group becomes cold again!
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        ttB.pointerLeaveTrigger()
+    end)
+    assert(not ttB.isOpen())
+    assert(ttGrp.isWarm())
+    _ = session.advanceMs(300)
+    assert(not ttGrp.isWarm())
+
+    -- Hover A again when cold -> requires full 400ms delay again
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        ttA.pointerEnterTrigger()
+    end)
+    _ = session.advanceMs(200)
+    assert(not ttA.isOpen())
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        ttA.pointerLeaveTrigger()
+    end)
+
+    -- Keyboard focus opens immediately without stealing focus; Escape closes immediately
+    assert(session.focusById("btn-a"))
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        ttA.focusTrigger()
+    end)
+    assert(ttA.isOpen())
+    session.assertFocused("btn-a")
+    assert(session.pressKey("Escape"))
+    assert(not ttA.isOpen())
+    session.assertFocused("btn-a")
+
+    -- AgentBridge open & close
+    assert(session.act([{ ref: "tip-b", action: "open" }]).ok)
+    assert(ttB.isOpen())
+    assert(session.act([{ ref: "tip-b", action: "close" }]).ok)
+    assert(not ttB.isOpen())
+end
+
+-- ============================================================================
+-- 13. Extended Edge-Case Parity Tests across Batch 1 Primitives
+-- ============================================================================
+
+test("13a. Slider vertical & RTL + Rating readOnly/deselectable/cancel + Popover Anchor/openAsync") do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do session.dispose() end
+
+    -- Vertical slider + single-thumb FieldScope wiring
+    vSlider = slider.sliderController {
+        id: "bass-slider",
+        orientation: bt.Orientation.Vertical,
+        min: 0.0,
+        max: 10.0,
+        step: 1.0,
+        defaultValue: [4.0],
+    }
+    rtlSlider = slider.sliderController {
+        id: "rtl-slider",
+        orientation: bt.Orientation.Horizontal,
+        dir: bt.Direction.Rtl,
+        min: 0.0,
+        max: 100.0,
+        step: 10.0,
+        defaultValue: [50.0],
+    }
+    -- ReadOnly fractional rating (4.2) & cancel-guarded rating
+    roRating = rating.ratingController {
+        id: "avg-rating",
+        max: 5,
+        readOnly: true,
+        defaultValue: Some(4.2),
+        label: "Rated 4.2 out of 5",
+    }
+    blockRat = Ref.new(true)
+    guardRating = rating.ratingController {
+        id: "guard-rating",
+        max: 5,
+        deselectable: true,
+        defaultValue: Some(3.0),
+        onValueChange: Some(do |_n: Option<Float>, d: bt.ChangeDetails<String>|
+            if blockRat.get() then d.cancel() end
+        end),
+    }
+
+    -- Popover with explicit Anchor & openAsync
+    popAsync: popover.PopoverController<String, String> = popover.popoverController {
+        id: "anchor-pop",
+        side: bt.Side.Bottom,
+        align: bt.Align.Start,
+    }
+    session.setRect("custom-anchor", bt.Rect { left: 100.0, top: 680.0, width: 200.0, height: 24.0 })
+
+    session.mount(do |hUi|
+        use handle hUi
+        field.Root {
+            id: "f-bass",
+            children: do |fScope|
+                use handle fScope
+                field.Label { children: do Ui.emitText("Bass") end }
+                slider.Root {
+                    controller: Some(vSlider),
+                    children: do |sScope|
+                        use handle sScope
+                        slider.Track {
+                            children: do
+                                slider.Range {}
+                                slider.Thumb { index: 0 }
+                            end,
+                        }
+                    end,
+                }
+            end,
+        }
+        slider.Root {
+            controller: Some(rtlSlider),
+            children: do |sScope|
+                use handle sScope
+                slider.Track {
+                    children: do
+                        slider.Range {}
+                        slider.Thumb { id: "rtl-thumb", index: 0, ariaLabel: "RTL level" }
+                    end,
+                }
+            end,
+        }
+        rating.Root {
+            controller: Some(roRating),
+            ariaLabel: "Rated 4.2 out of 5",
+            children: do |rScope|
+                use handle rScope
+                for star in [1.0, 2.0, 3.0, 4.0, 5.0] do
+                    rating.Item { value: star, children: do Ui.emitText("*") end }
+                end
+            end,
+        }
+        rating.Root {
+            controller: Some(guardRating),
+            ariaLabel: "Guarded rating",
+            children: do |rScope|
+                use handle rScope
+                for star in [1.0, 2.0, 3.0, 4.0, 5.0] do
+                    rating.Item { value: star, children: do Ui.emitText("*") end }
+                end
+            end,
+        }
+        popover.Root {
+            controller: Some(popAsync),
+            children: do |pScope|
+                use handle pScope
+                popover.Anchor { id: "custom-anchor", children: do Ui.emitText("Anchor box") end }
+                popover.Trigger { id: "ap-trig", children: do Ui.emitText("Open Anchored") end }
+                popover.Content {
+                    children: do
+                        popover.Title { children: do Ui.emitText("Anchored") end }
+                        popover.Close { id: "ap-close", children: do Ui.emitText("Close") end }
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Vertical slider FieldScope auto-wiring & drag (bottom=min, top=max)
+    session.assertAria("f-bass-control", "aria-labelledby", "f-bass-label")
+    session.assertAria("f-bass-control", "aria-orientation", "vertical")
+    vRect = bt.Rect { left: 0.0, top: 0.0, width: 20.0, height: 100.0 }
+    assertEq(vSlider.valueFromPoint(10.0, 20.0, vRect), 8.0)
+
+    -- RTL slider: ArrowLeft INCREASES value (50 -> 60), ArrowRight DECREASES (60 -> 50)
+    assert(session.focusById("rtl-thumb"))
+    assert(session.pressKey("ArrowLeft"))
+    assertEq(rtlSlider.valueAt(0), 60.0)
+    assert(session.pressKey("ArrowRight"))
+    assertEq(rtlSlider.valueAt(0), 50.0)
+
+    -- ReadOnly rating: role="img", fractional starFill, blocks agent edits
+    session.assertAria("avg-rating", "role", "img")
+    assert((roRating.starFill(5) - 0.2).abs() < 0.001)
+    assert(not session.act([{ ref: "avg-rating", action: "setValue", args: ["1"] }]).ok)
+
+    -- Guarded rating: details.cancel() blocks click-to-clear; once unblocked, clicking 3 clears it
+    assert(session.clickByLabel("guard-rating-star-3"))
+    assertEq(guardRating.value(), Some(3.0))
+    blockRat.set(false)
+    assert(session.clickByLabel("guard-rating-star-3"))
+    assertEq(guardRating.value(), None)
+
+    -- Popover Anchor flips near bottom edge (top=680 -> Top), and openAsync resolves cleanly
+    assert(session.clickByLabel("Open Anchored"))
+    session.assertAria("anchor-pop-content", "data-side", "top")
+    assert(session.clickByLabel("Close"))
+    assert(not popAsync.isOpen())
+
+    popOutcome = Async.scope do
+        f = Async.spawn do popAsync.openAsync(Some("edit-1")) end
+        Async.sleep(5)
+        assert(popAsync.isOpen())
+        _ = session.withHosts(do |h|
+            use handle h.focus, h.overlay, h.timer
+            popAsync.resolve("saved")
+        end)
+        f.join()
+    end
+    savedVal = match popOutcome with
+        popover.PopoverOutcome.Resolved(v) then v
+        popover.PopoverOutcome.Dismissed(_) then ""
+    end
+    assertEq(savedVal, "saved")
+end
+
+test("13b. Confirm Host UI + Drawer non-dismissible + AlertDialog agent cancel + Tooltip flip") do
+    kit.resetKitIds()
+    mgr = overlays.createOverlayManager()
+    session = testing.createSessionWithToasts(mgr.toasts)
+    defer do session.dispose() end
+
+    svc = confirm.createConfirmService(mgr)
+    lockedDrawer: drawer.DrawerController<String, Bool> = drawer.drawerController {
+        id: "locked-drawer",
+        edge: drawer.DrawerEdge.Left,
+        dismissible: false,
+    }
+    topTip = tooltip.tooltipController {
+        id: "edge-tip",
+        side: bt.Side.Top,
+        openDelayMs: Some(0),
+        label: "Top edge hint",
+    }
+    -- Trigger right at top edge (top=4) -> Tooltip Top flips to Bottom!
+    session.setRect("edge-tip-btn", bt.Rect { left: 100.0, top: 4.0, width: 80.0, height: 28.0 })
+
+    session.mount(do |hUi|
+        use handle hUi
+        confirm.Host { service: svc }
+        drawer.Root {
+            controller: Some(lockedDrawer),
+            children: do |dScope|
+                use handle dScope
+                drawer.Trigger { id: "ld-trig", children: do Ui.emitText("Open Locked") end }
+                drawer.Backdrop {}
+                drawer.Content {
+                    children: do
+                        drawer.Title { children: do Ui.emitText("Locked Sheet") end }
+                        drawer.Close { id: "ld-close", children: do Ui.emitText("Dismiss") end }
+                    end,
+                }
+            end,
+        }
+        tooltip.Root {
+            controller: Some(topTip),
+            children: do |tScope|
+                use handle tScope
+                tooltip.Trigger { id: "edge-tip-btn", children: do Ui.emitText("Info") end }
+                tooltip.Content {
+                    children: do
+                        tooltip.Arrow { testId: "edge-tip-arr" }
+                        Ui.emitText("Flipped hint")
+                    end,
+                }
+            end,
+        }
+    end)
+
+    -- Confirm.Host renders AlertDialog parts with data-destructive and resolves on click!
+    confirmRes = Async.scope do
+        f = Async.spawn do
+            svc.ask(confirm.ConfirmOptions {
+                title: "Wipe cache?",
+                description: "Cached artifacts will be rebuilt.",
+                confirmLabel: "Wipe Now",
+                cancelLabel: "Keep Cache",
+                destructive: true,
+            })
+        end
+        Async.sleep(5)
+        session.rerender()
+        session.assertAria("Wipe Now", "data-destructive", "")
+        assert(session.clickByLabel("Wipe Now"))
+        f.join()
+    end
+    wasConfirmed = match confirmRes with
+        kit.ConfirmResult.Confirmed then true
+        kit.ConfirmResult.Dismissed(_) then false
+    end
+    assert(wasConfirmed)
+    assertEq(mgr.count(), 0)
+
+    -- Non-dismissible Left drawer blocks Escape, Backdrop, Swipe, and Agent close; Close button closes it!
+    assert(session.clickByLabel("Open Locked"))
+    assert(lockedDrawer.isOpen())
+    session.assertAria("locked-drawer-content", "data-side", "left")
+    _ = session.pressKey("Escape")
+    assert(lockedDrawer.isOpen())
+    _ = session.clickBySlot("drawer-backdrop")
+    assert(lockedDrawer.isOpen())
+    assert(not session.act([{ ref: "locked-drawer", action: "close" }]).ok)
+    assert(lockedDrawer.isOpen())
+    assert(lockedDrawer.core.beginDrag(200.0, 100.0, 0.0))
+    _ = lockedDrawer.core.updateDrag(20.0, 100.0, 30.0)
+    swiped = session.withHosts(do |h|
+        use handle h.focus, h.overlay, h.timer
+        lockedDrawer.core.endDrag(0.0, 100.0, 50.0)
+    end)
+    assert(not swiped)
+    assert(lockedDrawer.isOpen())
+    assert(session.clickByLabel("Dismiss"))
+    assert(not lockedDrawer.isOpen())
+
+    -- Tooltip at top viewport edge flips Top -> Bottom!
+    session.withHosts(do |h|
+        use handle h.overlay, h.timer
+        topTip.pointerEnterTrigger()
+    end)
+    assert(topTip.isOpen())
+    session.rerender()
+    session.assertAria("edge-tip-content", "data-side", "bottom")
+    session.assertAria("edge-tip-arr", "data-side", "bottom")
+end

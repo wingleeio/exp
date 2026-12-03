@@ -241,7 +241,10 @@ lower_type :: proc(lc: ^Lower_Ctx, raw_ty: base.Type_Id, depth: u32 = 0) -> base
 }
 
 @(private = "file")
-lower_fn_type_abi :: proc(lc: ^Lower_Ctx, fd: Fn_Type_Desc) -> core_ir.Abi_Mode {
+lower_fn_type_abi :: proc(
+	lc: ^Lower_Ctx,
+	fd: Fn_Type_Desc,
+) -> (core_ir.Abi_Mode, core_ir.Effect_Flags) {
 	s := lc.s
 	fl: core_ir.Effect_Flags = {}
 	es: Dyn_Buf(Row_Entry)
@@ -262,7 +265,7 @@ lower_fn_type_abi :: proc(lc: ^Lower_Ctx, fd: Fn_Type_Desc) -> core_ir.Abi_Mode 
 	if row_has_fail_flag(s, fd.error_row) {
 		fl += {.Fail}
 	}
-	return core_ir.compute_abi_mode(fl)
+	return core_ir.compute_abi_mode(fl), fl
 }
 
 @(private = "file")
@@ -377,18 +380,19 @@ lower_opaque_extern_type :: proc(lc: ^Lower_Ctx, ty: base.Type_Id, depth: u32) -
 	if len(args) == 0 || td.tparams_len == 0 {
 		return lc.type_def_to_core[td_id]
 	}
-	has_concrete := false
+	is_identity_poly := len(args) == int(td.tparams_len)
 	cargs: Dyn_Buf(base.Type_Id)
 	buf_init(&cargs, u32(len(args)))
 	defer buf_destroy(&cargs, lc.scratch)
-	for a in args {
+	for a, ai in args {
 		ct := lower_type(lc, a, depth + 1)
 		_, _ = buf_push(&cargs, lc.scratch, ct)
-		if lc.b.types_table.items[u32(ct)].kind != .Poly_Var {
-			has_concrete = true
+		ctd := lc.b.types_table.items[u32(ct)]
+		if ctd.kind != .Poly_Var || ctd.poly_var_index != u16(ai) {
+			is_identity_poly = false
 		}
 	}
-	if !has_concrete {
+	if is_identity_poly {
 		return lc.type_def_to_core[td_id]
 	}
 	csl := buf_slice(&cargs)
@@ -442,18 +446,19 @@ lower_variant_type :: proc(lc: ^Lower_Ctx, ty: base.Type_Id, depth: u32) -> base
 	if len(args) == 0 || td.tparams_len == 0 {
 		return lc.type_def_to_core[td_id]
 	}
-	has_concrete := false
+	is_identity_poly := len(args) == int(td.tparams_len)
 	cargs: Dyn_Buf(base.Type_Id)
 	buf_init(&cargs, u32(len(args)))
 	defer buf_destroy(&cargs, lc.scratch)
-	for a in args {
+	for a, ai in args {
 		ct := lower_type(lc, a, depth + 1)
 		_, _ = buf_push(&cargs, lc.scratch, ct)
-		if lc.b.types_table.items[u32(ct)].kind != .Poly_Var {
-			has_concrete = true
+		ctd := lc.b.types_table.items[u32(ct)]
+		if ctd.kind != .Poly_Var || ctd.poly_var_index != u16(ai) {
+			is_identity_poly = false
 		}
 	}
-	if !has_concrete {
+	if is_identity_poly {
 		return lc.type_def_to_core[td_id]
 	}
 	csl := buf_slice(&cargs)
@@ -531,10 +536,10 @@ lower_compound_type :: proc(
 		}
 		p_start, p_len, _ := core_ir.add_type_id_list(lc.b, buf_slice(&ps))
 		ret := lower_type(lc, fd.ret_type, depth + 1)
-		fn_abi := lower_fn_type_abi(lc, fd)
+		fn_abi, fn_effs := lower_fn_type_abi(lc, fd)
 		t, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
 			kind = .Fn, fn_params_start = p_start, fn_params_len = p_len, fn_ret = ret,
-			fn_abi_mode = fn_abi,
+			fn_effects = fn_effs, fn_abi_mode = fn_abi,
 		})
 		return t
 	case .Fiber:
@@ -593,7 +598,10 @@ lower_record_type :: proc(lc: ^Lower_Ctx, ty: base.Type_Id, depth: u32) -> base.
 	start, fl, _ := core_ir.add_type_fields(lc.b, buf_slice(&fs))
 	tname := base.INVALID_STR
 	if s.tp.b.items[idx] != 0 {
-		tname = s.type_defs.items[s.tp.b.items[idx]].name
+		rtd := s.type_defs.items[s.tp.b.items[idx]]
+		if rtd.tparams_len == 0 {
+			tname = rtd.name
+		}
 	}
 	t, _ := core_ir.add_type(lc.b, core_ir.Core_Type_Desc{
 		kind = .Record, name = tname, fields_start = start, fields_len = fl,
@@ -1223,7 +1231,8 @@ populate_exports :: proc(lc: ^Lower_Ctx) {
 		fd := s.fn_defs.items[i]
 		if !fd.is_imported && fd.is_exported && !(.Macro in fd.attrs) {
 			_ = core_ir.add_export(lc.b, core_ir.Core_Export_Desc{
-				name = fd.name, kind = .Func, func_id = lc.fn_def_to_core[i], span = fd.span,
+				name = fd.name, kind = .Func, func_id = lc.fn_def_to_core[i],
+				js_export = fd.js_export, span = fd.span,
 			})
 		}
 	}
@@ -1231,7 +1240,8 @@ populate_exports :: proc(lc: ^Lower_Ctx) {
 		bd := s.bind_defs.items[i]
 		if !bd.is_imported && bd.is_exported {
 			_ = core_ir.add_export(lc.b, core_ir.Core_Export_Desc{
-				name = bd.name, kind = .Global, global_id = lc.bind_def_to_core[i], span = bd.span,
+				name = bd.name, kind = .Global, global_id = lc.bind_def_to_core[i],
+				js_export = bd.js_export, span = bd.span,
 			})
 		}
 	}

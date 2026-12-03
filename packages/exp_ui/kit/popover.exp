@@ -1,0 +1,1073 @@
+-- exp/ui/kit/popover: 100% portable Popover primitive with lexical PopoverScope,
+-- typed PopoverController<p, r> + openAsync(payload) with Async.onCancel auto-close,
+-- DetachedTrigger (shared popup across multiple triggers with typed payload),
+-- Anchor, PositionSolver (side/align/sideOffset/alignOffset/collisionPadding),
+-- adaptive Presentation (Auto -> Sheet), non-modal default with FocusScope,
+-- DismissController, PresenceMachine, Arrow, Title, Description, Close,
+-- and AgentBridge actions ("open", "close").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import bo = "../behaviors/overlay"
+import kit = "./common"
+
+export enum PopoverOutcome<r>
+    Resolved(value: r)
+    Dismissed(reason: bt.DismissReason)
+end
+
+export type PopoverConfig = {
+    id: String = ""
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    modal: Bool = false
+    dismissible: Bool = true
+    closeOnFocusOut: Bool = false
+    keepMounted: Bool = false
+    presentation: bt.Presentation = bt.Presentation.Auto
+    side: bt.Side = bt.Side.Bottom
+    align: bt.Align = bt.Align.Center
+    sideOffset: Float = 4.0
+    alignOffset: Float = 0.0
+    collisionPadding: Float = 8.0
+    arrowPadding: Float = 4.0
+    dir: bt.Direction = bt.Direction.Ltr
+    flip: Bool = true
+    shift: Bool = true
+    initialFocus: bt.InitialFocus = bt.InitialFocus.AutoFocus
+    finalFocus: bt.FinalFocus = bt.FinalFocus.RestoreFocus
+    autofocusId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+    label: String = ""
+}
+
+export struct PopoverCore
+    id: String
+    contentId: String
+    titleId: String
+    descriptionId: String
+    modal: Bool
+    mut dismissible: Bool
+    presentationPref: bt.Presentation
+    mut resolvedPresentation: bt.Presentation
+    mut placementCfg: bt.PlacementConfig
+    lastPlacement: ui.Signal<Option<bt.PlacementResult>>
+    openState: kit.ControlledBool
+    presence: bo.PresenceMachine
+    focusScope: bf.FocusScope
+    dismissCtrl: bo.DismissController
+    mut activeTriggerId: Option<String>
+    mut anchorId: Option<String>
+    mut titleText: String
+    mut ariaLabel: String
+    mut hasTitle: Bool
+    mut hasDescription: Bool
+    mut focusableIds: List<String>
+    mut pendingFocusSource: Option<bt.InputSource>
+    mut pendingOpenedByController: Bool
+    mut onCloseHook: Option<(bt.DismissReason) -> Unit>
+end
+
+export struct PopoverController<p, r>
+    core: PopoverCore
+    payload: ui.Signal<Option<p>>
+    mut pendingWaiter: Option<Channel<Bool>>
+    mut pendingOutcome: Option<PopoverOutcome<r>>
+end
+
+fn popAppendUnique(xs: List<String>, val: String) -> List<String>
+    for x in xs do
+        if x == val then
+            return xs
+        end
+    end
+    xs.push(val)
+end
+
+export fn popoverController<p, r>(cfg: PopoverConfig) -> PopoverController<p, r>
+    pid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("popover") end
+    cid = "{pid}-content"
+    tid = "{pid}-title"
+    descId = "{pid}-description"
+
+    openSt = kit.controlledBool(
+        cfg.defaultOpen,
+        cfg.open,
+        cfg.controlledOpen,
+        cfg.onOpenChange,
+    )
+    pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
+    fscope = bf.createFocusScope {
+        scopeId: pid,
+        contentId: cid,
+        triggerId: None,
+        parentReturnId: cfg.parentReturnId,
+        fallbackIds: cfg.fallbackIds,
+        autofocusId: cfg.autofocusId,
+        focusableIds: [],
+        modal: cfg.modal,
+        trapFocus: cfg.modal,
+        initialFocus: cfg.initialFocus,
+        finalFocus: cfg.finalFocus,
+    }
+    dctrl = bo.createDismissController(
+        cfg.dismissible,
+        do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
+        cfg.onDismissAttempt,
+    )
+    dctrl.setCloseOnFocusOut(cfg.closeOnFocusOut)
+
+    pCfg = bt.PlacementConfig {
+        side: cfg.side,
+        align: cfg.align,
+        sideOffset: cfg.sideOffset,
+        alignOffset: cfg.alignOffset,
+        collisionPadding: cfg.collisionPadding,
+        arrowPadding: cfg.arrowPadding,
+        dir: cfg.dir,
+        flip: cfg.flip,
+        shift: cfg.shift,
+    }
+
+    core = PopoverCore {
+        id: pid,
+        contentId: cid,
+        titleId: tid,
+        descriptionId: descId,
+        modal: cfg.modal,
+        dismissible: cfg.dismissible,
+        presentationPref: cfg.presentation,
+        resolvedPresentation: cfg.presentation,
+        placementCfg: pCfg,
+        lastPlacement: ui.signal(None),
+        openState: openSt,
+        presence: pres,
+        focusScope: fscope,
+        dismissCtrl: dctrl,
+        activeTriggerId: None,
+        anchorId: None,
+        titleText: cfg.label,
+        ariaLabel: "",
+        hasTitle: false,
+        hasDescription: false,
+        focusableIds: [],
+        pendingFocusSource: None,
+        pendingOpenedByController: false,
+        onCloseHook: None,
+    }
+
+    ctrl: PopoverController<p, r> = PopoverController {
+        core: core,
+        payload: ui.signal(None),
+        pendingWaiter: None,
+        pendingOutcome: None,
+    }
+
+    core.onCloseHook = Some(do |reason: bt.DismissReason|
+        if ctrl.pendingOutcome.isNone() then
+            ctrl.pendingOutcome = Some(PopoverOutcome.Dismissed(reason: reason))
+        end
+        match ctrl.pendingWaiter with
+            Some(ch) then
+                ctrl.pendingWaiter = None
+                ch.close()
+            None then ()
+        end
+    end)
+
+    ctrl
+end
+
+export fn PopoverCore.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn PopoverCore.peekOpen(self) -> Bool
+    self.openState.peek()
+end
+
+export fn PopoverCore.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn PopoverCore.setDismissible(self, v: Bool)
+    self.dismissible = v
+    self.dismissCtrl.setDismissible(v)
+end
+
+export fn PopoverCore.registerFocusable(self, fid: String)
+    if fid.len() == 0 then
+        return ()
+    end
+    self.focusableIds = popAppendUnique(self.focusableIds, fid)
+    self.focusScope.setFocusableIds(self.focusableIds)
+end
+
+export fn PopoverCore.registerTrigger(self, trigId: String)
+    if trigId.len() > 0 then
+        self.activeTriggerId = Some(trigId)
+        self.focusScope.setTriggerId(Some(trigId))
+    end
+end
+
+export fn PopoverCore.registerAnchor(self, aid: String)
+    if aid.len() > 0 then
+        self.anchorId = Some(aid)
+    end
+end
+
+export fn PopoverCore.recomputePosition(self) -> bt.PlacementResult ! {OverlayHost}
+    vp = OverlayHost.viewportSize()
+    targetId = match self.anchorId with
+        Some(a) then a
+        None then
+            match self.activeTriggerId with
+                Some(t) then t
+                None then ""
+            end
+    end
+    anchorRect = if targetId.len() > 0 then
+        match OverlayHost.measureRect(targetId) with
+            Some(r) then r
+            None then bt.Rect { left: 0.0, top: 0.0, width: 120.0, height: 36.0 }
+        end
+    else
+        bt.Rect { left: 0.0, top: 0.0, width: 120.0, height: 36.0 }
+    end
+    contentSz = match OverlayHost.measureRect(self.contentId) with
+        Some(r) then bt.Size { width: r.width, height: r.height }
+        None then bt.Size { width: 260.0, height: 180.0 }
+    end
+    placed = bo.solvePosition(anchorRect, contentSz, vp, self.placementCfg)
+    self.lastPlacement.setForce(Some(placed))
+    placed
+end
+
+export fn PopoverCore.openCore(
+    self,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    reason = if openedByController then
+        "programmatic"
+    else if source == bt.InputSource.Agent then
+        "agent"
+    else
+        "trigger-press"
+    end
+    alreadyOpen = self.openState.peek()
+    if not alreadyOpen then
+        if not self.openState.request(true, reason, source) then
+            return false
+        end
+    end
+    self.resolvedPresentation = bo.resolvePresentationFromHost(self.presentationPref)
+    _ = self.recomputePosition()
+    isModal = self.modal or self.resolvedPresentation == bt.Presentation.Sheet
+    OverlayHost.presentTopLayer(self.contentId, isModal)
+    self.presence.setOpen(true)
+    -- Note: if focus was on a trigger, move focus into the popover content on switch/open
+    activated = if self.focusableIds.len() > 0 then
+        self.focusScope.activateWithMode(source, openedByController)
+    else
+        false
+    end
+    if not activated then
+        self.pendingFocusSource = Some(source)
+        self.pendingOpenedByController = openedByController
+    else
+        self.pendingFocusSource = None
+    end
+    kit.notifyAgentEvent(self.id, "open", bt.presentationName(self.resolvedPresentation))
+    true
+end
+
+export fn PopoverCore.closeCore(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    if not self.dismissCtrl.attemptDismiss(reason, source) then
+        return false
+    end
+    if not self.openState.requestDismiss(false, reason, source) then
+        return false
+    end
+    self.presence.setOpen(false)
+    OverlayHost.dismissTopLayer(self.contentId)
+    _ = self.focusScope.deactivate(reason)
+    match self.onCloseHook with
+        Some(cb) then cb(reason)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+export fn PopoverCore.handleKeyDown(
+    self,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    if ev.key == "Tab" then
+        return self.focusScope.handleKeyDown(ev)
+    end
+    if ev.key == "Escape" then
+        if ev.isDefaultPrevented() then
+            return false
+        end
+        if self.closeCore(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+        return false
+    end
+    false
+end
+
+export fn PopoverCore.handleOutsidePress(
+    self,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.closeCore(bt.DismissReason.OutsidePress, source)
+end
+
+-- Typed PopoverController<p, r> methods
+export fn PopoverController.isOpen<p, r>(self) -> Bool
+    self.core.isOpen()
+end
+
+export fn PopoverController.isMounted<p, r>(self) -> Bool
+    self.core.isMounted()
+end
+
+export fn PopoverController.setDismissible<p, r>(self, v: Bool)
+    self.core.setDismissible(v)
+end
+
+export fn PopoverController.openWithSource<p, r>(
+    self,
+    payload: Option<p>,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    self.payload.setForce(payload)
+    self.core.openCore(source, openedByController)
+end
+
+export fn PopoverController.open<p, r>(
+    self,
+    payload: Option<p>,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    self.openWithSource(payload, bt.InputSource.Programmatic, true)
+end
+
+export fn PopoverController.dismissWithSource<p, r>(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.core.closeCore(reason, source)
+end
+
+export fn PopoverController.dismiss<p, r>(
+    self,
+    reason: bt.DismissReason,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+-- Module-level close helper (instance method `.close` is reserved for affine resources in EXP)
+export fn close<p, r>(
+    ctrl: PopoverController<p, r>,
+    reason: bt.DismissReason,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    ctrl.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+export fn PopoverController.resolve<p, r>(
+    self,
+    value: r,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    self.pendingOutcome = Some(PopoverOutcome.Resolved(value: value))
+    closed = self.core.closeCore(bt.DismissReason.ClosePress, bt.InputSource.Programmatic)
+    if not closed then
+        match self.pendingWaiter with
+            Some(ch) then
+                self.pendingWaiter = None
+                ch.close()
+            None then ()
+        end
+    end
+    closed
+end
+
+fn openPopoverWithActiveHosts<p, r>(
+    ctrl: PopoverController<p, r>,
+    payload: Option<p>,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeMediaHost()
+        kit.activeTimerHost()
+    end
+    ctrl.openWithSource(payload, source, openedByController)
+end
+
+fn openPopoverCoreWithActiveHosts(
+    core: PopoverCore,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeMediaHost()
+        kit.activeTimerHost()
+    end
+    core.openCore(source, openedByController)
+end
+
+fn closePopoverCoreWithActiveHosts(
+    core: PopoverCore,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.closeCore(reason, source)
+end
+
+fn handlePopoverKeyWithActiveHosts(core: PopoverCore, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.handleKeyDown(ev)
+end
+
+fn activatePopoverFocusWithActiveHosts(
+    core: PopoverCore,
+    source: bt.InputSource,
+    openedByController: Bool,
+) -> Bool
+    use handle kit.activeFocusHost()
+    core.focusScope.activateWithMode(source, openedByController)
+end
+
+export fn PopoverController.openAsync<p, r>(
+    self,
+    payload: Option<p>,
+) -> PopoverOutcome<r> ! {Async}
+    ch: Channel<Bool> = Channel.new()
+    self.pendingOutcome = None
+    self.pendingWaiter = Some(ch)
+    opened = openPopoverWithActiveHosts(self, payload, bt.InputSource.Programmatic, true)
+    if not opened then
+        self.pendingWaiter = None
+        return PopoverOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+    unsub = Async.onCancel do
+        if self.core.peekOpen() then
+            _ = closePopoverCoreWithActiveHosts(
+                self.core,
+                bt.DismissReason.Programmatic,
+                bt.InputSource.Programmatic,
+            )
+        end
+        self.pendingWaiter = None
+        ch.close()
+    end
+    defer do
+        unsub()
+        self.pendingWaiter = None
+    end
+    _ = ch.receive()
+    match self.pendingOutcome with
+        Some(out) then out
+        None then PopoverOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+end
+
+-- ============================================================================
+-- Lexical PopoverScope Effect & AgentBridge Integration
+-- ============================================================================
+
+export effect PopoverScope
+    core() -> PopoverCore
+end
+
+handler PopoverScopeHandler(core: PopoverCore): PopoverScope
+    fn core() => core
+end
+
+export fn scope<p, r>(ctrl: PopoverController<p, r>) -> Handler<PopoverScope>
+    PopoverScopeHandler(ctrl.core)
+end
+
+fn performPopoverAction(core: PopoverCore, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if req.action == "open" then
+        ok = openPopoverCoreWithActiveHosts(core, req.source, false)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("open")
+    end
+    if req.action == "close" then
+        if not core.peekOpen() then
+            return kit.agentOk("closed")
+        end
+        if not core.dismissible then
+            return kit.agentError("popover is not dismissible")
+        end
+        ok = closePopoverCoreWithActiveHosts(core, bt.DismissReason.Agent, req.source)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("closed")
+    end
+    kit.agentError("unknown popover action: {req.action}")
+end
+
+fn registerPopoverAgent(core: PopoverCore)
+    lbl = if core.titleText.len() > 0 then core.titleText else core.ariaLabel end
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: core.id,
+        component: "popover",
+        label: lbl,
+        role: "dialog",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            sideStr = match core.lastPlacement.peek() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(core.placementCfg.side)
+            end
+            alignStr = match core.lastPlacement.peek() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(core.placementCfg.align)
+            end
+            trigStr = match core.activeTriggerId with
+                Some(t) then t
+                None then ""
+            end
+            [
+                "open": if core.peekOpen() then "true" else "false" end,
+                "phase": bt.presencePhaseName(core.presence.phase.peek()),
+                "modal": if core.modal then "true" else "false" end,
+                "dismissible": if core.dismissible then "true" else "false" end,
+                "presentation": bt.presentationName(core.resolvedPresentation),
+                "side": sideStr,
+                "align": alignStr,
+                "activeTrigger": trigStr,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "open", description: "Open popover", paramNames: [] },
+            kit.ActionSpec { name: "close", description: "Close popover", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performPopoverAction(core, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Popover Parts: Root, Trigger, DetachedTrigger, Anchor, Content, Arrow,
+-- Title, Description, Close
+-- ============================================================================
+
+export type PopoverRootProps<p, r, c> = {
+    id: String = ""
+    controller: Option<PopoverController<p, r>> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    onDismissAttempt: Option<(bt.ChangeDetails<bt.DismissReason>) -> Unit> = None
+    modal: Bool = false
+    dismissible: Bool = true
+    closeOnFocusOut: Bool = false
+    keepMounted: Bool = false
+    presentation: bt.Presentation = bt.Presentation.Auto
+    side: bt.Side = bt.Side.Bottom
+    align: bt.Align = bt.Align.Center
+    sideOffset: Float = 4.0
+    alignOffset: Float = 0.0
+    collisionPadding: Float = 8.0
+    arrowPadding: Float = 4.0
+    dir: bt.Direction = bt.Direction.Ltr
+    flip: Bool = true
+    shift: Bool = true
+    initialFocus: bt.InitialFocus = bt.InitialFocus.AutoFocus
+    finalFocus: bt.FinalFocus = bt.FinalFocus.RestoreFocus
+    autofocusId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+    label: String = ""
+    children: (Handler<PopoverScope>) -> c ! e
+}
+
+export fn Root<p, r, c>(props: PopoverRootProps<p, r, c>) -> c ! {Ui | e}
+    ctrl: PopoverController<p, r> = match props.controller with
+        Some(existing) then existing
+        None then
+            popoverController {
+                id: props.id,
+                defaultOpen: props.defaultOpen,
+                open: props.open,
+                controlledOpen: props.controlledOpen,
+                onOpenChange: props.onOpenChange,
+                onDismissAttempt: props.onDismissAttempt,
+                modal: props.modal,
+                dismissible: props.dismissible,
+                closeOnFocusOut: props.closeOnFocusOut,
+                keepMounted: props.keepMounted,
+                presentation: props.presentation,
+                side: props.side,
+                align: props.align,
+                sideOffset: props.sideOffset,
+                alignOffset: props.alignOffset,
+                collisionPadding: props.collisionPadding,
+                arrowPadding: props.arrowPadding,
+                dir: props.dir,
+                flip: props.flip,
+                shift: props.shift,
+                initialFocus: props.initialFocus,
+                finalFocus: props.finalFocus,
+                autofocusId: props.autofocusId,
+                parentReturnId: props.parentReturnId,
+                fallbackIds: props.fallbackIds,
+                label: props.label,
+            }
+    end
+    scopeH = PopoverScopeHandler(ctrl.core)
+    res = props.children(scopeH)
+    registerPopoverAgent(ctrl.core)
+    res
+end
+
+export type TriggerProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, PopoverScope | e}
+    core = PopoverScope.core()
+    trigId = if props.id.len() > 0 then props.id else "{core.id}-trigger" end
+    if core.activeTriggerId.isNone() then
+        core.registerTrigger(trigId)
+    end
+    toggleTrig = do |source: bt.InputSource|
+        if props.disabled then
+            false
+        else if core.peekOpen() and core.activeTriggerId == Some(trigId) then
+            closePopoverCoreWithActiveHosts(core, bt.DismissReason.TriggerPress, source)
+        else
+            core.registerTrigger(trigId)
+            openPopoverCoreWithActiveHosts(core, source, false)
+        end
+    end
+    buildAttrs = do
+        isThisOpen = core.isOpen() and core.activeTriggerId == Some(trigId)
+        kit.PartAttrs {
+            tag: "button",
+            slot: "popover-trigger",
+            id: trigId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaControls: core.contentId,
+            ariaExpanded: Some(isThisOpen),
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            open: isThisOpen,
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = toggleTrig(bt.InputSource.Mouse)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                toggleTrig(bt.InputSource.Keyboard)
+            else if ev.key == "Escape" and core.peekOpen() then
+                handlePopoverKeyWithActiveHosts(core, ev)
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not props.disabled,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+-- Detached trigger with typed payload: allows many triggers anywhere to share ONE popover!
+export type DetachedTriggerProps<p, r, c> = {
+    id: String = ""
+    controller: PopoverController<p, r>
+    payload: Option<p> = None
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn DetachedTrigger<p, r, c>(props: DetachedTriggerProps<p, r, c>) -> c ! {Ui | e}
+    ctrl = props.controller
+    core = ctrl.core
+    trigId = if props.id.len() > 0 then props.id else kit.nextKitId("{core.id}-trigger") end
+
+    activate = do |source: bt.InputSource|
+        if props.disabled then
+            false
+        else if core.peekOpen() and core.activeTriggerId == Some(trigId) then
+            closePopoverCoreWithActiveHosts(core, bt.DismissReason.TriggerPress, source)
+        else
+            core.registerTrigger(trigId)
+            openPopoverWithActiveHosts(ctrl, props.payload, source, false)
+        end
+    end
+
+    buildAttrs = do
+        isThisOpen = core.isOpen() and core.activeTriggerId == Some(trigId)
+        kit.PartAttrs {
+            tag: "button",
+            slot: "popover-trigger",
+            id: trigId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaControls: core.contentId,
+            ariaExpanded: Some(isThisOpen),
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            open: isThisOpen,
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = activate(bt.InputSource.Mouse)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                activate(bt.InputSource.Keyboard)
+            else if ev.key == "Escape" and core.peekOpen() then
+                handlePopoverKeyWithActiveHosts(core, ev)
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not props.disabled,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type AnchorProps<c> = {
+    id: String = ""
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Anchor<c>(props: AnchorProps<c>) -> c ! {Ui, PopoverScope | e}
+    core = PopoverScope.core()
+    aid = if props.id.len() > 0 then props.id else "{core.id}-anchor" end
+    core.registerAnchor(aid)
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "popover-anchor",
+        id: aid,
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type ContentProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    side: Option<bt.Side> = None
+    align: Option<bt.Align> = None
+    sideOffset: Option<Float> = None
+    alignOffset: Option<Float> = None
+    collisionPadding: Option<Float> = None
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: ContentProps<c>) ! {Ui, PopoverScope | e}
+    core = PopoverScope.core()
+    if props.ariaLabel.len() > 0 then
+        core.ariaLabel = props.ariaLabel
+    end
+    effSide = match props.side with
+        Some(s) then s
+        None then core.placementCfg.side
+    end
+    effAlign = match props.align with
+        Some(a) then a
+        None then core.placementCfg.align
+    end
+    effSideOff = match props.sideOffset with
+        Some(v) then v
+        None then core.placementCfg.sideOffset
+    end
+    effAlignOff = match props.alignOffset with
+        Some(v) then v
+        None then core.placementCfg.alignOffset
+    end
+    effColPad = match props.collisionPadding with
+        Some(v) then v
+        None then core.placementCfg.collisionPadding
+    end
+    core.placementCfg = bt.PlacementConfig {
+        side: effSide,
+        align: effAlign,
+        sideOffset: effSideOff,
+        alignOffset: effAlignOff,
+        collisionPadding: effColPad,
+        arrowPadding: core.placementCfg.arrowPadding,
+        dir: core.placementCfg.dir,
+        flip: core.placementCfg.flip,
+        shift: core.placementCfg.shift,
+    }
+
+    if not core.isMounted() then
+        return ()
+    end
+
+    buildAttrs = do
+        sideStr = match core.lastPlacement.get() with
+            Some(p) then bt.sideName(p.side)
+            None then bt.sideName(core.placementCfg.side)
+        end
+        alignStr = match core.lastPlacement.get() with
+            Some(p) then bt.alignName(p.align)
+            None then bt.alignName(core.placementCfg.align)
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "popover-content",
+            id: core.contentId,
+            className: props.class,
+            role: "dialog",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: if core.hasTitle then core.titleId else "" end,
+            ariaDescribedBy: if core.hasDescription then core.descriptionId else "" end,
+            ariaModal: core.modal or core.resolvedPresentation == bt.Presentation.Sheet,
+            tabIndex: Some(-1),
+            open: core.isOpen(),
+            startingStyle: core.presence.isStartingStyle(),
+            endingStyle: core.presence.isEndingStyle(),
+            hidden: core.presence.isHidden(),
+            side: sideStr,
+            align: alignStr,
+            presentation: bt.presentationName(core.resolvedPresentation),
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handlePopoverKeyWithActiveHosts(core, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: "",
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
+        kit.withFocusableSink(
+            do |fid: String|
+                if fid != core.contentId then
+                    core.registerFocusable(fid)
+                end
+            end,
+            props.children,
+        )
+    end)
+    match core.pendingFocusSource with
+        Some(src) then
+            core.pendingFocusSource = None
+            _ = activatePopoverFocusWithActiveHosts(core, src, core.pendingOpenedByController)
+        None then ()
+    end
+    registerPopoverAgent(core)
+end
+
+export type ArrowProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Arrow(props: ArrowProps) ! {Ui, PopoverScope}
+    core = PopoverScope.core()
+    buildAttrs = do
+        sideStr = match core.lastPlacement.get() with
+            Some(p) then bt.sideName(p.side)
+            None then bt.sideName(core.placementCfg.side)
+        end
+        alignStr = match core.lastPlacement.get() with
+            Some(p) then bt.alignName(p.align)
+            None then bt.alignName(core.placementCfg.align)
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "popover-arrow",
+            className: props.class,
+            ariaHidden: true,
+            open: core.isOpen(),
+            side: sideStr,
+            align: alignStr,
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type TitleProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Title<c>(props: TitleProps<c>) -> c ! {Ui, PopoverScope | e}
+    core = PopoverScope.core()
+    core.hasTitle = true
+    attrs = kit.PartAttrs {
+        tag: "h2",
+        slot: "popover-title",
+        id: core.titleId,
+        className: props.class,
+        testId: props.testId,
+    }
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitPart(attrs, props.children) end,
+    )
+    if captured.get().len() > 0 then
+        core.titleText = captured.get().trim()
+    end
+    res
+end
+
+export type DescriptionProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Description<c>(props: DescriptionProps<c>) -> c ! {Ui, PopoverScope | e}
+    core = PopoverScope.core()
+    core.hasDescription = true
+    attrs = kit.PartAttrs {
+        tag: "p",
+        slot: "popover-description",
+        id: core.descriptionId,
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type CloseProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Close<c>(props: CloseProps<c>) -> c ! {Ui, PopoverScope | e}
+    core = PopoverScope.core()
+    cid = if props.id.len() > 0 then props.id else "{core.id}-close" end
+    if not props.disabled then
+        core.registerFocusable(cid)
+    end
+    attrs = kit.PartAttrs {
+        tag: "button",
+        slot: "popover-close",
+        id: cid,
+        className: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaDisabled: props.disabled,
+        tabIndex: if props.disabled then None else Some(0) end,
+        disabled: props.disabled,
+        testId: props.testId,
+        extraAttrs: [("type", "button")],
+    }
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = closePopoverCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                _ = closePopoverCoreWithActiveHosts(core, bt.DismissReason.ClosePress, bt.InputSource.Keyboard)
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: None,
+        focusable: not props.disabled,
+        scopeId: core.id,
+    }
+    kit.emitInteractivePart(attrs, cbs, props.children)
+end

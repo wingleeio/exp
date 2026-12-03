@@ -1,0 +1,132 @@
+-- bench_ui_kit.exp: Workload 4 — UI Kit Headless Dialog + Select Update Cycle
+-- Measures BOTH:
+--   1. `benchUiKitWorkload`: Dialog + Select using AetherBehaviorHost + per-cycle flushFrame()
+--      (true steady-state O(1) per-transition signal & controller cost, zero test-history log growth)
+--   2. `benchUiKitHeadlessUnflushed`: Dialog + Select using HeadlessBehaviorEnv (exposes the
+--      O(N^2) focusHistory + unflushed frames copy hotspot in packages/exp_ui/targets/headless.exp!)
+
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import bs = "exp/ui/behaviors/selection"
+import hl = "exp/ui/targets/headless"
+import ae = "exp/ui/targets/aether"
+import dialog = "exp/ui/kit/dialog"
+import select = "exp/ui/kit/select"
+
+export fn benchUiKitWorkload(cycles: Int) -> Int
+    host = ae.newAetherBehaviorHost(1280.0, 800.0)
+    host.registerResponder("bench-dlg-trigger")
+    host.registerResponder("bench-dlg-content")
+    host.registerResponder("bench-sel-trigger")
+    host.setLayoutBounds(
+        "bench-sel-trigger",
+        bt.Rect { left: 20.0, top: 40.0, width: 220.0, height: 36.0 },
+    )
+
+    use handle
+        ae.aetherFocusHost(host)
+        ae.aetherOverlayHost(host)
+        ae.aetherMediaHost(host)
+        ae.aetherTimerHost(host)
+    end
+
+    dlg: dialog.DialogController<String, Bool> = dialog.dialogController {
+        id: "bench-dlg",
+        modal: true,
+        dismissible: true,
+    }
+    opts = [
+        select.option("iad", "US East", false),
+        select.option("fra", "EU Central", false),
+        select.option("sin", "Asia Pacific", false),
+        select.option("lhr", "London", false),
+        select.option("nrt", "Tokyo", false),
+    ]
+    sel = select.selectController {
+        id: "bench-sel",
+        options: opts,
+        multiple: false,
+        defaultValue: ["iad"],
+    }
+
+    acc = 0
+    i = 0
+    while i < cycles do
+        _ = dlg.open(Some("create"))
+        _ = sel.open(bt.InputSource.Keyboard)
+        _ = sel.selection.moveNext()
+        _ = sel.selection.moveNext()
+        match sel.highlightedValue() with
+            Some(v) then
+                _ = sel.setValue(v, bt.InputSource.Keyboard)
+                acc = acc + v.len()
+            None then ()
+        end
+        _ = dialog.close(dlg, bt.DismissReason.ClosePress)
+        _ = host.flushFrame()
+        if not dlg.isOpen() then
+            acc = acc + 1
+        end
+        i = i + 1
+    end
+    acc
+end
+
+export fn benchUiKitHeadlessEnv(cycles: Int) -> Int
+    env = hl.newHeadlessEnv()
+    env.registerFocusable("bench-dlg-trigger")
+    env.registerFocusable("bench-dlg-content")
+    env.registerFocusable("bench-sel-trigger")
+    env.setRect(
+        "bench-sel-trigger",
+        bt.Rect { left: 20.0, top: 40.0, width: 220.0, height: 36.0 },
+    )
+
+    use handle
+        hl.headlessFocusHost(env)
+        hl.headlessOverlayHost(env)
+        hl.headlessMediaHost(env)
+        hl.headlessTimerHost(env)
+    end
+
+    dlg: dialog.DialogController<String, Bool> = dialog.dialogController {
+        id: "bench-dlg",
+        modal: true,
+        dismissible: true,
+    }
+    opts = [
+        select.option("iad", "US East", false),
+        select.option("fra", "EU Central", false),
+        select.option("sin", "Asia Pacific", false),
+        select.option("lhr", "London", false),
+        select.option("nrt", "Tokyo", false),
+    ]
+    sel = select.selectController {
+        id: "bench-sel",
+        options: opts,
+        multiple: false,
+        defaultValue: ["iad"],
+    }
+
+    acc = 0
+    i = 0
+    while i < cycles do
+        _ = dlg.open(Some("create"))
+        _ = sel.open(bt.InputSource.Keyboard)
+        _ = sel.selection.moveNext()
+        _ = sel.selection.moveNext()
+        match sel.highlightedValue() with
+            Some(v) then
+                _ = sel.setValue(v, bt.InputSource.Keyboard)
+                acc = acc + v.len()
+            None then ()
+        end
+        _ = dialog.close(dlg, bt.DismissReason.ClosePress)
+        _ = env.flushFrames()
+        if not dlg.isOpen() then
+            acc = acc + 1
+        end
+        i = i + 1
+    end
+    acc
+end

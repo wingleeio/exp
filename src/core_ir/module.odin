@@ -114,6 +114,7 @@ Core_Export_Desc :: struct {
 	func_id:   base.Func_Id,
 	global_id: Global_Id,
 	type_id:   base.Type_Id,
+	js_export: Js_Export_Meta,
 	span:      base.Byte_Span,
 }
 

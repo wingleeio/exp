@@ -16,6 +16,11 @@ Type_Def_Kind :: enum u8 {
 	Opaque_Extern,
 }
 
+Attr_Meta :: struct {
+	name:     base.Str_Id,
+	raw_args: base.Str_Id,
+}
+
 Field_Def :: struct {
 	name:         base.Str_Id,
 	sort_prefix:  u64,
@@ -24,6 +29,8 @@ Field_Def :: struct {
 	has_default:  bool,
 	is_opt_auto:  bool,
 	is_mut:       bool,
+	attrs_start:  u32,
+	attrs_len:    u16,
 }
 
 Ctor_Def :: struct {
@@ -62,6 +69,8 @@ Type_Def :: struct {
 	super_type:          Type_Def_Id,
 	extern_ts_name:      base.Str_Id,
 	core_type_id:        base.Type_Id,
+	attrs_start:         u32,
+	attrs_len:           u16,
 }
 
 Abil_Method_Def :: struct {
@@ -279,6 +288,7 @@ Fn_Attr_Flag :: enum u8 {
 	Inline_Blocks,
 	Extern,
 	Macro,
+	Js_Export,
 }
 
 Fn_Attr_Flags :: bit_set[Fn_Attr_Flag; u8]
@@ -325,6 +335,7 @@ Fn_Def :: struct {
 	core_fn_id:         base.Func_Id,
 	core_ext_id:        core_ir.Extern_Id,
 	ext_meta:           core_ir.Extern_Target_Meta,
+	js_export:          core_ir.Js_Export_Meta,
 	throws_sema_ty:     base.Type_Id,
 	throws_ctor_tag:    i32,
 	sig_hash:           [16]u8,
@@ -342,8 +353,10 @@ Bind_Def :: struct {
 	source_order:  u32,
 	is_exported:   bool,
 	is_imported:   bool,
+	is_deferred:   bool,
 	type_id:       base.Type_Id,
 	core_glob_id:  core_ir.Global_Id,
+	js_export:     core_ir.Js_Export_Meta,
 	sig_hash:      [16]u8,
 }
 
@@ -361,6 +374,12 @@ Imported_Module :: struct {
 	path:      string,
 	module_id: base.Module_Id,
 	sema_ctx:  ^Sema,
+}
+
+Imported_Type_Binding :: struct {
+	module_id: base.Module_Id,
+	name:      base.Str_Id,
+	type_def:  Type_Def_Id,
 }
 
 Local_Var_Desc :: struct {
@@ -680,6 +699,7 @@ Sema :: struct {
 	uc:               Unify_Ctx,
 	type_defs:        Dyn_Buf(Type_Def),
 	field_defs:       Dyn_Buf(Field_Def),
+	attr_metas:       Dyn_Buf(Attr_Meta),
 	ctor_defs:        Dyn_Buf(Ctor_Def),
 	tparam_syms:      Dyn_Buf(base.Str_Id),
 	abil_defs:        Dyn_Buf(Abil_Def),
@@ -717,8 +737,9 @@ Sema :: struct {
 	eff_spawn_id:     Eff_Def_Id,
 	fn_defs:          Dyn_Buf(Fn_Def),
 	macro_defs:       Dyn_Buf(Macro_Def),
-	bind_defs:        Dyn_Buf(Bind_Def),
-	imports:          Dyn_Buf(Import_Binding),
+	bind_defs:              Dyn_Buf(Bind_Def),
+	imports:                Dyn_Buf(Import_Binding),
+	imported_type_bindings: Dyn_Buf(Imported_Type_Binding),
 	top_exprs:        Dyn_Buf(base.Node_Id),
 	tests:            Dyn_Buf(Test_Call_Desc),
 	locals:           Dyn_Buf(Local_Var_Desc),
@@ -794,6 +815,7 @@ build_local_str_map :: proc(s: ^Sema) -> bool {
 
 @(private = "file")
 init_phase2_tables :: proc(s: ^Sema) -> bool {
+	buf_init(&s.attr_metas)
 	buf_init(&s.eff_op_params)
 	buf_init(&s.hdl_clauses)
 	buf_init(&s.hdl_target_args)
@@ -816,6 +838,7 @@ init_phase2_tables :: proc(s: ^Sema) -> bool {
 
 @(private = "file")
 destroy_phase2_tables :: proc(s: ^Sema, c: mem.Allocator) {
+	buf_destroy(&s.attr_metas, c)
 	buf_destroy(&s.eff_op_params, c)
 	buf_destroy(&s.hdl_clauses, c)
 	buf_destroy(&s.hdl_target_args, c)
@@ -959,6 +982,7 @@ init_sema_tables :: proc(s: ^Sema) -> bool {
 	buf_init(&s.macro_defs)
 	buf_init(&s.bind_defs)
 	buf_init(&s.imports)
+	buf_init(&s.imported_type_bindings)
 	buf_init(&s.top_exprs)
 	buf_init(&s.tests)
 	buf_init(&s.locals)
@@ -1164,6 +1188,7 @@ sema_destroy :: proc(s: ^Sema) {
 	buf_destroy(&s.macro_defs, c)
 	buf_destroy(&s.bind_defs, c)
 	buf_destroy(&s.imports, c)
+	buf_destroy(&s.imported_type_bindings, c)
 	buf_destroy(&s.top_exprs, c)
 	buf_destroy(&s.tests, c)
 	buf_destroy(&s.locals, c)

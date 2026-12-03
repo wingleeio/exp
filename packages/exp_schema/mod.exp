@@ -1,0 +1,1695 @@
+-- exp/schema: AOT-compiled bidirectional codecs, models, schema evolution,
+-- 5 explicit serialization policies, and live LSP literal/constraint validation.
+-- Pure EXP runtime + Odin Wasm32 compile-time macros (packages/exp_schema/macros).
+
+import j = "./json"
+
+-- ============================================================================
+-- Macro Declarations
+-- ============================================================================
+
+#macro(package: "./macros", entry: "schema_derive_codec", kind: "derive", targets: ["struct", "enum", "type"], phases: ["syntax"])
+export fn Codec()
+end
+
+#macro(package: "./macros", entry: "schema_model", kind: "attribute", targets: ["struct"], phases: ["syntax"])
+export fn model(variants: List<String>)
+end
+
+#macro(package: "./macros", entry: "schema_validate_module", kind: "validate_module", targets: ["module"], phases: ["validate"])
+export fn validateModule()
+end
+
+-- Per-field / per-type / per-ctor inert metadata attributes
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn minLen(n: Int)
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn maxLen(n: Int)
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn min(n: Int)
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn max(n: Int)
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn nonEmpty()
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn pattern(regex: String)
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn email()
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn uuidV4()
+end
+
+#macro(kind: "inert", targets: ["field", "ctor"])
+export fn rename(name: String)
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn alias(name: String)
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn only(variants: List<String>)
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn except(variants: List<String>)
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn generated(uuidV4: Bool, now: Bool)
+end
+
+#macro(kind: "inert", targets: ["ctor"])
+export fn httpStatus(code: Int)
+end
+
+#macro(kind: "inert", targets: ["struct", "enum", "type"])
+export fn version(n: Int)
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn secret()
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn allowPublicSecret()
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn preserve()
+end
+
+-- ============================================================================
+-- JSON Re-Exports & Constructors
+-- ============================================================================
+
+export type JsonVal = j.JsonVal
+
+export fn jNull() -> JsonVal
+    j.JsonVal.JNull
+end
+
+export fn jBool(v: Bool) -> JsonVal
+    j.JsonVal.JBool(v)
+end
+
+export fn jInt(v: Int) -> JsonVal
+    j.JsonVal.JInt(v)
+end
+
+export fn jNum(v: Float) -> JsonVal
+    j.JsonVal.JNum(v)
+end
+
+export fn jStr(v: String) -> JsonVal
+    j.JsonVal.JStr(v)
+end
+
+export fn jArr(items: List<JsonVal>) -> JsonVal
+    j.JsonVal.JArr(items)
+end
+
+export fn jObj(entries: List<(String, JsonVal)>) -> JsonVal
+    j.JsonVal.JObj(entries)
+end
+
+export fn escapeJsonStr(s: String) -> String
+    j.escapeJsonStr(s)
+end
+
+export fn encodeJsonStr(s: String) -> String
+    j.encodeJsonStr(s)
+end
+
+export fn stringifyJson(v: JsonVal) -> String
+    j.stringifyJson(v)
+end
+
+export fn jsonTypeName(v: JsonVal) -> String
+    j.jsonTypeName(v)
+end
+
+-- ============================================================================
+-- Structured SchemaError Path Trees
+-- ============================================================================
+
+export enum SchemaError
+    InvalidJson(offset: Int, message: String)
+    TypeMismatch(path: String, expected: String, actual: String)
+    MissingField(path: String, field: String)
+    UnknownField(path: String, field: String)
+    Refinement(path: String, rule: String, message: String)
+    Multiple(errors: List<SchemaError>)
+end
+
+export fn joinPath(base: String, seg: String) -> String
+    if base.isEmpty() then
+        seg
+    else if seg.startsWith("[") then
+        base ++ seg
+    else
+        base ++ "." ++ seg
+    end
+end
+
+fn flattenSchemaErrors(err: SchemaError, acc: List<SchemaError>) -> List<SchemaError>
+    match err with
+        SchemaError.Multiple(es) then
+            list = es
+            out = acc
+            for sub in list do
+                out = flattenSchemaErrors(sub, out)
+            end
+            out
+        other then acc.push(other)
+    end
+end
+
+export fn SchemaError.allErrors(self: SchemaError) -> List<SchemaError>
+    flattenSchemaErrors(self, [])
+end
+
+fn singleErrorKey(err: SchemaError) -> String
+    match err with
+        SchemaError.InvalidJson(_, _) then "$json"
+        SchemaError.TypeMismatch(p, _, _) then if p.len() == 0 then "$root" else p end
+        SchemaError.MissingField(p, f) then joinPath(p, f)
+        SchemaError.UnknownField(p, f) then joinPath(p, f)
+        SchemaError.Refinement(p, _, _) then if p.len() == 0 then "$root" else p end
+        SchemaError.Multiple(_) then "$root"
+    end
+end
+
+fn singleErrorMsg(err: SchemaError) -> String
+    match err with
+        SchemaError.InvalidJson(off, msg) then "invalid JSON at byte {off}: {msg}"
+        SchemaError.TypeMismatch(_, exp, act) then "expected {exp}, got {act}"
+        SchemaError.MissingField(_, f) then "missing required field '{f}'"
+        SchemaError.UnknownField(_, f) then "unknown field '{f}'"
+        SchemaError.Refinement(_, _, msg) then msg
+        SchemaError.Multiple(es) then "{es.len()} validation errors"
+    end
+end
+
+export fn SchemaError.fieldErrors(self: SchemaError) -> Map<String, String>
+    flat = self.allErrors()
+    out: Map<String, String> = [:]
+    for e in flat do
+        k = singleErrorKey(e)
+        msg = singleErrorMsg(e)
+        match out.get(k) with
+            None then out = out.set(k, msg)
+            Some(prev) then out = out.set(k, prev ++ "; " ++ msg)
+        end
+    end
+    out
+end
+
+export fn SchemaError.format(self: SchemaError) -> String
+    match self with
+        SchemaError.InvalidJson(off, msg) then "InvalidJson(byte {off}): {msg}"
+        SchemaError.TypeMismatch(p, exp, act) then
+            loc = if p.len() == 0 then "$" else p end
+            "{loc}: expected {exp}, got {act}"
+        SchemaError.MissingField(p, f) then
+            "{joinPath(p, f)}: missing required field"
+        SchemaError.UnknownField(p, f) then
+            "{joinPath(p, f)}: unknown field"
+        SchemaError.Refinement(p, rule, msg) then
+            loc = if p.len() == 0 then "$" else p end
+            "{loc} [{rule}]: {msg}"
+        SchemaError.Multiple(es) then
+            parts = es.map(e => e.format())
+            parts.join("\n")
+    end
+end
+
+export fn SchemaError.show(self: SchemaError) -> String
+    self.format()
+end
+
+export fn SchemaError.formatForLog(self: SchemaError) -> String
+    self.format()
+end
+
+export fn parseJson(input: String) -> JsonVal ! {Fail<SchemaError>}
+    handle
+        j.parseJsonRaw(input)
+    with
+        fail(j.JsonParseError.JsonSyntax(off, msg)) => fail(SchemaError.InvalidJson(off, msg))
+    end
+end
+
+-- ============================================================================
+-- DecodeOptions & UnknownFieldPolicy
+-- ============================================================================
+
+export enum UnknownFieldPolicy
+    Strip
+    Reject
+    Preserve
+end
+
+export struct DecodeOptions
+    unknownFields: UnknownFieldPolicy = UnknownFieldPolicy.Strip
+    coerceStrings: Bool = false
+end
+
+export fn defaultDecodeOptions() -> DecodeOptions
+    DecodeOptions { unknownFields: UnknownFieldPolicy.Strip, coerceStrings: false }
+end
+
+export fn strictDecodeOptions() -> DecodeOptions
+    DecodeOptions { unknownFields: UnknownFieldPolicy.Reject, coerceStrings: false }
+end
+
+export fn preserveDecodeOptions() -> DecodeOptions
+    DecodeOptions { unknownFields: UnknownFieldPolicy.Preserve, coerceStrings: false }
+end
+
+-- ============================================================================
+-- 5 Explicit Orthogonal Serialization Policies: Secret<t>
+--   1. Logging  : Show / Secret.show / formatForLog -> ALWAYS "[REDACTED]"
+--   2. Public   : statically omitted in Public/Json views & encodePublicJson
+--   3. Private  : Secret.exposePrivate / encodePrivateJson
+--   4. Database : Secret.exposeForDb / Secret.fromDb / exposeForDbWith / encodeDbJson
+--   5. Wire     : Secret.exposeForWire / Secret.fromWire / encodeWireJson
+-- ============================================================================
+
+export struct Secret<t>
+    secretPayload: t
+end
+
+export fn Secret.wrap<t>(v: t) -> Secret<t>
+    Secret { secretPayload: v }
+end
+
+-- Policy 1: Logging (ALWAYS redacted)
+export fn Secret.show<t>(self: Secret<t>) -> String
+    _ = self
+    "[REDACTED]"
+end
+
+export fn Secret.formatForLog<t>(self: Secret<t>) -> String
+    _ = self
+    "[REDACTED]"
+end
+
+export fn formatForLog<t>(v: Secret<t>) -> String
+    _ = v
+    "[REDACTED]"
+end
+
+-- Policy 3: Private (trusted internal service-to-service)
+export fn Secret.exposePrivate<t>(self: Secret<t>) -> t
+    self.secretPayload
+end
+
+export fn Secret.fromPrivate<t>(v: t) -> Secret<t>
+    Secret { secretPayload: v }
+end
+
+-- Policy 4: Database (persistence / ciphertext hook — NEVER "[REDACTED]")
+export fn Secret.exposeForDb<t>(self: Secret<t>) -> t
+    self.secretPayload
+end
+
+export fn Secret.fromDb<t>(v: t) -> Secret<t>
+    Secret { secretPayload: v }
+end
+
+export fn Secret.exposeForDbWith<t, c>(self: Secret<t>, encrypt: (t) -> c) -> c
+    encrypt(self.secretPayload)
+end
+
+export fn Secret.fromDbWith<t, c>(cipher: c, decrypt: (c) -> t) -> Secret<t>
+    Secret { secretPayload: decrypt(cipher) }
+end
+
+-- Policy 5: Wire (trusted wire boundaries, Authorization headers, signed RPCs)
+export fn Secret.exposeForWire<t>(self: Secret<t>) -> t
+    self.secretPayload
+end
+
+export fn Secret.fromWire<t>(v: t) -> Secret<t>
+    Secret { secretPayload: v }
+end
+
+-- ============================================================================
+-- First-Class Codec & StringCodec Structural Contracts
+-- ============================================================================
+
+export type Codec<t> = {
+    encodeJson: (t) -> String
+    decodeJson: (String) -> t ! {Fail<SchemaError>}
+    jsonSchema: () -> String
+}
+
+export type StringCodec<t> = {
+    encodeStr: (t) -> String
+    decodeStr: (String) -> t ! {Fail<SchemaError>}
+}
+
+-- ============================================================================
+-- Multi-Error Collection Helpers
+-- ============================================================================
+
+export enum DecodeStep<a>
+    OkVal(value: a)
+    ErrVal(err: SchemaError)
+end
+
+export fn tryDecode<a>(f: () -> a ! {Fail<SchemaError>}) -> DecodeStep<a>
+    handle
+        DecodeStep.OkVal(f())
+    with
+        fail(SchemaError.InvalidJson(o, m)) => DecodeStep.ErrVal(SchemaError.InvalidJson(o, m))
+        fail(SchemaError.TypeMismatch(p, e, a)) => DecodeStep.ErrVal(SchemaError.TypeMismatch(p, e, a))
+        fail(SchemaError.MissingField(p, fld)) => DecodeStep.ErrVal(SchemaError.MissingField(p, fld))
+        fail(SchemaError.UnknownField(p, fld)) => DecodeStep.ErrVal(SchemaError.UnknownField(p, fld))
+        fail(SchemaError.Refinement(p, r, m)) => DecodeStep.ErrVal(SchemaError.Refinement(p, r, m))
+        fail(SchemaError.Multiple(es)) => DecodeStep.ErrVal(SchemaError.Multiple(es))
+    end
+end
+
+export fn appendErr(errs: List<SchemaError>, e: SchemaError) -> List<SchemaError>
+    flattenSchemaErrors(e, errs)
+end
+
+export fn appendErrs(errs: List<SchemaError>, more: List<SchemaError>) -> List<SchemaError>
+    out = errs
+    for e in more do
+        out = flattenSchemaErrors(e, out)
+    end
+    out
+end
+
+export fn appendOptErr(errs: List<SchemaError>, opt: Option<SchemaError>) -> List<SchemaError>
+    match opt with
+        None then errs
+        Some(e) then flattenSchemaErrors(e, errs)
+    end
+end
+
+export fn failErrors(errs: List<SchemaError>) -> Never ! {Fail<SchemaError>}
+    if errs.len() == 1 then
+        fail(errs[0])
+    else
+        fail(SchemaError.Multiple(errs))
+    end
+end
+
+export fn raiseError(err: SchemaError) -> Never ! {Fail<SchemaError>}
+    fail(err)
+end
+
+-- ============================================================================
+-- Primitive JSON Encoders
+-- ============================================================================
+
+export fn encodeStr(v: String) -> String
+    j.encodeJsonStr(v)
+end
+
+export fn encodeInt(v: Int) -> String
+    show(v)
+end
+
+export fn encodeFloat(v: Float) -> String
+    show(v)
+end
+
+export fn encodeBool(v: Bool) -> String
+    if v then "true" else "false" end
+end
+
+export fn encodeUnit(_v: Unit) -> String
+    "null"
+end
+
+export fn encodeJsonVal(v: JsonVal) -> String
+    j.stringifyJson(v)
+end
+
+export fn encodeOption<a>(v: Option<a>, enc: (a) -> String) -> String
+    match v with
+        None then "null"
+        Some(inner) then enc(inner)
+    end
+end
+
+export fn encodeList<a>(xs: List<a>, enc: (a) -> String) -> String
+    if xs.isEmpty() then
+        return "[]"
+    end
+    parts = xs.map(enc)
+    "[" ++ parts.join(",") ++ "]"
+end
+
+export fn encodeMap<a>(mp: Map<String, a>, enc: (a) -> String) -> String
+    if mp.isEmpty() then
+        return "\{\}"
+    end
+    parts: List<String> = []
+    for (k, v) in mp.entries() do
+        parts = parts.push(j.encodeJsonStr(k) ++ ":" ++ enc(v))
+    end
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+export fn encodeObjFields(parts: List<String>) -> String
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+export fn encodeExtraEntries(extra: Map<String, JsonVal>) -> List<String>
+    parts: List<String> = []
+    for (k, v) in extra.entries() do
+        parts = parts.push(j.encodeJsonStr(k) ++ ":" ++ j.stringifyJson(v))
+    end
+    parts
+end
+
+export fn appendJsonExtra(objJson: String, extra: Map<String, JsonVal>) -> String
+    if extra.isEmpty() then
+        return objJson
+    end
+    extraStr = encodeExtraEntries(extra).join(",")
+    if objJson == "\{\}" then
+        return "\{" ++ extraStr ++ "\}"
+    end
+    n = objJson.len()
+    if n >= 2 and objJson.endsWith("\}") then
+        return objJson.slice(0, n - 1) ++ "," ++ extraStr ++ "\}"
+    end
+    objJson
+end
+
+-- ============================================================================
+-- Primitive JSON Decoders
+-- ============================================================================
+
+export fn isNullVal(v: JsonVal) -> Bool
+    match v with
+        j.JsonVal.JNull then true
+        _ then false
+    end
+end
+
+export fn expectObj(raw: JsonVal, path: String) -> List<(String, JsonVal)> ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JObj(entries) then entries
+        other then fail(SchemaError.TypeMismatch(path, "object", j.jsonTypeName(other)))
+    end
+end
+
+export fn lookupField1(
+    entries: List<(String, JsonVal)>,
+    primary: String,
+) -> Option<JsonVal>
+    j.objLookup(entries, primary)
+end
+
+export fn lookupField2(
+    entries: List<(String, JsonVal)>,
+    primary: String,
+    alias1: String,
+) -> Option<JsonVal>
+    match j.objLookup(entries, primary) with
+        Some(v) then Some(v)
+        None then j.objLookup(entries, alias1)
+    end
+end
+
+export fn lookupField(
+    entries: List<(String, JsonVal)>,
+    primary: String,
+    aliases: List<String>,
+) -> Option<JsonVal>
+    match j.objLookup(entries, primary) with
+        Some(v) then return Some(v)
+        None then ()
+    end
+    for al in aliases do
+        match j.objLookup(entries, al) with
+            Some(v) then return Some(v)
+            None then ()
+        end
+    end
+    None
+end
+
+export fn isRejectUnknown(opts: DecodeOptions) -> Bool
+    match opts.unknownFields with
+        UnknownFieldPolicy.Reject then true
+        _ then false
+    end
+end
+
+export fn typeMismatchErr(raw: JsonVal, path: String, expected: String) -> SchemaError
+    SchemaError.TypeMismatch(path, expected, j.jsonTypeName(raw))
+end
+
+export fn asStr(raw: JsonVal) -> Option<String>
+    match raw with
+        j.JsonVal.JStr(s) then Some(s)
+        _ then None
+    end
+end
+
+export fn asInt(raw: JsonVal, opts: DecodeOptions) -> Option<Int>
+    match raw with
+        j.JsonVal.JInt(i) then Some(i)
+        j.JsonVal.JStr(s) if opts.coerceStrings then s.trim().toInt()
+        _ then None
+    end
+end
+
+export fn asFloat(raw: JsonVal, opts: DecodeOptions) -> Option<Float>
+    match raw with
+        j.JsonVal.JNum(f) then Some(f)
+        j.JsonVal.JInt(i) then Some(i.toFloat())
+        j.JsonVal.JStr(s) if opts.coerceStrings then s.trim().toFloat()
+        _ then None
+    end
+end
+
+export fn asBool(raw: JsonVal, opts: DecodeOptions) -> Option<Bool>
+    match raw with
+        j.JsonVal.JBool(b) then Some(b)
+        j.JsonVal.JStr(s) if opts.coerceStrings then
+            low = s.trim().toLower()
+            if low == "true" or low == "1" then
+                Some(true)
+            else if low == "false" or low == "0" then
+                Some(false)
+            else
+                None
+            end
+        _ then None
+    end
+end
+
+export fn collectUnknownFields(
+    entries: List<(String, JsonVal)>,
+    knownKeys: List<String>,
+    path: String,
+    opts: DecodeOptions,
+) -> List<SchemaError>
+    match opts.unknownFields with
+        UnknownFieldPolicy.Reject then
+            errs: List<SchemaError> = []
+            for entry in entries do
+                k = entry.0
+                if not knownKeys.contains(k) then
+                    errs = errs.push(SchemaError.UnknownField(path, k))
+                end
+            end
+            errs
+        UnknownFieldPolicy.Strip then []
+        UnknownFieldPolicy.Preserve then []
+    end
+end
+
+export fn extractPreservedFields(
+    entries: List<(String, JsonVal)>,
+    knownKeys: List<String>,
+) -> Map<String, JsonVal>
+    out: Map<String, JsonVal> = [:]
+    for entry in entries do
+        k = entry.0
+        if not knownKeys.contains(k) then
+            out = out.set(k, entry.1)
+        end
+    end
+    out
+end
+
+export fn decodeStr(raw: JsonVal, path: String, _opts: DecodeOptions) -> String ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JStr(s) then s
+        other then fail(SchemaError.TypeMismatch(path, "string", j.jsonTypeName(other)))
+    end
+end
+
+export fn decodeInt(raw: JsonVal, path: String, opts: DecodeOptions) -> Int ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JInt(i) then i
+        j.JsonVal.JStr(s) if opts.coerceStrings then decodeIntFromStr(s, path)
+        other then fail(SchemaError.TypeMismatch(path, "integer", j.jsonTypeName(other)))
+    end
+end
+
+export fn decodeFloat(raw: JsonVal, path: String, opts: DecodeOptions) -> Float ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JNum(f) then f
+        j.JsonVal.JInt(i) then i.toFloat()
+        j.JsonVal.JStr(s) if opts.coerceStrings then decodeFloatFromStr(s, path)
+        other then fail(SchemaError.TypeMismatch(path, "number", j.jsonTypeName(other)))
+    end
+end
+
+export fn decodeBool(raw: JsonVal, path: String, opts: DecodeOptions) -> Bool ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JBool(b) then b
+        j.JsonVal.JStr(s) if opts.coerceStrings then decodeBoolFromStr(s, path)
+        other then fail(SchemaError.TypeMismatch(path, "boolean", j.jsonTypeName(other)))
+    end
+end
+
+export fn decodeUnit(raw: JsonVal, path: String, _opts: DecodeOptions) -> Unit ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JNull then ()
+        other then fail(SchemaError.TypeMismatch(path, "null", j.jsonTypeName(other)))
+    end
+end
+
+export fn decodeJsonVal(raw: JsonVal, _path: String, _opts: DecodeOptions) -> JsonVal ! {Fail<SchemaError>}
+    raw
+end
+
+export fn decodeOption<a>(
+    raw: JsonVal,
+    path: String,
+    opts: DecodeOptions,
+    dec: (JsonVal, String, DecodeOptions) -> a ! {Fail<SchemaError>},
+) -> Option<a> ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JNull then None
+        other then Some(dec(other, path, opts))
+    end
+end
+
+export fn decodeList<a>(
+    raw: JsonVal,
+    path: String,
+    opts: DecodeOptions,
+    dec: (JsonVal, String, DecodeOptions) -> a ! {Fail<SchemaError>},
+) -> List<a> ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JArr(items) then
+            list = items
+            out: List<a> = []
+            errs: List<SchemaError> = []
+            idx = 0
+            for item in list do
+                ep = joinPath(path, "[{idx}]")
+                match tryDecode(=> dec(item, ep, opts)) with
+                    DecodeStep.OkVal(v) then out = out.push(v)
+                    DecodeStep.ErrVal(e) then errs = appendErr(errs, e)
+                end
+                idx = idx + 1
+            end
+            if errs.len() > 0 then
+                failErrors(errs)
+            end
+            out
+        other then fail(SchemaError.TypeMismatch(path, "array", j.jsonTypeName(other)))
+    end
+end
+
+export fn decodeMap<a>(
+    raw: JsonVal,
+    path: String,
+    opts: DecodeOptions,
+    dec: (JsonVal, String, DecodeOptions) -> a ! {Fail<SchemaError>},
+) -> Map<String, a> ! {Fail<SchemaError>}
+    match raw with
+        j.JsonVal.JObj(entries) then
+            list = entries
+            out: Map<String, a> = [:]
+            errs: List<SchemaError> = []
+            for entry in list do
+                k = entry.0
+                ep = joinPath(path, k)
+                match tryDecode(=> dec(entry.1, ep, opts)) with
+                    DecodeStep.OkVal(v) then out = out.set(k, v)
+                    DecodeStep.ErrVal(e) then errs = appendErr(errs, e)
+                end
+            end
+            if errs.len() > 0 then
+                failErrors(errs)
+            end
+            out
+        other then fail(SchemaError.TypeMismatch(path, "object", j.jsonTypeName(other)))
+    end
+end
+
+-- ============================================================================
+-- String-Tree Coercion Decoders (HTTP Path / Query / Header Maps)
+-- ============================================================================
+
+export fn lookupParam(
+    params: Map<String, String>,
+    primary: String,
+    aliases: List<String>,
+) -> Option<String>
+    match params.get(primary) with
+        Some(v) then return Some(v)
+        None then ()
+    end
+    for al in aliases do
+        match params.get(al) with
+            Some(v) then return Some(v)
+            None then ()
+        end
+    end
+    None
+end
+
+export fn decodeStrFromStr(s: String, _path: String) -> String ! {Fail<SchemaError>}
+    s
+end
+
+export fn decodeIntFromStr(s: String, path: String) -> Int ! {Fail<SchemaError>}
+    match s.trim().toInt() with
+        Some(i) then i
+        None then fail(SchemaError.TypeMismatch(path, "integer", "string"))
+    end
+end
+
+export fn decodeFloatFromStr(s: String, path: String) -> Float ! {Fail<SchemaError>}
+    match s.trim().toFloat() with
+        Some(f) then f
+        None then fail(SchemaError.TypeMismatch(path, "number", "string"))
+    end
+end
+
+export fn decodeBoolFromStr(s: String, path: String) -> Bool ! {Fail<SchemaError>}
+    low = s.trim().toLower()
+    if low == "true" or low == "1" then
+        true
+    else if low == "false" or low == "0" then
+        false
+    else
+        fail(SchemaError.TypeMismatch(path, "boolean", "string"))
+    end
+end
+
+export fn decodeListFromStr<a>(
+    s: String,
+    path: String,
+    dec: (String, String) -> a ! {Fail<SchemaError>},
+) -> List<a> ! {Fail<SchemaError>}
+    if s.trim().len() == 0 then
+        return []
+    end
+    rawParts = s.split(",")
+    out: List<a> = []
+    errs: List<SchemaError> = []
+    idx = 0
+    for part in rawParts do
+        ep = joinPath(path, "[{idx}]")
+        match tryDecode(=> dec(part.trim(), ep)) with
+            DecodeStep.OkVal(v) then out = out.push(v)
+            DecodeStep.ErrVal(e) then errs = appendErr(errs, e)
+        end
+        idx = idx + 1
+    end
+    if errs.len() > 0 then
+        failErrors(errs)
+    end
+    out
+end
+
+-- ============================================================================
+-- Pure EXP Regex Matcher (Matches Compile-Time Odin Matcher 1:1)
+-- Supports: ^ $ . [a-z0-9-] [^...] \d \D \w \W \s \S * + ? {m} {m,} {m,n} (...) |
+-- ============================================================================
+
+fn bAt(bs: Bytes, i: Int) -> Int
+    bs.get(i).unwrapOr(-1)
+end
+
+fn isAsciiDigit(b: Int) -> Bool
+    b >= 48 and b <= 57
+end
+
+fn isAsciiWord(b: Int) -> Bool
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+end
+
+fn isAsciiSpace(b: Int) -> Bool
+    b == 32 or b == 9 or b == 10 or b == 13 or b == 12
+end
+
+fn isAsciiHex(b: Int) -> Bool
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+end
+
+fn matchEscapeByte(esc: Int, ch: Int) -> Bool
+    if esc == 100 then
+        isAsciiDigit(ch)
+    else if esc == 68 then
+        not isAsciiDigit(ch)
+    else if esc == 119 then
+        isAsciiWord(ch)
+    else if esc == 87 then
+        not isAsciiWord(ch)
+    else if esc == 115 then
+        isAsciiSpace(ch)
+    else if esc == 83 then
+        not isAsciiSpace(ch)
+    else if esc == 110 then
+        ch == 10
+    else if esc == 114 then
+        ch == 13
+    else if esc == 116 then
+        ch == 9
+    else
+        ch == esc
+    end
+end
+
+-- Find closing ']' of character class starting after '['
+fn findClassEnd(pat: Bytes, start: Int, plen: Int) -> Int
+    i = start
+    if i < plen and bAt(pat, i) == 94 then
+        i = i + 1
+    end
+    if i < plen and bAt(pat, i) == 93 then
+        i = i + 1
+    end
+    while i < plen do
+        c = bAt(pat, i)
+        if c == 92 then
+            i = i + 2
+        else if c == 93 then
+            return i
+        else
+            i = i + 1
+        end
+    end
+    -1
+end
+
+fn matchCharClass(pat: Bytes, start: Int, endIdx: Int, ch: Int) -> Bool
+    i = start
+    neg = false
+    if i < endIdx and bAt(pat, i) == 94 then
+        neg = true
+        i = i + 1
+    end
+    matched = false
+    while i < endIdx do
+        c = bAt(pat, i)
+        if c == 92 and i + 1 < endIdx then
+            if matchEscapeByte(bAt(pat, i + 1), ch) then
+                matched = true
+            end
+            i = i + 2
+        else if i + 2 < endIdx and bAt(pat, i + 1) == 45 and bAt(pat, i + 2) != 93 then
+            lo = c
+            hi = bAt(pat, i + 2)
+            if ch >= lo and ch <= hi then
+                matched = true
+            end
+            i = i + 3
+        else
+            matched = matched or (ch == c)
+            i = i + 1
+        end
+    end
+    if neg then not matched else matched end
+end
+
+-- Find matching ')' for '(' at openIdx
+fn findGroupEnd(pat: Bytes, openIdx: Int, plen: Int) -> Int
+    depth = 1
+    i = openIdx + 1
+    inClass = false
+    while i < plen do
+        c = bAt(pat, i)
+        if c == 92 then
+            i = i + 2
+        else if inClass then
+            if c == 93 then
+                inClass = false
+            end
+            i = i + 1
+        else if c == 91 then
+            inClass = true
+            i = i + 1
+        else if c == 40 then
+            depth = depth + 1
+            i = i + 1
+        else if c == 41 then
+            depth = depth - 1
+            if depth == 0 then
+                return i
+            end
+            i = i + 1
+        else
+            i = i + 1
+        end
+    end
+    -1
+end
+
+-- Parse quantifier at qPos -> (minRep, maxRep (-1 = inf), nextPos)
+fn parseQuantifier(pat: Bytes, qPos: Int, plen: Int) -> (Int, Int, Int)
+    if qPos >= plen then
+        return (1, 1, qPos)
+    end
+    c = bAt(pat, qPos)
+    if c == 42 then
+        return (0, -1, qPos + 1)
+    else if c == 43 then
+        return (1, -1, qPos + 1)
+    else if c == 63 then
+        return (0, 1, qPos + 1)
+    else if c == 123 then
+        i = qPos + 1
+        if i >= plen or not isAsciiDigit(bAt(pat, i)) then
+            return (1, 1, qPos)
+        end
+        minV = 0
+        while i < plen and isAsciiDigit(bAt(pat, i)) do
+            minV = minV * 10 + (bAt(pat, i) - 48)
+            i = i + 1
+        end
+        if i < plen and bAt(pat, i) == 125 then
+            return (minV, minV, i + 1)
+        end
+        if i < plen and bAt(pat, i) == 44 then
+            i = i + 1
+            if i < plen and bAt(pat, i) == 125 then
+                return (minV, -1, i + 1)
+            end
+            if i < plen and isAsciiDigit(bAt(pat, i)) then
+                maxV = 0
+                while i < plen and isAsciiDigit(bAt(pat, i)) do
+                    maxV = maxV * 10 + (bAt(pat, i) - 48)
+                    i = i + 1
+                end
+                if i < plen and bAt(pat, i) == 125 then
+                    return (minV, maxV, i + 1)
+                end
+            end
+        end
+        return (1, 1, qPos)
+    else
+        return (1, 1, qPos)
+    end
+end
+
+-- Split top-level '|' branches in pat[pStart..pEnd)
+fn splitBranches(pat: Bytes, pStart: Int, pEnd: Int) -> List<(Int, Int)>
+    out: List<(Int, Int)> = []
+    curStart = pStart
+    depth = 0
+    inClass = false
+    i = pStart
+    while i < pEnd do
+        c = bAt(pat, i)
+        if c == 92 then
+            i = i + 2
+        else if inClass then
+            if c == 93 then
+                inClass = false
+            end
+            i = i + 1
+        else if c == 91 then
+            inClass = true
+            i = i + 1
+        else if c == 40 then
+            depth = depth + 1
+            i = i + 1
+        else if c == 41 then
+            depth = depth - 1
+            i = i + 1
+        else if c == 124 and depth == 0 then
+            out = out.push((curStart, i))
+            curStart = i + 1
+            i = i + 1
+        else
+            i = i + 1
+        end
+    end
+    out.push((curStart, pEnd))
+end
+
+struct RxBudget
+    mut steps: Int
+end
+
+fn matchSingleAtom(pat: Bytes, atomStart: Int, atomEnd: Int, ch: Int) -> Bool
+    c = bAt(pat, atomStart)
+    if c == 46 then
+        ch != 10
+    else if c == 92 and atomStart + 1 < atomEnd then
+        matchEscapeByte(bAt(pat, atomStart + 1), ch)
+    else if c == 91 then
+        matchCharClass(pat, atomStart + 1, atomEnd - 1, ch)
+    else
+        ch == c
+    end
+end
+
+fn matchBranches(
+    pat: Bytes,
+    pStart: Int,
+    pEnd: Int,
+    txt: Bytes,
+    tPos: Int,
+    tLen: Int,
+    restStart: Int,
+    restEnd: Int,
+    budget: RxBudget,
+) -> Bool
+    branches = splitBranches(pat, pStart, pEnd)
+    for br in branches do
+        if matchSeq(pat, br.0, br.1, txt, tPos, tLen, restStart, restEnd, budget) then
+            return true
+        end
+    end
+    false
+end
+
+fn matchGroupRep(
+    pat: Bytes,
+    gStart: Int,
+    gEnd: Int,
+    minR: Int,
+    maxR: Int,
+    count: Int,
+    txt: Bytes,
+    tPos: Int,
+    tLen: Int,
+    nextP: Int,
+    pEnd: Int,
+    restStart: Int,
+    restEnd: Int,
+    budget: RxBudget,
+) -> Bool
+    budget.steps = budget.steps + 1
+    if budget.steps > 20000 then
+        return false
+    end
+    if count >= minR then
+        if matchSeq(pat, nextP, pEnd, txt, tPos, tLen, restStart, restEnd, budget) then
+            return true
+        end
+    end
+    if maxR >= 0 and count >= maxR then
+        return false
+    end
+    -- Try matching one more repetition of group and advancing
+    endPositions = collectGroupMatches(pat, gStart, gEnd, txt, tPos, tLen, budget)
+    for ep in endPositions do
+        if ep == tPos and count >= minR then
+            continue
+        end
+        if matchGroupRep(pat, gStart, gEnd, minR, maxR, count + 1, txt, ep, tLen, nextP, pEnd, restStart, restEnd, budget) then
+            return true
+        end
+    end
+    false
+end
+
+fn collectGroupMatches(
+    pat: Bytes,
+    gStart: Int,
+    gEnd: Int,
+    txt: Bytes,
+    tPos: Int,
+    tLen: Int,
+    budget: RxBudget,
+) -> List<Int>
+    out: List<Int> = []
+    pos = tPos
+    while pos <= tLen do
+        if matchBranchesExact(pat, gStart, gEnd, txt, tPos, pos, budget) then
+            out = out.push(pos)
+        end
+        pos = pos + 1
+    end
+    out
+end
+
+fn matchBranchesExact(
+    pat: Bytes,
+    pStart: Int,
+    pEnd: Int,
+    txt: Bytes,
+    tPos: Int,
+    tLimit: Int,
+    budget: RxBudget,
+) -> Bool
+    branches = splitBranches(pat, pStart, pEnd)
+    for br in branches do
+        if matchSeqExact(pat, br.0, br.1, txt, tPos, tLimit, budget) then
+            return true
+        end
+    end
+    false
+end
+
+fn matchSeqExact(
+    pat: Bytes,
+    pPos: Int,
+    pEnd: Int,
+    txt: Bytes,
+    tPos: Int,
+    tLimit: Int,
+    budget: RxBudget,
+) -> Bool
+    budget.steps = budget.steps + 1
+    if budget.steps > 20000 then
+        return false
+    end
+    if pPos >= pEnd then
+        return tPos == tLimit
+    end
+    c = bAt(pat, pPos)
+    if c == 94 then
+        return tPos == 0 and matchSeqExact(pat, pPos + 1, pEnd, txt, tPos, tLimit, budget)
+    end
+    if c == 36 then
+        return tPos == tLimit and matchSeqExact(pat, pPos + 1, pEnd, txt, tPos, tLimit, budget)
+    end
+    atomStart = pPos
+    atomEnd = pPos + 1
+    isGroup = false
+    if c == 92 and pPos + 1 < pEnd then
+        atomEnd = pPos + 2
+    else if c == 91 then
+        ce = findClassEnd(pat, pPos + 1, pEnd)
+        if ce < 0 then
+            return false
+        end
+        atomEnd = ce + 1
+    else if c == 40 then
+        ge = findGroupEnd(pat, pPos, pEnd)
+        if ge < 0 then
+            return false
+        end
+        atomEnd = ge + 1
+        isGroup = true
+    end
+    (minR, maxR, nextP) = parseQuantifier(pat, atomEnd, pEnd)
+    if isGroup then
+        -- Non-repeating or repeating group inside exact match
+        gStart = atomStart + 1
+        gEnd = atomEnd - 1
+        return matchGroupExact(pat, gStart, gEnd, minR, maxR, 0, txt, tPos, tLimit, nextP, pEnd, budget)
+    end
+    -- Single-byte atom with quantifier [minR..maxR]
+    maxPossible = 0
+    while tPos + maxPossible < tLimit do
+        if maxR >= 0 and maxPossible >= maxR then
+            break
+        end
+        if matchSingleAtom(pat, atomStart, atomEnd, bAt(txt, tPos + maxPossible)) then
+            maxPossible = maxPossible + 1
+        else
+            break
+        end
+    end
+    k = maxPossible
+    while k >= minR do
+        if matchSeqExact(pat, nextP, pEnd, txt, tPos + k, tLimit, budget) then
+            return true
+        end
+        k = k - 1
+    end
+    false
+end
+
+fn matchGroupExact(
+    pat: Bytes,
+    gStart: Int,
+    gEnd: Int,
+    minR: Int,
+    maxR: Int,
+    count: Int,
+    txt: Bytes,
+    tPos: Int,
+    tLimit: Int,
+    nextP: Int,
+    pEnd: Int,
+    budget: RxBudget,
+) -> Bool
+    budget.steps = budget.steps + 1
+    if budget.steps > 20000 then
+        return false
+    end
+    if count >= minR then
+        if matchSeqExact(pat, nextP, pEnd, txt, tPos, tLimit, budget) then
+            return true
+        end
+    end
+    if maxR >= 0 and count >= maxR then
+        return false
+    end
+    pos = tPos
+    while pos <= tLimit do
+        if pos == tPos and count >= minR then
+            pos = pos + 1
+            continue
+        end
+        if matchBranchesExact(pat, gStart, gEnd, txt, tPos, pos, budget) then
+            if matchGroupExact(pat, gStart, gEnd, minR, maxR, count + 1, txt, pos, tLimit, nextP, pEnd, budget) then
+                return true
+            end
+        end
+        pos = pos + 1
+    end
+    false
+end
+
+fn matchSeq(
+    pat: Bytes,
+    pPos: Int,
+    pEnd: Int,
+    txt: Bytes,
+    tPos: Int,
+    tLen: Int,
+    restStart: Int,
+    restEnd: Int,
+    budget: RxBudget,
+) -> Bool
+    budget.steps = budget.steps + 1
+    if budget.steps > 20000 then
+        return false
+    end
+    if pPos >= pEnd then
+        if restStart < restEnd then
+            return matchSeq(pat, restStart, restEnd, txt, tPos, tLen, restEnd, restEnd, budget)
+        end
+        return true
+    end
+    c = bAt(pat, pPos)
+    if c == 94 then
+        return tPos == 0 and matchSeq(pat, pPos + 1, pEnd, txt, tPos, tLen, restStart, restEnd, budget)
+    end
+    if c == 36 then
+        return tPos == tLen and matchSeq(pat, pPos + 1, pEnd, txt, tPos, tLen, restStart, restEnd, budget)
+    end
+    atomStart = pPos
+    atomEnd = pPos + 1
+    isGroup = false
+    if c == 92 and pPos + 1 < pEnd then
+        atomEnd = pPos + 2
+    else if c == 91 then
+        ce = findClassEnd(pat, pPos + 1, pEnd)
+        if ce < 0 then
+            return false
+        end
+        atomEnd = ce + 1
+    else if c == 40 then
+        ge = findGroupEnd(pat, pPos, pEnd)
+        if ge < 0 then
+            return false
+        end
+        atomEnd = ge + 1
+        isGroup = true
+    end
+    (minR, maxR, nextP) = parseQuantifier(pat, atomEnd, pEnd)
+    if isGroup then
+        return matchGroupRep(pat, atomStart + 1, atomEnd - 1, minR, maxR, 0, txt, tPos, tLen, nextP, pEnd, restStart, restEnd, budget)
+    end
+    maxPossible = 0
+    while tPos + maxPossible < tLen do
+        if maxR >= 0 and maxPossible >= maxR then
+            break
+        end
+        if matchSingleAtom(pat, atomStart, atomEnd, bAt(txt, tPos + maxPossible)) then
+            maxPossible = maxPossible + 1
+        else
+            break
+        end
+    end
+    k = maxPossible
+    while k >= minR do
+        if matchSeq(pat, nextP, pEnd, txt, tPos + k, tLen, restStart, restEnd, budget) then
+            return true
+        end
+        k = k - 1
+    end
+    false
+end
+
+fn matchSlugChars(txt: Bytes, tLen: Int, minR: Int, maxR: Int) -> Bool
+    if tLen < minR or (maxR >= 0 and tLen > maxR) then
+        return false
+    end
+    i = 0
+    while i < tLen do
+        b = txt.get(i).unwrapOr(-1)
+        if not ((b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45) then
+            return false
+        end
+        i = i + 1
+    end
+    true
+end
+
+fn matchIdentDashChars(txt: Bytes, tLen: Int, minR: Int, maxR: Int) -> Bool
+    if tLen < minR or (maxR >= 0 and tLen > maxR) then
+        return false
+    end
+    i = 0
+    while i < tLen do
+        b = txt.get(i).unwrapOr(-1)
+        if not ((b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 45) then
+            return false
+        end
+        i = i + 1
+    end
+    true
+end
+
+fn matchDigitChars(txt: Bytes, tLen: Int, minR: Int, maxR: Int) -> Bool
+    if tLen < minR or (maxR >= 0 and tLen > maxR) then
+        return false
+    end
+    i = 0
+    while i < tLen do
+        b = txt.get(i).unwrapOr(-1)
+        if b < 48 or b > 57 then
+            return false
+        end
+        i = i + 1
+    end
+    true
+end
+
+fn matchWordChars(txt: Bytes, tLen: Int, minR: Int, maxR: Int) -> Bool
+    if tLen < minR or (maxR >= 0 and tLen > maxR) then
+        return false
+    end
+    i = 0
+    while i < tLen do
+        b = txt.get(i).unwrapOr(-1)
+        if not ((b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95) then
+            return false
+        end
+        i = i + 1
+    end
+    true
+end
+
+export fn regexMatch(pattern: String, input: String) -> Bool
+    txt = input.toBytes()
+    tLen = txt.len()
+    -- Fast paths for common slug/ID/digit validation patterns (zero pattern parsing or AST allocation).
+    if pattern == "^[a-z0-9-]\{3,40\}$" then
+        return matchSlugChars(txt, tLen, 3, 40)
+    else if pattern == "^[a-z0-9-]+$" then
+        return matchSlugChars(txt, tLen, 1, -1)
+    else if pattern == "^[a-zA-Z0-9_-]+$" then
+        return matchIdentDashChars(txt, tLen, 1, -1)
+    else if pattern == "^[0-9]+$" then
+        return matchDigitChars(txt, tLen, 1, -1)
+    else if pattern == "^[a-zA-Z0-9_]+$" then
+        return matchWordChars(txt, tLen, 1, -1)
+    end
+    pat = pattern.toBytes()
+    pLen = pat.len()
+    -- Fast path for any anchored single character-class pattern: ^[...]+$, ^[...]*$, ^[...]{m}$, ^[...]{m,n}$
+    if pLen >= 5 and pat.get(0).unwrapOr(-1) == 94 and pat.get(1).unwrapOr(-1) == 91 and pat.get(pLen - 1).unwrapOr(-1) == 36 then
+        ce = findClassEnd(pat, 2, pLen - 1)
+        if ce > 1 then
+            (minR, maxR, nextP) = parseQuantifier(pat, ce + 1, pLen - 1)
+            if nextP == pLen - 1 then
+                if tLen < minR or (maxR >= 0 and tLen > maxR) then
+                    return false
+                end
+                -- Inline common class fast-paths like ^[a-z0-9-]{m,n}$ or ^[0-9]{m,n}$
+                cLen = ce - 2
+                if cLen == 7 and
+                    pat.get(2).unwrapOr(-1) == 97 and pat.get(3).unwrapOr(-1) == 45 and pat.get(4).unwrapOr(-1) == 122 and
+                    pat.get(5).unwrapOr(-1) == 48 and pat.get(6).unwrapOr(-1) == 45 and pat.get(7).unwrapOr(-1) == 57 and
+                    pat.get(8).unwrapOr(-1) == 45
+                then
+                    return matchSlugChars(txt, tLen, minR, maxR)
+                else if cLen == 3 and
+                    pat.get(2).unwrapOr(-1) == 48 and pat.get(3).unwrapOr(-1) == 45 and pat.get(4).unwrapOr(-1) == 57
+                then
+                    return matchDigitChars(txt, tLen, minR, maxR)
+                end
+                k = 0
+                while k < tLen do
+                    if not matchCharClass(pat, 2, ce, txt.get(k).unwrapOr(-1)) then
+                        return false
+                    end
+                    k = k + 1
+                end
+                return true
+            end
+        end
+    end
+    budget = RxBudget { steps: 0 }
+    if pLen > 0 and pat.get(0).unwrapOr(-1) == 94 then
+        return matchBranches(pat, 0, pLen, txt, 0, tLen, pLen, pLen, budget)
+    end
+    start = 0
+    while start <= tLen do
+        if matchBranches(pat, 0, pLen, txt, start, tLen, pLen, pLen, budget) then
+            return true
+        end
+        start = start + 1
+    end
+    false
+end
+
+-- ============================================================================
+-- Refinement Validators (NEVER interpolate secret values in error messages!)
+-- ============================================================================
+
+export fn isValidEmail(s: String) -> Bool
+    bs = s.toBytes()
+    n = bs.len()
+    if n < 3 or n > 254 then
+        return false
+    end
+    atPos = -1
+    i = 0
+    while i < n do
+        c = bs.get(i).unwrapOr(-1)
+        if c <= 32 or c >= 127 then
+            return false
+        end
+        if c == 64 then
+            if atPos >= 0 then
+                return false
+            end
+            atPos = i
+        end
+        i = i + 1
+    end
+    if atPos <= 0 or atPos >= n - 3 then
+        return false
+    end
+    if bs.get(0).unwrapOr(-1) == 46 or bs.get(atPos - 1).unwrapOr(-1) == 46 then
+        return false
+    end
+    domStart = atPos + 1
+    if bs.get(domStart).unwrapOr(-1) == 46 or bs.get(n - 1).unwrapOr(-1) == 46 then
+        return false
+    end
+    hasDot = false
+    lastDot = -1
+    j = domStart
+    while j < n do
+        c = bs.get(j).unwrapOr(-1)
+        if c == 46 then
+            if j > domStart and bs.get(j - 1).unwrapOr(-1) == 46 then
+                return false
+            end
+            hasDot = true
+            lastDot = j
+        else if not (isAsciiWord(c) or c == 45) then
+            return false
+        end
+        j = j + 1
+    end
+    hasDot and (n - lastDot - 1) >= 2
+end
+
+export fn isValidUuidV4(s: String) -> Bool
+    bs = s.toBytes()
+    if bs.len() != 36 then
+        return false
+    end
+    if bs.get(8).unwrapOr(-1) != 45 or bs.get(13).unwrapOr(-1) != 45 or bs.get(18).unwrapOr(-1) != 45 or bs.get(23).unwrapOr(-1) != 45 then
+        return false
+    end
+    if bs.get(14).unwrapOr(-1) != 52 then
+        return false
+    end
+    c19 = bs.get(19).unwrapOr(-1)
+    if not (c19 == 56 or c19 == 57 or c19 == 97 or c19 == 98 or c19 == 65 or c19 == 66) then
+        return false
+    end
+    i = 0
+    while i < 36 do
+        if i != 8 and i != 13 and i != 14 and i != 18 and i != 19 and i != 23 then
+            c = bs.get(i).unwrapOr(-1)
+            if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)) then
+                return false
+            end
+        end
+        i = i + 1
+    end
+    true
+end
+
+export fn checkMinLen(val: String, n: Int, path: String) -> Option<SchemaError>
+    if val.lenChars() < n then
+        Some(SchemaError.Refinement(path, "minLen", "must be at least {n} characters"))
+    else
+        None
+    end
+end
+
+export fn checkMaxLen(val: String, n: Int, path: String) -> Option<SchemaError>
+    if val.lenChars() > n then
+        Some(SchemaError.Refinement(path, "maxLen", "must be at most {n} characters"))
+    else
+        None
+    end
+end
+
+export fn checkNonEmpty(val: String, path: String) -> Option<SchemaError>
+    if val.trim().isEmpty() then
+        Some(SchemaError.Refinement(path, "nonEmpty", "must not be empty"))
+    else
+        None
+    end
+end
+
+export fn checkMinInt(val: Int, n: Int, path: String) -> Option<SchemaError>
+    if val < n then
+        Some(SchemaError.Refinement(path, "min", "must be >= {n}"))
+    else
+        None
+    end
+end
+
+export fn checkMaxInt(val: Int, n: Int, path: String) -> Option<SchemaError>
+    if val > n then
+        Some(SchemaError.Refinement(path, "max", "must be <= {n}"))
+    else
+        None
+    end
+end
+
+export fn checkMinFloat(val: Float, n: Float, path: String) -> Option<SchemaError>
+    if val < n then
+        Some(SchemaError.Refinement(path, "min", "must be >= {n}"))
+    else
+        None
+    end
+end
+
+export fn checkMaxFloat(val: Float, n: Float, path: String) -> Option<SchemaError>
+    if val > n then
+        Some(SchemaError.Refinement(path, "max", "must be <= {n}"))
+    else
+        None
+    end
+end
+
+export fn checkPattern(val: String, pat: String, path: String) -> Option<SchemaError>
+    if not regexMatch(pat, val) then
+        Some(SchemaError.Refinement(path, "pattern", "does not match required pattern '{pat}'"))
+    else
+        None
+    end
+end
+
+export fn checkEmail(val: String, path: String) -> Option<SchemaError>
+    if not isValidEmail(val) then
+        Some(SchemaError.Refinement(path, "email", "must be a valid email address"))
+    else
+        None
+    end
+end
+
+export fn checkUuidV4(val: String, path: String) -> Option<SchemaError>
+    if not isValidUuidV4(val) then
+        Some(SchemaError.Refinement(path, "uuidV4", "must be a valid UUID v4"))
+    else
+        None
+    end
+end
+
+-- ============================================================================
+-- Built-In Primitive Codec & StringCodec Instances
+-- ============================================================================
+
+export fn stringCodec() -> Codec<String>
+    {
+        encodeJson: s => encodeStr(s),
+        decodeJson: raw => decodeStr(parseJson(raw), "", defaultDecodeOptions()),
+        jsonSchema: => "\{\"type\":\"string\"\}",
+    }
+end
+
+export fn intCodec() -> Codec<Int>
+    {
+        encodeJson: n => encodeInt(n),
+        decodeJson: raw => decodeInt(parseJson(raw), "", defaultDecodeOptions()),
+        jsonSchema: => "\{\"type\":\"integer\"\}",
+    }
+end
+
+export fn floatCodec() -> Codec<Float>
+    {
+        encodeJson: f => encodeFloat(f),
+        decodeJson: raw => decodeFloat(parseJson(raw), "", defaultDecodeOptions()),
+        jsonSchema: => "\{\"type\":\"number\"\}",
+    }
+end
+
+export fn boolCodec() -> Codec<Bool>
+    {
+        encodeJson: b => encodeBool(b),
+        decodeJson: raw => decodeBool(parseJson(raw), "", defaultDecodeOptions()),
+        jsonSchema: => "\{\"type\":\"boolean\"\}",
+    }
+end
+
+export fn stringStrCodec() -> StringCodec<String>
+    {
+        encodeStr: s => s,
+        decodeStr: s => decodeStrFromStr(s, ""),
+    }
+end
+
+export fn intStrCodec() -> StringCodec<Int>
+    {
+        encodeStr: n => show(n),
+        decodeStr: s => decodeIntFromStr(s, ""),
+    }
+end
+
+export fn floatStrCodec() -> StringCodec<Float>
+    {
+        encodeStr: f => show(f),
+        decodeStr: s => decodeFloatFromStr(s, ""),
+    }
+end
+
+export fn boolStrCodec() -> StringCodec<Bool>
+    {
+        encodeStr: b => if b then "true" else "false" end,
+        decodeStr: s => decodeBoolFromStr(s, ""),
+    }
+end

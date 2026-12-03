@@ -1,0 +1,7 @@
+[package]
+name = "fullstack_slice"
+version = "0.1.0"
+
+[macros.permissions."exp/runtime/workerd"]
+capabilities = ["read_files"]
+read_files = ["wrangler.jsonc"]

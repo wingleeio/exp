@@ -1,0 +1,96 @@
+-- Real Cloudflare Workers Durable Object compiled from EXP via #durable.export_class.
+-- Emits `import { DurableObject as $__ext_cls_1 } from "cloudflare:workers"`
+-- and `export class LedgerDO extends $__ext_cls_1 { ... }`, plus typed LedgerDOStub.
+
+import http = "exp/http"
+import durable = "exp/durable"
+
+struct LedgerDoState
+    ctx: durable.CfDurableObjectState
+    env: durable.CfEnv
+    ephemeralHits: Ref<Int>
+end
+
+fn ledgerInit(ctx: durable.CfDurableObjectState, env: durable.CfEnv) -> LedgerDoState
+    LedgerDoState {
+        ctx: ctx,
+        env: env,
+        ephemeralHits: Ref.new(0),
+    }
+end
+
+fn ledgerInvokeJson(state: LedgerDoState, method: String, payloadJson: String) -> String ! {Async}
+    state.ephemeralHits.set(state.ephemeralHits.get() + 1)
+    storage = state.ctx.storage
+    if method == "getBalance" then
+        bal = match storage.getStr("balance") with
+            Some(s) then
+                match s.toInt() with
+                    Some(n) then n
+                    None then 0
+                end
+            None then 0
+        end
+        durable.wrapRpcOk(show(bal))
+    else if method == "deposit" then
+        amtOpt = handle
+            Some(http.jsonDecodeInt(payloadJson))
+        with
+            fail(http.WireDecodeError.InvalidJson(_)) => None
+            fail(http.WireDecodeError.MissingField(_)) => None
+            fail(http.WireDecodeError.InvalidFormat(_)) => None
+            fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+        end
+        match amtOpt with
+            None then durable.wrapRpcErr("\{\"code\":\"invalid_amount\"\}")
+            Some(amt) then
+                if amt <= 0 then
+                    durable.wrapRpcErr("\{\"code\":\"non_positive_amount\"\}")
+                else
+                    cur = match storage.getStr("balance") with
+                        Some(s) then
+                            match s.toInt() with
+                                Some(n) then n
+                                None then 0
+                            end
+                        None then 0
+                    end
+                    nextBal = cur + amt
+                    storage.putStr("balance", show(nextBal))
+                    durable.wrapRpcOk(show(nextBal))
+                end
+        end
+    else
+        durable.wrapRpcErr("\{\"code\":\"unknown_method\"\}")
+    end
+end
+
+fn ledgerAlarm(state: LedgerDoState) -> Unit ! {Async}
+    storage = state.ctx.storage
+    storage.putStr("last_alarm_hits", show(state.ephemeralHits.get()))
+end
+
+#durable.export_class(name: "LedgerDO")
+export fn ledgerDoClass()
+    {
+        __init: ledgerInit,
+        invokeJson: ledgerInvokeJson,
+        alarm: ledgerAlarm,
+    }
+end
+
+-- Typed caller using the macro-generated LedgerDOStub with wire-safe error envelopes!
+export fn depositViaStub(
+    ns: durable.CfDurableObjectNamespace,
+    accountId: String,
+    amount: Int,
+) -> durable.RpcEnvelope<Int, String> ! {Async, Fail<http.TransportError>}
+    stub = LedgerDOStub.fromNamespace(ns, accountId)
+    stub.callJson(
+        "deposit",
+        amount,
+        http.intJsonCodec(),
+        http.intJsonCodec(),
+        http.rawJsonCodec(),
+    )
+end

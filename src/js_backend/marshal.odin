@@ -171,6 +171,9 @@ marshal_push_children :: proc(
 	case .Variant, .Error_Union:
 		return false, marshal_push_ctor_fields(mod, td, visited, stack, top)
 	case .Fn:
+		if td.fn_abi_mode != .Pure {
+			return true, true
+		}
 		if !marshal_push_ty(mod, visited, stack, top, td.fn_ret) {
 			return false, false
 		}

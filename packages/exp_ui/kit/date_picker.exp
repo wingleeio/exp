@@ -1,0 +1,758 @@
+-- exp/ui/kit/date_picker: 100% portable DatePicker primitive composing DateInput +
+-- Calendar + popup/sheet overlay (Presentation.Auto -> Sheet, PresenceMachine,
+-- DismissController, PositionSolver), Single & Range modes, lexical DatePickerScope,
+-- FieldScope/FormScope wiring, and AgentBridge actions ("open", "close", "setDate",
+-- "clear"). Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bo = "../behaviors/overlay"
+import kit = "./common"
+import field = "./field"
+import form = "./form"
+import di = "./date_input"
+import cal = "./calendar"
+import "./calendar"
+
+export type DatePickerConfig = {
+    id: String = ""
+    name: String = ""
+    mode: cal.CalendarMode = cal.CalendarMode.Single
+    order: di.DateOrder = di.DateOrder.Ymd
+    defaultDate: Option<di.CalendarDate> = None
+    date: Option<ui.Signal<Option<di.CalendarDate>>> = None
+    controlledDate: Option<() -> Option<di.CalendarDate>> = None
+    onDateChange: Option<(Option<di.CalendarDate>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultRange: cal.DateRange = cal.emptyRange()
+    range: Option<ui.Signal<cal.DateRange>> = None
+    onRangeChange: Option<(cal.DateRange, bt.ChangeDetails<String>) -> Unit> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    minDate: Option<di.CalendarDate> = None
+    maxDate: Option<di.CalendarDate> = None
+    today: Option<di.CalendarDate> = None
+    presentation: bt.Presentation = bt.Presentation.Auto
+    placement: bt.PlacementConfig = bt.defaultPlacementConfig()
+    disabled: Bool = false
+    readOnly: Bool = false
+    placeholder: String = "Select date"
+    label: String = ""
+}
+
+export struct DatePickerController
+    id: String
+    triggerId: String
+    contentId: String
+    inputId: String
+    name: String
+    mode: cal.CalendarMode
+    openState: kit.ControlledBool
+    dateInput: di.DateInputController
+    calendar: cal.CalendarController
+    presence: bo.PresenceMachine
+    dismissCtrl: bo.DismissController
+    presentationPref: bt.Presentation
+    mut resolvedPresentation: bt.Presentation
+    placementCfg: bt.PlacementConfig
+    lastPlacement: ui.Signal<Option<bt.PlacementResult>>
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    placeholder: String
+    mut label: String
+    mut form: Option<form.FormController>
+end
+
+export fn datePickerController(cfg: DatePickerConfig) -> DatePickerController
+    dpid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("date-picker") end
+    trigId = "{dpid}-trigger"
+    cid = "{dpid}-content"
+    inpId = "{dpid}-input"
+
+    openSt = kit.controlledBool(
+        cfg.defaultOpen,
+        cfg.open,
+        None,
+        cfg.onOpenChange,
+    )
+    dInp = di.dateInputController {
+        id: inpId,
+        name: cfg.name,
+        defaultValue: cfg.defaultDate,
+        value: cfg.date,
+        controlledValue: cfg.controlledDate,
+        onValueChange: cfg.onDateChange,
+        order: cfg.order,
+        minDate: cfg.minDate,
+        maxDate: cfg.maxDate,
+        disabled: cfg.disabled,
+        readOnly: cfg.readOnly,
+        label: cfg.label,
+    }
+    initSel = match cfg.defaultDate with
+        Some(d) then [d]
+        None then []
+    end
+    initY = match cfg.defaultDate with
+        Some(d) then d.year
+        None then
+            match cfg.today with
+                Some(td) then td.year
+                None then 2026
+            end
+    end
+    initM = match cfg.defaultDate with
+        Some(d) then d.month
+        None then
+            match cfg.today with
+                Some(td) then td.month
+                None then 1
+            end
+    end
+    calCtrl = cal.calendarController {
+        id: "{dpid}-calendar",
+        mode: cfg.mode,
+        defaultSelected: initSel,
+        defaultRange: cfg.defaultRange,
+        range: cfg.range,
+        onRangeChange: cfg.onRangeChange,
+        initialYear: initY,
+        initialMonth: initM,
+        today: cfg.today,
+        minDate: cfg.minDate,
+        maxDate: cfg.maxDate,
+        disabled: cfg.disabled,
+        label: cfg.label,
+    }
+    pres = bo.createPresence(cid, cfg.defaultOpen, false)
+    dctrl = bo.createDismissController(
+        true,
+        do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
+        None,
+    )
+
+    DatePickerController {
+        id: dpid,
+        triggerId: trigId,
+        contentId: cid,
+        inputId: inpId,
+        name: cfg.name,
+        mode: cfg.mode,
+        openState: openSt,
+        dateInput: dInp,
+        calendar: calCtrl,
+        presence: pres,
+        dismissCtrl: dctrl,
+        presentationPref: cfg.presentation,
+        resolvedPresentation: cfg.presentation,
+        placementCfg: cfg.placement,
+        lastPlacement: ui.signal(None),
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        placeholder: cfg.placeholder,
+        label: cfg.label,
+        form: None,
+    }
+end
+
+export fn DatePickerController.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn DatePickerController.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn DatePickerController.getDate(self) -> Option<di.CalendarDate>
+    self.dateInput.getDate()
+end
+
+export fn DatePickerController.selectedRange(self) -> cal.DateRange
+    self.calendar.selectedRange()
+end
+
+export fn DatePickerController.displayValue(self) -> String
+    match self.mode with
+        cal.CalendarMode.Range then
+            r = self.calendar.selectedRange()
+            match (r.start, r.endDate) with
+                (Some(s), Some(e)) then "{di.formatIsoDate(s)} - {di.formatIsoDate(e)}"
+                (Some(s), None) then "{di.formatIsoDate(s)} - ..."
+                _ then self.placeholder
+            end
+        _ then
+            match self.dateInput.getDate() with
+                Some(d) then di.formatIsoDate(d)
+                None then self.placeholder
+            end
+    end
+end
+
+export fn DatePickerController.open(
+    self,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if not self.openState.request(true, "open", source) then
+        return false
+    end
+    self.resolvedPresentation = bo.resolvePresentationFromHost(self.presentationPref)
+    vp = OverlayHost.viewportSize()
+    anchor = match OverlayHost.measureRect(self.triggerId) with
+        Some(r) then r
+        None then bt.Rect { left: 0.0, top: 0.0, width: 220.0, height: 36.0 }
+    end
+    placed = bo.solvePosition(anchor, bt.Size { width: 280.0, height: 300.0 }, vp, self.placementCfg)
+    self.lastPlacement.setForce(Some(placed))
+
+    isSheet = self.resolvedPresentation == bt.Presentation.Sheet
+    OverlayHost.presentTopLayer(self.contentId, isSheet)
+    self.presence.setOpen(true)
+    match self.dateInput.peekDate() with
+        Some(d) then _ = self.calendar.focusDate(d)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "open", bt.presentationName(self.resolvedPresentation))
+    true
+end
+
+export fn DatePickerController.dismiss(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    if not self.dismissCtrl.attemptDismiss(reason, source) then
+        return false
+    end
+    if not self.openState.requestDismiss(false, reason, source) then
+        return false
+    end
+    self.presence.setOpen(false)
+    OverlayHost.dismissTopLayer(self.contentId)
+    if reason != bt.DismissReason.FocusOut then
+        _ = FocusHost.focusById(self.triggerId)
+    end
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+-- Module-level close helper (instance `.close` is reserved for affine resources in EXP)
+export fn close(
+    ctrl: DatePickerController,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    ctrl.dismiss(reason, source)
+end
+
+export fn DatePickerController.setDate(
+    self,
+    next: Option<di.CalendarDate>,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if not self.dateInput.setDate(next, "set-date", source) then
+        return false
+    end
+    match next with
+        Some(d) then
+            _ = self.calendar.selectDate(d, source)
+        None then
+            _ = self.calendar.selectedState.request([], "clear", source)
+            _ = self.calendar.rangeState.request(cal.emptyRange(), "clear", source)
+    end
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                iso = match next with
+                    Some(d) then di.formatIsoDate(d)
+                    None then ""
+                end
+                f.setField(self.name, iso)
+            end
+        None then ()
+    end
+    true
+end
+
+export fn DatePickerController.selectCalendarDate(
+    self,
+    d: di.CalendarDate,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.calendar.selectDate(d, source) then
+        return false
+    end
+    match self.mode with
+        cal.CalendarMode.Range then
+            rng = self.calendar.rangeState.peek()
+            match rng.start with
+                Some(s) then _ = self.dateInput.setDate(Some(s), "calendar-select", source)
+                None then ()
+            end
+            if rng.start.isSome() and rng.endDate.isSome() and self.openState.peek() then
+                _ = self.dismiss(bt.DismissReason.ItemSelect, source)
+            end
+            true
+        _ then
+            _ = self.dateInput.setDate(Some(d), "calendar-select", source)
+            if self.openState.peek() then
+                _ = self.dismiss(bt.DismissReason.ItemSelect, source)
+            end
+            true
+    end
+end
+
+export fn DatePickerController.clear(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    _ = self.dateInput.setDate(None, "clear", source)
+    _ = self.calendar.selectedState.request([], "clear", source)
+    _ = self.calendar.rangeState.request(cal.emptyRange(), "clear", source)
+    self.calendar.rangeAnchor.setForce(None)
+    kit.notifyAgentEvent(self.id, "clear", "")
+    true
+end
+
+export fn DatePickerController.handleKeyDown(
+    self,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost, OverlayHost, MediaHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    if self.openState.peek() then
+        if ev.key == "Escape" then
+            if ev.isDefaultPrevented() then
+                return false
+            end
+            ev.preventDefault()
+            return self.dismiss(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard)
+        end
+        return self.calendar.handleKeyDown(ev)
+    end
+    if ev.key == "ArrowDown" or ev.key == "Enter" or ev.key == " " then
+        ev.preventDefault()
+        return self.open(bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical DatePickerScope Effect
+-- ============================================================================
+
+export effect DatePickerScope
+    controller() -> DatePickerController
+end
+
+handler DatePickerScopeHandler(ctrl: DatePickerController): DatePickerScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: DatePickerController) -> Handler<DatePickerScope>
+    DatePickerScopeHandler(ctrl)
+end
+
+fn openDatePickerWithActiveHosts(ctrl: DatePickerController, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeMediaHost()
+        kit.activeTimerHost()
+    end
+    ctrl.open(source)
+end
+
+fn dismissDatePickerWithActiveHosts(
+    ctrl: DatePickerController,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.dismiss(reason, source)
+end
+
+fn handleDatePickerKeyWithActiveHosts(ctrl: DatePickerController, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeMediaHost()
+        kit.activeTimerHost()
+    end
+    ctrl.handleKeyDown(ev)
+end
+
+fn performDatePickerAction(ctrl: DatePickerController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("date picker is disabled")
+    end
+    if req.action == "open" then
+        if not openDatePickerWithActiveHosts(ctrl, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("open")
+    end
+    if req.action == "close" then
+        if not dismissDatePickerWithActiveHosts(ctrl, bt.DismissReason.Agent, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("closed")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("date picker is readOnly")
+    end
+    if req.action == "setDate" then
+        iso = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("setDate requires ISO date")
+        end
+        parsed = match di.parseIsoDate(iso) with
+            Some(d) then d
+            None then return kit.agentError("invalid ISO date: {iso}")
+        end
+        if not ctrl.setDate(Some(parsed), req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(di.formatIsoDate(parsed))
+    end
+    if req.action == "clear" then
+        if not ctrl.clear(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("")
+    end
+    kit.agentError("unknown date picker action: {req.action}")
+end
+
+fn registerDatePickerAgent(ctrl: DatePickerController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "date-picker",
+        label: ctrl.label,
+        role: "combobox",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            iso = match ctrl.dateInput.peekDate() with
+                Some(d) then di.formatIsoDate(d)
+                None then ""
+            end
+            [
+                "open": if ctrl.openState.peek() then "true" else "false" end,
+                "value": iso,
+                "display": ctrl.displayValue(),
+                "presentation": bt.presentationName(ctrl.resolvedPresentation),
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "open", description: "Open date picker popup", paramNames: [] },
+            kit.ActionSpec { name: "close", description: "Close date picker popup", paramNames: [] },
+            kit.ActionSpec { name: "setDate", description: "Set ISO date (YYYY-MM-DD)", paramNames: ["isoDate"] },
+            kit.ActionSpec { name: "clear", description: "Clear selected date", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performDatePickerAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Input, Trigger, Content, Clear
+-- ============================================================================
+
+export type DatePickerRootProps<c> = {
+    id: String = ""
+    name: String = ""
+    controller: Option<DatePickerController> = None
+    mode: cal.CalendarMode = cal.CalendarMode.Single
+    order: di.DateOrder = di.DateOrder.Ymd
+    defaultDate: Option<di.CalendarDate> = None
+    date: Option<ui.Signal<Option<di.CalendarDate>>> = None
+    controlledDate: Option<() -> Option<di.CalendarDate>> = None
+    onDateChange: Option<(Option<di.CalendarDate>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultRange: cal.DateRange = cal.emptyRange()
+    range: Option<ui.Signal<cal.DateRange>> = None
+    onRangeChange: Option<(cal.DateRange, bt.ChangeDetails<String>) -> Unit> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    minDate: Option<di.CalendarDate> = None
+    maxDate: Option<di.CalendarDate> = None
+    today: Option<di.CalendarDate> = None
+    presentation: bt.Presentation = bt.Presentation.Auto
+    placement: bt.PlacementConfig = bt.defaultPlacementConfig()
+    disabled: Bool = false
+    readOnly: Bool = false
+    placeholder: String = "Select date"
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<DatePickerScope>) -> c ! e
+}
+
+export fn Root<c>(props: DatePickerRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effName = if props.name.len() > 0 then
+        props.name
+    else
+        match fieldOpt with
+            Some(fc) then fc.name
+            None then ""
+        end
+    end
+    linkedForm = match fieldOpt with
+        Some(fc) then
+            match fc.form with
+                Some(f) then Some(f)
+                None then if effName.len() > 0 then form.currentForm() else None end
+            end
+        None then if effName.len() > 0 then form.currentForm() else None end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then if fc.labelText.len() > 0 then fc.labelText else effName end
+            None then effName
+        end
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then existing.disabled.set(true) end
+            if props.readOnly then existing.readOnly.set(true) end
+            if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
+            if linkedForm.isSome() then
+                existing.form = linkedForm
+                existing.dateInput.form = linkedForm
+            end
+            existing
+        None then
+            c = datePickerController {
+                id: props.id,
+                name: effName,
+                mode: props.mode,
+                order: props.order,
+                defaultDate: props.defaultDate,
+                date: props.date,
+                controlledDate: props.controlledDate,
+                onDateChange: props.onDateChange,
+                defaultRange: props.defaultRange,
+                range: props.range,
+                onRangeChange: props.onRangeChange,
+                defaultOpen: props.defaultOpen,
+                open: props.open,
+                onOpenChange: props.onOpenChange,
+                minDate: props.minDate,
+                maxDate: props.maxDate,
+                today: props.today,
+                presentation: props.presentation,
+                placement: props.placement,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                placeholder: props.placeholder,
+                label: effLabel,
+            }
+            c.form = linkedForm
+            c.dateInput.form = linkedForm
+            c
+    end
+
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "date-picker",
+        id: ctrl.id,
+        className: props.class,
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
+    }
+    scopeH = DatePickerScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerDatePickerAgent(ctrl)
+    res
+end
+
+export type DatePickerInputProps = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Input(props: DatePickerInputProps) ! {Ui, DatePickerScope}
+    ctrl = DatePickerScope.controller()
+    di.Root {
+        controller: Some(ctrl.dateInput),
+        class: props.class,
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+        children: do |ds|
+            use handle ds
+            for seg in di.orderedSegments(ctrl.dateInput.order) do
+                di.Segment { segment: seg }
+            end
+        end,
+    }
+end
+
+export type DatePickerTriggerProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: DatePickerTriggerProps<c>) -> c ! {Ui, DatePickerScope | e}
+    ctrl = DatePickerScope.controller()
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or ctrl.readOnly.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "date-picker-trigger",
+            id: ctrl.triggerId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaControls: ctrl.contentId,
+            ariaExpanded: Some(ctrl.isOpen()),
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            open: ctrl.isOpen(),
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("aria-haspopup", "dialog")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not ctrl.disabled.peek() and not ctrl.readOnly.peek() then
+                if ctrl.openState.peek() then
+                    _ = dismissDatePickerWithActiveHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                else
+                    _ = openDatePickerWithActiveHosts(ctrl, bt.InputSource.Mouse)
+                end
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleDatePickerKeyWithActiveHosts(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type DatePickerContentProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<CalendarScope>) -> c ! e
+}
+
+export fn Content<c>(props: DatePickerContentProps<c>) ! {Ui, DatePickerScope | e}
+    ctrl = DatePickerScope.controller()
+    if not ctrl.isMounted() then
+        return ()
+    end
+    buildAttrs = do
+        sideStr = match ctrl.lastPlacement.get() with
+            Some(p) then bt.sideName(p.side)
+            None then bt.sideName(ctrl.placementCfg.side)
+        end
+        alignStr = match ctrl.lastPlacement.get() with
+            Some(p) then bt.alignName(p.align)
+            None then bt.alignName(ctrl.placementCfg.align)
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "date-picker-content",
+            id: ctrl.contentId,
+            className: props.class,
+            role: "dialog",
+            ariaLabel: props.ariaLabel,
+            open: ctrl.isOpen(),
+            startingStyle: ctrl.presence.isStartingStyle(),
+            endingStyle: ctrl.presence.isEndingStyle(),
+            hidden: ctrl.presence.isHidden(),
+            side: sideStr,
+            align: alignStr,
+            presentation: bt.presentationName(ctrl.resolvedPresentation),
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleDatePickerKeyWithActiveHosts(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    calScope = cal.scope(ctrl.calendar)
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(calScope)
+    end)
+end
+
+export type DatePickerClearProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Clear<c>(props: DatePickerClearProps<c>) -> c ! {Ui, DatePickerScope | e}
+    ctrl = DatePickerScope.controller()
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or ctrl.readOnly.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "date-picker-clear",
+            id: "{ctrl.id}-clear",
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.clear(bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end

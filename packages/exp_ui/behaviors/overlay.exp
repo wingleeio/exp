@@ -1,0 +1,453 @@
+-- exp/ui/behaviors/overlay: Portable positioning math, presence lifecycle,
+-- capture-safe dismiss controller, and adaptive Auto -> Sheet resolution.
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import t = "./types"
+import "./hosts"
+
+-- ============================================================================
+-- Pure Portable Positioning Engine: solvePosition
+-- ============================================================================
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if hi < lo then
+        lo
+    else if v < lo then
+        lo
+    else if v > hi then
+        hi
+    else
+        v
+    end
+end
+
+fn maxF(a: Float, b: Float) -> Float
+    if a >= b then a else b end
+end
+
+fn resolvePhysicalSide(side: t.Side, dir: t.Direction) -> t.Side
+    match side with
+        t.Side.Start then
+            if dir == t.Direction.Rtl then t.Side.Right else t.Side.Left end
+        t.Side.End then
+            if dir == t.Direction.Rtl then t.Side.Left else t.Side.Right end
+        other then other
+    end
+end
+
+export fn solvePosition(
+    anchor: t.Rect,
+    content: t.Size,
+    viewport: t.Size,
+    cfg: t.PlacementConfig,
+) -> t.PlacementResult
+    pad = maxF(0.0, cfg.collisionPadding)
+    sideOff = cfg.sideOffset
+    alignOff = cfg.alignOffset
+
+    availTop = maxF(0.0, anchor.top - pad - sideOff)
+    availBottom = maxF(0.0, viewport.height - (anchor.top + anchor.height) - pad - sideOff)
+    availLeft = maxF(0.0, anchor.left - pad - sideOff)
+    availRight = maxF(0.0, viewport.width - (anchor.left + anchor.width) - pad - sideOff)
+
+    physSide = resolvePhysicalSide(cfg.side, cfg.dir)
+    finalSide = if cfg.flip then
+        match physSide with
+            t.Side.Bottom then
+                if content.height > availBottom and availTop > availBottom then
+                    t.Side.Top
+                else
+                    t.Side.Bottom
+                end
+            t.Side.Top then
+                if content.height > availTop and availBottom > availTop then
+                    t.Side.Bottom
+                else
+                    t.Side.Top
+                end
+            t.Side.Right then
+                if content.width > availRight and availLeft > availRight then
+                    t.Side.Left
+                else
+                    t.Side.Right
+                end
+            t.Side.Left then
+                if content.width > availLeft and availRight > availLeft then
+                    t.Side.Right
+                else
+                    t.Side.Left
+                end
+            other then other
+        end
+    else
+        physSide
+    end
+
+    isVert = finalSide == t.Side.Top or finalSide == t.Side.Bottom
+    isRtl = cfg.dir == t.Direction.Rtl
+
+    rawX = if isVert then
+        match cfg.align with
+            t.Align.Start then
+                if isRtl then
+                    anchor.left + anchor.width - content.width - alignOff
+                else
+                    anchor.left + alignOff
+                end
+            t.Align.Center then
+                base = anchor.left + (anchor.width - content.width) / 2.0
+                if isRtl then base - alignOff else base + alignOff end
+            t.Align.End then
+                if isRtl then
+                    anchor.left - alignOff
+                else
+                    anchor.left + anchor.width - content.width + alignOff
+                end
+        end
+    else if finalSide == t.Side.Left then
+        anchor.left - sideOff - content.width
+    else
+        anchor.left + anchor.width + sideOff
+    end
+
+    rawY = if isVert then
+        if finalSide == t.Side.Top then
+            anchor.top - sideOff - content.height
+        else
+            anchor.top + anchor.height + sideOff
+        end
+    else
+        match cfg.align with
+            t.Align.Start then anchor.top + alignOff
+            t.Align.Center then anchor.top + (anchor.height - content.height) / 2.0 + alignOff
+            t.Align.End then anchor.top + anchor.height - content.height + alignOff
+        end
+    end
+
+    maxX = maxF(pad, viewport.width - pad - content.width)
+    maxY = maxF(pad, viewport.height - pad - content.height)
+
+    x = if cfg.shift then
+        if isVert then clampF(rawX, pad, maxX) else maxF(pad, rawX) end
+    else
+        rawX
+    end
+
+    y = if cfg.shift then
+        if isVert then maxF(pad, rawY) else clampF(rawY, pad, maxY) end
+    else
+        rawY
+    end
+
+    availW = match finalSide with
+        t.Side.Left then availLeft
+        t.Side.Right then availRight
+        _ then maxF(0.0, viewport.width - 2.0 * pad)
+    end
+
+    availH = match finalSide with
+        t.Side.Top then availTop
+        t.Side.Bottom then availBottom
+        _ then maxF(0.0, viewport.height - 2.0 * pad)
+    end
+
+    anchorCx = anchor.left + anchor.width / 2.0
+    anchorCy = anchor.top + anchor.height / 2.0
+    originX = clampF(anchorCx - x, 0.0, maxF(0.0, content.width))
+    originY = clampF(anchorCy - y, 0.0, maxF(0.0, content.height))
+
+    origin = match finalSide with
+        t.Side.Bottom then "{originX:.1}px 0px"
+        t.Side.Top then "{originX:.1}px 100%"
+        t.Side.Right then "0px {originY:.1}px"
+        t.Side.Left then "100% {originY:.1}px"
+        _ then "center center"
+    end
+
+    t.PlacementResult {
+        side: finalSide,
+        align: cfg.align,
+        x: x,
+        y: y,
+        availableWidth: availW,
+        availableHeight: availH,
+        anchorWidth: anchor.width,
+        anchorHeight: anchor.height,
+        transformOrigin: origin,
+    }
+end
+
+-- ============================================================================
+-- Adaptive Presentation Resolution: Auto -> Sheet on small touch screens
+-- ============================================================================
+
+export fn resolvePresentation(
+    pref: t.Presentation,
+    isCoarse: Bool,
+    viewportW: Float,
+) -> t.Presentation
+    match pref with
+        t.Presentation.Popup then t.Presentation.Popup
+        t.Presentation.Sheet then t.Presentation.Sheet
+        t.Presentation.Auto then
+            if isCoarse and viewportW <= 768.0 then
+                t.Presentation.Sheet
+            else
+                t.Presentation.Popup
+            end
+    end
+end
+
+export fn resolvePresentationFromHost(
+    pref: t.Presentation,
+) -> t.Presentation ! {MediaHost, OverlayHost}
+    match pref with
+        t.Presentation.Auto then
+            coarse = MediaHost.isCoarsePointer()
+            vp = OverlayHost.viewportSize()
+            resolvePresentation(pref, coarse, vp.width)
+        other then other
+    end
+end
+
+-- ============================================================================
+-- PresenceMachine: Unmounted -> Entering -> Open -> Exiting -> Unmounted
+-- Supports starting/ending styles and waits for OverlayHost.waitExitTransition.
+-- ============================================================================
+
+export struct PresenceMachine
+    surfaceId: String
+    keepMounted: Bool
+    phase: ui.Signal<t.PresencePhase>
+    mut generation: Int
+    mut cancelFrame: Option<() -> Unit>
+    mut onComplete: Option<(Bool) -> Unit>
+end
+
+export fn createPresence(
+    surfaceId: String,
+    initialOpen: Bool,
+    keepMounted: Bool,
+) -> PresenceMachine
+    initPhase = if initialOpen then t.PresencePhase.Open else t.PresencePhase.Unmounted end
+    PresenceMachine {
+        surfaceId: surfaceId,
+        keepMounted: keepMounted,
+        phase: ui.signal(initPhase),
+        generation: 0,
+        cancelFrame: None,
+        onComplete: None,
+    }
+end
+
+fn cancelPendingFrame(m: PresenceMachine)
+    match m.cancelFrame with
+        Some(cancel) then
+            m.cancelFrame = None
+            cancel()
+        None then ()
+    end
+end
+
+export fn PresenceMachine.onOpenChangeComplete(self, cb: (Bool) -> Unit)
+    self.onComplete = Some(cb)
+end
+
+export fn PresenceMachine.isMounted(self) -> Bool
+    self.keepMounted or self.phase.get() != t.PresencePhase.Unmounted
+end
+
+export fn PresenceMachine.isOpen(self) -> Bool
+    p = self.phase.get()
+    p == t.PresencePhase.Entering or p == t.PresencePhase.Open
+end
+
+export fn PresenceMachine.isStartingStyle(self) -> Bool
+    self.phase.get() == t.PresencePhase.Entering
+end
+
+export fn PresenceMachine.isEndingStyle(self) -> Bool
+    self.phase.get() == t.PresencePhase.Exiting
+end
+
+export fn PresenceMachine.isHidden(self) -> Bool
+    self.keepMounted and self.phase.get() == t.PresencePhase.Unmounted
+end
+
+export fn PresenceMachine.openImmediate(self)
+    cancelPendingFrame(self)
+    self.generation = self.generation + 1
+    self.phase.set(t.PresencePhase.Open)
+end
+
+export fn PresenceMachine.closeImmediate(self)
+    cancelPendingFrame(self)
+    self.generation = self.generation + 1
+    self.phase.set(t.PresencePhase.Unmounted)
+end
+
+export fn PresenceMachine.setOpen(self, open: Bool) ! {OverlayHost, TimerHost}
+    cur = self.phase.peek()
+    if open then
+        if cur == t.PresencePhase.Open or cur == t.PresencePhase.Entering then
+            return ()
+        end
+        cancelPendingFrame(self)
+        self.generation = self.generation + 1
+        gen = self.generation
+        self.phase.set(t.PresencePhase.Entering)
+        cancel = TimerHost.nextFrame(do
+            if self.generation == gen then
+                self.cancelFrame = None
+                self.phase.set(t.PresencePhase.Open)
+                match self.onComplete with
+                    Some(cb) then cb(true)
+                    None then ()
+                end
+            end
+        end)
+        self.cancelFrame = Some(cancel)
+        return ()
+    end
+    if cur == t.PresencePhase.Unmounted or cur == t.PresencePhase.Exiting then
+        return ()
+    end
+    cancelPendingFrame(self)
+    self.generation = self.generation + 1
+    gen = self.generation
+    self.phase.set(t.PresencePhase.Exiting)
+    OverlayHost.waitExitTransition(self.surfaceId, do
+        if self.generation == gen then
+            self.phase.set(t.PresencePhase.Unmounted)
+            match self.onComplete with
+                Some(cb) then cb(false)
+                None then ()
+            end
+        end
+    end)
+end
+
+export fn PresenceMachine.dispose(self)
+    cancelPendingFrame(self)
+    self.generation = self.generation + 1
+end
+
+-- ============================================================================
+-- DismissController: capture-safe Escape, outside press, focus-out, Back,
+-- swipe dismiss, dismissible guard, and onDismissAttempt hook.
+-- ============================================================================
+
+export struct DismissController
+    mut dismissible: Bool
+    mut closeOnEscape: Bool
+    mut closeOnOutsidePress: Bool
+    mut closeOnFocusOut: Bool
+    mut onDismiss: (t.ChangeDetails<t.DismissReason>) -> Unit
+    mut onDismissAttempt: Option<(t.ChangeDetails<t.DismissReason>) -> Unit>
+end
+
+export fn createDismissController(
+    dismissible: Bool,
+    onDismiss: (t.ChangeDetails<t.DismissReason>) -> Unit,
+    onDismissAttempt: Option<(t.ChangeDetails<t.DismissReason>) -> Unit>,
+) -> DismissController
+    DismissController {
+        dismissible: dismissible,
+        closeOnEscape: true,
+        closeOnOutsidePress: true,
+        closeOnFocusOut: false,
+        onDismiss: onDismiss,
+        onDismissAttempt: onDismissAttempt,
+    }
+end
+
+export fn DismissController.setDismissible(self, v: Bool)
+    self.dismissible = v
+end
+
+export fn DismissController.setCloseOnFocusOut(self, v: Bool)
+    self.closeOnFocusOut = v
+end
+
+export fn DismissController.setCloseOnEscape(self, v: Bool)
+    self.closeOnEscape = v
+end
+
+export fn DismissController.setCloseOnOutsidePress(self, v: Bool)
+    self.closeOnOutsidePress = v
+end
+
+export fn DismissController.attemptDismiss(
+    self,
+    reason: t.DismissReason,
+    source: t.InputSource,
+) -> Bool
+    details = t.changeDetails(reason, source)
+    if t.isAmbientDismissReason(reason) then
+        blocked = if not self.dismissible then
+            true
+        else if reason == t.DismissReason.EscapeKey and not self.closeOnEscape then
+            true
+        else if reason == t.DismissReason.OutsidePress and not self.closeOnOutsidePress then
+            true
+        else if reason == t.DismissReason.FocusOut and not self.closeOnFocusOut then
+            true
+        else
+            false
+        end
+        if blocked then
+            details.cancel()
+            match self.onDismissAttempt with
+                Some(cb) then cb(details)
+                None then ()
+            end
+            return false
+        end
+    end
+    cb = self.onDismiss
+    cb(details)
+    not details.isCancelled()
+end
+
+-- Capture-safe Escape handling:
+-- When capture == false (default bubble phase), if an inner control already called
+-- ev.preventDefault() (e.g. a search field clearing its query), the popup stays open.
+-- When capture == true, the popup closes even if an inner control would handle Escape.
+export fn DismissController.handleEscape(self, ev: t.KeyEvent, capture: Bool) -> Bool
+    if ev.key != "Escape" then
+        return false
+    end
+    if not capture and ev.isDefaultPrevented() then
+        return false
+    end
+    dismissed = self.attemptDismiss(t.DismissReason.EscapeKey, t.InputSource.Keyboard)
+    if dismissed then
+        ev.preventDefault()
+    end
+    dismissed
+end
+
+export fn DismissController.handleOutsidePress(self, source: t.InputSource) -> Bool
+    self.attemptDismiss(t.DismissReason.OutsidePress, source)
+end
+
+export fn DismissController.handleFocusOut(self, source: t.InputSource) -> Bool
+    self.attemptDismiss(t.DismissReason.FocusOut, source)
+end
+
+export fn DismissController.handleBackButton(self) -> Bool
+    self.attemptDismiss(t.DismissReason.BackButton, t.InputSource.Virtual)
+end
+
+export fn DismissController.handleSwipeDismiss(self) -> Bool
+    self.attemptDismiss(t.DismissReason.SwipeDismiss, t.InputSource.Touch)
+end
+
+export fn DismissController.requestClose(
+    self,
+    reason: t.DismissReason,
+    source: t.InputSource,
+) -> Bool
+    self.attemptDismiss(reason, source)
+end

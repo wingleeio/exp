@@ -1,0 +1,792 @@
+-- exp/ui/kit/waterfall: 100% portable Waterfall request/trace timeline primitive with
+-- lexical WaterfallScope, shared [minStartMs, maxEndMs] axis bar layout, expandable
+-- nested child spans, keyboard tree navigation (ArrowUp/Down/Left/Right/Home/End/Enter),
+-- time-range zoom, and AgentBridge actions ("expand", "collapse", "selectSpan").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "./common"
+
+export struct WaterfallSpan
+    id: String
+    parentId: Option<String>
+    label: String
+    startMs: Float
+    durationMs: Float
+    status: String
+    category: String
+    children: List<WaterfallSpan>
+end
+
+export fn waterfallSpan(
+    id: String,
+    parentId: Option<String>,
+    label: String,
+    startMs: Float,
+    durationMs: Float,
+    status: String,
+    category: String,
+    children: List<WaterfallSpan>,
+) -> WaterfallSpan
+    WaterfallSpan {
+        id: id,
+        parentId: parentId,
+        label: label,
+        startMs: startMs,
+        durationMs: if durationMs >= 0.0 then durationMs else 0.0 end,
+        status: status,
+        category: category,
+        children: children,
+    }
+end
+
+export struct WaterfallRow
+    span: WaterfallSpan
+    depth: Int
+    offsetPct: Float
+    widthPct: Float
+    hasChildren: Bool
+    expanded: Bool
+    posInSet: Int
+    setSize: Int
+    rowIndex: Int
+end
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if v < lo then lo else if v > hi then hi else v end
+end
+
+fn strListHas(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn strListAdd(xs: List<String>, val: String) -> List<String>
+    if strListHas(xs, val) then xs else xs.push(val) end
+end
+
+fn strListRemove(xs: List<String>, needle: String) -> List<String>
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+fn collectBoundsRec(
+    spans: List<WaterfallSpan>,
+    hasAny: Bool,
+    curMin: Float,
+    curMax: Float,
+) -> (Bool, Float, Float)
+    found = hasAny
+    mn = curMin
+    mx = curMax
+    for sp in spans do
+        endMs = sp.startMs + sp.durationMs
+        if not found then
+            found = true
+            mn = sp.startMs
+            mx = endMs
+        else
+            mn = if sp.startMs < mn then sp.startMs else mn end
+            mx = if endMs > mx then endMs else mx end
+        end
+        (f2, mn2, mx2) = collectBoundsRec(sp.children, found, mn, mx)
+        found = f2
+        mn = mn2
+        mx = mx2
+    end
+    (found, mn, mx)
+end
+
+export fn computeTraceBounds(spans: List<WaterfallSpan>) -> (Float, Float)
+    (found, mn, mx) = collectBoundsRec(spans, false, 0.0, 0.0)
+    if not found then
+        return (0.0, 0.0)
+    end
+    (mn, mx)
+end
+
+fn collectAllBranchIds(spans: List<WaterfallSpan>, acc: List<String>) -> List<String>
+    out = acc
+    for sp in spans do
+        if sp.children.len() > 0 then
+            out = strListAdd(out, sp.id)
+            out = collectAllBranchIds(sp.children, out)
+        end
+    end
+    out
+end
+
+fn findSpanRec(spans: List<WaterfallSpan>, id: String) -> Option<WaterfallSpan>
+    for sp in spans do
+        if sp.id == id then
+            return Some(sp)
+        end
+        match findSpanRec(sp.children, id) with
+            Some(found) then return Some(found)
+            None then ()
+        end
+    end
+    None
+end
+
+fn flattenWaterfallRec(
+    spans: List<WaterfallSpan>,
+    depth: Int,
+    expandedIds: List<String>,
+    viewStartMs: Float,
+    viewSpanMs: Float,
+    acc: List<WaterfallRow>,
+) -> List<WaterfallRow>
+    out = acc
+    sz = spans.len()
+    pos = 1
+    for sp in spans do
+        hasCh = sp.children.len() > 0
+        isExp = hasCh and strListHas(expandedIds, sp.id)
+        rawOff = if viewSpanMs > 0.0 then ((sp.startMs - viewStartMs) / viewSpanMs) * 100.0 else 0.0 end
+        rawEnd = if viewSpanMs > 0.0 then (((sp.startMs + sp.durationMs) - viewStartMs) / viewSpanMs) * 100.0 else 0.0 end
+        offPct = clampF(rawOff, 0.0, 100.0)
+        endPct = clampF(rawEnd, 0.0, 100.0)
+        wPct = if endPct > offPct then endPct - offPct else 0.0 end
+        rIdx = out.len() + 1
+        out = out.push(WaterfallRow {
+            span: sp,
+            depth: depth,
+            offsetPct: offPct,
+            widthPct: wPct,
+            hasChildren: hasCh,
+            expanded: isExp,
+            posInSet: pos,
+            setSize: sz,
+            rowIndex: rIdx,
+        })
+        if isExp then
+            out = flattenWaterfallRec(sp.children, depth + 1, expandedIds, viewStartMs, viewSpanMs, out)
+        end
+        pos = pos + 1
+    end
+    out
+end
+
+export fn computeWaterfallRows(
+    spans: List<WaterfallSpan>,
+    expandedIds: List<String>,
+    viewStartMs: Float,
+    viewEndMs: Float,
+) -> List<WaterfallRow>
+    spanMs = if viewEndMs > viewStartMs then viewEndMs - viewStartMs else 0.0 end
+    flattenWaterfallRec(spans, 0, expandedIds, viewStartMs, spanMs, [])
+end
+
+export type WaterfallConfig = {
+    id: String = ""
+    spans: List<WaterfallSpan> = []
+    defaultExpanded: List<String> = []
+    expanded: Option<ui.Signal<List<String>>> = None
+    controlledExpanded: Option<() -> List<String>> = None
+    onExpandedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultSelected: Option<String> = None
+    selected: Option<ui.Signal<Option<String>>> = None
+    controlledSelected: Option<() -> Option<String>> = None
+    onSelectedChange: Option<(Option<String>, bt.ChangeDetails<String>) -> Unit> = None
+    label: String = ""
+}
+
+export struct WaterfallController
+    id: String
+    spans: ui.Signal<List<WaterfallSpan>>
+    expandedState: kit.ControlledList<String>
+    selectedState: kit.ControlledOption<String>
+    focusedId: ui.Signal<Option<String>>
+    zoomStartMs: ui.Signal<Option<Float>>
+    zoomEndMs: ui.Signal<Option<Float>>
+    mut label: String
+end
+
+export fn waterfallController(cfg: WaterfallConfig) -> WaterfallController
+    wid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("waterfall") end
+    expSt = kit.controlledList(
+        cfg.defaultExpanded,
+        cfg.expanded,
+        cfg.controlledExpanded,
+        cfg.onExpandedChange,
+    )
+    selSt = kit.controlledOption(
+        cfg.defaultSelected,
+        cfg.selected,
+        cfg.controlledSelected,
+        cfg.onSelectedChange,
+    )
+    initFocus = match selSt.peek() with
+        Some(s) then Some(s)
+        None then
+            match cfg.spans.get(0) with
+                Some(sp) then Some(sp.id)
+                None then None
+            end
+    end
+    WaterfallController {
+        id: wid,
+        spans: ui.signal(cfg.spans),
+        expandedState: expSt,
+        selectedState: selSt,
+        focusedId: ui.signal(initFocus),
+        zoomStartMs: ui.signal(None),
+        zoomEndMs: ui.signal(None),
+        label: cfg.label,
+    }
+end
+
+export fn WaterfallController.rowDomId(self, spanId: String) -> String
+    "{self.id}-row-{spanId}"
+end
+
+export fn WaterfallController.bounds(self) -> (Float, Float)
+    computeTraceBounds(self.spans.get())
+end
+
+export fn WaterfallController.viewWindow(self) -> (Float, Float)
+    (bStart, bEnd) = computeTraceBounds(self.spans.get())
+    match (self.zoomStartMs.get(), self.zoomEndMs.get()) with
+        (Some(zs), Some(ze)) then
+            if ze > zs then (zs, ze) else (bStart, bEnd) end
+        _ then (bStart, bEnd)
+    end
+end
+
+export fn WaterfallController.rows(self) -> List<WaterfallRow>
+    (vStart, vEnd) = self.viewWindow()
+    computeWaterfallRows(self.spans.get(), self.expandedState.get(), vStart, vEnd)
+end
+
+export fn WaterfallController.peekRows(self) -> List<WaterfallRow>
+    (bStart, bEnd) = computeTraceBounds(self.spans.peek())
+    (vStart, vEnd) = match (self.zoomStartMs.peek(), self.zoomEndMs.peek()) with
+        (Some(zs), Some(ze)) then
+            if ze > zs then (zs, ze) else (bStart, bEnd) end
+        _ then (bStart, bEnd)
+    end
+    computeWaterfallRows(self.spans.peek(), self.expandedState.peek(), vStart, vEnd)
+end
+
+export fn WaterfallController.isExpanded(self, spanId: String) -> Bool
+    strListHas(self.expandedState.get(), spanId)
+end
+
+export fn WaterfallController.isSelected(self, spanId: String) -> Bool
+    match self.selectedState.get() with
+        Some(cur) then cur == spanId
+        None then false
+    end
+end
+
+export fn WaterfallController.selectedSpan(self) -> Option<WaterfallSpan>
+    match self.selectedState.get() with
+        Some(sid) then findSpanRec(self.spans.get(), sid)
+        None then None
+    end
+end
+
+export fn WaterfallController.setZoomWindow(self, startMs: Float, endMs: Float)
+    if endMs <= startMs then
+        return ()
+    end
+    self.zoomStartMs.set(Some(startMs))
+    self.zoomEndMs.set(Some(endMs))
+    kit.notifyAgentEvent(self.id, "zoom", "{startMs:.1}..{endMs:.1}")
+end
+
+export fn WaterfallController.resetZoom(self)
+    self.zoomStartMs.set(None)
+    self.zoomEndMs.set(None)
+    kit.notifyAgentEvent(self.id, "zoomReset", "")
+end
+
+export fn WaterfallController.expand(self, spanId: String, source: bt.InputSource) -> Bool
+    sp = match findSpanRec(self.spans.peek(), spanId) with
+        Some(s) then s
+        None then return false
+    end
+    if sp.children.len() == 0 then
+        return false
+    end
+    cur = self.expandedState.peek()
+    if strListHas(cur, spanId) then
+        return true
+    end
+    if not self.expandedState.request(strListAdd(cur, spanId), "expand", source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "expand", spanId)
+    true
+end
+
+export fn WaterfallController.collapse(self, spanId: String, source: bt.InputSource) -> Bool
+    cur = self.expandedState.peek()
+    if not strListHas(cur, spanId) then
+        return true
+    end
+    if not self.expandedState.request(strListRemove(cur, spanId), "collapse", source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "collapse", spanId)
+    true
+end
+
+export fn WaterfallController.toggleExpand(self, spanId: String, source: bt.InputSource) -> Bool
+    if strListHas(self.expandedState.peek(), spanId) then
+        self.collapse(spanId, source)
+    else
+        self.expand(spanId, source)
+    end
+end
+
+export fn WaterfallController.expandAll(self, source: bt.InputSource) -> Bool
+    allIds = collectAllBranchIds(self.spans.peek(), [])
+    self.expandedState.request(allIds, "expand-all", source)
+end
+
+export fn WaterfallController.collapseAll(self, source: bt.InputSource) -> Bool
+    self.expandedState.request([], "collapse-all", source)
+end
+
+export fn WaterfallController.selectSpan(self, spanId: String, source: bt.InputSource) -> Bool
+    if findSpanRec(self.spans.peek(), spanId).isNone() then
+        return false
+    end
+    self.focusedId.set(Some(spanId))
+    if not self.selectedState.request(Some(spanId), "select-span", source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "selectSpan", spanId)
+    true
+end
+
+fn findRowIndex(rows: List<WaterfallRow>, spanId: String) -> Int
+    for i in 0..rows.len() do
+        match rows.get(i) with
+            Some(r) then
+                if r.span.id == spanId then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+export fn WaterfallController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    rs = self.peekRows()
+    n = rs.len()
+    if n == 0 then
+        return false
+    end
+    curIdx = match self.focusedId.peek() with
+        Some(fid) then findRowIndex(rs, fid)
+        None then 0
+    end
+    if curIdx < 0 then curIdx = 0 end
+
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        nextIdx = if curIdx + 1 < n then curIdx + 1 else n - 1 end
+        match rs.get(nextIdx) with
+            Some(r) then
+                self.focusedId.set(Some(r.span.id))
+                return true
+            None then return false
+        end
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        prevIdx = if curIdx > 0 then curIdx - 1 else 0 end
+        match rs.get(prevIdx) with
+            Some(r) then
+                self.focusedId.set(Some(r.span.id))
+                return true
+            None then return false
+        end
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        match rs.get(0) with
+            Some(r) then
+                self.focusedId.set(Some(r.span.id))
+                return true
+            None then return false
+        end
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        match rs.get(n - 1) with
+            Some(r) then
+                self.focusedId.set(Some(r.span.id))
+                return true
+            None then return false
+        end
+    end
+    curRow = match rs.get(curIdx) with
+        Some(r) then r
+        None then return false
+    end
+    if ev.key == "ArrowRight" then
+        if not curRow.hasChildren then
+            return false
+        end
+        ev.preventDefault()
+        if not curRow.expanded then
+            return self.expand(curRow.span.id, bt.InputSource.Keyboard)
+        end
+        -- Already expanded: move to first child row!
+        match curRow.span.children.get(0) with
+            Some(ch) then
+                self.focusedId.set(Some(ch.id))
+                return true
+            None then return false
+        end
+    end
+    if ev.key == "ArrowLeft" then
+        if curRow.hasChildren and curRow.expanded then
+            ev.preventDefault()
+            return self.collapse(curRow.span.id, bt.InputSource.Keyboard)
+        end
+        match curRow.span.parentId with
+            Some(pid) then
+                ev.preventDefault()
+                self.focusedId.set(Some(pid))
+                return true
+            None then return false
+        end
+    end
+    if ev.key == "Enter" or ev.key == " " then
+        ev.preventDefault()
+        return self.selectSpan(curRow.span.id, bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical WaterfallScope Effect
+-- ============================================================================
+
+export effect WaterfallScope
+    controller() -> WaterfallController
+end
+
+handler WaterfallScopeHandler(ctrl: WaterfallController): WaterfallScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: WaterfallController) -> Handler<WaterfallScope>
+    WaterfallScopeHandler(ctrl)
+end
+
+fn focusWaterfallRowWithActiveHost(ctrl: WaterfallController)
+    match ctrl.focusedId.peek() with
+        Some(fid) then
+            use handle kit.activeFocusHost()
+            _ = FocusHost.focusById(ctrl.rowDomId(fid))
+        None then ()
+    end
+end
+
+fn performWaterfallAction(ctrl: WaterfallController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    target = match req.args.get(0) with
+        Some(s) then s
+        None then return kit.agentError("{req.action} requires span id")
+    end
+    if req.action == "expand" then
+        if not ctrl.expand(target, req.source) then
+            return kit.agentError("cannot expand span: {target}")
+        end
+        return kit.agentOk(target)
+    end
+    if req.action == "collapse" then
+        if not ctrl.collapse(target, req.source) then
+            return kit.agentError("cannot collapse span: {target}")
+        end
+        return kit.agentOk(target)
+    end
+    if req.action == "selectSpan" then
+        if not ctrl.selectSpan(target, req.source) then
+            return kit.agentError("span not found or cancelled: {target}")
+        end
+        return kit.agentOk(target)
+    end
+    kit.agentError("unknown waterfall action: {req.action}")
+end
+
+fn registerWaterfallAgent(ctrl: WaterfallController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "waterfall",
+        label: ctrl.label,
+        role: "treegrid",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            sel = match ctrl.selectedState.peek() with
+                Some(s) then s
+                None then ""
+            end
+            (bStart, bEnd) = computeTraceBounds(ctrl.spans.peek())
+            [
+                "selected": sel,
+                "expanded": ctrl.expandedState.peek().join(","),
+                "visibleRows": "{ctrl.peekRows().len()}",
+                "minStartMs": "{bStart:.1}",
+                "maxEndMs": "{bEnd:.1}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "expand", description: "Expand nested child spans", paramNames: ["spanId"] },
+            kit.ActionSpec { name: "collapse", description: "Collapse nested child spans", paramNames: ["spanId"] },
+            kit.ActionSpec { name: "selectSpan", description: "Select a span for inspection", paramNames: ["spanId"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performWaterfallAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Axis, Row, Bar, Detail
+-- ============================================================================
+
+export type WaterfallRootProps<c> = {
+    id: String = ""
+    controller: Option<WaterfallController> = None
+    spans: List<WaterfallSpan> = []
+    defaultExpanded: List<String> = []
+    expanded: Option<ui.Signal<List<String>>> = None
+    controlledExpanded: Option<() -> List<String>> = None
+    onExpandedChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    defaultSelected: Option<String> = None
+    selected: Option<ui.Signal<Option<String>>> = None
+    controlledSelected: Option<() -> Option<String>> = None
+    onSelectedChange: Option<(Option<String>, bt.ChangeDetails<String>) -> Unit> = None
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<WaterfallScope>) -> c ! e
+}
+
+export fn Root<c>(props: WaterfallRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.spans.len() > 0 then existing.spans.setForce(props.spans) end
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            waterfallController {
+                id: props.id,
+                spans: props.spans,
+                defaultExpanded: props.defaultExpanded,
+                expanded: props.expanded,
+                controlledExpanded: props.controlledExpanded,
+                onExpandedChange: props.onExpandedChange,
+                defaultSelected: props.defaultSelected,
+                selected: props.selected,
+                controlledSelected: props.controlledSelected,
+                onSelectedChange: props.onSelectedChange,
+                label: props.ariaLabel,
+            }
+    end
+    buildAttrs = do
+        rowCount = ctrl.rows().len()
+        kit.PartAttrs {
+            tag: "div",
+            slot: "waterfall",
+            id: ctrl.id,
+            className: props.class,
+            role: "treegrid",
+            ariaLabel: props.ariaLabel,
+            testId: props.testId,
+            extraAttrs: [("aria-rowcount", "{rowCount}")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    scopeH = WaterfallScopeHandler(ctrl)
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerWaterfallAgent(ctrl)
+    res
+end
+
+export type WaterfallAxisProps = {
+    ticks: Int = 4
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Axis(props: WaterfallAxisProps) ! {Ui, WaterfallScope}
+    ctrl = WaterfallScope.controller()
+    (vStart, vEnd) = ctrl.viewWindow()
+    tickCount = if props.ticks >= 2 then props.ticks else 2 end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "waterfall-axis",
+        id: "{ctrl.id}-axis",
+        className: props.class,
+        role: "row",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+        extraAttrs: [
+            ("data-start-ms", "{vStart:.1}"),
+            ("data-end-ms", "{vEnd:.1}"),
+        ],
+    }
+    kit.emitPart(attrs, do
+        span = vEnd - vStart
+        for i in 0..tickCount do
+            frac = i.toFloat() / (tickCount - 1).toFloat()
+            tMs = vStart + span * frac
+            kit.emitPartText(
+                kit.PartAttrs { tag: "span", slot: "waterfall-tick" },
+                "{tMs:.0}ms",
+            )
+        end
+    end)
+end
+
+export type WaterfallRowProps<c> = {
+    row: WaterfallRow
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Row<c>(props: WaterfallRowProps<c>) -> c ! {Ui, WaterfallScope | e}
+    ctrl = WaterfallScope.controller()
+    r = props.row
+    domId = ctrl.rowDomId(r.span.id)
+    buildAttrs = do
+        isSel = ctrl.isSelected(r.span.id)
+        isFoc = match ctrl.focusedId.get() with
+            Some(fid) then fid == r.span.id
+            None then false
+        end
+        expOpt = if r.hasChildren then Some(ctrl.isExpanded(r.span.id)) else None end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "waterfall-row",
+            id: domId,
+            className: props.class,
+            role: "row",
+            ariaExpanded: expOpt,
+            ariaSelected: Some(isSel),
+            tabIndex: Some(if isFoc then 0 else -1 end),
+            selected: isSel,
+            highlighted: isFoc,
+            testId: props.testId,
+            extraAttrs: [
+                ("aria-level", "{r.depth + 1}"),
+                ("aria-rowindex", "{r.rowIndex}"),
+                ("aria-posinset", "{r.posInSet}"),
+                ("aria-setsize", "{r.setSize}"),
+                ("data-span-id", r.span.id),
+                ("data-depth", "{r.depth}"),
+            ],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.selectSpan(r.span.id, bt.InputSource.Mouse)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.focusedId.set(Some(r.span.id))
+            handled = ctrl.handleKeyDown(ev)
+            if handled then
+                focusWaterfallRowWithActiveHost(ctrl)
+            end
+            handled
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type WaterfallBarProps = {
+    row: WaterfallRow
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Bar(props: WaterfallBarProps) ! {Ui, WaterfallScope}
+    ctrl = WaterfallScope.controller()
+    r = props.row
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "waterfall-bar",
+        id: "{ctrl.id}-bar-{r.span.id}",
+        className: props.class,
+        role: "gridcell",
+        testId: props.testId,
+        extraAttrs: [
+            ("data-offset-pct", "{r.offsetPct:.2}"),
+            ("data-width-pct", "{r.widthPct:.2}"),
+            ("data-start-ms", "{r.span.startMs:.1}"),
+            ("data-duration-ms", "{r.span.durationMs:.1}"),
+            ("data-status", r.span.status),
+            ("data-category", r.span.category),
+        ],
+    }
+    kit.emitPartText(attrs, "{r.span.durationMs:.1}ms")
+end
+
+export type WaterfallDetailProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: Option<(Option<WaterfallSpan>) -> c ! e> = None
+}
+
+export fn Detail<c>(props: WaterfallDetailProps<c>) ! {Ui, WaterfallScope | e}
+    ctrl = WaterfallScope.controller()
+    sel = ctrl.selectedSpan()
+    attrs = kit.PartAttrs {
+        tag: "aside",
+        slot: "waterfall-detail",
+        id: "{ctrl.id}-detail",
+        className: props.class,
+        role: "region",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+    }
+    match props.children with
+        Some(renderCh) then
+            _ = kit.emitPart(attrs, do renderCh(sel) end)
+        None then
+            match sel with
+                Some(sp) then
+                    kit.emitPartText(attrs, "{sp.label} ({sp.durationMs:.1}ms, {sp.status})")
+                None then
+                    kit.emitPartVoid(attrs)
+            end
+    end
+end

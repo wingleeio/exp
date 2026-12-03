@@ -1,0 +1,653 @@
+-- exp/ui/kit/scroll_area: 100% portable ScrollArea primitive with lexical ScrollAreaScope,
+-- ScrollEdgeState (atTop, atBottom, atLeft, atRight) edge indicator signals,
+-- followToEnd auto-scroll for live chat/log feeds (disengages when user scrolls away,
+-- re-engages at bottom), exact thumb ratio & offset math,
+-- and AgentBridge actions ("scrollToTop", "scrollToBottom").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+
+export struct ScrollEdgeState
+    atTop: Bool
+    atBottom: Bool
+    atLeft: Bool
+    atRight: Bool
+end
+
+export struct ThumbMetrics
+    ratio: Float
+    sizePx: Float
+    offsetPx: Float
+    progress: Float
+    visible: Bool
+end
+
+export type ScrollAreaConfig = {
+    id: String = ""
+    viewportWidth: Float = 0.0
+    viewportHeight: Float = 0.0
+    contentWidth: Float = 0.0
+    contentHeight: Float = 0.0
+    followToEnd: Bool = false
+    edgeThreshold: Float = 1.0
+    minThumbSize: Float = 20.0
+    hasFocusableContent: Bool = false
+    role: String = ""
+    label: String = ""
+}
+
+export struct ScrollAreaController
+    id: String
+    viewportId: String
+    followToEnd: Bool
+    edgeThreshold: Float
+    minThumbSize: Float
+    hasFocusableContent: Bool
+    viewportRole: String
+    scrollLeft: ui.Signal<Float>
+    scrollTop: ui.Signal<Float>
+    viewportWidth: ui.Signal<Float>
+    viewportHeight: ui.Signal<Float>
+    contentWidth: ui.Signal<Float>
+    contentHeight: ui.Signal<Float>
+    edges: ui.Signal<ScrollEdgeState>
+    followingEnd: ui.Signal<Bool>
+    scrolling: ui.Signal<Bool>
+    mut label: String
+end
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if hi < lo then
+        lo
+    else if v < lo then
+        lo
+    else if v > hi then
+        hi
+    else
+        v
+    end
+end
+
+fn maxF(a: Float, b: Float) -> Float
+    if a >= b then a else b end
+end
+
+fn computeEdges(
+    left: Float,
+    top: Float,
+    vpW: Float,
+    vpH: Float,
+    cntW: Float,
+    cntH: Float,
+    thresh: Float,
+) -> ScrollEdgeState
+    maxL = maxF(0.0, cntW - vpW)
+    maxT = maxF(0.0, cntH - vpH)
+    ScrollEdgeState {
+        atTop: top <= thresh,
+        atBottom: top >= maxT - thresh,
+        atLeft: left <= thresh,
+        atRight: left >= maxL - thresh,
+    }
+end
+
+export fn scrollAreaController(cfg: ScrollAreaConfig) -> ScrollAreaController
+    sid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("scroll-area") end
+    thresh = if cfg.edgeThreshold >= 0.0 then cfg.edgeThreshold else 1.0 end
+    minThumb = if cfg.minThumbSize > 0.0 then cfg.minThumbSize else 20.0 end
+    initMaxT = maxF(0.0, cfg.contentHeight - cfg.viewportHeight)
+    initTop = if cfg.followToEnd then initMaxT else 0.0 end
+    initEdges = computeEdges(
+        0.0,
+        initTop,
+        cfg.viewportWidth,
+        cfg.viewportHeight,
+        cfg.contentWidth,
+        cfg.contentHeight,
+        thresh,
+    )
+    ScrollAreaController {
+        id: sid,
+        viewportId: "{sid}-viewport",
+        followToEnd: cfg.followToEnd,
+        edgeThreshold: thresh,
+        minThumbSize: minThumb,
+        hasFocusableContent: cfg.hasFocusableContent,
+        viewportRole: cfg.role,
+        scrollLeft: ui.signal(0.0),
+        scrollTop: ui.signal(initTop),
+        viewportWidth: ui.signal(cfg.viewportWidth),
+        viewportHeight: ui.signal(cfg.viewportHeight),
+        contentWidth: ui.signal(cfg.contentWidth),
+        contentHeight: ui.signal(cfg.contentHeight),
+        edges: ui.signal(initEdges),
+        followingEnd: ui.signal(cfg.followToEnd),
+        scrolling: ui.signal(false),
+        label: cfg.label,
+    }
+end
+
+export fn ScrollAreaController.maxScrollLeft(self) -> Float
+    maxF(0.0, self.contentWidth.peek() - self.viewportWidth.peek())
+end
+
+export fn ScrollAreaController.maxScrollTop(self) -> Float
+    maxF(0.0, self.contentHeight.peek() - self.viewportHeight.peek())
+end
+
+export fn ScrollAreaController.hasOverflowX(self) -> Bool
+    self.contentWidth.get() > self.viewportWidth.get() + 0.5
+end
+
+export fn ScrollAreaController.hasOverflowY(self) -> Bool
+    self.contentHeight.get() > self.viewportHeight.get() + 0.5
+end
+
+export fn ScrollAreaController.edgeState(self) -> ScrollEdgeState
+    self.edges.get()
+end
+
+export fn ScrollAreaController.isFollowingEnd(self) -> Bool
+    self.followingEnd.get()
+end
+
+fn updateEdgesSignal(ctrl: ScrollAreaController)
+    e = computeEdges(
+        ctrl.scrollLeft.peek(),
+        ctrl.scrollTop.peek(),
+        ctrl.viewportWidth.peek(),
+        ctrl.viewportHeight.peek(),
+        ctrl.contentWidth.peek(),
+        ctrl.contentHeight.peek(),
+        ctrl.edgeThreshold,
+    )
+    ctrl.edges.setForce(e)
+end
+
+-- Updates viewport/content metrics; when followToEnd is active and user hasn't
+-- scrolled away, automatically keeps the scroll pinned to the new bottom!
+export fn ScrollAreaController.setMetrics(
+    self,
+    vpW: Float,
+    vpH: Float,
+    cntW: Float,
+    cntH: Float,
+)
+    self.viewportWidth.set(maxF(0.0, vpW))
+    self.viewportHeight.set(maxF(0.0, vpH))
+    self.contentWidth.set(maxF(0.0, cntW))
+    self.contentHeight.set(maxF(0.0, cntH))
+    maxL = self.maxScrollLeft()
+    maxT = self.maxScrollTop()
+    nextL = clampF(self.scrollLeft.peek(), 0.0, maxL)
+    nextT = if self.followToEnd and self.followingEnd.peek() then
+        maxT
+    else
+        clampF(self.scrollTop.peek(), 0.0, maxT)
+    end
+    self.scrollLeft.set(nextL)
+    self.scrollTop.set(nextT)
+    updateEdgesSignal(self)
+end
+
+-- Convenience helper for chat/log streams when new items increase content height
+export fn ScrollAreaController.notifyContentHeight(self, newContentHeight: Float)
+    self.setMetrics(
+        self.viewportWidth.peek(),
+        self.viewportHeight.peek(),
+        self.contentWidth.peek(),
+        newContentHeight,
+    )
+end
+
+export fn ScrollAreaController.setScrollPosition(self, left: Float, top: Float)
+    clampedL = clampF(left, 0.0, self.maxScrollLeft())
+    clampedT = clampF(top, 0.0, self.maxScrollTop())
+    self.scrollLeft.set(clampedL)
+    self.scrollTop.set(clampedT)
+    updateEdgesSignal(self)
+    if self.followToEnd then
+        e = self.edges.peek()
+        self.followingEnd.set(e.atBottom)
+    end
+end
+
+export fn ScrollAreaController.scrollBy(self, dx: Float, dy: Float)
+    self.setScrollPosition(self.scrollLeft.peek() + dx, self.scrollTop.peek() + dy)
+end
+
+export fn ScrollAreaController.scrollToTop(self)
+    self.setScrollPosition(self.scrollLeft.peek(), 0.0)
+    if self.followToEnd and self.maxScrollTop() > self.edgeThreshold then
+        self.followingEnd.set(false)
+    end
+    kit.notifyAgentEvent(self.id, "scrollToTop", "0.0")
+end
+
+export fn ScrollAreaController.scrollToBottom(self)
+    maxT = self.maxScrollTop()
+    self.scrollTop.set(maxT)
+    if self.followToEnd then
+        self.followingEnd.set(true)
+    end
+    updateEdgesSignal(self)
+    kit.notifyAgentEvent(self.id, "scrollToBottom", "{maxT:.1}")
+end
+
+export fn ScrollAreaController.thumbMetrics(
+    self,
+    orientation: bt.Orientation,
+    trackSizePx: Float,
+) -> ThumbMetrics
+    vp = match orientation with
+        bt.Orientation.Vertical then self.viewportHeight.get()
+        bt.Orientation.Horizontal then self.viewportWidth.get()
+    end
+    cnt = match orientation with
+        bt.Orientation.Vertical then self.contentHeight.get()
+        bt.Orientation.Horizontal then self.contentWidth.get()
+    end
+    pos = match orientation with
+        bt.Orientation.Vertical then self.scrollTop.get()
+        bt.Orientation.Horizontal then self.scrollLeft.get()
+    end
+    track = if trackSizePx > 0.0 then trackSizePx else vp end
+    if cnt <= vp + 0.5 or cnt <= 0.0 or track <= 0.0 then
+        return ThumbMetrics {
+            ratio: 1.0,
+            sizePx: track,
+            offsetPx: 0.0,
+            progress: 0.0,
+            visible: false,
+        }
+    end
+    ratio = clampF(vp / cnt, 0.0, 1.0)
+    sizePx = clampF(track * ratio, self.minThumbSize, track)
+    maxScroll = maxF(0.0, cnt - vp)
+    progress = if maxScroll > 0.0 then clampF(pos / maxScroll, 0.0, 1.0) else 0.0 end
+    maxOffset = maxF(0.0, track - sizePx)
+    offsetPx = progress * maxOffset
+    ThumbMetrics {
+        ratio: ratio,
+        sizePx: sizePx,
+        offsetPx: offsetPx,
+        progress: progress,
+        visible: true,
+    }
+end
+
+export fn ScrollAreaController.dragThumbBy(
+    self,
+    orientation: bt.Orientation,
+    deltaPx: Float,
+    trackSizePx: Float,
+)
+    m = self.thumbMetrics(orientation, trackSizePx)
+    if not m.visible then
+        return ()
+    end
+    track = if trackSizePx > 0.0 then
+        trackSizePx
+    else
+        match orientation with
+            bt.Orientation.Vertical then self.viewportHeight.peek()
+            bt.Orientation.Horizontal then self.viewportWidth.peek()
+        end
+    end
+    maxOffset = maxF(0.0, track - m.sizePx)
+    if maxOffset <= 0.0 then
+        return ()
+    end
+    maxScroll = match orientation with
+        bt.Orientation.Vertical then self.maxScrollTop()
+        bt.Orientation.Horizontal then self.maxScrollLeft()
+    end
+    scrollDelta = (deltaPx / maxOffset) * maxScroll
+    match orientation with
+        bt.Orientation.Vertical then self.scrollBy(0.0, scrollDelta)
+        bt.Orientation.Horizontal then self.scrollBy(scrollDelta, 0.0)
+    end
+end
+
+export fn ScrollAreaController.handleViewportKeyDown(self, ev: bt.KeyEvent) -> Bool
+    step = 40.0
+    page = maxF(step, self.viewportHeight.peek() * 0.85)
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        self.scrollBy(0.0, step)
+        return true
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        self.scrollBy(0.0, 0.0 - step)
+        return true
+    end
+    if ev.key == "PageDown" then
+        ev.preventDefault()
+        self.scrollBy(0.0, page)
+        return true
+    end
+    if ev.key == "PageUp" then
+        ev.preventDefault()
+        self.scrollBy(0.0, 0.0 - page)
+        return true
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        self.scrollToTop()
+        return true
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        self.scrollToBottom()
+        return true
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical ScrollAreaScope, Scrollbar Orientation Stack & AgentBridge
+-- ============================================================================
+
+export effect ScrollAreaScope
+    controller() -> ScrollAreaController
+end
+
+handler ScrollAreaScopeHandler(ctrl: ScrollAreaController): ScrollAreaScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: ScrollAreaController) -> Handler<ScrollAreaScope>
+    ScrollAreaScopeHandler(ctrl)
+end
+
+struct ScrollbarStackEntry
+    orientation: bt.Orientation
+    trackSize: Float
+end
+
+struct ScrollbarStackState
+    mut stack: List<ScrollbarStackEntry>
+end
+
+sbStack = ScrollbarStackState { stack: [] }
+
+fn currentScrollbarEntry() -> ScrollbarStackEntry
+    n = sbStack.stack.len()
+    if n == 0 then
+        ScrollbarStackEntry { orientation: bt.Orientation.Vertical, trackSize: 0.0 }
+    else
+        match sbStack.stack.get(n - 1) with
+            Some(e) then e
+            None then ScrollbarStackEntry { orientation: bt.Orientation.Vertical, trackSize: 0.0 }
+        end
+    end
+end
+
+fn performScrollAreaAction(
+    ctrl: ScrollAreaController,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    if req.action == "scrollToTop" then
+        ctrl.scrollToTop()
+        return kit.agentOk("0.0")
+    end
+    if req.action == "scrollToBottom" then
+        ctrl.scrollToBottom()
+        return kit.agentOk("{ctrl.scrollTop.peek():.1}")
+    end
+    kit.agentError("unknown scroll_area action: {req.action}")
+end
+
+fn registerScrollAreaAgent(ctrl: ScrollAreaController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "scroll_area",
+        label: ctrl.label,
+        role: if ctrl.viewportRole.len() > 0 then ctrl.viewportRole else "region" end,
+        sensitive: false,
+        disabled: false,
+        readState: do
+            e = ctrl.edges.peek()
+            [
+                "scrollTop": "{ctrl.scrollTop.peek():.1}",
+                "scrollLeft": "{ctrl.scrollLeft.peek():.1}",
+                "atTop": if e.atTop then "true" else "false" end,
+                "atBottom": if e.atBottom then "true" else "false" end,
+                "atLeft": if e.atLeft then "true" else "false" end,
+                "atRight": if e.atRight then "true" else "false" end,
+                "followingEnd": if ctrl.followingEnd.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "scrollToTop", description: "Scroll viewport to top", paramNames: [] },
+            kit.ActionSpec { name: "scrollToBottom", description: "Scroll viewport to bottom", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performScrollAreaAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- ScrollArea Parts: Root, Viewport, Scrollbar, Thumb, Corner
+-- ============================================================================
+
+export type ScrollAreaRootProps<c> = {
+    id: String = ""
+    controller: Option<ScrollAreaController> = None
+    viewportWidth: Float = 0.0
+    viewportHeight: Float = 0.0
+    contentWidth: Float = 0.0
+    contentHeight: Float = 0.0
+    followToEnd: Bool = false
+    edgeThreshold: Float = 1.0
+    minThumbSize: Float = 20.0
+    hasFocusableContent: Bool = false
+    role: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<ScrollAreaScope>) -> c ! e
+}
+
+export fn Root<c>(props: ScrollAreaRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            scrollAreaController {
+                id: props.id,
+                viewportWidth: props.viewportWidth,
+                viewportHeight: props.viewportHeight,
+                contentWidth: props.contentWidth,
+                contentHeight: props.contentHeight,
+                followToEnd: props.followToEnd,
+                edgeThreshold: props.edgeThreshold,
+                minThumbSize: props.minThumbSize,
+                hasFocusableContent: props.hasFocusableContent,
+                role: props.role,
+                label: props.ariaLabel,
+            }
+    end
+    buildAttrs = do
+        e = ctrl.edgeState()
+        extra: List<(String, String)> = []
+        if e.atTop then extra = extra.push(("data-at-top", "")) end
+        if e.atBottom then extra = extra.push(("data-at-bottom", "")) end
+        if e.atLeft then extra = extra.push(("data-at-left", "")) end
+        if e.atRight then extra = extra.push(("data-at-right", "")) end
+        if ctrl.hasOverflowY() then extra = extra.push(("data-overflow-y", "")) end
+        if ctrl.hasOverflowX() then extra = extra.push(("data-overflow-x", "")) end
+        if ctrl.isFollowingEnd() then extra = extra.push(("data-following-end", "")) end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "scroll-area-root",
+            id: ctrl.id,
+            className: props.class,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    scopeH = ScrollAreaScopeHandler(ctrl)
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerScrollAreaAgent(ctrl)
+    res
+end
+
+export type ScrollAreaViewportProps<c> = {
+    role: String = ""
+    ariaLabel: String = ""
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Viewport<c>(props: ScrollAreaViewportProps<c>) -> c ! {Ui, ScrollAreaScope | e}
+    ctrl = ScrollAreaScope.controller()
+    if props.ariaLabel.len() > 0 and ctrl.label.len() == 0 then
+        ctrl.label = props.ariaLabel
+    end
+    effRole = if props.role.len() > 0 then props.role else ctrl.viewportRole end
+    buildAttrs = do
+        scrollable = ctrl.hasOverflowY() or ctrl.hasOverflowX()
+        needsTabStop = scrollable and not ctrl.hasFocusableContent
+        kit.PartAttrs {
+            tag: "div",
+            slot: "scroll-area-viewport",
+            id: ctrl.viewportId,
+            className: props.class,
+            role: effRole,
+            ariaLabel: props.ariaLabel,
+            tabIndex: if needsTabStop then Some(0) else None end,
+            testId: props.testId,
+        }
+    end
+    canFocus = (ctrl.hasOverflowY() or ctrl.hasOverflowX()) and not ctrl.hasFocusableContent
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleViewportKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: canFocus,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type ScrollAreaScrollbarProps<c> = {
+    orientation: bt.Orientation = bt.Orientation.Vertical
+    trackSize: Float = 0.0
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Scrollbar<c>(props: ScrollAreaScrollbarProps<c>) ! {Ui, ScrollAreaScope | e}
+    ctrl = ScrollAreaScope.controller()
+    visible = match props.orientation with
+        bt.Orientation.Vertical then ctrl.hasOverflowY()
+        bt.Orientation.Horizontal then ctrl.hasOverflowX()
+    end
+    if not visible then
+        return ()
+    end
+    sbStack.stack = sbStack.stack.push(ScrollbarStackEntry {
+        orientation: props.orientation,
+        trackSize: props.trackSize,
+    })
+    defer do
+        n = sbStack.stack.len()
+        if n > 0 then
+            sbStack.stack = sbStack.stack.slice(0, n - 1)
+        end
+    end
+    oriStr = bt.orientationName(props.orientation)
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "scroll-area-scrollbar",
+        id: "{ctrl.id}-scrollbar-{oriStr}",
+        className: props.class,
+        ariaHidden: true,
+        orientation: oriStr,
+        testId: props.testId,
+    }
+    _ = kit.emitPart(attrs, props.children)
+end
+
+export type ScrollAreaThumbProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Thumb(props: ScrollAreaThumbProps) ! {Ui, ScrollAreaScope}
+    ctrl = ScrollAreaScope.controller()
+    sbEntry = currentScrollbarEntry()
+    oriStr = bt.orientationName(sbEntry.orientation)
+    buildAttrs = do
+        m = ctrl.thumbMetrics(sbEntry.orientation, sbEntry.trackSize)
+        extra: List<(String, String)> = [
+            ("data-thumb-ratio", "{m.ratio:.3}"),
+            ("data-thumb-size", "{m.sizePx:.1}"),
+            ("data-thumb-offset", "{m.offsetPx:.1}"),
+            ("data-thumb-progress", "{m.progress:.3}"),
+        ]
+        kit.PartAttrs {
+            tag: "div",
+            slot: "scroll-area-thumb",
+            id: "{ctrl.id}-thumb-{oriStr}",
+            className: props.class,
+            ariaHidden: true,
+            orientation: oriStr,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type ScrollAreaCornerProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Corner(props: ScrollAreaCornerProps) ! {Ui, ScrollAreaScope}
+    ctrl = ScrollAreaScope.controller()
+    if not (ctrl.hasOverflowX() and ctrl.hasOverflowY()) then
+        return ()
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "scroll-area-corner",
+        id: "{ctrl.id}-corner",
+        className: props.class,
+        ariaHidden: true,
+        testId: props.testId,
+    }
+    kit.emitPartVoid(attrs)
+end

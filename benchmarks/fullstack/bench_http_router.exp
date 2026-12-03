@@ -1,0 +1,70 @@
+-- bench_http_router.exp: Workload 2 — HTTP Router Dispatch (`GET /projects/{id}` + `POST /projects` + AuthGuard)
+import http = "exp/http"
+
+fn buildBenchRouter() -> http.Router
+    guard = http.AuthGuard {
+        verifier: http.bearerVerifier(
+            do |tok|
+                if tok == "tok-projects-writer" then
+                    http.Principal {
+                        subject: "user-ada",
+                        roles: ["admin"],
+                        scopes: ["projects:read", "projects:write"],
+                    }
+                else
+                    fail(http.AuthError.InvalidToken("invalid token"))
+                end
+            end,
+        ),
+        requiredScopes: ["projects:write"],
+        realm: "projects",
+    }
+
+    http.Router.new()
+        .get(
+            "/projects/\{id\}",
+            do |req|
+                pid = match req.params.get("id") with
+                    Some(v) then v
+                    None then ""
+                end
+                http.jsonResponse(200, "\{\"id\":" ++ http.jsonQuote(pid) ++ ",\"ok\":true\}")
+            end,
+        )
+        .post(
+            "/projects",
+            http.guardRoute(
+                guard,
+                do |req, principal|
+                    http.jsonResponse(
+                        201,
+                        "\{\"by\":" ++ http.jsonQuote(principal.subject) ++ ",\"bytes\":" ++ show(req.body.len()) ++ "\}",
+                    )
+                end,
+            ),
+        )
+end
+
+export fn benchHttpRouterWorkload(iters: Int) -> Int
+    router = buildBenchRouter()
+    getReq = http.makeRequest(
+        http.Method.Get,
+        "/projects/550e8400-e29b-41d4-a716-446655440000",
+        "",
+    )
+    postReq = http.makeRequest(
+        http.Method.Post,
+        "/projects",
+        "\{\"name\":\"Edge\",\"slug\":\"edge-app\"\}",
+    ).withHeader("Authorization", "Bearer tok-projects-writer")
+
+    acc = 0
+    i = 0
+    while i < iters do
+        r1 = router.handleRequest(getReq)
+        r2 = router.handleRequest(postReq)
+        acc = acc + r1.status + r1.body.len() + r2.status + r2.body.len()
+        i = i + 1
+    end
+    acc
+end

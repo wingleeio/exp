@@ -1,0 +1,677 @@
+-- exp/ui/kit/image_cropper: 100% portable ImageCropper primitive with lexical CropperScope,
+-- CropRect (x, y, width, height) clamped to image bounds with optional aspectRatio lock,
+-- move & handle resize, pan/zoom (zoom, minZoom, maxZoom), keyboard nudge (Arrow keys +
+-- Shift for 10px step), and AgentBridge actions ("setCrop", "setZoom", "reset").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+
+export struct CropRect
+    x: Float
+    y: Float
+    width: Float
+    height: Float
+end
+
+export fn cropRect(x: Float, y: Float, width: Float, height: Float) -> CropRect
+    CropRect { x: x, y: y, width: width, height: height }
+end
+
+export enum CropHandle
+    TopLeft
+    Top
+    TopRight
+    Right
+    BottomRight
+    Bottom
+    BottomLeft
+    Left
+end
+
+export fn cropHandleName(h: CropHandle) -> String
+    match h with
+        CropHandle.TopLeft then "nw"
+        CropHandle.Top then "n"
+        CropHandle.TopRight then "ne"
+        CropHandle.Right then "e"
+        CropHandle.BottomRight then "se"
+        CropHandle.Bottom then "s"
+        CropHandle.BottomLeft then "sw"
+        CropHandle.Left then "w"
+    end
+end
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if hi < lo then
+        lo
+    else if v < lo then
+        lo
+    else if v > hi then
+        hi
+    else
+        v
+    end
+end
+
+export fn clampCropRect(
+    r: CropRect,
+    imageW: Float,
+    imageH: Float,
+    minW: Float,
+    minH: Float,
+    aspectRatio: Option<Float>,
+) -> CropRect
+    imgW = if imageW > 1.0 then imageW else 1.0 end
+    imgH = if imageH > 1.0 then imageH else 1.0 end
+    effMinW = clampF(minW, 1.0, imgW)
+    effMinH = clampF(minH, 1.0, imgH)
+
+    w = clampF(r.width, effMinW, imgW)
+    h = clampF(r.height, effMinH, imgH)
+
+    match aspectRatio with
+        Some(ratio) then
+            if ratio > 0.0 then
+                -- Adjust height to match width/ratio, then fit within image bounds
+                h = w / ratio
+                if h > imgH then
+                    h = imgH
+                    w = h * ratio
+                end
+                if w > imgW then
+                    w = imgW
+                    h = w / ratio
+                end
+                if w < effMinW then
+                    w = effMinW
+                    h = w / ratio
+                end
+                if h < effMinH then
+                    h = effMinH
+                    w = h * ratio
+                end
+                if w > imgW then
+                    w = imgW
+                    h = w / ratio
+                end
+                if h > imgH then
+                    h = imgH
+                    w = h * ratio
+                end
+            end
+        None then ()
+    end
+
+    maxX = if imgW - w > 0.0 then imgW - w else 0.0 end
+    maxY = if imgH - h > 0.0 then imgH - h else 0.0 end
+    x = clampF(r.x, 0.0, maxX)
+    y = clampF(r.y, 0.0, maxY)
+    CropRect { x: x, y: y, width: w, height: h }
+end
+
+export fn defaultCenteredCrop(
+    imageW: Float,
+    imageH: Float,
+    minW: Float,
+    minH: Float,
+    aspectRatio: Option<Float>,
+) -> CropRect
+    raw = CropRect {
+        x: imageW * 0.1,
+        y: imageH * 0.1,
+        width: imageW * 0.8,
+        height: imageH * 0.8,
+    }
+    fitted = clampCropRect(raw, imageW, imageH, minW, minH, aspectRatio)
+    cx = (imageW - fitted.width) / 2.0
+    cy = (imageH - fitted.height) / 2.0
+    CropRect { x: cx, y: cy, width: fitted.width, height: fitted.height }
+end
+
+export type CropperConfig = {
+    id: String = ""
+    imageWidth: Float = 800.0
+    imageHeight: Float = 600.0
+    minWidth: Float = 20.0
+    minHeight: Float = 20.0
+    aspectRatio: Option<Float> = None
+    defaultCrop: Option<CropRect> = None
+    crop: Option<ui.Signal<CropRect>> = None
+    controlledCrop: Option<() -> CropRect> = None
+    onCropChange: Option<(CropRect, bt.ChangeDetails<String>) -> Unit> = None
+    defaultZoom: Float = 1.0
+    minZoom: Float = 1.0
+    maxZoom: Float = 4.0
+    zoom: Option<ui.Signal<Float>> = None
+    onZoomChange: Option<(Float, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    label: String = ""
+}
+
+export struct CropperController
+    id: String
+    imageWidth: Float
+    imageHeight: Float
+    minWidth: Float
+    minHeight: Float
+    aspectRatio: Option<Float>
+    initialCrop: CropRect
+    initialZoom: Float
+    minZoom: Float
+    maxZoom: Float
+    cropState: kit.ControlledState<CropRect>
+    zoomState: kit.ControlledFloat
+    panX: ui.Signal<Float>
+    panY: ui.Signal<Float>
+    disabled: ui.Signal<Bool>
+    dragging: ui.Signal<Bool>
+    mut label: String
+end
+
+export fn cropperController(cfg: CropperConfig) -> CropperController
+    cid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("image-cropper") end
+    imgW = if cfg.imageWidth > 1.0 then cfg.imageWidth else 800.0 end
+    imgH = if cfg.imageHeight > 1.0 then cfg.imageHeight else 600.0 end
+    mnZ = if cfg.minZoom > 0.0 then cfg.minZoom else 1.0 end
+    mxZ = if cfg.maxZoom >= mnZ then cfg.maxZoom else mnZ end
+    initZ = clampF(cfg.defaultZoom, mnZ, mxZ)
+    initCrop = match cfg.defaultCrop with
+        Some(r) then clampCropRect(r, imgW, imgH, cfg.minWidth, cfg.minHeight, cfg.aspectRatio)
+        None then defaultCenteredCrop(imgW, imgH, cfg.minWidth, cfg.minHeight, cfg.aspectRatio)
+    end
+    cSt = kit.controlledState(
+        initCrop,
+        cfg.crop,
+        cfg.controlledCrop,
+        cfg.onCropChange,
+    )
+    zSt = kit.controlledFloat(
+        initZ,
+        cfg.zoom,
+        None,
+        cfg.onZoomChange,
+    )
+    CropperController {
+        id: cid,
+        imageWidth: imgW,
+        imageHeight: imgH,
+        minWidth: cfg.minWidth,
+        minHeight: cfg.minHeight,
+        aspectRatio: cfg.aspectRatio,
+        initialCrop: initCrop,
+        initialZoom: initZ,
+        minZoom: mnZ,
+        maxZoom: mxZ,
+        cropState: cSt,
+        zoomState: zSt,
+        panX: ui.signal(0.0),
+        panY: ui.signal(0.0),
+        disabled: ui.signal(cfg.disabled),
+        dragging: ui.signal(false),
+        label: cfg.label,
+    }
+end
+
+export fn CropperController.crop(self) -> CropRect
+    self.cropState.get()
+end
+
+export fn CropperController.peekCrop(self) -> CropRect
+    self.cropState.peek()
+end
+
+export fn CropperController.zoom(self) -> Float
+    self.zoomState.get()
+end
+
+export fn CropperController.setCrop(
+    self,
+    next: CropRect,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    clamped = clampCropRect(
+        next,
+        self.imageWidth,
+        self.imageHeight,
+        self.minWidth,
+        self.minHeight,
+        self.aspectRatio,
+    )
+    if not self.cropState.request(clamped, reason, source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "cropChange", "{clamped.x:.1},{clamped.y:.1},{clamped.width:.1},{clamped.height:.1}")
+    true
+end
+
+export fn CropperController.moveBy(
+    self,
+    dx: Float,
+    dy: Float,
+    source: bt.InputSource,
+) -> Bool
+    cur = self.cropState.peek()
+    self.setCrop(
+        CropRect { x: cur.x + dx, y: cur.y + dy, width: cur.width, height: cur.height },
+        "move",
+        source,
+    )
+end
+
+export fn CropperController.resizeBy(
+    self,
+    edge: CropHandle,
+    dx: Float,
+    dy: Float,
+    source: bt.InputSource,
+) -> Bool
+    cur = self.cropState.peek()
+    nx = cur.x
+    ny = cur.y
+    nw = cur.width
+    nh = cur.height
+    match edge with
+        CropHandle.Right then nw = cur.width + dx
+        CropHandle.Bottom then nh = cur.height + dy
+        CropHandle.BottomRight then
+            nw = cur.width + dx
+            nh = cur.height + dy
+        CropHandle.Left then
+            nx = cur.x + dx
+            nw = cur.width - dx
+        CropHandle.Top then
+            ny = cur.y + dy
+            nh = cur.height - dy
+        CropHandle.TopLeft then
+            nx = cur.x + dx
+            ny = cur.y + dy
+            nw = cur.width - dx
+            nh = cur.height - dy
+        CropHandle.TopRight then
+            ny = cur.y + dy
+            nw = cur.width + dx
+            nh = cur.height - dy
+        CropHandle.BottomLeft then
+            nx = cur.x + dx
+            nw = cur.width - dx
+            nh = cur.height + dy
+    end
+    self.setCrop(CropRect { x: nx, y: ny, width: nw, height: nh }, "resize", source)
+end
+
+export fn CropperController.setZoom(
+    self,
+    nextZoom: Float,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    clamped = clampF(nextZoom, self.minZoom, self.maxZoom)
+    if not self.zoomState.request(clamped, reason, source) then
+        return false
+    end
+    kit.notifyAgentEvent(self.id, "zoomChange", "{clamped:.2}")
+    true
+end
+
+export fn CropperController.panBy(self, dx: Float, dy: Float)
+    if self.disabled.peek() then
+        return ()
+    end
+    self.panX.set(self.panX.peek() + dx)
+    self.panY.set(self.panY.peek() + dy)
+end
+
+export fn CropperController.reset(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    okCrop = self.cropState.request(self.initialCrop, "reset", source)
+    okZoom = self.zoomState.request(self.initialZoom, "reset", source)
+    self.panX.set(0.0)
+    self.panY.set(0.0)
+    kit.notifyAgentEvent(self.id, "reset", "reset")
+    okCrop and okZoom
+end
+
+export fn CropperController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    step = if ev.shift then 10.0 else 1.0 end
+    if ev.key == "ArrowLeft" then
+        ev.preventDefault()
+        return self.moveBy(-step, 0.0, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowRight" then
+        ev.preventDefault()
+        return self.moveBy(step, 0.0, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        return self.moveBy(0.0, -step, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        return self.moveBy(0.0, step, bt.InputSource.Keyboard)
+    end
+    if ev.key == "+" or ev.key == "=" then
+        ev.preventDefault()
+        return self.setZoom(self.zoomState.peek() + 0.25, "zoom-key", bt.InputSource.Keyboard)
+    end
+    if ev.key == "-" then
+        ev.preventDefault()
+        return self.setZoom(self.zoomState.peek() - 0.25, "zoom-key", bt.InputSource.Keyboard)
+    end
+    if ev.key == "0" then
+        ev.preventDefault()
+        return self.reset(bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical CropperScope Effect
+-- ============================================================================
+
+export effect CropperScope
+    controller() -> CropperController
+end
+
+handler CropperScopeHandler(ctrl: CropperController): CropperScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: CropperController) -> Handler<CropperScope>
+    CropperScopeHandler(ctrl)
+end
+
+fn parseArgF(args: List<String>, idx: Int) -> Option<Float>
+    match args.get(idx) with
+        Some(s) then s.trim().toFloat()
+        None then None
+    end
+end
+
+fn performCropperAction(ctrl: CropperController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("image cropper is disabled")
+    end
+    if req.action == "setCrop" then
+        x = match parseArgF(req.args, 0) with
+            Some(v) then v
+            None then return kit.agentError("setCrop requires x, y, width, height")
+        end
+        y = match parseArgF(req.args, 1) with
+            Some(v) then v
+            None then return kit.agentError("setCrop requires y")
+        end
+        w = match parseArgF(req.args, 2) with
+            Some(v) then v
+            None then return kit.agentError("setCrop requires width")
+        end
+        h = match parseArgF(req.args, 3) with
+            Some(v) then v
+            None then return kit.agentError("setCrop requires height")
+        end
+        if not ctrl.setCrop(CropRect { x: x, y: y, width: w, height: h }, "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        c = ctrl.peekCrop()
+        return kit.agentOk("{c.x:.1},{c.y:.1},{c.width:.1},{c.height:.1}")
+    end
+    if req.action == "setZoom" then
+        z = match parseArgF(req.args, 0) with
+            Some(v) then v
+            None then return kit.agentError("setZoom requires zoom value")
+        end
+        if not ctrl.setZoom(z, "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("{ctrl.zoomState.peek():.2}")
+    end
+    if req.action == "reset" then
+        if not ctrl.reset(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("reset")
+    end
+    kit.agentError("unknown image cropper action: {req.action}")
+end
+
+fn registerCropperAgent(ctrl: CropperController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "image-cropper",
+        label: ctrl.label,
+        role: "application",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            c = ctrl.peekCrop()
+            [
+                "x": "{c.x:.1}",
+                "y": "{c.y:.1}",
+                "width": "{c.width:.1}",
+                "height": "{c.height:.1}",
+                "zoom": "{ctrl.zoomState.peek():.2}",
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setCrop", description: "Set crop rectangle (x, y, width, height)", paramNames: ["x", "y", "width", "height"] },
+            kit.ActionSpec { name: "setZoom", description: "Set zoom factor", paramNames: ["zoom"] },
+            kit.ActionSpec { name: "reset", description: "Reset crop, zoom, and pan", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performCropperAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Canvas, Selection, Handle
+-- ============================================================================
+
+export type CropperRootProps<c> = {
+    id: String = ""
+    controller: Option<CropperController> = None
+    imageWidth: Float = 800.0
+    imageHeight: Float = 600.0
+    minWidth: Float = 20.0
+    minHeight: Float = 20.0
+    aspectRatio: Option<Float> = None
+    defaultCrop: Option<CropRect> = None
+    crop: Option<ui.Signal<CropRect>> = None
+    controlledCrop: Option<() -> CropRect> = None
+    onCropChange: Option<(CropRect, bt.ChangeDetails<String>) -> Unit> = None
+    defaultZoom: Float = 1.0
+    minZoom: Float = 1.0
+    maxZoom: Float = 4.0
+    zoom: Option<ui.Signal<Float>> = None
+    onZoomChange: Option<(Float, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<CropperScope>) -> c ! e
+}
+
+export fn Root<c>(props: CropperRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.disabled then existing.disabled.set(true) end
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            cropperController {
+                id: props.id,
+                imageWidth: props.imageWidth,
+                imageHeight: props.imageHeight,
+                minWidth: props.minWidth,
+                minHeight: props.minHeight,
+                aspectRatio: props.aspectRatio,
+                defaultCrop: props.defaultCrop,
+                crop: props.crop,
+                controlledCrop: props.controlledCrop,
+                onCropChange: props.onCropChange,
+                defaultZoom: props.defaultZoom,
+                minZoom: props.minZoom,
+                maxZoom: props.maxZoom,
+                zoom: props.zoom,
+                onZoomChange: props.onZoomChange,
+                disabled: props.disabled,
+                label: props.ariaLabel,
+            }
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "image-cropper",
+        id: ctrl.id,
+        className: props.class,
+        role: "application",
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
+    }
+    scopeH = CropperScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerCropperAgent(ctrl)
+    res
+end
+
+export type CropperCanvasProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Canvas<c>(props: CropperCanvasProps<c>) -> c ! {Ui, CropperScope | e}
+    ctrl = CropperScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "image-cropper-canvas",
+        id: "{ctrl.id}-canvas",
+        className: props.class,
+        testId: props.testId,
+        extraAttrs: [("data-zoom", "{ctrl.zoom():.2}")],
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type CropperSelectionProps<c> = {
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Selection<c>(props: CropperSelectionProps<c>) -> c ! {Ui, CropperScope | e}
+    ctrl = CropperScope.controller()
+    buildAttrs = do
+        c = ctrl.crop()
+        isDis = ctrl.disabled.get()
+        extra: List<(String, String)> = [
+            ("data-x", "{c.x:.1}"),
+            ("data-y", "{c.y:.1}"),
+            ("data-width", "{c.width:.1}"),
+            ("data-height", "{c.height:.1}"),
+        ]
+        if ctrl.dragging.get() then
+            extra = extra.push(("data-dragging", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "image-cropper-selection",
+            id: "{ctrl.id}-selection",
+            className: props.class,
+            role: "region",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type CropperHandleProps = {
+    edge: CropHandle
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Handle(props: CropperHandleProps) ! {Ui, CropperScope}
+    ctrl = CropperScope.controller()
+    hName = cropHandleName(props.edge)
+    buildAttrs = do
+        isDis = ctrl.disabled.get()
+        kit.PartAttrs {
+            tag: "div",
+            slot: "image-cropper-handle",
+            id: "{ctrl.id}-handle-{hName}",
+            className: props.class,
+            role: "slider",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("data-handle", hName)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            step = if ev.shift then 10.0 else 1.0 end
+            if ev.key == "ArrowRight" then
+                ev.preventDefault()
+                ctrl.resizeBy(props.edge, step, 0.0, bt.InputSource.Keyboard)
+            else if ev.key == "ArrowLeft" then
+                ev.preventDefault()
+                ctrl.resizeBy(props.edge, -step, 0.0, bt.InputSource.Keyboard)
+            else if ev.key == "ArrowDown" then
+                ev.preventDefault()
+                ctrl.resizeBy(props.edge, 0.0, step, bt.InputSource.Keyboard)
+            else if ev.key == "ArrowUp" then
+                ev.preventDefault()
+                ctrl.resizeBy(props.edge, 0.0, -step, bt.InputSource.Keyboard)
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

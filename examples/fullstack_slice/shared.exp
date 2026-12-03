@@ -1,0 +1,85 @@
+-- shared.exp: Shared domain models, branded distinct types, and typed errors.
+-- ZERO server, workerd, or browser imports: compiles identically on Worker, Native C99, and Web.
+
+import schema = "exp/schema"
+
+-- ============================================================================
+-- Branded Distinct Types (AOT #derive(schema.Codec))
+-- ============================================================================
+
+#derive(schema.Codec)
+#schema.uuidV4
+export type ProjectId = distinct String
+
+#derive(schema.Codec)
+#schema.pattern("^[a-z0-9-]{3,40}$")
+export type ProjectSlug = distinct String
+
+-- ============================================================================
+-- Domain Entity & Generated Variant Projections (#schema.model)
+-- ============================================================================
+
+#schema.version(1)
+#schema.model(variants: ["select", "insert", "public", "json", "create", "patch", "private", "database", "wire"])
+export struct Project
+    #schema.generated(uuidV4: true)
+    id: ProjectId
+
+    #schema.minLen(1)
+    #schema.maxLen(40)
+    #schema.alias("project_name")
+    name: String
+
+    slug: ProjectSlug
+
+    region: String = "iad"
+
+    autoDeploy: Bool = true
+
+    #schema.secret
+    #schema.minLen(8)
+    webhookSecret: schema.Secret<String>
+
+    #schema.generated(now: true)
+    createdAt: String
+end
+
+#derive(schema.Codec)
+export struct ProjectList
+    items: List<ProjectPublic> = []
+end
+
+-- ============================================================================
+-- Typed Domain Errors (#schema.httpStatus)
+-- ============================================================================
+
+#derive(schema.Codec)
+export enum ProjectError
+    #schema.httpStatus(404)
+    NotFound(id: String)
+
+    #schema.httpStatus(409)
+    SlugTaken(slug: String)
+
+    #schema.httpStatus(429)
+    QuotaExceeded(limit: Int)
+end
+
+-- ============================================================================
+-- Portable Validation Helpers (shared by Client UI Form & Server Boundaries)
+-- ============================================================================
+
+export fn validateProjectCreateJson(rawJson: String) -> Map<String, String>
+    match schema.tryDecode(=> ProjectCreate.decodeJson(rawJson)) with
+        schema.DecodeStep.OkVal(_) then [:]
+        schema.DecodeStep.ErrVal(err) then err.fieldErrors()
+    end
+end
+
+export fn projectErrorMessage(err: ProjectError) -> String
+    match err with
+        ProjectError.NotFound(id) then "Project '{id}' was not found"
+        ProjectError.SlugTaken(slug) then "Slug '{slug}' is already taken"
+        ProjectError.QuotaExceeded(limit) then "Project quota exceeded (max {limit})"
+    end
+end

@@ -1,0 +1,849 @@
+-- exp/ui/kit/common: 100% platform-independent UI Kit primitives foundation.
+-- Zero browser, DOM, or CSS assumptions: works across Web, Headless, SSR, and Aether.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+
+-- ============================================================================
+-- Deterministic Kit ID Generator (SSR & test reproducible)
+-- ============================================================================
+
+struct KitIdState
+    mut counter: Int
+end
+
+kitIds = KitIdState { counter: 0 }
+
+export fn nextKitId(prefix: String) -> String
+    kitIds.counter = kitIds.counter + 1
+    p = if prefix.len() > 0 then prefix else "exp-kit" end
+    "{p}-{kitIds.counter}"
+end
+
+export fn resetKitIds()
+    kitIds.counter = 0
+end
+
+-- ============================================================================
+-- Unified Controlled / Uncontrolled Reactive State
+-- Accepts defaultValue, optional external Signal<T>, or controlled getter +
+-- onChange(next, details) honoring details.cancel() across user, controller,
+-- and agent calls!
+-- ============================================================================
+
+export struct ControlledState<t>
+    inner: ui.Signal<t>
+    externalSig: Option<ui.Signal<t>>
+    controlledGet: Option<() -> t>
+    onChange: Option<(t, bt.ChangeDetails<String>) -> Unit>
+end
+
+export type ControlledBool = ControlledState<Bool>
+export type ControlledString = ControlledState<String>
+export type ControlledInt = ControlledState<Int>
+export type ControlledFloat = ControlledState<Float>
+export type ControlledList<t> = ControlledState<List<t>>
+export type ControlledOption<t> = ControlledState<Option<t>>
+
+export fn controlledState<t>(
+    defaultValue: t,
+    boundSignal: Option<ui.Signal<t>>,
+    controlled: Option<() -> t>,
+    onChange: Option<(t, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledState<t>
+    ControlledState {
+        inner: ui.signal(defaultValue),
+        externalSig: boundSignal,
+        controlledGet: controlled,
+        onChange: onChange,
+    }
+end
+
+export fn uncontrolled<t>(
+    defaultValue: t,
+    onChange: Option<(t, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledState<t>
+    controlledState(defaultValue, None, None, onChange)
+end
+
+export fn boundToSignal<t>(
+    sig: ui.Signal<t>,
+    onChange: Option<(t, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledState<t>
+    controlledState(sig.peek(), Some(sig), None, onChange)
+end
+
+export fn controlledBy<t>(
+    read: () -> t,
+    onChange: (t, bt.ChangeDetails<String>) -> Unit,
+) -> ControlledState<t>
+    controlledState(ui.untrack(read), None, Some(read), Some(onChange))
+end
+
+export fn controlledBool(
+    defaultValue: Bool,
+    boundSignal: Option<ui.Signal<Bool>>,
+    controlled: Option<() -> Bool>,
+    onChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledBool
+    controlledState(defaultValue, boundSignal, controlled, onChange)
+end
+
+export fn controlledString(
+    defaultValue: String,
+    boundSignal: Option<ui.Signal<String>>,
+    controlled: Option<() -> String>,
+    onChange: Option<(String, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledString
+    controlledState(defaultValue, boundSignal, controlled, onChange)
+end
+
+export fn controlledInt(
+    defaultValue: Int,
+    boundSignal: Option<ui.Signal<Int>>,
+    controlled: Option<() -> Int>,
+    onChange: Option<(Int, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledInt
+    controlledState(defaultValue, boundSignal, controlled, onChange)
+end
+
+export fn controlledFloat(
+    defaultValue: Float,
+    boundSignal: Option<ui.Signal<Float>>,
+    controlled: Option<() -> Float>,
+    onChange: Option<(Float, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledFloat
+    controlledState(defaultValue, boundSignal, controlled, onChange)
+end
+
+export fn controlledList<t>(
+    defaultValue: List<t>,
+    boundSignal: Option<ui.Signal<List<t>>>,
+    controlled: Option<() -> List<t>>,
+    onChange: Option<(List<t>, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledList<t>
+    controlledState(defaultValue, boundSignal, controlled, onChange)
+end
+
+export fn controlledOption<t>(
+    defaultValue: Option<t>,
+    boundSignal: Option<ui.Signal<Option<t>>>,
+    controlled: Option<() -> Option<t>>,
+    onChange: Option<(Option<t>, bt.ChangeDetails<String>) -> Unit>,
+) -> ControlledOption<t>
+    controlledState(defaultValue, boundSignal, controlled, onChange)
+end
+
+export fn ControlledState.isControlled<t>(self) -> Bool
+    self.controlledGet.isSome()
+end
+
+export fn ControlledState.get<t>(self) -> t
+    match self.controlledGet with
+        Some(rd) then rd()
+        None then
+            match self.externalSig with
+                Some(sig) then sig.get()
+                None then self.inner.get()
+            end
+    end
+end
+
+export fn ControlledState.peek<t>(self) -> t
+    match self.controlledGet with
+        Some(rd) then ui.untrack(rd)
+        None then
+            match self.externalSig with
+                Some(sig) then sig.peek()
+                None then self.inner.peek()
+            end
+    end
+end
+
+-- Requests a state transition. Runs onChange(next, details) first; if details.cancel()
+-- was called, aborts without mutating state and returns false.
+export fn ControlledState.request<t>(
+    self,
+    next: t,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    details = bt.changeDetails(reason, source)
+    match self.onChange with
+        Some(cb) then cb(next, details)
+        None then ()
+    end
+    if details.isCancelled() then
+        return false
+    end
+    if self.controlledGet.isSome() then
+        return true
+    end
+    match self.externalSig with
+        Some(sig) then sig.setForce(next)
+        None then self.inner.setForce(next)
+    end
+    true
+end
+
+export fn ControlledState.requestDismiss<t>(
+    self,
+    next: t,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    self.request(next, bt.dismissReasonName(reason), source)
+end
+
+export fn ControlledState.set<t>(self, next: t) -> Bool
+    self.request(next, "programmatic", bt.InputSource.Programmatic)
+end
+
+export fn ControlledState.setFromAgent<t>(self, next: t, reason: String) -> Bool
+    r = if reason.len() > 0 then reason else "agent" end
+    self.request(next, r, bt.InputSource.Agent)
+end
+
+export fn ControlledState.setFromUser<t>(
+    self,
+    next: t,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    self.request(next, reason, source)
+end
+
+export fn toggleBool(state: ControlledBool, reason: String, source: bt.InputSource) -> Bool
+    state.request(not state.peek(), reason, source)
+end
+
+-- ============================================================================
+-- ConfirmResult (for AlertDialog / Confirm controllers)
+-- ============================================================================
+
+export enum ConfirmResult
+    Confirmed
+    Dismissed(reason: bt.DismissReason)
+end
+
+-- ============================================================================
+-- Portable Semantic PartAttrs & emitPart over exp/ui's Ui effect
+-- Never synthesizes fake accessibility labels!
+-- ============================================================================
+
+export struct PartAttrs
+    tag: String = "div"
+    slot: String = ""
+    id: String = ""
+    className: String = ""
+    role: String = ""
+    ariaLabel: String = ""
+    ariaLabelledBy: String = ""
+    ariaDescribedBy: String = ""
+    ariaControls: String = ""
+    ariaExpanded: Option<Bool> = None
+    ariaSelected: Option<Bool> = None
+    ariaChecked: String = ""
+    ariaPressed: Option<Bool> = None
+    ariaDisabled: Bool = false
+    ariaModal: Bool = false
+    ariaHidden: Bool = false
+    tabIndex: Option<Int> = None
+    open: Bool = false
+    disabled: Bool = false
+    pressed: Bool = false
+    selected: Bool = false
+    highlighted: Bool = false
+    checked: Bool = false
+    startingStyle: Bool = false
+    endingStyle: Bool = false
+    hidden: Bool = false
+    side: String = ""
+    align: String = ""
+    orientation: String = ""
+    presentation: String = ""
+    testId: String = ""
+    extraAttrs: List<(String, String)> = []
+end
+
+export fn defaultPartAttrs(tag: String, slot: String) -> PartAttrs
+    PartAttrs {
+        tag: if tag.len() > 0 then tag else "div" end,
+        slot: slot,
+        id: "",
+        className: "",
+        role: "",
+        ariaLabel: "",
+        ariaLabelledBy: "",
+        ariaDescribedBy: "",
+        ariaControls: "",
+        ariaExpanded: None,
+        ariaSelected: None,
+        ariaChecked: "",
+        ariaPressed: None,
+        ariaDisabled: false,
+        ariaModal: false,
+        ariaHidden: false,
+        tabIndex: None,
+        open: false,
+        disabled: false,
+        pressed: false,
+        selected: false,
+        highlighted: false,
+        checked: false,
+        startingStyle: false,
+        endingStyle: false,
+        hidden: false,
+        side: "",
+        align: "",
+        orientation: "",
+        presentation: "",
+        testId: "",
+        extraAttrs: [],
+    }
+end
+
+fn boolStr(b: Bool) -> String
+    if b then "true" else "false" end
+end
+
+export fn partClassName(attrs: PartAttrs) -> String
+    parts: List<String> = []
+    if attrs.slot.len() > 0 then
+        parts = parts.push("exp-{attrs.slot}")
+    end
+    if attrs.className.len() > 0 then
+        parts = parts.push(attrs.className)
+    end
+    parts.join(" ")
+end
+
+-- Produces canonical portable attribute pairs (data-slot, ARIA, state flags)
+-- without ever fabricating fake aria-label values.
+export fn partSemanticAttrs(attrs: PartAttrs) -> List<(String, String)>
+    out: List<(String, String)> = []
+    if attrs.slot.len() > 0 then
+        out = out.push(("data-slot", attrs.slot))
+    end
+    if attrs.role.len() > 0 then
+        out = out.push(("role", attrs.role))
+    end
+    if attrs.ariaLabel.len() > 0 then
+        out = out.push(("aria-label", attrs.ariaLabel))
+    end
+    if attrs.ariaLabelledBy.len() > 0 then
+        out = out.push(("aria-labelledby", attrs.ariaLabelledBy))
+    end
+    if attrs.ariaDescribedBy.len() > 0 then
+        out = out.push(("aria-describedby", attrs.ariaDescribedBy))
+    end
+    if attrs.ariaControls.len() > 0 then
+        out = out.push(("aria-controls", attrs.ariaControls))
+    end
+    match attrs.ariaExpanded with
+        Some(v) then out = out.push(("aria-expanded", boolStr(v)))
+        None then ()
+    end
+    match attrs.ariaSelected with
+        Some(v) then out = out.push(("aria-selected", boolStr(v)))
+        None then ()
+    end
+    if attrs.ariaChecked.len() > 0 then
+        out = out.push(("aria-checked", attrs.ariaChecked))
+    end
+    match attrs.ariaPressed with
+        Some(v) then out = out.push(("aria-pressed", boolStr(v)))
+        None then ()
+    end
+    if attrs.ariaDisabled then
+        out = out.push(("aria-disabled", "true"))
+    end
+    if attrs.ariaModal then
+        out = out.push(("aria-modal", "true"))
+    end
+    if attrs.ariaHidden then
+        out = out.push(("aria-hidden", "true"))
+    end
+    match attrs.tabIndex with
+        Some(ti) then out = out.push(("tabindex", "{ti}"))
+        None then ()
+    end
+    if attrs.open then
+        out = out.push(("data-open", ""))
+    end
+    if attrs.disabled then
+        out = out.push(("data-disabled", ""))
+    end
+    if attrs.pressed then
+        out = out.push(("data-pressed", ""))
+    end
+    if attrs.selected then
+        out = out.push(("data-selected", ""))
+    end
+    if attrs.highlighted then
+        out = out.push(("data-highlighted", ""))
+    end
+    if attrs.checked then
+        out = out.push(("data-checked", ""))
+    end
+    if attrs.startingStyle then
+        out = out.push(("data-starting-style", ""))
+    end
+    if attrs.endingStyle then
+        out = out.push(("data-ending-style", ""))
+    end
+    if attrs.hidden then
+        out = out.push(("hidden", ""))
+    end
+    if attrs.side.len() > 0 then
+        out = out.push(("data-side", attrs.side))
+    end
+    if attrs.align.len() > 0 then
+        out = out.push(("data-align", attrs.align))
+    end
+    if attrs.orientation.len() > 0 then
+        out = out.push(("data-orientation", attrs.orientation))
+    end
+    if attrs.presentation.len() > 0 then
+        out = out.push(("data-presentation", attrs.presentation))
+    end
+    if attrs.testId.len() > 0 then
+        out = out.push(("data-testid", attrs.testId))
+    end
+    for pair in attrs.extraAttrs do
+        out = out.push(pair)
+    end
+    out
+end
+
+-- ============================================================================
+-- Optional Zero-Overhead PartObserver & HostBundle Slots
+-- Allows pure callbacks (AgentBridge.act, headless tests, imperative triggers)
+-- to execute against active Focus/Overlay/Announcer/Media/Timer host handlers
+-- and allows exp/ui/testing to observe semantic ARIA/data-* parts portably.
+-- Zero overhead (single Option check) when not installed!
+-- ============================================================================
+
+export struct HostBundle
+    focus: Handler<FocusHost>
+    overlay: Handler<OverlayHost>
+    announcer: Handler<AnnouncerHost>
+    media: Handler<MediaHost>
+    timer: Handler<TimerHost>
+end
+
+struct HostSlotState
+    mut bundle: Option<HostBundle>
+end
+
+hostSlot = HostSlotState { bundle: None }
+
+fn noopHostCancel()
+    ()
+end
+
+handler FallbackFocusHost: FocusHost
+    fn focusById(_id) => false
+    fn blurActive() => ()
+    fn activeId() => None
+    fn focusFirstIn(_scopeId) => false
+    fn focusLastIn(_scopeId) => false
+    fn setInertOutside(_scopeId, _inert) => ()
+end
+
+handler FallbackOverlayHost: OverlayHost
+    fn presentTopLayer(_surfaceId, _modal) => ()
+    fn dismissTopLayer(_surfaceId) => ()
+    fn measureRect(_id) => None
+    fn viewportSize() => bt.Size { width: 1280.0, height: 720.0 }
+    fn visualViewportHeight() => 720.0
+    fn waitExitTransition(_surfaceId, onDone)
+        onDone()
+    end
+end
+
+handler FallbackAnnouncerHost: AnnouncerHost
+    fn announce(_message, _politeness) => ()
+end
+
+handler FallbackMediaHost: MediaHost
+    fn prefersReducedMotion() => false
+    fn isCoarsePointer() => false
+    fn isMacPlatform() => false
+    fn colorScheme() => "light"
+    fn highContrast() => false
+end
+
+handler FallbackTimerHost: TimerHost
+    fn scheduleMs(_ms, _cb) => noopHostCancel
+    fn nextFrame(cb)
+        cb()
+        noopHostCancel
+    end
+end
+
+export fn setHostBundle(bundle: Option<HostBundle>)
+    hostSlot.bundle = bundle
+end
+
+export fn hasHostBundle() -> Bool
+    hostSlot.bundle.isSome()
+end
+
+export fn withHostBundle<a>(bundle: HostBundle, body: () -> a ! e) -> a ! e
+    prev = hostSlot.bundle
+    hostSlot.bundle = Some(bundle)
+    defer do
+        hostSlot.bundle = prev
+    end
+    body()
+end
+
+export fn activeFocusHost() -> Handler<FocusHost>
+    match hostSlot.bundle with
+        Some(h) then h.focus
+        None then FallbackFocusHost
+    end
+end
+
+export fn activeOverlayHost() -> Handler<OverlayHost>
+    match hostSlot.bundle with
+        Some(h) then h.overlay
+        None then FallbackOverlayHost
+    end
+end
+
+export fn activeAnnouncerHost() -> Handler<AnnouncerHost>
+    match hostSlot.bundle with
+        Some(h) then h.announcer
+        None then FallbackAnnouncerHost
+    end
+end
+
+export fn activeMediaHost() -> Handler<MediaHost>
+    match hostSlot.bundle with
+        Some(h) then h.media
+        None then FallbackMediaHost
+    end
+end
+
+export fn activeTimerHost() -> Handler<TimerHost>
+    match hostSlot.bundle with
+        Some(h) then h.timer
+        None then FallbackTimerHost
+    end
+end
+
+export fn activeHostBundle() -> HostBundle
+    match hostSlot.bundle with
+        Some(h) then h
+        None then
+            HostBundle {
+                focus: FallbackFocusHost,
+                overlay: FallbackOverlayHost,
+                announcer: FallbackAnnouncerHost,
+                media: FallbackMediaHost,
+                timer: FallbackTimerHost,
+            }
+    end
+end
+
+export struct PartCallbacks
+    onClick: Option<() -> Unit>
+    onKeyDown: Option<(bt.KeyEvent) -> Bool>
+    onInput: Option<(String) -> Unit>
+    readAttrs: Option<() -> PartAttrs>
+    focusable: Bool
+    scopeId: String
+end
+
+export fn emptyPartCallbacks() -> PartCallbacks
+    PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: None,
+        focusable: false,
+        scopeId: "",
+    }
+end
+
+export struct PartObserver
+    onPartOpen: (PartAttrs, PartCallbacks) -> Unit
+    onPartText: (String) -> Unit
+    onPartClose: (String) -> Unit
+end
+
+struct PartObserverSlot
+    mut observer: Option<PartObserver>
+    mut focusSinks: List<(String) -> Unit>
+    mut textSinks: List<(String) -> Unit>
+end
+
+partObsSlot = PartObserverSlot { observer: None, focusSinks: [], textSinks: [] }
+
+export fn setPartObserver(obs: Option<PartObserver>)
+    partObsSlot.observer = obs
+end
+
+export fn hasPartObserver() -> Bool
+    partObsSlot.observer.isSome()
+end
+
+export fn withFocusableSink<a>(sink: (String) -> Unit, body: () -> a ! e) -> a ! e
+    partObsSlot.focusSinks = partObsSlot.focusSinks.push(sink)
+    defer do
+        n = partObsSlot.focusSinks.len()
+        if n > 0 then
+            partObsSlot.focusSinks = partObsSlot.focusSinks.slice(0, n - 1)
+        end
+    end
+    body()
+end
+
+export fn withTextCapture<a>(sink: (String) -> Unit, body: () -> a ! e) -> a ! e
+    partObsSlot.textSinks = partObsSlot.textSinks.push(sink)
+    defer do
+        n = partObsSlot.textSinks.len()
+        if n > 0 then
+            partObsSlot.textSinks = partObsSlot.textSinks.slice(0, n - 1)
+        end
+    end
+    body()
+end
+
+export fn notifyObservedText(text: String)
+    if text.len() == 0 then
+        return ()
+    end
+    for sink in partObsSlot.textSinks do
+        sink(text)
+    end
+end
+
+fn notifyFocusableSinks(attrs: PartAttrs, cbs: PartCallbacks)
+    if not cbs.focusable or attrs.disabled or attrs.id.len() == 0 then
+        return ()
+    end
+    n = partObsSlot.focusSinks.len()
+    if n > 0 then
+        match partObsSlot.focusSinks.get(n - 1) with
+            Some(sink) then sink(attrs.id)
+            None then ()
+        end
+    end
+end
+
+fn notifyPartOpen(attrs: PartAttrs, cbs: PartCallbacks)
+    notifyFocusableSinks(attrs, cbs)
+    match partObsSlot.observer with
+        None then ()
+        Some(o) then
+            cb = o.onPartOpen
+            cb(attrs, cbs)
+    end
+end
+
+fn notifyPartText(text: String)
+    notifyObservedText(text)
+    match partObsSlot.observer with
+        None then ()
+        Some(o) then
+            cb = o.onPartText
+            cb(text)
+    end
+end
+
+fn notifyPartClose(tag: String)
+    match partObsSlot.observer with
+        None then ()
+        Some(o) then
+            cb = o.onPartClose
+            cb(tag)
+    end
+end
+
+export fn emitInteractivePart<c>(
+    attrs: PartAttrs,
+    cbs: PartCallbacks,
+    children: () -> c ! e,
+) -> c ! {Ui | e}
+    tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
+    notifyPartOpen(attrs, cbs)
+    Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+    res = children()
+    Ui.emitClose(tag)
+    notifyPartClose(tag)
+    res
+end
+
+export fn emitInteractiveVoid(attrs: PartAttrs, cbs: PartCallbacks) ! {Ui}
+    tag = if attrs.tag.len() > 0 then attrs.tag else "div" end
+    notifyPartOpen(attrs, cbs)
+    Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+    Ui.emitClose(tag)
+    notifyPartClose(tag)
+end
+
+export fn emitPart<c>(attrs: PartAttrs, children: () -> c ! e) -> c ! {Ui | e}
+    emitInteractivePart(attrs, emptyPartCallbacks(), children)
+end
+
+export fn emitPartText(attrs: PartAttrs, text: String) ! {Ui}
+    tag = if attrs.tag.len() > 0 then attrs.tag else "span" end
+    notifyPartOpen(attrs, emptyPartCallbacks())
+    Ui.emitOpen(tag, partClassName(attrs), attrs.id)
+    notifyPartText(text)
+    Ui.emitText(text)
+    Ui.emitClose(tag)
+    notifyPartClose(tag)
+end
+
+export fn emitPartVoid(attrs: PartAttrs) ! {Ui}
+    emitInteractiveVoid(attrs, emptyPartCallbacks())
+end
+
+-- ============================================================================
+-- Optional Zero-Overhead AgentHook Registration Slot (Privacy-First!)
+-- When no AgentHook is installed, register/unregister/notify are O(1) no-ops.
+-- Sensitive primitives (passwords, OTPs, secrets) NEVER expose raw values in
+-- snapshots by default: snapshotPrimitiveNode masks all state values!
+-- ============================================================================
+
+export struct ActionSpec
+    name: String
+    description: String
+    paramNames: List<String>
+end
+
+export struct AgentActionReq
+    nodeId: String
+    action: String
+    args: List<String>
+    source: bt.InputSource
+end
+
+export struct AgentActionRes
+    ok: Bool
+    value: String
+    cancelled: Bool
+    error: String
+end
+
+export fn agentOk(value: String) -> AgentActionRes
+    AgentActionRes { ok: true, value: value, cancelled: false, error: "" }
+end
+
+export fn agentCancelled() -> AgentActionRes
+    AgentActionRes { ok: false, value: "", cancelled: true, error: "cancelled" }
+end
+
+export fn agentError(message: String) -> AgentActionRes
+    AgentActionRes { ok: false, value: "", cancelled: false, error: message }
+end
+
+export struct PrimitiveNodeInfo
+    id: String
+    component: String
+    label: String
+    role: String
+    sensitive: Bool
+    disabled: Bool
+    readState: () -> Map<String, String>
+    actions: List<ActionSpec>
+    perform: (AgentActionReq) -> AgentActionRes
+end
+
+export struct PrimitiveSnapshot
+    id: String
+    component: String
+    label: String
+    role: String
+    sensitive: Bool
+    disabled: Bool
+    state: Map<String, String>
+    actions: List<String>
+end
+
+export struct AgentHook
+    onRegister: (PrimitiveNodeInfo) -> Unit
+    onUnregister: (String) -> Unit
+    onEvent: (String, String, String) -> Unit
+end
+
+struct AgentSlotState
+    mut hook: Option<AgentHook>
+end
+
+agentSlot = AgentSlotState { hook: None }
+
+export fn setAgentHook(hook: Option<AgentHook>)
+    agentSlot.hook = hook
+end
+
+export fn hasAgentHook() -> Bool
+    agentSlot.hook.isSome()
+end
+
+export fn registerPrimitiveNode(info: PrimitiveNodeInfo)
+    match agentSlot.hook with
+        None then ()
+        Some(h) then
+            cb = h.onRegister
+            cb(info)
+    end
+end
+
+export fn unregisterPrimitiveNode(id: String)
+    match agentSlot.hook with
+        None then ()
+        Some(h) then
+            cb = h.onUnregister
+            cb(id)
+    end
+end
+
+export fn notifyAgentEvent(nodeId: String, eventName: String, detail: String)
+    match agentSlot.hook with
+        None then ()
+        Some(h) then
+            cb = h.onEvent
+            cb(nodeId, eventName, detail)
+    end
+end
+
+export fn redactValue(sensitive: Bool, raw: String) -> String
+    if sensitive then "[REDACTED]" else raw end
+end
+
+-- Produces a safe, privacy-preserving snapshot of a registered primitive node.
+-- When info.sensitive is true (e.g. password, OTP, secret token input), every
+-- state value is masked as "[REDACTED]" so secrets are never leaked by default.
+export fn snapshotPrimitiveNode(info: PrimitiveNodeInfo) -> PrimitiveSnapshot
+    rd = info.readState
+    rawState = rd()
+    safeState = if info.sensitive then
+        masked: Map<String, String> = [:]
+        for (k, _v) in rawState do
+            masked = masked.set(k, "[REDACTED]")
+        end
+        masked
+    else
+        rawState
+    end
+    actNames: List<String> = []
+    for a in info.actions do
+        actNames = actNames.push(a.name)
+    end
+    PrimitiveSnapshot {
+        id: info.id,
+        component: info.component,
+        label: info.label,
+        role: info.role,
+        sensitive: info.sensitive,
+        disabled: info.disabled,
+        state: safeState,
+        actions: actNames,
+    }
+end

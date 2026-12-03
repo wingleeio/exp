@@ -1,0 +1,293 @@
+-- exp/ui/kit/progress: 100% portable Progress primitive with lexical ProgressScope,
+-- ProgressState (Indeterminate | Loading | Complete), value: Option<Float> (None =
+-- indeterminate), min/max percentage calculation, role="progressbar", and aria-valuenow
+-- omitted when indeterminate. Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import kit = "./common"
+
+export enum ProgressState
+    Indeterminate
+    Loading
+    Complete
+end
+
+export fn progressStateName(st: ProgressState) -> String
+    match st with
+        ProgressState.Indeterminate then "indeterminate"
+        ProgressState.Loading then "loading"
+        ProgressState.Complete then "complete"
+    end
+end
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if v < lo then lo else if v > hi then hi else v end
+end
+
+export type ProgressConfig = {
+    id: String = ""
+    value: Option<Float> = None
+    valueSignal: Option<ui.Signal<Option<Float>>> = None
+    min: Float = 0.0
+    max: Float = 100.0
+    label: String = ""
+}
+
+export struct ProgressController
+    id: String
+    valueSig: ui.Signal<Option<Float>>
+    min: Float
+    max: Float
+    mut label: String
+end
+
+export fn progressController(cfg: ProgressConfig) -> ProgressController
+    pid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("progress") end
+    hi = if cfg.max > cfg.min then cfg.max else cfg.min + 100.0 end
+    sig = match cfg.valueSignal with
+        Some(s) then s
+        None then ui.signal(cfg.value)
+    end
+    ProgressController {
+        id: pid,
+        valueSig: sig,
+        min: cfg.min,
+        max: hi,
+        label: cfg.label,
+    }
+end
+
+export fn ProgressController.getValue(self) -> Option<Float>
+    self.valueSig.get()
+end
+
+export fn ProgressController.peekValue(self) -> Option<Float>
+    self.valueSig.peek()
+end
+
+export fn ProgressController.setValue(self, next: Option<Float>)
+    self.valueSig.setForce(next)
+end
+
+export fn ProgressController.state(self) -> ProgressState
+    match self.valueSig.get() with
+        None then ProgressState.Indeterminate
+        Some(v) then
+            if v >= self.max then ProgressState.Complete else ProgressState.Loading end
+    end
+end
+
+export fn ProgressController.clampedValue(self) -> Option<Float>
+    match self.valueSig.get() with
+        None then None
+        Some(v) then Some(clampF(v, self.min, self.max))
+    end
+end
+
+export fn ProgressController.percentage(self) -> Option<Float>
+    match self.valueSig.get() with
+        None then None
+        Some(v) then
+            clamped = clampF(v, self.min, self.max)
+            span = self.max - self.min
+            if span <= 0.0 then Some(0.0) else Some(((clamped - self.min) / span) * 100.0) end
+    end
+end
+
+-- ============================================================================
+-- Lexical ProgressScope Effect
+-- ============================================================================
+
+export effect ProgressScope
+    controller() -> ProgressController
+end
+
+handler ProgressScopeHandler(ctrl: ProgressController): ProgressScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: ProgressController) -> Handler<ProgressScope>
+    ProgressScopeHandler(ctrl)
+end
+
+fn stateDataAttrs(st: ProgressState) -> List<(String, String)>
+    out: List<(String, String)> = [("data-state", progressStateName(st))]
+    match st with
+        ProgressState.Indeterminate then out.push(("data-indeterminate", ""))
+        ProgressState.Loading then out.push(("data-progressing", ""))
+        ProgressState.Complete then out.push(("data-complete", ""))
+    end
+end
+
+fn registerProgressAgent(ctrl: ProgressController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "progress",
+        label: ctrl.label,
+        role: "progressbar",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            st = match ctrl.peekValue() with
+                None then ProgressState.Indeterminate
+                Some(v) then if v >= ctrl.max then ProgressState.Complete else ProgressState.Loading end
+            end
+            valStr = match ctrl.peekValue() with
+                Some(v) then "{v}"
+                None then ""
+            end
+            pctStr = match ctrl.peekValue() with
+                Some(v) then
+                    clamped = clampF(v, ctrl.min, ctrl.max)
+                    pct = ((clamped - ctrl.min) / (ctrl.max - ctrl.min)) * 100.0
+                    "{pct:.1}"
+                None then ""
+            end
+            [
+                "state": progressStateName(st),
+                "value": valStr,
+                "percent": pctStr,
+                "min": "{ctrl.min}",
+                "max": "{ctrl.max}",
+            ]
+        end,
+        actions: [],
+        perform: do |req: kit.AgentActionReq|
+            kit.agentError("progress is read-only: {req.action}")
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Track, Indicator
+-- ============================================================================
+
+export type ProgressRootProps<c> = {
+    id: String = ""
+    controller: Option<ProgressController> = None
+    value: Option<Float> = None
+    valueSignal: Option<ui.Signal<Option<Float>>> = None
+    min: Float = 0.0
+    max: Float = 100.0
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<ProgressScope>) -> c ! e
+}
+
+export fn Root<c>(props: ProgressRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            progressController {
+                id: props.id,
+                value: props.value,
+                valueSignal: props.valueSignal,
+                min: props.min,
+                max: props.max,
+                label: props.ariaLabel,
+            }
+    end
+
+    buildAttrs = do
+        st = ctrl.state()
+        extra = stateDataAttrs(st)
+        extra = extra.push(("aria-valuemin", "{ctrl.min}"))
+        extra = extra.push(("aria-valuemax", "{ctrl.max}"))
+        -- Strictly omit aria-valuenow when indeterminate!
+        match ctrl.clampedValue() with
+            Some(v) then extra = extra.push(("aria-valuenow", "{v}"))
+            None then ()
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "progress",
+            id: ctrl.id,
+            className: props.class,
+            role: "progressbar",
+            ariaLabel: props.ariaLabel,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    scopeH = ProgressScopeHandler(ctrl)
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerProgressAgent(ctrl)
+    res
+end
+
+export type ProgressTrackProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Track<c>(props: ProgressTrackProps<c>) -> c ! {Ui, ProgressScope | e}
+    ctrl = ProgressScope.controller()
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "progress-track",
+            id: "{ctrl.id}-track",
+            className: props.class,
+            testId: props.testId,
+            extraAttrs: stateDataAttrs(ctrl.state()),
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type ProgressIndicatorProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Indicator(props: ProgressIndicatorProps) ! {Ui, ProgressScope}
+    ctrl = ProgressScope.controller()
+    buildAttrs = do
+        extra = stateDataAttrs(ctrl.state())
+        match ctrl.percentage() with
+            Some(p) then extra = extra.push(("data-percent", "{p:.1}"))
+            None then ()
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "progress-indicator",
+            id: "{ctrl.id}-indicator",
+            className: props.class,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

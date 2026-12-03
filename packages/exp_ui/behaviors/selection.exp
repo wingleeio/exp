@@ -1,0 +1,625 @@
+-- exp/ui/behaviors/selection: Portable SelectionModel, TypeaheadBuffer,
+-- textMatch scoring + highlight spans, and AsyncOptionsState<T>.
+-- Zero browser or DOM assumptions.
+
+import ui = "exp/ui"
+import t = "./types"
+import "./hosts"
+
+-- ============================================================================
+-- SelectionModel: single / multi / shift-range selection + keyboard highlight
+-- ============================================================================
+
+export enum SelectionMode
+    Single
+    Multiple
+end
+
+export struct SelectionItem
+    id: String
+    label: String
+    disabled: Bool
+end
+
+export fn selectionItem(id: String, label: String, disabled: Bool) -> SelectionItem
+    SelectionItem { id: id, label: label, disabled: disabled }
+end
+
+export struct SelectionModel
+    mode: SelectionMode
+    mut loop: Bool
+    items: ui.Signal<List<SelectionItem>>
+    selected: ui.Signal<List<String>>
+    highlighted: ui.Signal<Option<String>>
+    mut anchorId: Option<String>
+end
+
+fn findSelIndex(xs: List<SelectionItem>, id: String) -> Int
+    n = xs.len()
+    for i in 0..n do
+        match xs.get(i) with
+            Some(it) then
+                if it.id == id then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+fn isSelEnabled(xs: List<SelectionItem>, id: String) -> Bool
+    for it in xs do
+        if it.id == id then
+            return not it.disabled
+        end
+    end
+    false
+end
+
+fn listHasString(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn listRemoveString(xs: List<String>, needle: String) -> List<String>
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+export fn createSelectionModel(
+    mode: SelectionMode,
+    initialItems: List<SelectionItem>,
+    initialSelected: List<String>,
+    loopNav: Bool,
+) -> SelectionModel
+    anchor = initialSelected.get(0)
+    SelectionModel {
+        mode: mode,
+        loop: loopNav,
+        items: ui.signal(initialItems),
+        selected: ui.signal(initialSelected),
+        highlighted: ui.signal(anchor),
+        anchorId: anchor,
+    }
+end
+
+export fn SelectionModel.setItems(self, nextItems: List<SelectionItem>)
+    self.items.setForce(nextItems)
+    match self.highlighted.peek() with
+        Some(hid) then
+            if not isSelEnabled(nextItems, hid) then
+                self.highlighted.set(None)
+            end
+        None then ()
+    end
+end
+
+export fn SelectionModel.isSelected(self, id: String) -> Bool
+    listHasString(self.selected.get(), id)
+end
+
+export fn SelectionModel.isHighlighted(self, id: String) -> Bool
+    match self.highlighted.get() with
+        Some(cur) then cur == id
+        None then false
+    end
+end
+
+export fn SelectionModel.selectedList(self) -> List<String>
+    self.selected.get()
+end
+
+export fn SelectionModel.firstSelected(self) -> Option<String>
+    self.selected.get().get(0)
+end
+
+export fn SelectionModel.highlight(self, id: Option<String>)
+    match id with
+        None then self.highlighted.set(None)
+        Some(target) then
+            if isSelEnabled(self.items.peek(), target) then
+                self.highlighted.set(Some(target))
+            end
+    end
+end
+
+export fn SelectionModel.moveFirst(self) -> Option<String>
+    for it in self.items.peek() do
+        if not it.disabled then
+            self.highlighted.set(Some(it.id))
+            return Some(it.id)
+        end
+    end
+    None
+end
+
+export fn SelectionModel.moveLast(self) -> Option<String>
+    xs = self.items.peek()
+    i = xs.len() - 1
+    while i >= 0 do
+        match xs.get(i) with
+            Some(it) then
+                if not it.disabled then
+                    self.highlighted.set(Some(it.id))
+                    return Some(it.id)
+                end
+            None then ()
+        end
+        i = i - 1
+    end
+    None
+end
+
+fn moveSelectionStep(m: SelectionModel, step: Int) -> Option<String>
+    xs = m.items.peek()
+    n = xs.len()
+    if n == 0 then
+        return None
+    end
+    startIdx = match m.highlighted.peek() with
+        Some(cur) then findSelIndex(xs, cur)
+        None then if step > 0 then -1 else n end
+    end
+    idx = startIdx
+    tries = 0
+    while tries < n do
+        idx = idx + step
+        if idx < 0 then
+            if m.loop then idx = n - 1 else return None end
+        else if idx >= n then
+            if m.loop then idx = 0 else return None end
+        end
+        tries = tries + 1
+        match xs.get(idx) with
+            Some(it) then
+                if not it.disabled then
+                    m.highlighted.set(Some(it.id))
+                    return Some(it.id)
+                end
+            None then ()
+        end
+    end
+    None
+end
+
+export fn SelectionModel.moveNext(self) -> Option<String>
+    moveSelectionStep(self, 1)
+end
+
+export fn SelectionModel.movePrev(self) -> Option<String>
+    moveSelectionStep(self, -1)
+end
+
+export fn SelectionModel.select(self, id: String) -> List<String>
+    if not isSelEnabled(self.items.peek(), id) then
+        return self.selected.peek()
+    end
+    self.highlighted.set(Some(id))
+    self.anchorId = Some(id)
+    next = match self.mode with
+        SelectionMode.Single then [id]
+        SelectionMode.Multiple then
+            cur = self.selected.peek()
+            if listHasString(cur, id) then cur else cur.push(id) end
+    end
+    self.selected.setForce(next)
+    next
+end
+
+export fn SelectionModel.toggle(self, id: String) -> List<String>
+    if not isSelEnabled(self.items.peek(), id) then
+        return self.selected.peek()
+    end
+    self.highlighted.set(Some(id))
+    self.anchorId = Some(id)
+    cur = self.selected.peek()
+    next = match self.mode with
+        SelectionMode.Single then
+            if listHasString(cur, id) then [] else [id] end
+        SelectionMode.Multiple then
+            if listHasString(cur, id) then
+                listRemoveString(cur, id)
+            else
+                cur.push(id)
+            end
+    end
+    self.selected.setForce(next)
+    next
+end
+
+export fn SelectionModel.selectRange(self, toId: String) -> List<String>
+    xs = self.items.peek()
+    if not isSelEnabled(xs, toId) then
+        return self.selected.peek()
+    end
+    if self.mode == SelectionMode.Single then
+        return self.select(toId)
+    end
+    toIdx = findSelIndex(xs, toId)
+    if toIdx < 0 then
+        return self.selected.peek()
+    end
+    anchorOpt = match self.anchorId with
+        Some(a) then Some(a)
+        None then self.highlighted.peek()
+    end
+    fromIdx = match anchorOpt with
+        Some(a) then
+            fi = findSelIndex(xs, a)
+            if fi >= 0 then fi else toIdx end
+        None then toIdx
+    end
+    lo = if fromIdx <= toIdx then fromIdx else toIdx end
+    hi = if fromIdx <= toIdx then toIdx else fromIdx end
+    next: List<String> = []
+    for i in lo..=hi do
+        match xs.get(i) with
+            Some(it) then
+                if not it.disabled then
+                    next = next.push(it.id)
+                end
+            None then ()
+        end
+    end
+    self.highlighted.set(Some(toId))
+    if self.anchorId.isNone() then
+        self.anchorId = Some(toId)
+    end
+    self.selected.setForce(next)
+    next
+end
+
+export fn SelectionModel.selectAll(self) -> List<String>
+    if self.mode == SelectionMode.Single then
+        return self.selected.peek()
+    end
+    next: List<String> = []
+    for it in self.items.peek() do
+        if not it.disabled then
+            next = next.push(it.id)
+        end
+    end
+    self.selected.setForce(next)
+    next
+end
+
+export fn SelectionModel.clear(self)
+    self.selected.setForce([])
+    self.anchorId = None
+end
+
+-- ============================================================================
+-- TypeaheadBuffer: incremental prefix matching with reset timeout
+-- ============================================================================
+
+export struct TypeaheadBuffer
+    timeoutMs: Int
+    mut buffer: String
+    mut cancelTimer: Option<() -> Unit>
+end
+
+export fn createTypeahead(timeoutMs: Int) -> TypeaheadBuffer
+    ms = if timeoutMs > 0 then timeoutMs else 500 end
+    TypeaheadBuffer { timeoutMs: ms, buffer: "", cancelTimer: None }
+end
+
+export fn defaultTypeahead() -> TypeaheadBuffer
+    createTypeahead(500)
+end
+
+export fn isTypeaheadKey(ev: t.KeyEvent, active: Bool) -> Bool
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == " " then
+        return active
+    end
+    ev.key.lenChars() == 1
+end
+
+fn allSameChar(s: String) -> Bool
+    n = s.lenChars()
+    if n <= 1 then
+        return true
+    end
+    first = s.slice(0, 1)
+    for i in 1..n do
+        if s.slice(i, i + 1) != first then
+            return false
+        end
+    end
+    true
+end
+
+fn findPrefixCircular(labels: List<String>, prefix: String, startIdx: Int) -> Option<Int>
+    n = labels.len()
+    if n == 0 or prefix.len() == 0 then
+        return None
+    end
+    base = if startIdx < 0 then 0 else startIdx % n end
+    for offset in 0..n do
+        idx = (base + offset) % n
+        match labels.get(idx) with
+            Some(lbl) then
+                if lbl.trim().toLower().startsWith(prefix) then
+                    return Some(idx)
+                end
+            None then ()
+        end
+    end
+    None
+end
+
+export fn TypeaheadBuffer.isActive(self) -> Bool
+    self.buffer.len() > 0
+end
+
+export fn TypeaheadBuffer.query(self) -> String
+    self.buffer
+end
+
+export fn TypeaheadBuffer.reset(self)
+    match self.cancelTimer with
+        Some(cancel) then
+            self.cancelTimer = None
+            cancel()
+        None then ()
+    end
+    self.buffer = ""
+end
+
+export fn TypeaheadBuffer.matchPure(
+    self,
+    ch: String,
+    labels: List<String>,
+    currentIndex: Int,
+) -> Option<Int>
+    lowerCh = ch.toLower()
+    self.buffer = self.buffer ++ lowerCh
+    n = labels.len()
+    if n == 0 then
+        return None
+    end
+    if self.buffer.lenChars() > 1 and allSameChar(self.buffer) then
+        -- Repeated same-letter press cycles through matching items (standard ARIA behavior)
+        single = self.buffer.slice(0, 1)
+        start = if currentIndex >= 0 then (currentIndex + 1) % n else 0 end
+        return findPrefixCircular(labels, single, start)
+    end
+    start = if self.buffer.lenChars() == 1 then
+        (if currentIndex >= 0 then (currentIndex + 1) % n else 0 end)
+    else
+        (if currentIndex >= 0 then currentIndex else 0 end)
+    end
+    findPrefixCircular(labels, self.buffer, start)
+end
+
+export fn TypeaheadBuffer.pushChar(
+    self,
+    ch: String,
+    labels: List<String>,
+    currentIndex: Int,
+) -> Option<Int> ! {TimerHost}
+    match self.cancelTimer with
+        Some(cancel) then
+            self.cancelTimer = None
+            cancel()
+        None then ()
+    end
+    res = self.matchPure(ch, labels, currentIndex)
+    cancel = TimerHost.scheduleMs(self.timeoutMs, do
+        self.buffer = ""
+        self.cancelTimer = None
+    end)
+    self.cancelTimer = Some(cancel)
+    res
+end
+
+-- ============================================================================
+-- textMatch: case-insensitive substring/subsequence scoring + highlight spans
+-- ============================================================================
+
+export struct TextSpan
+    start: Int
+    stop: Int
+end
+
+export struct TextMatchResult
+    score: Int
+    spans: List<TextSpan>
+end
+
+fn isWordBoundaryChar(ch: String) -> Bool
+    ch == " " or ch == "-" or ch == "_" or ch == "/" or ch == "." or ch == ":"
+end
+
+fn isBoundaryAt(text: String, idx: Int) -> Bool
+    if idx <= 0 then
+        return true
+    end
+    isWordBoundaryChar(text.slice(idx - 1, idx))
+end
+
+fn mergeIndicesToSpans(indices: List<Int>) -> List<TextSpan>
+    out: List<TextSpan> = []
+    n = indices.len()
+    if n == 0 then
+        return out
+    end
+    curStart = match indices.get(0) with
+        Some(v) then v
+        None then 0
+    end
+    curStop = curStart + 1
+    for i in 1..n do
+        match indices.get(i) with
+            Some(v) then
+                if v == curStop then
+                    curStop = v + 1
+                else
+                    out = out.push(TextSpan { start: curStart, stop: curStop })
+                    curStart = v
+                    curStop = v + 1
+                end
+            None then ()
+        end
+    end
+    out.push(TextSpan { start: curStart, stop: curStop })
+end
+
+export fn textMatch(query: String, text: String) -> Option<TextMatchResult>
+    q = query.trim().toLower()
+    qLen = q.lenChars()
+    if qLen == 0 then
+        return Some(TextMatchResult { score: 0, spans: [] })
+    end
+    tLow = text.toLower()
+    tLen = tLow.lenChars()
+    if qLen > tLen then
+        return None
+    end
+
+    -- Fast path 1: contiguous substring match (ranked highest)
+    match tLow.indexOf(q) with
+        Some(pos) then
+            score = 1000
+            if pos == 0 and qLen == tLen then
+                score = score + 500
+            else if pos == 0 then
+                score = score + 300
+            else if isBoundaryAt(tLow, pos) then
+                score = score + 150
+            end
+            score = score - pos * 2 - (tLen - qLen)
+            return Some(TextMatchResult {
+                score: score,
+                spans: [TextSpan { start: pos, stop: pos + qLen }],
+            })
+        None then ()
+    end
+
+    -- Path 2: ordered subsequence fuzzy match with consecutive & boundary bonuses
+    matched: List<Int> = []
+    qi = 0
+    ti = 0
+    score = 200
+    prevIdx = -2
+    while qi < qLen and ti < tLen do
+        qCh = q.slice(qi, qi + 1)
+        tCh = tLow.slice(ti, ti + 1)
+        if qCh == tCh then
+            matched = matched.push(ti)
+            if ti == prevIdx + 1 then
+                score = score + 25
+            else if prevIdx >= 0 then
+                score = score - (ti - prevIdx - 1)
+            end
+            if isBoundaryAt(tLow, ti) then
+                score = score + 18
+            end
+            prevIdx = ti
+            qi = qi + 1
+        end
+        ti = ti + 1
+    end
+    if qi < qLen then
+        return None
+    end
+    score = score - (tLen - qLen)
+    Some(TextMatchResult { score: score, spans: mergeIndicesToSpans(matched) })
+end
+
+-- ============================================================================
+-- AsyncOptionsState<T>: generation-counter stale-request cancellation + cursor
+-- ============================================================================
+
+export struct AsyncOptionsState<t>
+    items: ui.Signal<List<t>>
+    loading: ui.Signal<Bool>
+    error: ui.Signal<Option<String>>
+    cursor: ui.Signal<Option<String>>
+    hasMore: ui.Signal<Bool>
+    mut generation: Int
+    mut query: String
+end
+
+export fn createAsyncOptions<t>() -> AsyncOptionsState<t>
+    AsyncOptionsState {
+        items: ui.signal([]),
+        loading: ui.signal(false),
+        error: ui.signal(None),
+        cursor: ui.signal(None),
+        hasMore: ui.signal(false),
+        generation: 0,
+        query: "",
+    }
+end
+
+export fn AsyncOptionsState.beginRequest<t>(self, query: String, append: Bool) -> Int
+    self.generation = self.generation + 1
+    self.query = query
+    self.loading.set(true)
+    self.error.set(None)
+    if not append then
+        self.cursor.set(None)
+        self.hasMore.set(false)
+    end
+    self.generation
+end
+
+export fn AsyncOptionsState.isCurrent<t>(self, gen: Int) -> Bool
+    gen == self.generation
+end
+
+export fn AsyncOptionsState.commitPage<t>(
+    self,
+    gen: Int,
+    pageItems: List<t>,
+    nextCursor: Option<String>,
+    append: Bool,
+) -> Bool
+    if gen != self.generation then
+        return false
+    end
+    nextList = if append then self.items.peek() ++ pageItems else pageItems end
+    self.items.setForce(nextList)
+    self.cursor.set(nextCursor)
+    self.hasMore.set(nextCursor.isSome())
+    self.loading.set(false)
+    self.error.set(None)
+    true
+end
+
+export fn AsyncOptionsState.failRequest<t>(self, gen: Int, message: String) -> Bool
+    if gen != self.generation then
+        return false
+    end
+    self.error.set(Some(message))
+    self.loading.set(false)
+    true
+end
+
+export fn AsyncOptionsState.cancel<t>(self)
+    self.generation = self.generation + 1
+    self.loading.set(false)
+end
+
+export fn AsyncOptionsState.reset<t>(self)
+    self.generation = self.generation + 1
+    self.query = ""
+    self.items.setForce([])
+    self.loading.set(false)
+    self.error.set(None)
+    self.cursor.set(None)
+    self.hasMore.set(false)
+end

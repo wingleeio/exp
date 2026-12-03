@@ -1,0 +1,734 @@
+-- exp/ui/kit/time_input: 100% portable TimeInput primitive with ClockTime formatting
+-- & parsing, lexical TimeInputScope, 12h/24h locale mode (hour12), AM/PM toggle,
+-- ArrowUp/Down wrap/step, ArrowLeft/Right segment navigation, FieldScope/FormScope
+-- wiring, and AgentBridge action ("setTime"). Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "./common"
+import form = "./form"
+import field = "./field"
+
+export struct ClockTime
+    hour: Int
+    minute: Int
+    second: Int
+end
+
+export fn clockTime(hour: Int, minute: Int, second: Int) -> ClockTime
+    h = if hour < 0 then 0 else if hour > 23 then 23 else hour end
+    m = if minute < 0 then 0 else if minute > 59 then 59 else minute end
+    s = if second < 0 then 0 else if second > 59 then 59 else second end
+    ClockTime { hour: h, minute: m, second: s }
+end
+
+export fn isValidTime(hour: Int, minute: Int, second: Int) -> Bool
+    hour >= 0 and hour <= 23 and minute >= 0 and minute <= 59 and second >= 0 and second <= 59
+end
+
+export fn compareTime(a: ClockTime, b: ClockTime) -> Int
+    aSec = a.hour * 3600 + a.minute * 60 + a.second
+    bSec = b.hour * 3600 + b.minute * 60 + b.second
+    if aSec < bSec then -1 else if aSec > bSec then 1 else 0 end
+end
+
+fn pad2(n: Int) -> String
+    if n < 10 then "0{n}" else "{n}" end
+end
+
+export fn formatTime(t: ClockTime, hour12: Bool, showSeconds: Bool) -> String
+    if hour12 then
+        isPm = t.hour >= 12
+        h12 = t.hour % 12
+        dispH = if h12 == 0 then 12 else h12 end
+        period = if isPm then "PM" else "AM" end
+        if showSeconds then
+            return "{pad2(dispH)}:{pad2(t.minute)}:{pad2(t.second)} {period}"
+        end
+        return "{pad2(dispH)}:{pad2(t.minute)} {period}"
+    end
+    if showSeconds then
+        "{pad2(t.hour)}:{pad2(t.minute)}:{pad2(t.second)}"
+    else
+        "{pad2(t.hour)}:{pad2(t.minute)}"
+    end
+end
+
+export fn parseTime(raw: String) -> Option<ClockTime>
+    s = raw.trim().toUpper()
+    if s.len() == 0 then
+        return None
+    end
+    hasAm = s.endsWith("AM")
+    hasPm = s.endsWith("PM")
+    core = if hasAm or hasPm then
+        s.slice(0, s.lenChars() - 2).trim()
+    else
+        s
+    end
+    parts = core.split(":")
+    if parts.len() < 2 or parts.len() > 3 then
+        return None
+    end
+    hRaw = match parts.get(0) with
+        Some(v) then
+            match v.trim().toInt() with
+                Some(n) then n
+                None then return None
+            end
+        None then return None
+    end
+    mRaw = match parts.get(1) with
+        Some(v) then
+            match v.trim().toInt() with
+                Some(n) then n
+                None then return None
+            end
+        None then return None
+    end
+    sRaw = if parts.len() == 3 then
+        match parts.get(2) with
+            Some(v) then
+                match v.trim().toInt() with
+                    Some(n) then n
+                    None then return None
+                end
+            None then 0
+        end
+    else
+        0
+    end
+    hour = hRaw
+    if hasAm or hasPm then
+        if hRaw < 1 or hRaw > 12 then
+            return None
+        end
+        if hasAm then
+            hour = if hRaw == 12 then 0 else hRaw end
+        else
+            hour = if hRaw == 12 then 12 else hRaw + 12 end
+        end
+    end
+    if not isValidTime(hour, mRaw, sRaw) then
+        return None
+    end
+    Some(ClockTime { hour: hour, minute: mRaw, second: sRaw })
+end
+
+export enum TimeSegment
+    Hour
+    Minute
+    Second
+    DayPeriod
+end
+
+export fn timeSegmentName(seg: TimeSegment) -> String
+    match seg with
+        TimeSegment.Hour then "hour"
+        TimeSegment.Minute then "minute"
+        TimeSegment.Second then "second"
+        TimeSegment.DayPeriod then "dayPeriod"
+    end
+end
+
+export type TimeInputConfig = {
+    id: String = ""
+    name: String = ""
+    defaultValue: Option<ClockTime> = None
+    value: Option<ui.Signal<Option<ClockTime>>> = None
+    controlledValue: Option<() -> Option<ClockTime>> = None
+    onValueChange: Option<(Option<ClockTime>, bt.ChangeDetails<String>) -> Unit> = None
+    hour12: Bool = false
+    showSeconds: Bool = false
+    minuteStep: Int = 1
+    minTime: Option<ClockTime> = None
+    maxTime: Option<ClockTime> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    label: String = ""
+}
+
+export struct TimeInputController
+    id: String
+    name: String
+    valueState: kit.ControlledOption<ClockTime>
+    hour12: Bool
+    showSeconds: Bool
+    minuteStep: Int
+    minTime: Option<ClockTime>
+    maxTime: Option<ClockTime>
+    activeSegment: ui.Signal<TimeSegment>
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    mut label: String
+    mut form: Option<form.FormController>
+end
+
+export fn timeInputController(cfg: TimeInputConfig) -> TimeInputController
+    tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("time-input") end
+    st = kit.controlledOption(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    mStep = if cfg.minuteStep > 0 and cfg.minuteStep <= 60 then cfg.minuteStep else 1 end
+    TimeInputController {
+        id: tid,
+        name: cfg.name,
+        valueState: st,
+        hour12: cfg.hour12,
+        showSeconds: cfg.showSeconds,
+        minuteStep: mStep,
+        minTime: cfg.minTime,
+        maxTime: cfg.maxTime,
+        activeSegment: ui.signal(TimeSegment.Hour),
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        label: cfg.label,
+        form: None,
+    }
+end
+
+export fn TimeInputController.segmentId(self, seg: TimeSegment) -> String
+    "{self.id}-{timeSegmentName(seg)}"
+end
+
+export fn TimeInputController.segments(self) -> List<TimeSegment>
+    out: List<TimeSegment> = [TimeSegment.Hour, TimeSegment.Minute]
+    if self.showSeconds then
+        out = out.push(TimeSegment.Second)
+    end
+    if self.hour12 then
+        out = out.push(TimeSegment.DayPeriod)
+    end
+    out
+end
+
+export fn TimeInputController.getTime(self) -> Option<ClockTime>
+    self.valueState.get()
+end
+
+export fn TimeInputController.peekTime(self) -> Option<ClockTime>
+    self.valueState.peek()
+end
+
+export fn TimeInputController.isOutOfRange(self) -> Bool
+    match self.valueState.get() with
+        None then false
+        Some(t) then
+            below = match self.minTime with
+                Some(mn) then compareTime(t, mn) < 0
+                None then false
+            end
+            above = match self.maxTime with
+                Some(mx) then compareTime(t, mx) > 0
+                None then false
+            end
+            below or above
+    end
+end
+
+export fn TimeInputController.segmentText(self, seg: TimeSegment) -> String
+    match self.valueState.get() with
+        None then
+            match seg with
+                TimeSegment.Hour then "--"
+                TimeSegment.Minute then "--"
+                TimeSegment.Second then "--"
+                TimeSegment.DayPeriod then "AM"
+            end
+        Some(t) then
+            match seg with
+                TimeSegment.Hour then
+                    if self.hour12 then
+                        h12 = t.hour % 12
+                        pad2(if h12 == 0 then 12 else h12 end)
+                    else
+                        pad2(t.hour)
+                    end
+                TimeSegment.Minute then pad2(t.minute)
+                TimeSegment.Second then pad2(t.second)
+                TimeSegment.DayPeriod then if t.hour >= 12 then "PM" else "AM" end
+            end
+    end
+end
+
+export fn TimeInputController.setTime(
+    self,
+    next: Option<ClockTime>,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if not self.valueState.request(next, reason, source) then
+        return false
+    end
+    formatted = match self.valueState.peek() with
+        Some(t) then formatTime(t, self.hour12, self.showSeconds)
+        None then ""
+    end
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                f.setField(self.name, formatted)
+            end
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "timeChange", formatted)
+    true
+end
+
+export fn TimeInputController.setTimeString(
+    self,
+    raw: String,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if raw.trim().len() == 0 then
+        return self.setTime(None, reason, source)
+    end
+    match parseTime(raw) with
+        Some(t) then self.setTime(Some(t), reason, source)
+        None then false
+    end
+end
+
+export fn TimeInputController.toggleDayPeriod(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    base = match self.valueState.peek() with
+        Some(t) then t
+        None then ClockTime { hour: 0, minute: 0, second: 0 }
+    end
+    nextH = (base.hour + 12) % 24
+    self.setTime(Some(ClockTime { hour: nextH, minute: base.minute, second: base.second }), "day-period", source)
+end
+
+export fn TimeInputController.setDayPeriod(self, pm: Bool, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    base = match self.valueState.peek() with
+        Some(t) then t
+        None then ClockTime { hour: 0, minute: 0, second: 0 }
+    end
+    h12 = base.hour % 12
+    nextH = if pm then h12 + 12 else h12 end
+    self.setTime(Some(ClockTime { hour: nextH, minute: base.minute, second: base.second }), "day-period", source)
+end
+
+fn wrapInt(v: Int, modulo: Int) -> Int
+    r = v % modulo
+    if r < 0 then r + modulo else r end
+end
+
+export fn TimeInputController.stepSegment(
+    self,
+    seg: TimeSegment,
+    delta: Int,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    base = match self.valueState.peek() with
+        Some(t) then t
+        None then ClockTime { hour: 0, minute: 0, second: 0 }
+    end
+    next = match seg with
+        TimeSegment.Hour then
+            if self.hour12 then
+                isPm = base.hour >= 12
+                h12 = wrapInt((base.hour % 12) + delta, 12)
+                nh = if isPm then h12 + 12 else h12 end
+                ClockTime { hour: nh, minute: base.minute, second: base.second }
+            else
+                ClockTime { hour: wrapInt(base.hour + delta, 24), minute: base.minute, second: base.second }
+            end
+        TimeSegment.Minute then
+            ClockTime { hour: base.hour, minute: wrapInt(base.minute + delta * self.minuteStep, 60), second: base.second }
+        TimeSegment.Second then
+            ClockTime { hour: base.hour, minute: base.minute, second: wrapInt(base.second + delta, 60) }
+        TimeSegment.DayPeriod then
+            ClockTime { hour: (base.hour + 12) % 24, minute: base.minute, second: base.second }
+    end
+    self.setTime(Some(next), "step-key", source)
+end
+
+export fn TimeInputController.moveSegment(self, delta: Int) -> TimeSegment
+    segs = self.segments()
+    cur = self.activeSegment.peek()
+    idx = 0
+    for i in 0..segs.len() do
+        match segs.get(i) with
+            Some(s) then
+                if s == cur then
+                    idx = i
+                    break
+                end
+            None then ()
+        end
+    end
+    nextIdx = idx + delta
+    if nextIdx < 0 then nextIdx = 0 end
+    if nextIdx >= segs.len() then nextIdx = segs.len() - 1 end
+    nextSeg = match segs.get(nextIdx) with
+        Some(s) then s
+        None then cur
+    end
+    self.activeSegment.set(nextSeg)
+    nextSeg
+end
+
+export fn TimeInputController.handleKeyDown(self, seg: TimeSegment, ev: bt.KeyEvent) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    self.activeSegment.set(seg)
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        return self.stepSegment(seg, 1, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        return self.stepSegment(seg, -1, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowRight" then
+        ev.preventDefault()
+        _ = self.moveSegment(1)
+        return true
+    end
+    if ev.key == "ArrowLeft" then
+        ev.preventDefault()
+        _ = self.moveSegment(-1)
+        return true
+    end
+    if seg == TimeSegment.DayPeriod then
+        low = ev.key.toLower()
+        if low == "a" then
+            ev.preventDefault()
+            return self.setDayPeriod(false, bt.InputSource.Keyboard)
+        end
+        if low == "p" then
+            ev.preventDefault()
+            return self.setDayPeriod(true, bt.InputSource.Keyboard)
+        end
+    end
+    if ev.key == "Backspace" or ev.key == "Delete" then
+        ev.preventDefault()
+        return self.setTime(None, "clear", bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical TimeInputScope Effect
+-- ============================================================================
+
+export effect TimeInputScope
+    controller() -> TimeInputController
+end
+
+handler TimeInputScopeHandler(ctrl: TimeInputController): TimeInputScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: TimeInputController) -> Handler<TimeInputScope>
+    TimeInputScopeHandler(ctrl)
+end
+
+fn focusActiveTimeSegment(ctrl: TimeInputController)
+    use handle kit.activeFocusHost()
+    _ = FocusHost.focusById(ctrl.segmentId(ctrl.activeSegment.peek()))
+end
+
+fn performTimeInputAction(ctrl: TimeInputController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("time input is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("time input is readOnly")
+    end
+    if req.action == "setTime" then
+        raw = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if raw.trim().len() == 0 then
+            if not ctrl.setTime(None, "agent", req.source) then
+                return kit.agentCancelled()
+            end
+            return kit.agentOk("")
+        end
+        parsed = match parseTime(raw) with
+            Some(t) then t
+            None then return kit.agentError("invalid time: {raw}")
+        end
+        if not ctrl.setTime(Some(parsed), "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(formatTime(parsed, ctrl.hour12, ctrl.showSeconds))
+    end
+    kit.agentError("unknown time input action: {req.action}")
+end
+
+fn registerTimeInputAgent(ctrl: TimeInputController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "time-input",
+        label: ctrl.label,
+        role: "group",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            valStr = match ctrl.peekTime() with
+                Some(t) then formatTime(t, ctrl.hour12, ctrl.showSeconds)
+                None then ""
+            end
+            [
+                "value": valStr,
+                "hour12": if ctrl.hour12 then "true" else "false" end,
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setTime", description: "Set time (HH:MM, HH:MM:SS, or H:MM AM/PM)", paramNames: ["time"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performTimeInputAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Segment
+-- ============================================================================
+
+export type TimeInputRootProps<c> = {
+    id: String = ""
+    name: String = ""
+    controller: Option<TimeInputController> = None
+    defaultValue: Option<ClockTime> = None
+    value: Option<ui.Signal<Option<ClockTime>>> = None
+    controlledValue: Option<() -> Option<ClockTime>> = None
+    onValueChange: Option<(Option<ClockTime>, bt.ChangeDetails<String>) -> Unit> = None
+    hour12: Bool = false
+    showSeconds: Bool = false
+    minuteStep: Int = 1
+    minTime: Option<ClockTime> = None
+    maxTime: Option<ClockTime> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<TimeInputScope>) -> c ! e
+}
+
+export fn Root<c>(props: TimeInputRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effName = if props.name.len() > 0 then
+        props.name
+    else
+        match fieldOpt with
+            Some(fc) then fc.name
+            None then ""
+        end
+    end
+    linkedForm = match fieldOpt with
+        Some(fc) then
+            match fc.form with
+                Some(f) then Some(f)
+                None then if effName.len() > 0 then form.currentForm() else None end
+            end
+        None then if effName.len() > 0 then form.currentForm() else None end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then if fc.labelText.len() > 0 then fc.labelText else effName end
+            None then effName
+        end
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then existing.disabled.set(true) end
+            if props.readOnly then existing.readOnly.set(true) end
+            if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
+            if linkedForm.isSome() then existing.form = linkedForm end
+            existing
+        None then
+            c = timeInputController {
+                id: props.id,
+                name: effName,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                hour12: props.hour12,
+                showSeconds: props.showSeconds,
+                minuteStep: props.minuteStep,
+                minTime: props.minTime,
+                maxTime: props.maxTime,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                label: effLabel,
+            }
+            c.form = linkedForm
+            c
+    end
+
+    buildAttrs = do
+        isInv = ctrl.isOutOfRange() or match fieldOpt with
+            Some(fc) then fc.isInvalid()
+            None then false
+        end
+        extra: List<(String, String)> = []
+        if isInv then
+            extra = extra.push(("aria-invalid", "true"))
+            extra = extra.push(("data-invalid", ""))
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("data-readonly", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "time-input",
+            id: ctrl.id,
+            className: props.class,
+            role: "group",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end,
+            ariaDescribedBy: match fieldOpt with
+                Some(fc) then fc.describedBy()
+                None then ""
+            end,
+            disabled: ctrl.disabled.get(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    scopeH = TimeInputScopeHandler(ctrl)
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerTimeInputAgent(ctrl)
+    res
+end
+
+export type TimeSegmentProps = {
+    segment: TimeSegment
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Segment(props: TimeSegmentProps) ! {Ui, TimeInputScope}
+    ctrl = TimeInputScope.controller()
+    sid = ctrl.segmentId(props.segment)
+    segType = timeSegmentName(props.segment)
+    buildAttrs = do
+        isDis = ctrl.disabled.get()
+        tOpt = ctrl.getTime()
+        extra: List<(String, String)> = [("data-type", segType)]
+        match props.segment with
+            TimeSegment.Hour then
+                extra = extra.push(("aria-valuemin", if ctrl.hour12 then "1" else "0" end))
+                extra = extra.push(("aria-valuemax", if ctrl.hour12 then "12" else "23" end))
+                match tOpt with
+                    Some(t) then
+                        hVal = if ctrl.hour12 then
+                            h12 = t.hour % 12
+                            if h12 == 0 then 12 else h12 end
+                        else
+                            t.hour
+                        end
+                        extra = extra.push(("aria-valuenow", "{hVal}"))
+                    None then extra = extra.push(("data-empty", ""))
+                end
+            TimeSegment.Minute then
+                extra = extra.push(("aria-valuemin", "0"))
+                extra = extra.push(("aria-valuemax", "59"))
+                match tOpt with
+                    Some(t) then extra = extra.push(("aria-valuenow", "{t.minute}"))
+                    None then extra = extra.push(("data-empty", ""))
+                end
+            TimeSegment.Second then
+                extra = extra.push(("aria-valuemin", "0"))
+                extra = extra.push(("aria-valuemax", "59"))
+                match tOpt with
+                    Some(t) then extra = extra.push(("aria-valuenow", "{t.second}"))
+                    None then extra = extra.push(("data-empty", ""))
+                end
+            TimeSegment.DayPeriod then
+                extra = extra.push(("aria-valuetext", ctrl.segmentText(props.segment)))
+                if tOpt.isNone() then
+                    extra = extra.push(("data-empty", ""))
+                end
+        end
+        kit.PartAttrs {
+            tag: "span",
+            slot: "time-input-segment",
+            id: sid,
+            className: props.class,
+            role: "spinbutton",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not ctrl.disabled.peek() then
+                ctrl.activeSegment.set(props.segment)
+                if props.segment == TimeSegment.DayPeriod then
+                    _ = ctrl.toggleDayPeriod(bt.InputSource.Mouse)
+                end
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handled = ctrl.handleKeyDown(props.segment, ev)
+            if handled then
+                focusActiveTimeSegment(ctrl)
+            end
+            handled
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    txt = ctrl.segmentText(props.segment)
+    kit.emitInteractivePart(buildAttrs(), cbs, do
+        Ui.emitText(txt)
+    end)
+end

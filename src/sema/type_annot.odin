@@ -345,6 +345,9 @@ resolve_qualified_type_def :: proc(
 		emit_sema_error(s, .E0030_Unresolved_Type, span, "unresolved module in type path")
 		return INVALID_TYPE_DEF, false
 	}
+	if td_id, ok := find_imported_type(s, imp.module_id, type_name); ok {
+		return td_id, true
+	}
 	for i := u32(1); i < s.type_defs.count; i += 1 {
 		td := s.type_defs.items[i]
 		if td.origin_module == imp.module_id && td.name == type_name {
@@ -861,8 +864,11 @@ clone_handler_from_sema :: proc(
 	src_eff := Eff_Def_Id(src.tp.a.items[u32(rt)])
 	dst_eff := INVALID_EFF_DEF
 	if u32(src_eff) > 0 && u32(src_eff) < src.eff_defs.count {
-		ename := src.eff_defs.items[u32(src_eff)].name
-		if found_e, ok := find_eff_def(dst, ename); ok {
+		se := src.eff_defs.items[u32(src_eff)]
+		orig := se.origin_module if (se.is_imported || se.is_builtin) else src.module_id
+		if found_e, ok := find_existing_eff_for_import(dst, orig, se.name); ok {
+			dst_eff = found_e
+		} else if found_e, ok := find_eff_def(dst, se.name); ok {
 			dst_eff = found_e
 		}
 	}

@@ -1,0 +1,478 @@
+-- exp/ui/kit/form: 100% portable Form primitive with lexical FormScope,
+-- reactive field values/errors/submitting/dirty/touched signals, schema validation
+-- hook (plugs directly into exp/schema fieldErrors), Fail<E> server error mapping,
+-- sensitive field masking, and AgentBridge actions ("setField", "submit", "reset").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+
+export type FormConfig = {
+    id: String = ""
+    initialValues: Map<String, String> = [:]
+    validate: Option<(Map<String, String>) -> Map<String, String>> = None
+    onSubmit: Option<(Map<String, String>, FormController) -> Unit> = None
+    label: String = ""
+}
+
+export struct FormController
+    id: String
+    values: ui.Signal<Map<String, String>>
+    errors: ui.Signal<Map<String, String>>
+    submitting: ui.Signal<Bool>
+    dirty: ui.Signal<Bool>
+    touched: ui.Signal<Map<String, Bool>>
+    initialValues: Map<String, String>
+    mut validator: Option<(Map<String, String>) -> Map<String, String>>
+    mut onSubmit: Option<(Map<String, String>, FormController) -> Unit>
+    mut sensitiveFields: List<String>
+    mut submitCount: Int
+    mut label: String
+end
+
+fn listContainsStr(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+export fn formController(cfg: FormConfig) -> FormController
+    fid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("form") end
+    FormController {
+        id: fid,
+        values: ui.signal(cfg.initialValues),
+        errors: ui.signal([:]),
+        submitting: ui.signal(false),
+        dirty: ui.signal(false),
+        touched: ui.signal([:]),
+        initialValues: cfg.initialValues,
+        validator: cfg.validate,
+        onSubmit: cfg.onSubmit,
+        sensitiveFields: [],
+        submitCount: 0,
+        label: cfg.label,
+    }
+end
+
+export fn FormController.getField(self, name: String) -> String
+    match self.values.get().get(name) with
+        Some(v) then v
+        None then ""
+    end
+end
+
+export fn FormController.peekField(self, name: String) -> String
+    match self.values.peek().get(name) with
+        Some(v) then v
+        None then ""
+    end
+end
+
+export fn FormController.getFieldError(self, name: String) -> Option<String>
+    self.errors.get().get(name)
+end
+
+export fn FormController.isTouched(self, name: String) -> Bool
+    match self.touched.get().get(name) with
+        Some(v) then v
+        None then false
+    end
+end
+
+export fn FormController.isValid(self) -> Bool
+    self.errors.get().len() == 0
+end
+
+export fn FormController.markSensitiveField(self, name: String)
+    if name.len() > 0 and not listContainsStr(self.sensitiveFields, name) then
+        self.sensitiveFields = self.sensitiveFields.push(name)
+    end
+end
+
+export fn FormController.isSensitiveField(self, name: String) -> Bool
+    listContainsStr(self.sensitiveFields, name)
+end
+
+export fn FormController.setField(self, name: String, value: String)
+    if name.len() == 0 then
+        return ()
+    end
+    self.values.setForce(self.values.peek().set(name, value))
+    self.dirty.set(true)
+    self.touched.setForce(self.touched.peek().set(name, true))
+    -- Clear previous error for this field when edited
+    curErrs = self.errors.peek()
+    if curErrs.get(name).isSome() then
+        nextErrs: Map<String, String> = [:]
+        for (k, v) in curErrs do
+            if k != name then
+                nextErrs = nextErrs.set(k, v)
+            end
+        end
+        self.errors.setForce(nextErrs)
+    end
+    safeVal = kit.redactValue(self.isSensitiveField(name), value)
+    kit.notifyAgentEvent(self.id, "form:setField", "{name}={safeVal}")
+end
+
+export fn FormController.setFieldError(self, field: String, msg: String)
+    if field.len() == 0 then
+        return ()
+    end
+    self.errors.setForce(self.errors.peek().set(field, msg))
+end
+
+export fn FormController.setErrors(self, nextErrors: Map<String, String>)
+    self.errors.setForce(nextErrors)
+end
+
+export fn FormController.clearFieldError(self, field: String)
+    curErrs = self.errors.peek()
+    nextErrs: Map<String, String> = [:]
+    for (k, v) in curErrs do
+        if k != field then
+            nextErrs = nextErrs.set(k, v)
+        end
+    end
+    self.errors.setForce(nextErrs)
+end
+
+export fn FormController.clearErrors(self)
+    self.errors.setForce([:])
+end
+
+export fn FormController.validate(self) -> Bool
+    match self.validator with
+        None then
+            self.errors.setForce([:])
+            true
+        Some(vfn) then
+            errs = vfn(self.values.peek())
+            self.errors.setForce(errs)
+            errs.len() == 0
+    end
+end
+
+export fn FormController.submit(self) -> Bool
+    if self.submitting.peek() then
+        return false
+    end
+    if not self.validate() then
+        kit.notifyAgentEvent(self.id, "form:submitBlocked", "validation-failed")
+        return false
+    end
+    self.submitting.set(true)
+    defer do
+        self.submitting.set(false)
+    end
+    self.submitCount = self.submitCount + 1
+    match self.onSubmit with
+        Some(cb) then cb(self.values.peek(), self)
+        None then ()
+    end
+    ok = self.errors.peek().len() == 0
+    kit.notifyAgentEvent(self.id, "form:submit", if ok then "ok" else "error" end)
+    ok
+end
+
+-- Effect-polymorphic submit helper: validates client-side, sets submitting=true,
+-- runs `run(values, form)` (which may perform Async/Fail/RPC effects and map
+-- domain errors back via `form.setFieldError(field, msg)`), and returns true if
+-- submission finished with zero errors.
+export fn FormController.submitWith(
+    self,
+    run: (Map<String, String>, FormController) -> Unit ! e,
+) -> Bool ! e
+    if self.submitting.peek() then
+        return false
+    end
+    if not self.validate() then
+        return false
+    end
+    self.submitting.set(true)
+    defer do
+        self.submitting.set(false)
+    end
+    self.submitCount = self.submitCount + 1
+    run(self.values.peek(), self)
+    self.errors.peek().len() == 0
+end
+
+export fn FormController.reset(self)
+    self.values.setForce(self.initialValues)
+    self.errors.setForce([:])
+    self.touched.setForce([:])
+    self.dirty.set(false)
+    self.submitting.set(false)
+    kit.notifyAgentEvent(self.id, "form:reset", "reset")
+end
+
+-- Lexical FormScope effect + ambient stack for optional FieldScope auto-connection
+export effect FormScope
+    controller() -> FormController
+end
+
+export handler FormScopeHandler(ctrl: FormController): FormScope
+    fn controller() => ctrl
+end
+
+export fn formScopeHandler(ctrl: FormController) -> Handler<FormScope>
+    FormScopeHandler(ctrl)
+end
+
+struct FormStackState
+    mut stack: List<FormController>
+end
+
+formStack = FormStackState { stack: [] }
+
+export fn currentForm() -> Option<FormController>
+    n = formStack.stack.len()
+    if n == 0 then None else formStack.stack.get(n - 1) end
+end
+
+fn pushForm(ctrl: FormController)
+    formStack.stack = formStack.stack.push(ctrl)
+end
+
+fn popForm()
+    n = formStack.stack.len()
+    if n > 0 then
+        formStack.stack = formStack.stack.slice(0, n - 1)
+    end
+end
+
+fn performFormAction(ctrl: FormController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if req.action == "setField" then
+        fname = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("setField requires field name")
+        end
+        fval = match req.args.get(1) with
+            Some(s) then s
+            None then ""
+        end
+        ctrl.setField(fname, fval)
+        return kit.agentOk(kit.redactValue(ctrl.isSensitiveField(fname), fval))
+    end
+    if req.action == "submit" then
+        if ctrl.submitting.peek() then
+            return kit.agentError("form is already submitting")
+        end
+        if ctrl.submit() then
+            return kit.agentOk("submitted")
+        else
+            return kit.agentError("form validation or submission failed")
+        end
+    end
+    if req.action == "reset" then
+        ctrl.reset()
+        return kit.agentOk("reset")
+    end
+    kit.agentError("unknown form action: {req.action}")
+end
+
+fn registerFormAgent(ctrl: FormController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "form",
+        label: ctrl.label,
+        role: "form",
+        sensitive: false,
+        disabled: ctrl.submitting.peek(),
+        readState: do
+            st: Map<String, String> = [
+                "dirty": if ctrl.dirty.peek() then "true" else "false" end,
+                "submitting": if ctrl.submitting.peek() then "true" else "false" end,
+                "errorCount": "{ctrl.errors.peek().len()}",
+                "submitCount": "{ctrl.submitCount}",
+            ]
+            for (k, v) in ctrl.values.peek() do
+                st = st.set("field:{k}", kit.redactValue(ctrl.isSensitiveField(k), v))
+            end
+            for (ek, ev) in ctrl.errors.peek() do
+                st = st.set("error:{ek}", ev)
+            end
+            st
+        end,
+        actions: [
+            kit.ActionSpec { name: "setField", description: "Set a form field value", paramNames: ["name", "value"] },
+            kit.ActionSpec { name: "submit", description: "Validate and submit the form", paramNames: [] },
+            kit.ActionSpec { name: "reset", description: "Reset form to initial values", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performFormAction(ctrl, req)
+        end,
+    })
+end
+
+export type FormProps<c> = {
+    id: String = ""
+    controller: Option<FormController> = None
+    initialValues: Map<String, String> = [:]
+    validate: Option<(Map<String, String>) -> Map<String, String>> = None
+    onSubmit: Option<(Map<String, String>, FormController) -> Unit> = None
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<FormScope>) -> c ! e
+}
+
+export fn Root<c>(props: FormProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.validate.isSome() then
+                existing.validator = props.validate
+            end
+            if props.onSubmit.isSome() then
+                existing.onSubmit = props.onSubmit
+            end
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            formController {
+                id: props.id,
+                initialValues: props.initialValues,
+                validate: props.validate,
+                onSubmit: props.onSubmit,
+                label: props.ariaLabel,
+            }
+    end
+
+    attrs = kit.PartAttrs {
+        tag: "form",
+        slot: "form",
+        id: ctrl.id,
+        className: props.class,
+        role: "form",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+        extraAttrs: [("novalidate", "")],
+    }
+
+    pushForm(ctrl)
+    defer do
+        popForm()
+    end
+    scopeH = FormScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerFormAgent(ctrl)
+    res
+end
+
+export type SubmitProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+fn captureSubmitText(captured: Ref<String>, txt: String) ! {Ui}
+    cur = captured.get()
+    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+    Ui.emitText(txt)
+end
+
+fn performSubmitAction(
+    ctrl: FormController,
+    btnDisabled: Bool,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    if req.action != "press" then
+        return kit.agentError("unknown submit action: {req.action}")
+    end
+    if btnDisabled or ctrl.submitting.peek() then
+        return kit.agentError("submit button is disabled")
+    end
+    if ctrl.submit() then
+        kit.agentOk("submitted")
+    else
+        kit.agentError("form submission blocked by validation")
+    end
+end
+
+export fn Submit<c>(props: SubmitProps<c>) -> c ! {Ui, FormScope | e}
+    ctrl = FormScope.controller()
+    sid = if props.id.len() > 0 then props.id else kit.nextKitId("form-submit") end
+    buildAttrs = do
+        isDis = props.disabled or ctrl.submitting.get()
+        extra: List<(String, String)> = [("type", "submit")]
+        if ctrl.submitting.get() then
+            extra = extra.push(("aria-busy", "true"))
+        end
+        kit.PartAttrs {
+            tag: "button",
+            slot: "form-submit",
+            id: sid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    attrs = buildAttrs()
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled and not ctrl.submitting.peek() then
+                _ = ctrl.submit()
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not props.disabled and not ctrl.submitting.peek() and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                _ = ctrl.submit()
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not (props.disabled or ctrl.submitting.peek()),
+        scopeId: "",
+    }
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitInteractivePart(attrs, cbs, props.children) end,
+    )
+    lbl = if props.ariaLabel.len() > 0 then props.ariaLabel else captured.get().trim() end
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: sid,
+        component: "form-submit",
+        label: lbl,
+        role: "button",
+        sensitive: false,
+        disabled: props.disabled or ctrl.submitting.peek(),
+        readState: do
+            [
+                "disabled": if props.disabled or ctrl.submitting.peek() then "true" else "false" end,
+                "submitting": if ctrl.submitting.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "press", description: "Submit form", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performSubmitAction(ctrl, props.disabled, req)
+        end,
+    })
+    res
+end

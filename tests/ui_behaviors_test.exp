@@ -1,0 +1,645 @@
+-- Comprehensive T0 test suite for platform-independent exp/ui/behaviors,
+-- target adapters (headless, ssr, aether), and exp/ui/kit/common.
+
+import ui = "exp/ui"
+import bt = "exp/ui/behaviors/types"
+import "exp/ui/behaviors/hosts"
+import bf = "exp/ui/behaviors/focus"
+import bo = "exp/ui/behaviors/overlay"
+import bs = "exp/ui/behaviors/selection"
+import bi = "exp/ui/behaviors/interaction"
+import bm = "exp/ui/behaviors/mod"
+import hl = "exp/ui/targets/headless"
+import ssr = "exp/ui/targets/ssr"
+import ae = "exp/ui/targets/aether"
+import kit = "exp/ui/kit/common"
+
+test("FocusScope: touch-aware initialFocus, modal inert + Tab trap, and finalFocus fallback chain") do
+    env = hl.newHeadlessEnv()
+    env.registerFocusable("prior-btn")
+    env.registerFocusable("trigger-btn")
+    env.registerFocusable("parent-btn")
+    env.registerFocusable("fallback-btn")
+    env.registerFocusable("dialog-surface")
+    env.registerScopeFocusables("dialog-scope", ["inp-name", "btn-ok", "btn-cancel"])
+
+    use handle hl.headlessFocusHost(env)
+    -- Start with focus on prior-btn, then trigger opens via Touch
+    assert(FocusHost.focusById("prior-btn"))
+    scope = bf.createFocusScope {
+        scopeId: "dialog-scope",
+        contentId: "dialog-surface",
+        triggerId: Some("trigger-btn"),
+        parentReturnId: Some("parent-btn"),
+        fallbackIds: ["fallback-btn"],
+        focusableIds: ["inp-name", "btn-ok", "btn-cancel"],
+        modal: true,
+        initialFocus: bt.InitialFocus.AutoFocus,
+        finalFocus: bt.FinalFocus.RestoreFocus,
+    }
+
+    -- Touch opening focuses content container (not inp-name!) to avoid on-screen keyboard
+    assert(scope.activate(bt.InputSource.Touch))
+    assertEq(FocusHost.activeId(), Some("dialog-surface"))
+    assert(env.isInertOutside("dialog-scope"))
+
+    -- Tab trapping wraps cleanly forward and backward
+    tab1 = bt.simpleKeyEvent("Tab")
+    assert(scope.handleKeyDown(tab1))
+    assert(tab1.isDefaultPrevented())
+    assertEq(FocusHost.activeId(), Some("inp-name"))
+
+    assert(scope.handleKeyDown(bt.simpleKeyEvent("Tab")))
+    assertEq(FocusHost.activeId(), Some("btn-ok"))
+    assert(scope.handleKeyDown(bt.simpleKeyEvent("Tab")))
+    assertEq(FocusHost.activeId(), Some("btn-cancel"))
+    assert(scope.handleKeyDown(bt.simpleKeyEvent("Tab")))
+    assertEq(FocusHost.activeId(), Some("inp-name"))
+
+    shiftTab = bt.makeKeyEvent("Tab", "Tab", false, false, false, true)
+    assert(scope.handleKeyDown(shiftTab))
+    assertEq(FocusHost.activeId(), Some("btn-cancel"))
+
+    -- Closing returns focus to trigger first and clears inert
+    assert(scope.deactivate(bt.DismissReason.EscapeKey))
+    assert(not env.isInertOutside("dialog-scope"))
+    assertEq(FocusHost.activeId(), Some("trigger-btn"))
+
+    -- Keyboard opening focuses first focusable inside scope
+    assert(FocusHost.focusById("prior-btn"))
+    assert(scope.activate(bt.InputSource.Keyboard))
+    assertEq(FocusHost.activeId(), Some("inp-name"))
+
+    -- Remove trigger -> fallback chain restores prior-btn
+    env.unregisterFocusable("trigger-btn")
+    assert(scope.deactivate(bt.DismissReason.ClosePress))
+    assertEq(FocusHost.activeId(), Some("prior-btn"))
+
+    -- Remove prior-btn too -> fallback chain restores parent-btn
+    assert(scope.activate(bt.InputSource.Keyboard))
+    env.unregisterFocusable("prior-btn")
+    assert(scope.deactivate(bt.DismissReason.ClosePress))
+    assertEq(FocusHost.activeId(), Some("parent-btn"))
+
+    -- Remove parent-btn too -> fallback chain restores fallback-btn
+    assert(scope.activate(bt.InputSource.Keyboard))
+    env.unregisterFocusable("parent-btn")
+    assert(scope.deactivate(bt.DismissReason.ClosePress))
+    assertEq(FocusHost.activeId(), Some("fallback-btn"))
+
+    -- FocusOut never pulls focus back
+    assert(scope.activate(bt.InputSource.Keyboard))
+    assert(not scope.deactivate(bt.DismissReason.FocusOut))
+
+    -- Explicit ById still works on Touch
+    explicitScope = bf.createFocusScope {
+        scopeId: "dialog-scope",
+        contentId: "dialog-surface",
+        initialFocus: bt.InitialFocus.ById("inp-name"),
+        finalFocus: bt.FinalFocus.NoRestore,
+    }
+    assert(explicitScope.activate(bt.InputSource.Touch))
+    assertEq(FocusHost.activeId(), Some("inp-name"))
+    assert(not explicitScope.deactivate(bt.DismissReason.ClosePress))
+end
+
+test("RovingFocus: single tab stop, RTL mirroring, disabled skipping, and repair on setItems") do
+    items = [
+        bf.rovingItem("tab-1", false),
+        bf.rovingItem("tab-2", true),
+        bf.rovingItem("tab-3", false),
+        bf.rovingItem("tab-4", false),
+    ]
+    rf = bf.createRovingFocus(bt.Orientation.Horizontal, bt.Direction.Ltr, true, items)
+    assertEq(rf.tabIndexFor("tab-1"), 0)
+    assertEq(rf.tabIndexFor("tab-2"), -1)
+    assertEq(rf.tabIndexFor("tab-3"), -1)
+
+    -- ArrowRight skips disabled tab-2 -> tab-3
+    evR = bt.simpleKeyEvent("ArrowRight")
+    assertEq(rf.handleKey(evR), Some("tab-3"))
+    assert(evR.isDefaultPrevented())
+    assertEq(rf.tabIndexFor("tab-1"), -1)
+    assertEq(rf.tabIndexFor("tab-3"), 0)
+
+    -- End -> tab-4, ArrowRight loops -> tab-1
+    assertEq(rf.handleKey(bt.simpleKeyEvent("End")), Some("tab-4"))
+    assertEq(rf.handleKey(bt.simpleKeyEvent("ArrowRight")), Some("tab-1"))
+
+    -- RTL reverses horizontal arrows: ArrowLeft advances from tab-1 -> tab-3
+    rf.dir = bt.Direction.Rtl
+    assertEq(rf.handleKey(bt.simpleKeyEvent("ArrowLeft")), Some("tab-3"))
+    assertEq(rf.handleKey(bt.simpleKeyEvent("ArrowRight")), Some("tab-1"))
+
+    -- Removing active item repairs activeId to first enabled
+    rf.setItems([bf.rovingItem("tab-2", true), bf.rovingItem("tab-3", false)])
+    assertEq(rf.activeId.get(), Some("tab-3"))
+    assertEq(rf.tabIndexFor("tab-3"), 0)
+end
+
+test("overlay.solvePosition: flipping, clamping, RTL logical sides, and transformOrigin") do
+    vp = bt.Size { width: 800.0, height: 600.0 }
+    content = bt.Size { width: 200.0, height: 150.0 }
+
+    -- Near bottom edge -> flips Bottom to Top
+    lowAnchor = bt.Rect { left: 700.0, top: 520.0, width: 80.0, height: 40.0 }
+    cfg = bt.defaultPlacementConfig()
+    res = bo.solvePosition(lowAnchor, content, vp, cfg)
+    assertEq(res.side, bt.Side.Top)
+    -- Cross-axis x clamped to viewport.width - padding(8) - width(200) = 592.0
+    assertEq(res.x, 592.0)
+    assertEq(res.y, 366.0)
+    assertEq(res.anchorWidth, 80.0)
+    assertEq(res.anchorHeight, 40.0)
+    assert(res.transformOrigin.endsWith("100%"))
+
+    -- Logical Start in RTL resolves to Right side
+    midAnchor = bt.Rect { left: 300.0, top: 200.0, width: 100.0, height: 40.0 }
+    rtlCfg = bt.PlacementConfig {
+        side: bt.Side.Start,
+        align: bt.Align.Start,
+        sideOffset: 8.0,
+        alignOffset: 0.0,
+        collisionPadding: 8.0,
+        arrowPadding: 0.0,
+        dir: bt.Direction.Rtl,
+        flip: true,
+        shift: true,
+    }
+    rtlRes = bo.solvePosition(midAnchor, content, vp, rtlCfg)
+    assertEq(rtlRes.side, bt.Side.Right)
+    assertEq(rtlRes.x, 408.0)
+    assert(rtlRes.transformOrigin.startsWith("0px "))
+end
+
+test("overlay.PresenceMachine: Entering/Open/Exiting lifecycle + exit transition wait + race cancellation") do
+    env = hl.newHeadlessEnv()
+    env.setDeferExitTransitions(true)
+    completed = Ref.new([])
+
+    use handle hl.headlessOverlayHost(env), hl.headlessTimerHost(env)
+    pm = bo.createPresence("popover-1", false, false)
+    pm.onOpenChangeComplete(do |isOpen: Bool|
+        completed.set(completed.get().push(isOpen))
+    end)
+
+    assert(not pm.isMounted())
+    assert(not pm.isStartingStyle())
+
+    pm.setOpen(true)
+    assert(pm.isMounted())
+    assert(pm.isStartingStyle())
+    assert(not pm.isEndingStyle())
+
+    assertEq(env.flushFrames(), 1)
+    assertEq(pm.phase.get(), bt.PresencePhase.Open)
+    assert(not pm.isStartingStyle())
+
+    -- Close enters Exiting and stays mounted until exit transition completes
+    pm.setOpen(false)
+    assert(pm.isMounted())
+    assert(pm.isEndingStyle())
+    assertEq(env.pendingExitCount(), 1)
+
+    -- Finish exit transition -> Unmounted
+    assert(env.finishExitTransition("popover-1"))
+    assertEq(pm.phase.get(), bt.PresencePhase.Unmounted)
+    assert(not pm.isMounted())
+    assertEq(completed.get(), [true, false])
+
+    -- Interrupt close by reopening mid-exit: stale exit callback must be ignored!
+    pm.setOpen(true)
+    _ = env.flushFrames()
+    pm.setOpen(false)
+    assertEq(pm.phase.get(), bt.PresencePhase.Exiting)
+    pm.setOpen(true)
+    _ = env.flushFrames()
+    assertEq(pm.phase.get(), bt.PresencePhase.Open)
+    _ = env.finishAllExitTransitions()
+    assertEq(pm.phase.get(), bt.PresencePhase.Open)
+end
+
+test("overlay.DismissController: capture-safe Escape, dismissible guard, and resolvePresentation") do
+    dismissedReasons = Ref.new([])
+    blockedReasons = Ref.new([])
+
+    dc = bo.createDismissController(
+        false,
+        do |details: bt.ChangeDetails<bt.DismissReason>|
+            dismissedReasons.set(dismissedReasons.get().push(bt.dismissReasonName(details.reason)))
+        end,
+        Some(do |details: bt.ChangeDetails<bt.DismissReason>|
+            blockedReasons.set(blockedReasons.get().push(bt.dismissReasonName(details.reason)))
+        end),
+    )
+
+    -- Ambient dismissals blocked when dismissible == false, firing onDismissAttempt
+    assert(not dc.handleEscape(bt.simpleKeyEvent("Escape"), false))
+    assert(not dc.handleOutsidePress(bt.InputSource.Mouse))
+    assert(not dc.handleBackButton())
+    assert(not dc.handleSwipeDismiss())
+    assertEq(blockedReasons.get().len(), 4)
+    assertEq(dismissedReasons.get().len(), 0)
+
+    -- Explicit ClosePress & Agent still close when dismissible == false
+    assert(dc.requestClose(bt.DismissReason.ClosePress, bt.InputSource.Mouse))
+    assert(dc.requestClose(bt.DismissReason.Agent, bt.InputSource.Agent))
+    assertEq(dismissedReasons.get(), ["close-press", "agent"])
+
+    -- Capture-safe Escape when dismissible == true
+    dc.setDismissible(true)
+    handledBySearch = bt.simpleKeyEvent("Escape")
+    handledBySearch.preventDefault()
+    assert(not dc.handleEscape(handledBySearch, false))
+    -- Capture phase overrides inner preventDefault
+    assert(dc.handleEscape(handledBySearch, true))
+
+    -- Normal Escape closes and prevents default for outer popups
+    freshEsc = bt.simpleKeyEvent("Escape")
+    assert(dc.handleEscape(freshEsc, false))
+    assert(freshEsc.isDefaultPrevented())
+
+    -- Adaptive Auto -> Sheet resolution
+    assertEq(bo.resolvePresentation(bt.Presentation.Auto, true, 390.0), bt.Presentation.Sheet)
+    assertEq(bo.resolvePresentation(bt.Presentation.Auto, false, 390.0), bt.Presentation.Popup)
+    assertEq(bo.resolvePresentation(bt.Presentation.Auto, true, 1024.0), bt.Presentation.Popup)
+    assertEq(bo.resolvePresentation(bt.Presentation.Sheet, false, 1440.0), bt.Presentation.Sheet)
+
+    -- SSR resolves Auto -> Popup deterministically
+    ssrCfg = ssr.defaultSsrConfig()
+    ssrPres = handle bo.resolvePresentationFromHost(bt.Presentation.Auto) with
+        ssr.ssrMediaHost(ssrCfg)
+        ssr.ssrOverlayHost(ssrCfg)
+    end
+    assertEq(ssrPres, bt.Presentation.Popup)
+end
+
+test("selection: SelectionModel, TypeaheadBuffer with virtual clock, textMatch, AsyncOptionsState") do
+    items = [
+        bs.selectionItem("a", "Apple", false),
+        bs.selectionItem("b", "Banana", true),
+        bs.selectionItem("c", "Cherry", false),
+        bs.selectionItem("d", "Date", false),
+    ]
+    sm = bs.createSelectionModel(bs.SelectionMode.Multiple, items, [], true)
+    assertEq(sm.moveFirst(), Some("a"))
+    assertEq(sm.moveNext(), Some("c"))
+    assertEq(sm.moveLast(), Some("d"))
+    assertEq(sm.moveNext(), Some("a"))
+
+    _ = sm.select("a")
+    assert(sm.isSelected("a"))
+    -- Shift-range from a to d skips disabled b
+    ranged = sm.selectRange("d")
+    assertEq(ranged, ["a", "c", "d"])
+    _ = sm.toggle("c")
+    assertEq(sm.selectedList(), ["a", "d"])
+    sm.clear()
+    assertEq(sm.selectedList().len(), 0)
+
+    -- TypeaheadBuffer with HeadlessBehaviorEnv virtual clock
+    env = hl.newHeadlessEnv()
+    labels = ["Apple", "Pear", "Plum", "Peach"]
+    handle
+        ta = bs.createTypeahead(500)
+        assert(not bs.isTypeaheadKey(bt.simpleKeyEvent(" "), ta.isActive()))
+        assertEq(ta.pushChar("p", labels, 0), Some(1))
+        assert(bs.isTypeaheadKey(bt.simpleKeyEvent(" "), ta.isActive()))
+        assertEq(ta.pushChar("l", labels, 1), Some(2))
+        assertEq(ta.query(), "pl")
+        -- After 500ms virtual clock advance, buffer resets
+        _ = env.advanceMs(500)
+        assert(not ta.isActive())
+        assertEq(ta.query(), "")
+    with
+        hl.headlessTimerHost(env)
+    end
+
+    -- textMatch ranking & highlight spans
+    exact = bs.textMatch("save", "Save").unwrap()
+    prefix = bs.textMatch("save", "Save File").unwrap()
+    boundary = bs.textMatch("file", "Save File").unwrap()
+    fuzzy = bs.textMatch("sf", "Save File").unwrap()
+    assert(exact.score > prefix.score)
+    assert(prefix.score > boundary.score)
+    assert(boundary.score > fuzzy.score)
+    assertEq(boundary.spans.len(), 1)
+    assertEq(boundary.spans[0].start, 5)
+    assertEq(boundary.spans[0].stop, 9)
+    assertEq(fuzzy.spans.len(), 2)
+    assert(bs.textMatch("xyz", "Save File").isNone())
+
+    -- AsyncOptionsState stale-request cancellation & cursor pagination
+    ao: bs.AsyncOptionsState<String> = bs.createAsyncOptions()
+    g1 = ao.beginRequest("ap", false)
+    g2 = ao.beginRequest("app", false)
+    assert(not ao.isCurrent(g1))
+    assert(ao.isCurrent(g2))
+    assert(not ao.commitPage(g1, ["Apricot"], Some("c1"), false))
+    assert(ao.commitPage(g2, ["Apple", "Application"], Some("c2"), false))
+    assertEq(ao.items.get(), ["Apple", "Application"])
+    assert(ao.hasMore.get())
+    g3 = ao.beginRequest("app", true)
+    assert(ao.commitPage(g3, ["AppStore"], None, true))
+    assertEq(ao.items.get(), ["Apple", "Application", "AppStore"])
+    assert(not ao.hasMore.get())
+end
+
+test("interaction: Shortcuts, DragState + nearestSnap, UndoHistory, and UserPreferences") do
+    spec = bi.parseShortcut("mod+shift+z")
+    assertEq(bi.formatShortcut(spec, true), "⇧⌘Z")
+    assertEq(bi.formatShortcut(spec, false), "Ctrl+Shift+Z")
+    assertEq(bi.formatAriaKeyshortcuts(spec, true), "Shift+Meta+Z")
+    assertEq(bi.formatAriaKeyshortcuts(spec, false), "Control+Shift+Z")
+
+    macEv = bt.makeKeyEvent("z", "KeyZ", false, true, false, true)
+    linEv = bt.makeKeyEvent("z", "KeyZ", true, false, false, true)
+    assert(bi.matchesKey(spec, macEv, true))
+    assert(not bi.matchesKey(spec, macEv, false))
+    assert(bi.matchesKey(spec, linEv, false))
+    assert(bi.matchesShortcut("mod++", bt.makeKeyEvent("+", "Equal", false, true, false, false), true))
+
+    -- DragState velocity & axis lock & nearestSnap
+    drag = bi.createDragState(bi.DragAxis.AxisY)
+    drag.begin(100.0, 200.0, 0.0)
+    drag.update(140.0, 280.0, 100.0)
+    assertEq(drag.deltaX(), 0.0)
+    assertEq(drag.deltaY(), 80.0)
+    assertEq(drag.velocityY, 0.8)
+    assert(drag.shouldSwipeDismiss(120.0, 0.5))
+    drag.finish(140.0, 300.0, 125.0)
+    assert(not drag.active)
+    assertEq(bi.nearestSnap(73.0, [0.0, 50.0, 100.0]), 50.0)
+    assertEq(bi.nearestSnap(76.0, [0.0, 50.0, 100.0]), 100.0)
+
+    -- UndoHistory bounded stack
+    hist = bi.createUndoHistory("v0", 2)
+    assert(not hist.canUndo())
+    hist.push("v1")
+    hist.push("v2")
+    hist.push("v3")
+    assertEq(hist.value(), "v3")
+    assertEq(hist.undo(), Some("v2"))
+    assertEq(hist.undo(), Some("v1"))
+    -- v0 was evicted because limit == 2
+    assertEq(hist.undo(), None)
+    assert(hist.canRedo())
+    assertEq(hist.redo(), Some("v2"))
+    -- New push clears redo branch
+    hist.push("v2b")
+    assert(not hist.canRedo())
+
+    -- UserPreferences from HeadlessMediaHost & AnnouncerHost
+    env = hl.newHeadlessEnv()
+    env.setMedia(true, true, true, "dark", true)
+    handle
+        prefs = bi.readUserPreferences(bt.Direction.Rtl)
+        assert(prefs.reducedMotion.get())
+        assertEq(prefs.colorScheme.get(), "dark")
+        assert(prefs.highContrast.get())
+        assert(prefs.isCoarsePointer.get())
+        assert(prefs.isMac.get())
+        AnnouncerHost.announce("Saved changes", bt.AnnouncePoliteness.Polite)
+    with
+        hl.headlessMediaHost(env)
+        hl.headlessAnnouncerHost(env)
+    end
+    assertEq(env.lastAnnouncement().unwrap().message, "Saved changes")
+end
+
+test("kit/common: deterministic IDs, ControlledState cancel(), PartAttrs + Ui, and privacy-safe AgentHook") do
+    kit.resetKitIds()
+    assertEq(kit.nextKitId("dlg"), "dlg-1")
+    assertEq(kit.nextKitId("dlg"), "dlg-2")
+
+    -- Uncontrolled state honoring details.cancel() across user & agent calls
+    cancelledCount = Ref.new(0)
+    cb = kit.controlledBool(
+        false,
+        None,
+        None,
+        Some(do |next: Bool, details: bt.ChangeDetails<String>|
+            if next and details.source == bt.InputSource.Agent then
+                details.cancel()
+                cancelledCount.set(cancelledCount.get() + 1)
+            end
+        end),
+    )
+    assert(not cb.setFromAgent(true, "open"))
+    assertEq(cb.get(), false)
+    assertEq(cancelledCount.get(), 1)
+    assert(cb.setFromUser(true, "trigger-press", bt.InputSource.Mouse))
+    assertEq(cb.get(), true)
+
+    -- External Signal<String> binding
+    ext = ui.signal("hello")
+    cs = kit.boundToSignal(ext, None)
+    assert(cs.set("world"))
+    assertEq(ext.get(), "world")
+
+    -- Controlled getter state
+    parentVal = ui.signal(10)
+    ci = kit.controlledBy(
+        do parentVal.get() end,
+        do |next: Int, details: bt.ChangeDetails<String>|
+            if next > 100 then
+                details.cancel()
+            else
+                parentVal.set(next)
+            end
+        end,
+    )
+    assert(ci.isControlled())
+    assert(not ci.set(200))
+    assertEq(ci.get(), 10)
+    assert(ci.set(42))
+    assertEq(ci.get(), 42)
+
+    -- ConfirmResult
+    res = kit.ConfirmResult.Dismissed(reason: bt.DismissReason.EscapeKey)
+    matched = match res with
+        kit.ConfirmResult.Confirmed then "ok"
+        kit.ConfirmResult.Dismissed(r) then bt.dismissReasonName(r)
+    end
+    assertEq(matched, "escape-key")
+
+    -- PartAttrs NEVER fabricates fake aria-label
+    attrs = kit.defaultPartAttrs("button", "dialog-close")
+    pairs = kit.partSemanticAttrs(attrs)
+    hasAriaLabel = false
+    for (k, _v) in pairs do
+        if k == "aria-label" then
+            hasAriaLabel = true
+        end
+    end
+    assert(not hasAriaLabel)
+
+    -- emitPart over portable Ui effect
+    emitted = Ref.new([])
+    handle
+        kit.emitPart(
+            kit.PartAttrs { tag: "section", slot: "card", id: "c1", className: "p-4" },
+            do Ui.emitText("Hi") end,
+        )
+    with
+        Ui.emitOpen(tag, cls, id) => emitted.set(emitted.get().push("open:{tag}:{cls}:{id}"))
+        Ui.emitText(txt) => emitted.set(emitted.get().push("text:{txt}"))
+        Ui.emitClose(tag) => emitted.set(emitted.get().push("close:{tag}"))
+    end
+    assertEq(emitted.get(), ["open:section:exp-card p-4:c1", "text:Hi", "close:section"])
+
+    -- AgentHook zero-overhead & sensitive: Bool privacy redaction!
+    kit.setAgentHook(None)
+    assert(not kit.hasAgentHook())
+    registered = Ref.new([])
+    kit.setAgentHook(Some(kit.AgentHook {
+        onRegister: do |info: kit.PrimitiveNodeInfo|
+            registered.set(registered.get().push(kit.snapshotPrimitiveNode(info)))
+        end,
+        onUnregister: do |_id: String| () end,
+        onEvent: do |_id: String, _ev: String, _d: String| () end,
+    }))
+    assert(kit.hasAgentHook())
+
+    secretNode = kit.PrimitiveNodeInfo {
+        id: "pwd-1",
+        component: "input",
+        label: "Password",
+        role: "textbox",
+        sensitive: true,
+        disabled: false,
+        readState: do ["value": "super-secret-123", "valid": "true"] end,
+        actions: [kit.ActionSpec { name: "clear", description: "Clear field", paramNames: [] }],
+        perform: do |_req: kit.AgentActionReq| kit.agentOk("") end,
+    }
+    publicNode = kit.PrimitiveNodeInfo {
+        id: "name-1",
+        component: "input",
+        label: "Project name",
+        role: "textbox",
+        sensitive: false,
+        disabled: false,
+        readState: do ["value": "Apollo"] end,
+        actions: [kit.ActionSpec { name: "setValue", description: "Set value", paramNames: ["value"] }],
+        perform: do |_req: kit.AgentActionReq| kit.agentOk("Atlas") end,
+    }
+    kit.registerPrimitiveNode(secretNode)
+    kit.registerPrimitiveNode(publicNode)
+    snaps = registered.get()
+    assertEq(snaps.len(), 2)
+    -- Secret node value MUST be redacted!
+    assertEq(snaps[0].state.get("value"), Some("[REDACTED]"))
+    assertEq(snaps[0].state.get("valid"), Some("[REDACTED]"))
+    -- Public node value exposed normally
+    assertEq(snaps[1].state.get("value"), Some("Apollo"))
+    kit.setAgentHook(None)
+end
+
+test("targets/aether + behaviors/mod facade work end-to-end") do
+    host = ae.newAetherBehaviorHost(400.0, 800.0)
+    host.registerResponder("btn-1")
+    host.setPlatformTraits(false, true, true, "dark", false)
+    host.setLayoutBounds("anchor-1", bt.Rect { left: 20.0, top: 60.0, width: 120.0, height: 36.0 })
+
+    res = handle
+        assert(FocusHost.focusById("btn-1"))
+        OverlayHost.presentTopLayer("sheet-1", true)
+        AnnouncerHost.announce("Opened sheet", bt.AnnouncePoliteness.Assertive)
+        bm.resolvePresentationFromHost(bt.Presentation.Auto)
+    with
+        ae.aetherFocusHost(host)
+        ae.aetherOverlayHost(host)
+        ae.aetherAnnouncerHost(host)
+        ae.aetherMediaHost(host)
+    end
+    assertEq(res, bt.Presentation.Sheet)
+    assert(host.hasOverlay("sheet-1"))
+    assertEq(host.activeOverlayCount(), 1)
+    assertEq(host.a11yLog.len(), 1)
+    assertEq(host.focusedResponder, Some("btn-1"))
+end
+
+test("HeadlessBehaviorEnv: virtual clock ordering, cancellation, chained timers, and all-5 use handle") do
+    env = hl.newHeadlessEnv()
+    order = Ref.new([])
+    use handle
+        hl.headlessFocusHost(env)
+        hl.headlessOverlayHost(env)
+        hl.headlessAnnouncerHost(env)
+        hl.headlessMediaHost(env)
+        hl.headlessTimerHost(env)
+    end
+
+    _ = TimerHost.scheduleMs(300, do order.set(order.get().push("t300")) end)
+    cancel150 = TimerHost.scheduleMs(150, do order.set(order.get().push("cancelled")) end)
+    _ = TimerHost.scheduleMs(50, do
+        order.set(order.get().push("t50"))
+        use handle hl.headlessTimerHost(env)
+        _ = TimerHost.scheduleMs(70, do order.set(order.get().push("t120-chained")) end)
+    end)
+    cancel150()
+
+    ran = env.advanceMs(350)
+    assertEq(ran, 3)
+    assertEq(env.nowMs, 350)
+    assertEq(order.get(), ["t50", "t120-chained", "t300"])
+
+    -- Controller-opened FocusScope returns to priorActive before trigger
+    env.registerFocusable("prior")
+    env.registerFocusable("trig")
+    env.registerFocusable("surf")
+    assert(FocusHost.focusById("prior"))
+    ctrlScope = bf.createFocusScope {
+        scopeId: "s",
+        contentId: "surf",
+        triggerId: Some("trig"),
+        modal: false,
+    }
+    assert(ctrlScope.activateWithMode(bt.InputSource.Programmatic, true))
+    assertEq(FocusHost.activeId(), Some("surf"))
+    assert(ctrlScope.deactivate(bt.DismissReason.Programmatic))
+    assertEq(FocusHost.activeId(), Some("prior"))
+
+    -- PresenceMachine keepMounted stays mounted & toggles isHidden
+    km = bo.createPresence("tooltip-1", false, true)
+    assert(km.isMounted())
+    assert(km.isHidden())
+    km.setOpen(true)
+    _ = env.flushFrames()
+    assert(not km.isHidden())
+    km.setOpen(false)
+    assert(km.isMounted())
+    assert(km.isHidden())
+
+    -- DragState AutoLock & nearestSnapWithVelocity
+    autoDrag = bi.createDragState(bi.DragAxis.AutoLock)
+    autoDrag.begin(0.0, 0.0, 0.0)
+    autoDrag.update(20.0, 4.0, 20.0)
+    assertEq(autoDrag.lockedAxis, bi.DragAxis.AxisX)
+    assertEq(autoDrag.deltaX(), 20.0)
+    assertEq(autoDrag.deltaY(), 0.0)
+    assertEq(bi.nearestSnapWithVelocity(20.0, 0.5, [0.0, 50.0, 100.0], 100.0), 50.0)
+
+    -- Typeahead repeated-character cycling
+    ta = bs.defaultTypeahead()
+    items = ["Apple", "Pear", "Plum", "Peach"]
+    assertEq(ta.matchPure("p", items, 0), Some(1))
+    assertEq(ta.matchPure("p", items, 1), Some(2))
+    assertEq(ta.matchPure("p", items, 2), Some(3))
+
+    -- ControlledFloat / ControlledList / ControlledOption / toggleBool / redactValue
+    cf = kit.controlledFloat(1.5, None, None, None)
+    assert(cf.set(2.5))
+    assertEq(cf.get(), 2.5)
+    cl = kit.controlledList(["x"], None, None, None)
+    assert(cl.set(["x", "y"]))
+    assertEq(cl.get(), ["x", "y"])
+    co = kit.controlledOption(None, None, None, None)
+    assert(co.set(Some("sel")))
+    assertEq(co.get(), Some("sel"))
+    tb = kit.controlledBool(false, None, None, None)
+    assert(kit.toggleBool(tb, "toggle", bt.InputSource.Keyboard))
+    assertEq(tb.get(), true)
+    assertEq(kit.redactValue(true, "otp-999999"), "[REDACTED]")
+    assertEq(kit.redactValue(false, "public"), "public")
+end

@@ -1,0 +1,1261 @@
+-- exp/ui/kit/resizable: 100% portable Resizable split-panel layout primitive
+-- with lexical ResizableScope, ResizablePanelSpec, 100%-sum constrained drag & keyboard math
+-- (ArrowLeft/Right/Up/Down, Shift+Arrow largeStep, Home/End, Enter collapse toggle),
+-- layout persistence serialization (serializeLayout / restoreLayout),
+-- WAI-ARIA window splitter semantics (aria-valuenow/valuemin/valuemax/controls/orientation),
+-- and AgentBridge actions ("resize", "collapse", "expand").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import bi = "../behaviors/interaction"
+import kit = "./common"
+
+export struct ResizablePanelSpec
+    id: String
+    defaultSize: Float
+    minSize: Float
+    maxSize: Float
+    collapsible: Bool
+    collapsedSize: Float
+end
+
+export fn panelSpec(
+    id: String,
+    defaultSize: Float,
+    minSize: Float,
+    maxSize: Float,
+    collapsible: Bool,
+    collapsedSize: Float,
+) -> ResizablePanelSpec
+    lo = if minSize >= 0.0 then minSize else 0.0 end
+    hi = if maxSize > 0.0 and maxSize <= 100.0 then maxSize else 100.0 end
+    colSz = if collapsedSize >= 0.0 and collapsedSize < lo then collapsedSize else 0.0 end
+    ResizablePanelSpec {
+        id: id,
+        defaultSize: defaultSize,
+        minSize: lo,
+        maxSize: if hi >= lo then hi else lo end,
+        collapsible: collapsible,
+        collapsedSize: colSz,
+    }
+end
+
+export type ResizableConfig = {
+    id: String = ""
+    panels: List<ResizablePanelSpec> = []
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    step: Float = 5.0
+    largeStep: Float = 15.0
+    defaultLayout: List<Float> = []
+    layout: Option<ui.Signal<List<Float>>> = None
+    controlledLayout: Option<() -> List<Float>> = None
+    onLayoutChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    label: String = ""
+}
+
+export struct ResizableController
+    id: String
+    orientation: bt.Orientation
+    dir: bt.Direction
+    step: Float
+    largeStep: Float
+    layoutState: kit.ControlledList<Float>
+    disabled: ui.Signal<Bool>
+    mut panels: List<ResizablePanelSpec>
+    mut disabledHandles: List<Int>
+    mut lastExpanded: Map<String, Float>
+    mut draggingHandle: Option<Int>
+    mut dragState: bi.DragState
+    mut dragStartLayout: List<Float>
+    mut dragStartPosPx: Float
+    mut label: String
+end
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if hi < lo then
+        lo
+    else if v < lo then
+        lo
+    else if v > hi then
+        hi
+    else
+        v
+    end
+end
+
+fn minF(a: Float, b: Float) -> Float
+    if a <= b then a else b end
+end
+
+fn maxF(a: Float, b: Float) -> Float
+    if a >= b then a else b end
+end
+
+fn intListHas(xs: List<Int>, needle: Int) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn effectiveMin(spec: ResizablePanelSpec) -> Float
+    if spec.collapsible then spec.collapsedSize else spec.minSize end
+end
+
+fn sumFloats(xs: List<Float>) -> Float
+    s = 0.0
+    for x in xs do
+        s = s + x
+    end
+    s
+end
+
+fn setFloatAt(xs: List<Float>, idx: Int, val: Float) -> List<Float>
+    out: List<Float> = []
+    n = xs.len()
+    for i in 0..n do
+        if i == idx then
+            out = out.push(val)
+        else
+            match xs.get(i) with
+                Some(v) then out = out.push(v)
+                None then ()
+            end
+        end
+    end
+    out
+end
+
+fn getFloatAt(xs: List<Float>, idx: Int) -> Float
+    match xs.get(idx) with
+        Some(v) then v
+        None then 0.0
+    end
+end
+
+fn findPanelIndex(panels: List<ResizablePanelSpec>, pid: String) -> Int
+    n = panels.len()
+    for i in 0..n do
+        match panels.get(i) with
+            Some(p) then
+                if p.id == pid then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+fn normalizeToHundred(raw: List<Float>, panels: List<ResizablePanelSpec>) -> List<Float>
+    n = panels.len()
+    if n == 0 then
+        return []
+    end
+    -- Clamp each panel to [effectiveMin, maxSize]
+    sizes: List<Float> = []
+    for i in 0..n do
+        match panels.get(i) with
+            Some(spec) then
+                v = getFloatAt(raw, i)
+                sizes = sizes.push(clampF(v, effectiveMin(spec), spec.maxSize))
+            None then ()
+        end
+    end
+    -- Distribute residual so total sums to exactly 100.0
+    diff = 100.0 - sumFloats(sizes)
+    if diff.abs() > 0.0001 then
+        if diff > 0.0 then
+            rem = diff
+            i = n - 1
+            while i >= 0 and rem > 0.0001 do
+                match panels.get(i) with
+                    Some(spec) then
+                        cur = getFloatAt(sizes, i)
+                        room = maxF(0.0, spec.maxSize - cur)
+                        add = minF(rem, room)
+                        sizes = setFloatAt(sizes, i, cur + add)
+                        rem = rem - add
+                    None then ()
+                end
+                i = i - 1
+            end
+        else
+            rem = 0.0 - diff
+            i = n - 1
+            while i >= 0 and rem > 0.0001 do
+                match panels.get(i) with
+                    Some(spec) then
+                        cur = getFloatAt(sizes, i)
+                        room = maxF(0.0, cur - effectiveMin(spec))
+                        sub = minF(rem, room)
+                        sizes = setFloatAt(sizes, i, cur - sub)
+                        rem = rem - sub
+                    None then ()
+                end
+                i = i - 1
+            end
+        end
+    end
+    sizes
+end
+
+fn computeInitialLayout(
+    panels: List<ResizablePanelSpec>,
+    explicitDefault: List<Float>,
+) -> List<Float>
+    n = panels.len()
+    if n == 0 then
+        return []
+    end
+    if explicitDefault.len() == n then
+        return normalizeToHundred(explicitDefault, panels)
+    end
+    specifiedSum = 0.0
+    unspecCount = 0
+    for p in panels do
+        if p.defaultSize > 0.0 then
+            specifiedSum = specifiedSum + p.defaultSize
+        else
+            unspecCount = unspecCount + 1
+        end
+    end
+    share = if unspecCount > 0 then
+        maxF(0.0, 100.0 - specifiedSum) / unspecCount.toFloat()
+    else
+        0.0
+    end
+    raw: List<Float> = []
+    for p in panels do
+        sz = if p.defaultSize > 0.0 then p.defaultSize else share end
+        raw = raw.push(sz)
+    end
+    normalizeToHundred(raw, panels)
+end
+
+export fn resizableController(cfg: ResizableConfig) -> ResizableController
+    rid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("resizable") end
+    initSizes = computeInitialLayout(cfg.panels, cfg.defaultLayout)
+    st = kit.controlledList(
+        initSizes,
+        cfg.layout,
+        cfg.controlledLayout,
+        cfg.onLayoutChange,
+    )
+    expanded: Map<String, Float> = [:]
+    n = cfg.panels.len()
+    for i in 0..n do
+        match cfg.panels.get(i) with
+            Some(p) then
+                sz = getFloatAt(initSizes, i)
+                if sz >= p.minSize then
+                    expanded = expanded.set(p.id, sz)
+                else
+                    expanded = expanded.set(p.id, if p.defaultSize >= p.minSize then p.defaultSize else maxF(p.minSize, 20.0) end)
+                end
+            None then ()
+        end
+    end
+    dragAxis = match cfg.orientation with
+        bt.Orientation.Horizontal then bi.DragAxis.AxisX
+        bt.Orientation.Vertical then bi.DragAxis.AxisY
+    end
+    ResizableController {
+        id: rid,
+        orientation: cfg.orientation,
+        dir: cfg.dir,
+        step: if cfg.step > 0.0 then cfg.step else 5.0 end,
+        largeStep: if cfg.largeStep > 0.0 then cfg.largeStep else 15.0 end,
+        layoutState: st,
+        disabled: ui.signal(cfg.disabled),
+        panels: cfg.panels,
+        disabledHandles: [],
+        lastExpanded: expanded,
+        draggingHandle: None,
+        dragState: bi.createDragState(dragAxis),
+        dragStartLayout: initSizes,
+        dragStartPosPx: 0.0,
+        label: cfg.label,
+    }
+end
+
+export fn ResizableController.sizes(self) -> List<Float>
+    self.layoutState.get()
+end
+
+export fn ResizableController.sizeOf(self, panelId: String) -> Float
+    idx = findPanelIndex(self.panels, panelId)
+    if idx < 0 then 0.0 else getFloatAt(self.layoutState.get(), idx) end
+end
+
+export fn ResizableController.isCollapsed(self, panelId: String) -> Bool
+    idx = findPanelIndex(self.panels, panelId)
+    if idx < 0 then
+        return false
+    end
+    match self.panels.get(idx) with
+        Some(spec) then
+            spec.collapsible and getFloatAt(self.layoutState.get(), idx) <= spec.collapsedSize + 0.01
+        None then false
+    end
+end
+
+export fn ResizableController.setHandleDisabled(self, handleIdx: Int, dis: Bool)
+    if dis then
+        if not intListHas(self.disabledHandles, handleIdx) then
+            self.disabledHandles = self.disabledHandles.push(handleIdx)
+        end
+    else
+        next: List<Int> = []
+        for h in self.disabledHandles do
+            if h != handleIdx then
+                next = next.push(h)
+            end
+        end
+        self.disabledHandles = next
+    end
+end
+
+export fn ResizableController.isHandleDisabled(self, handleIdx: Int) -> Bool
+    self.disabled.peek() or intListHas(self.disabledHandles, handleIdx)
+end
+
+export fn ResizableController.registerPanel(self, spec: ResizablePanelSpec)
+    idx = findPanelIndex(self.panels, spec.id)
+    if idx >= 0 then
+        return ()
+    end
+    self.panels = self.panels.push(spec)
+    rebuilt = computeInitialLayout(self.panels, [])
+    if not self.layoutState.isControlled() then
+        _ = self.layoutState.request(rebuilt, "register-panel", bt.InputSource.Programmatic)
+    end
+    n = self.panels.len()
+    for i in 0..n do
+        match self.panels.get(i) with
+            Some(p) then
+                sz = getFloatAt(rebuilt, i)
+                if sz >= p.minSize then
+                    self.lastExpanded = self.lastExpanded.set(p.id, sz)
+                end
+            None then ()
+        end
+    end
+end
+
+fn updateExpandedMemory(ctrl: ResizableController, sizes: List<Float>)
+    n = ctrl.panels.len()
+    for i in 0..n do
+        match ctrl.panels.get(i) with
+            Some(spec) then
+                sz = getFloatAt(sizes, i)
+                if sz >= spec.minSize - 0.01 then
+                    ctrl.lastExpanded = ctrl.lastExpanded.set(spec.id, sz)
+                end
+            None then ()
+        end
+    end
+end
+
+fn computeGrowCapacityLeft(
+    ctrl: ResizableController,
+    sizes: List<Float>,
+    fromIdx: Int,
+) -> Float
+    cap = 0.0
+    i = fromIdx
+    while i >= 0 do
+        if i < fromIdx and ctrl.isHandleDisabled(i) then
+            break
+        end
+        match ctrl.panels.get(i) with
+            Some(spec) then
+                cap = cap + maxF(0.0, spec.maxSize - getFloatAt(sizes, i))
+            None then ()
+        end
+        i = i - 1
+    end
+    cap
+end
+
+fn computeShrinkCapacityLeft(
+    ctrl: ResizableController,
+    sizes: List<Float>,
+    fromIdx: Int,
+) -> Float
+    cap = 0.0
+    i = fromIdx
+    while i >= 0 do
+        if i < fromIdx and ctrl.isHandleDisabled(i) then
+            break
+        end
+        match ctrl.panels.get(i) with
+            Some(spec) then
+                cap = cap + maxF(0.0, getFloatAt(sizes, i) - effectiveMin(spec))
+            None then ()
+        end
+        i = i - 1
+    end
+    cap
+end
+
+fn computeGrowCapacityRight(
+    ctrl: ResizableController,
+    sizes: List<Float>,
+    fromIdx: Int,
+) -> Float
+    n = ctrl.panels.len()
+    cap = 0.0
+    i = fromIdx
+    while i < n do
+        if i > fromIdx and ctrl.isHandleDisabled(i - 1) then
+            break
+        end
+        match ctrl.panels.get(i) with
+            Some(spec) then
+                cap = cap + maxF(0.0, spec.maxSize - getFloatAt(sizes, i))
+            None then ()
+        end
+        i = i + 1
+    end
+    cap
+end
+
+fn computeShrinkCapacityRight(
+    ctrl: ResizableController,
+    sizes: List<Float>,
+    fromIdx: Int,
+) -> Float
+    n = ctrl.panels.len()
+    cap = 0.0
+    i = fromIdx
+    while i < n do
+        if i > fromIdx and ctrl.isHandleDisabled(i - 1) then
+            break
+        end
+        match ctrl.panels.get(i) with
+            Some(spec) then
+                cap = cap + maxF(0.0, getFloatAt(sizes, i) - effectiveMin(spec))
+            None then ()
+        end
+        i = i + 1
+    end
+    cap
+end
+
+export fn ResizableController.handleBounds(self, handleIdx: Int) -> (Float, Float)
+    sizes = self.layoutState.get()
+    n = self.panels.len()
+    if handleIdx < 0 or handleIdx >= n - 1 then
+        return (0.0, 100.0)
+    end
+    leftSpec = match self.panels.get(handleIdx) with
+        Some(s) then s
+        None then return (0.0, 100.0)
+    end
+    curLeft = getFloatAt(sizes, handleIdx)
+    maxShrinkLeft = minF(maxF(0.0, curLeft - effectiveMin(leftSpec)), computeGrowCapacityRight(self, sizes, handleIdx + 1))
+    maxGrowLeft = minF(maxF(0.0, leftSpec.maxSize - curLeft), computeShrinkCapacityRight(self, sizes, handleIdx + 1))
+    (curLeft - maxShrinkLeft, curLeft + maxGrowLeft)
+end
+
+-- Applies a signed delta (in % points) to handle `handleIdx` (positive grows left side,
+-- shrinks right side; negative shrinks left side, grows right side), strictly maintaining sum == 100%.
+fn applyHandleDeltaPure(
+    ctrl: ResizableController,
+    baseSizes: List<Float>,
+    handleIdx: Int,
+    rawDelta: Float,
+    snapCollapse: Bool,
+) -> List<Float>
+    n = ctrl.panels.len()
+    if handleIdx < 0 or handleIdx >= n - 1 or ctrl.isHandleDisabled(handleIdx) then
+        return baseSizes
+    end
+    if rawDelta.abs() < 0.0001 then
+        return baseSizes
+    end
+    sizes = baseSizes
+    leftSpec = match ctrl.panels.get(handleIdx) with
+        Some(s) then s
+        None then return sizes
+    end
+    rightSpec = match ctrl.panels.get(handleIdx + 1) with
+        Some(s) then s
+        None then return sizes
+    end
+
+    delta = rawDelta
+    -- Handle collapsible snap thresholds for immediate panels beside handle
+    if snapCollapse then
+        curLeft = getFloatAt(sizes, handleIdx)
+        curRight = getFloatAt(sizes, handleIdx + 1)
+        if delta < 0.0 and leftSpec.collapsible and curLeft > leftSpec.collapsedSize + 0.01 then
+            proposedLeft = curLeft + delta
+            if proposedLeft < leftSpec.minSize - 0.01 then
+                -- Snap left panel all the way to collapsedSize
+                delta = leftSpec.collapsedSize - curLeft
+            end
+        else if delta > 0.0 and leftSpec.collapsible and curLeft <= leftSpec.collapsedSize + 0.01 then
+            -- Expanding collapsed left panel jumps to at least minSize
+            if curLeft + delta < leftSpec.minSize then
+                delta = leftSpec.minSize - curLeft
+            end
+        end
+        if delta > 0.0 and rightSpec.collapsible and curRight > rightSpec.collapsedSize + 0.01 then
+            proposedRight = curRight - delta
+            if proposedRight < rightSpec.minSize - 0.01 then
+                delta = curRight - rightSpec.collapsedSize
+            end
+        else if delta < 0.0 and rightSpec.collapsible and curRight <= rightSpec.collapsedSize + 0.01 then
+            if curRight - delta < rightSpec.minSize then
+                delta = 0.0 - (rightSpec.minSize - curRight)
+            end
+        end
+    end
+
+    if delta > 0.0 then
+        growCap = computeGrowCapacityLeft(ctrl, sizes, handleIdx)
+        shrinkCap = computeShrinkCapacityRight(ctrl, sizes, handleIdx + 1)
+        amt = minF(delta, minF(growCap, shrinkCap))
+        if amt <= 0.0001 then
+            return sizes
+        end
+        -- Distribute +amt leftward starting at handleIdx
+        remG = amt
+        i = handleIdx
+        while i >= 0 and remG > 0.0001 do
+            if i < handleIdx and ctrl.isHandleDisabled(i) then
+                break
+            end
+            match ctrl.panels.get(i) with
+                Some(sp) then
+                    cur = getFloatAt(sizes, i)
+                    take = minF(remG, maxF(0.0, sp.maxSize - cur))
+                    sizes = setFloatAt(sizes, i, cur + take)
+                    remG = remG - take
+                None then ()
+            end
+            i = i - 1
+        end
+        -- Distribute -amt rightward starting at handleIdx + 1
+        remS = amt
+        j = handleIdx + 1
+        while j < n and remS > 0.0001 do
+            if j > handleIdx + 1 and ctrl.isHandleDisabled(j - 1) then
+                break
+            end
+            match ctrl.panels.get(j) with
+                Some(sp) then
+                    cur = getFloatAt(sizes, j)
+                    give = minF(remS, maxF(0.0, cur - effectiveMin(sp)))
+                    sizes = setFloatAt(sizes, j, cur - give)
+                    remS = remS - give
+                None then ()
+            end
+            j = j + 1
+        end
+    else
+        absDelta = 0.0 - delta
+        shrinkCap = computeShrinkCapacityLeft(ctrl, sizes, handleIdx)
+        growCap = computeGrowCapacityRight(ctrl, sizes, handleIdx + 1)
+        amt = minF(absDelta, minF(shrinkCap, growCap))
+        if amt <= 0.0001 then
+            return sizes
+        end
+        -- Distribute -amt leftward starting at handleIdx
+        remS = amt
+        i = handleIdx
+        while i >= 0 and remS > 0.0001 do
+            if i < handleIdx and ctrl.isHandleDisabled(i) then
+                break
+            end
+            match ctrl.panels.get(i) with
+                Some(sp) then
+                    cur = getFloatAt(sizes, i)
+                    give = minF(remS, maxF(0.0, cur - effectiveMin(sp)))
+                    sizes = setFloatAt(sizes, i, cur - give)
+                    remS = remS - give
+                None then ()
+            end
+            i = i - 1
+        end
+        -- Distribute +amt rightward starting at handleIdx + 1
+        remG = amt
+        j = handleIdx + 1
+        while j < n and remG > 0.0001 do
+            if j > handleIdx + 1 and ctrl.isHandleDisabled(j - 1) then
+                break
+            end
+            match ctrl.panels.get(j) with
+                Some(sp) then
+                    cur = getFloatAt(sizes, j)
+                    take = minF(remG, maxF(0.0, sp.maxSize - cur))
+                    sizes = setFloatAt(sizes, j, cur + take)
+                    remG = remG - take
+                None then ()
+            end
+            j = j + 1
+        end
+    end
+    sizes
+end
+
+fn commitLayout(
+    ctrl: ResizableController,
+    next: List<Float>,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if not ctrl.layoutState.request(next, reason, source) then
+        return false
+    end
+    updateExpandedMemory(ctrl, ctrl.layoutState.peek())
+    kit.notifyAgentEvent(ctrl.id, reason, serializeLayout(ctrl))
+    true
+end
+
+export fn ResizableController.moveHandle(
+    self,
+    handleIdx: Int,
+    deltaPct: Float,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.isHandleDisabled(handleIdx) then
+        return false
+    end
+    cur = self.layoutState.peek()
+    next = applyHandleDeltaPure(self, cur, handleIdx, deltaPct, true)
+    commitLayout(self, next, reason, source)
+end
+
+export fn ResizableController.resizePanel(
+    self,
+    panelId: String,
+    targetSize: Float,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    idx = findPanelIndex(self.panels, panelId)
+    n = self.panels.len()
+    if idx < 0 or n < 2 then
+        return false
+    end
+    curSizes = self.layoutState.peek()
+    curVal = getFloatAt(curSizes, idx)
+    delta = targetSize - curVal
+    if idx < n - 1 then
+        next = applyHandleDeltaPure(self, curSizes, idx, delta, false)
+        commitLayout(self, next, "resize", source)
+    else
+        next = applyHandleDeltaPure(self, curSizes, idx - 1, 0.0 - delta, false)
+        commitLayout(self, next, "resize", source)
+    end
+end
+
+export fn ResizableController.collapse(
+    self,
+    panelId: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    idx = findPanelIndex(self.panels, panelId)
+    n = self.panels.len()
+    if idx < 0 or n < 2 then
+        return false
+    end
+    spec = match self.panels.get(idx) with
+        Some(s) then s
+        None then return false
+    end
+    if not spec.collapsible then
+        return false
+    end
+    curSizes = self.layoutState.peek()
+    curVal = getFloatAt(curSizes, idx)
+    if curVal <= spec.collapsedSize + 0.01 then
+        return true
+    end
+    self.lastExpanded = self.lastExpanded.set(spec.id, curVal)
+    delta = spec.collapsedSize - curVal
+    next = if idx < n - 1 then
+        applyHandleDeltaPure(self, curSizes, idx, delta, false)
+    else
+        applyHandleDeltaPure(self, curSizes, idx - 1, 0.0 - delta, false)
+    end
+    commitLayout(self, next, "collapse", source)
+end
+
+export fn ResizableController.expand(
+    self,
+    panelId: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    idx = findPanelIndex(self.panels, panelId)
+    n = self.panels.len()
+    if idx < 0 or n < 2 then
+        return false
+    end
+    spec = match self.panels.get(idx) with
+        Some(s) then s
+        None then return false
+    end
+    curSizes = self.layoutState.peek()
+    curVal = getFloatAt(curSizes, idx)
+    saved = match self.lastExpanded.get(spec.id) with
+        Some(v) then maxF(spec.minSize, v)
+        None then maxF(spec.minSize, if spec.defaultSize > 0.0 then spec.defaultSize else 20.0 end)
+    end
+    if curVal >= spec.minSize - 0.01 then
+        return true
+    end
+    delta = saved - curVal
+    next = if idx < n - 1 then
+        applyHandleDeltaPure(self, curSizes, idx, delta, false)
+    else
+        applyHandleDeltaPure(self, curSizes, idx - 1, 0.0 - delta, false)
+    end
+    commitLayout(self, next, "expand", source)
+end
+
+export fn ResizableController.toggleCollapse(
+    self,
+    panelId: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.isCollapsed(panelId) then
+        self.expand(panelId, source)
+    else
+        self.collapse(panelId, source)
+    end
+end
+
+-- Drag interaction helpers using behaviors/interaction DragState
+export fn ResizableController.beginDrag(
+    self,
+    handleIdx: Int,
+    posPx: Float,
+    timeMs: Float,
+) -> Bool
+    if self.isHandleDisabled(handleIdx) then
+        return false
+    end
+    self.draggingHandle = Some(handleIdx)
+    self.dragStartLayout = self.layoutState.peek()
+    self.dragStartPosPx = posPx
+    if self.orientation == bt.Orientation.Horizontal then
+        self.dragState.begin(posPx, 0.0, timeMs)
+    else
+        self.dragState.begin(0.0, posPx, timeMs)
+    end
+    true
+end
+
+export fn ResizableController.updateDrag(
+    self,
+    posPx: Float,
+    containerSizePx: Float,
+    timeMs: Float,
+) -> Bool
+    hIdx = match self.draggingHandle with
+        Some(i) then i
+        None then return false
+    end
+    if containerSizePx <= 0.0 then
+        return false
+    end
+    if self.orientation == bt.Orientation.Horizontal then
+        self.dragState.update(posPx, 0.0, timeMs)
+    else
+        self.dragState.update(0.0, posPx, timeMs)
+    end
+    rawPxDelta = posPx - self.dragStartPosPx
+    signedPx = if self.orientation == bt.Orientation.Horizontal and self.dir == bt.Direction.Rtl then
+        0.0 - rawPxDelta
+    else
+        rawPxDelta
+    end
+    deltaPct = (signedPx / containerSizePx) * 100.0
+    -- Drag past half of a collapsible panel's minimum collapses it
+    leftSpec = match self.panels.get(hIdx) with
+        Some(s) then s
+        None then return false
+    end
+    rightSpec = match self.panels.get(hIdx + 1) with
+        Some(s) then s
+        None then return false
+    end
+    startLeft = getFloatAt(self.dragStartLayout, hIdx)
+    startRight = getFloatAt(self.dragStartLayout, hIdx + 1)
+    adjDelta = deltaPct
+    if leftSpec.collapsible and startLeft + deltaPct < leftSpec.minSize * 0.5 then
+        adjDelta = leftSpec.collapsedSize - startLeft
+    else if rightSpec.collapsible and startRight - deltaPct < rightSpec.minSize * 0.5 then
+        adjDelta = startRight - rightSpec.collapsedSize
+    end
+    next = applyHandleDeltaPure(self, self.dragStartLayout, hIdx, adjDelta, false)
+    commitLayout(self, next, "drag", bt.InputSource.Mouse)
+end
+
+export fn ResizableController.finishDrag(
+    self,
+    posPx: Float,
+    containerSizePx: Float,
+    timeMs: Float,
+) -> Bool
+    ok = self.updateDrag(posPx, containerSizePx, timeMs)
+    if self.orientation == bt.Orientation.Horizontal then
+        self.dragState.finish(posPx, 0.0, timeMs)
+    else
+        self.dragState.finish(0.0, posPx, timeMs)
+    end
+    self.draggingHandle = None
+    ok
+end
+
+export fn ResizableController.cancelDrag(self) -> Bool
+    if self.draggingHandle.isNone() then
+        return false
+    end
+    self.dragState.cancel()
+    self.draggingHandle = None
+    commitLayout(self, self.dragStartLayout, "drag-cancel", bt.InputSource.Keyboard)
+end
+
+export fn ResizableController.handleKeyDown(
+    self,
+    handleIdx: Int,
+    ev: bt.KeyEvent,
+) -> Bool
+    if self.isHandleDisabled(handleIdx) then
+        return false
+    end
+    if ev.key == "Escape" and self.draggingHandle.isSome() then
+        ev.preventDefault()
+        return self.cancelDrag()
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    stepAmt = if ev.shift then self.largeStep else self.step end
+    match self.orientation with
+        bt.Orientation.Horizontal then
+            if ev.key == "ArrowRight" then
+                d = if self.dir == bt.Direction.Rtl then 0.0 - stepAmt else stepAmt end
+                if self.moveHandle(handleIdx, d, "keyboard", bt.InputSource.Keyboard) then
+                    ev.preventDefault()
+                    return true
+                end
+                return false
+            end
+            if ev.key == "ArrowLeft" then
+                d = if self.dir == bt.Direction.Rtl then stepAmt else 0.0 - stepAmt end
+                if self.moveHandle(handleIdx, d, "keyboard", bt.InputSource.Keyboard) then
+                    ev.preventDefault()
+                    return true
+                end
+                return false
+            end
+        bt.Orientation.Vertical then
+            if ev.key == "ArrowDown" then
+                if self.moveHandle(handleIdx, stepAmt, "keyboard", bt.InputSource.Keyboard) then
+                    ev.preventDefault()
+                    return true
+                end
+                return false
+            end
+            if ev.key == "ArrowUp" then
+                if self.moveHandle(handleIdx, 0.0 - stepAmt, "keyboard", bt.InputSource.Keyboard) then
+                    ev.preventDefault()
+                    return true
+                end
+                return false
+            end
+    end
+    if ev.key == "Home" then
+        (minB, _maxB) = self.handleBounds(handleIdx)
+        curLeft = getFloatAt(self.layoutState.peek(), handleIdx)
+        if self.moveHandle(handleIdx, minB - curLeft, "keyboard-home", bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+        return false
+    end
+    if ev.key == "End" then
+        (_minB, maxB) = self.handleBounds(handleIdx)
+        curLeft = getFloatAt(self.layoutState.peek(), handleIdx)
+        if self.moveHandle(handleIdx, maxB - curLeft, "keyboard-end", bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+        return false
+    end
+    if ev.key == "Enter" then
+        ev.preventDefault()
+        match self.panels.get(handleIdx) with
+            Some(leftSpec) then
+                if leftSpec.collapsible then
+                    return self.toggleCollapse(leftSpec.id, bt.InputSource.Keyboard)
+                end
+            None then ()
+        end
+        match self.panels.get(handleIdx + 1) with
+            Some(rightSpec) then
+                if rightSpec.collapsible then
+                    return self.toggleCollapse(rightSpec.id, bt.InputSource.Keyboard)
+                end
+            None then ()
+        end
+        return false
+    end
+    false
+end
+
+-- ============================================================================
+-- Layout Persistence Serialization: serializeLayout & restoreLayout
+-- Deterministic portable format: "panelId1=30.0,panelId2=70.0"
+-- ============================================================================
+
+export fn serializeLayout(ctrl: ResizableController) -> String
+    sizes = ctrl.layoutState.peek()
+    parts: List<String> = []
+    n = ctrl.panels.len()
+    for i in 0..n do
+        match ctrl.panels.get(i) with
+            Some(spec) then
+                sz = getFloatAt(sizes, i)
+                parts = parts.push("{spec.id}={sz:.2}")
+            None then ()
+        end
+    end
+    parts.join(",")
+end
+
+export fn restoreLayout(ctrl: ResizableController, serialized: String) -> Bool
+    trimmed = serialized.trim()
+    if trimmed.len() == 0 or ctrl.panels.len() == 0 then
+        return false
+    end
+    parsed: Map<String, Float> = [:]
+    tokens = trimmed.split(",")
+    for tok in tokens do
+        pair = tok.trim()
+        if pair.len() == 0 then
+            continue
+        end
+        eqOpt = pair.indexOf("=")
+        match eqOpt with
+            Some(eqPos) then
+                k = pair.slice(0, eqPos).trim()
+                vStr = pair.slice(eqPos + 1, pair.lenChars()).trim()
+                match vStr.toFloat() with
+                    Some(fv) then parsed = parsed.set(k, fv)
+                    None then return false
+                end
+            None then return false
+        end
+    end
+    raw: List<Float> = []
+    matchedCount = 0
+    for spec in ctrl.panels do
+        match parsed.get(spec.id) with
+            Some(v) then
+                raw = raw.push(v)
+                matchedCount = matchedCount + 1
+            None then
+                raw = raw.push(if spec.defaultSize > 0.0 then spec.defaultSize else 100.0 / ctrl.panels.len().toFloat() end)
+        end
+    end
+    if matchedCount == 0 then
+        return false
+    end
+    norm = normalizeToHundred(raw, ctrl.panels)
+    commitLayout(ctrl, norm, "restore-layout", bt.InputSource.Programmatic)
+end
+
+export fn ResizableController.serialize(self) -> String
+    serializeLayout(self)
+end
+
+export fn ResizableController.restore(self, serialized: String) -> Bool
+    restoreLayout(self, serialized)
+end
+
+-- ============================================================================
+-- Lexical ResizableScope & AgentBridge
+-- ============================================================================
+
+export effect ResizableScope
+    controller() -> ResizableController
+end
+
+handler ResizableScopeHandler(ctrl: ResizableController): ResizableScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: ResizableController) -> Handler<ResizableScope>
+    ResizableScopeHandler(ctrl)
+end
+
+fn performResizableAction(
+    ctrl: ResizableController,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("resizable group is disabled")
+    end
+    if req.action == "resize" then
+        pid = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("resize requires panel id and target size")
+        end
+        szStr = match req.args.get(1) with
+            Some(s) then s
+            None then return kit.agentError("resize requires target size")
+        end
+        target = match szStr.trim().toFloat() with
+            Some(v) then v
+            None then return kit.agentError("invalid numeric size: {szStr}")
+        end
+        if not ctrl.resizePanel(pid, target, req.source) then
+            return kit.agentError("unable to resize panel: {pid}")
+        end
+        return kit.agentOk(serializeLayout(ctrl))
+    end
+    if req.action == "collapse" then
+        pid = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("collapse requires panel id")
+        end
+        if not ctrl.collapse(pid, req.source) then
+            return kit.agentError("panel cannot be collapsed: {pid}")
+        end
+        return kit.agentOk(serializeLayout(ctrl))
+    end
+    if req.action == "expand" then
+        pid = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("expand requires panel id")
+        end
+        if not ctrl.expand(pid, req.source) then
+            return kit.agentError("panel cannot be expanded: {pid}")
+        end
+        return kit.agentOk(serializeLayout(ctrl))
+    end
+    kit.agentError("unknown resizable action: {req.action}")
+end
+
+fn registerResizableAgent(ctrl: ResizableController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "resizable",
+        label: ctrl.label,
+        role: "group",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            [
+                "layout": serializeLayout(ctrl),
+                "orientation": bt.orientationName(ctrl.orientation),
+                "panelCount": "{ctrl.panels.len()}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "resize", description: "Resize a panel to target percentage", paramNames: ["panelId", "size"] },
+            kit.ActionSpec { name: "collapse", description: "Collapse a collapsible panel", paramNames: ["panelId"] },
+            kit.ActionSpec { name: "expand", description: "Expand a collapsed panel", paramNames: ["panelId"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performResizableAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Resizable Parts: Group, Panel, Handle
+-- ============================================================================
+
+export type ResizableGroupProps<c> = {
+    id: String = ""
+    controller: Option<ResizableController> = None
+    panels: List<ResizablePanelSpec> = []
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    step: Float = 5.0
+    largeStep: Float = 15.0
+    defaultLayout: List<Float> = []
+    layout: Option<ui.Signal<List<Float>>> = None
+    controlledLayout: Option<() -> List<Float>> = None
+    onLayoutChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<ResizableScope>) -> c ! e
+}
+
+export fn Group<c>(props: ResizableGroupProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            resizableController {
+                id: props.id,
+                panels: props.panels,
+                orientation: props.orientation,
+                dir: props.dir,
+                step: props.step,
+                largeStep: props.largeStep,
+                defaultLayout: props.defaultLayout,
+                layout: props.layout,
+                controlledLayout: props.controlledLayout,
+                onLayoutChange: props.onLayoutChange,
+                disabled: props.disabled,
+                label: props.ariaLabel,
+            }
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "resizable-group",
+        id: ctrl.id,
+        className: props.class,
+        ariaLabel: props.ariaLabel,
+        orientation: bt.orientationName(ctrl.orientation),
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
+    }
+    scopeH = ResizableScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerResizableAgent(ctrl)
+    res
+end
+
+export type ResizablePanelProps<c> = {
+    id: String
+    defaultSize: Float = 0.0
+    minSize: Float = 0.0
+    maxSize: Float = 100.0
+    collapsible: Bool = false
+    collapsedSize: Float = 0.0
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Panel<c>(props: ResizablePanelProps<c>) -> c ! {Ui, ResizableScope | e}
+    ctrl = ResizableScope.controller()
+    ctrl.registerPanel(panelSpec(
+        props.id,
+        props.defaultSize,
+        props.minSize,
+        props.maxSize,
+        props.collapsible,
+        props.collapsedSize,
+    ))
+    buildAttrs = do
+        sz = ctrl.sizeOf(props.id)
+        col = ctrl.isCollapsed(props.id)
+        extra: List<(String, String)> = [
+            ("data-panel-size", "{sz:.1}"),
+            ("style", "flex-basis:{sz:.2}%"),
+        ]
+        if col then
+            extra = extra.push(("data-collapsed", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "resizable-panel",
+            id: props.id,
+            className: props.class,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type ResizableHandleProps = {
+    index: Int = 0
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Handle(props: ResizableHandleProps) ! {Ui, ResizableScope}
+    ctrl = ResizableScope.controller()
+    ctrl.setHandleDisabled(props.index, props.disabled)
+    handleId = "{ctrl.id}-handle-{props.index}"
+    -- Handle divider runs perpendicular to the panel group axis per WAI-ARIA window splitter
+    handleOri = match ctrl.orientation with
+        bt.Orientation.Horizontal then "vertical"
+        bt.Orientation.Vertical then "horizontal"
+    end
+    buildAttrs = do
+        isDis = props.disabled or ctrl.disabled.get()
+        (minB, maxB) = ctrl.handleBounds(props.index)
+        curVal = getFloatAt(ctrl.layoutState.get(), props.index)
+        controlsId = match ctrl.panels.get(props.index) with
+            Some(p) then p.id
+            None then ""
+        end
+        extra: List<(String, String)> = [
+            ("aria-orientation", handleOri),
+            ("aria-valuenow", "{curVal:.0}"),
+            ("aria-valuemin", "{minB:.0}"),
+            ("aria-valuemax", "{maxB:.0}"),
+        ]
+        kit.PartAttrs {
+            tag: "div",
+            slot: "resizable-handle",
+            id: handleId,
+            className: props.class,
+            role: "separator",
+            ariaLabel: props.ariaLabel,
+            ariaControls: controlsId,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            orientation: handleOri,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(props.index, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not props.disabled and not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

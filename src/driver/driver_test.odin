@@ -1014,3 +1014,650 @@ test_macro_lockfile_tamper_and_bare_attr_ambiguity :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_amb)
 }
+
+@(test)
+test_nested_exp_package_resolution_driver :: proc(t: ^testing.T) {
+	tmp := "/tmp/exp_driver_test_nested_pkg"
+	_ = os.remove_all(tmp)
+	_ = os.make_directory_all("/tmp/exp_driver_test_nested_pkg/packages/exp_schema")
+	_ = os.make_directory_all("/tmp/exp_driver_test_nested_pkg/packages/exp_runtime")
+	_ = os.make_directory_all("/tmp/exp_driver_test_nested_pkg/packages/exp_ui/behaviors")
+	_ = os.make_directory_all("/tmp/exp_driver_test_nested_pkg/packages/exp_ui/kit")
+	_ = os.make_directory_all("/tmp/exp_driver_test_nested_pkg/apps")
+	defer _ = os.remove_all(tmp)
+
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_nested_pkg/packages/exp_schema/mod.exp",
+		transmute([]u8)string("export fn s() -> Int\n    1\nend\n"),
+	) == nil)
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_nested_pkg/packages/exp_runtime/bun.exp",
+		transmute([]u8)string("export fn b() -> Int\n    2\nend\n"),
+	) == nil)
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_nested_pkg/packages/exp_ui/behaviors/mod.exp",
+		transmute([]u8)string("export fn h() -> Int\n    4\nend\n"),
+	) == nil)
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_nested_pkg/packages/exp_ui/kit/dialog.exp",
+		transmute([]u8)string("export fn d() -> Int\n    8\nend\n"),
+	) == nil)
+	app_path := "/tmp/exp_driver_test_nested_pkg/apps/app.exp"
+	app_src := "import sch = \"exp/schema\"\n" +
+		"import bun = \"exp/runtime/bun\"\n" +
+		"import beh = \"exp/ui/behaviors\"\n" +
+		"import dlg = \"exp/ui/kit/dialog\"\n" +
+		"export fn sum() -> Int\n" +
+		"    sch.s() + bun.b() + beh.h() + dlg.d()\n" +
+		"end\n"
+	testing.expect(t, os.write_entire_file(app_path, transmute([]u8)app_src) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, app_path, Compile_Options{emit_js = true})
+	testing.expect(t, res.ok && res.error_count == 0)
+	testing.expect(t, len(res.js_bytes) > 0)
+}
+
+@(private = "file")
+export_class_test_exp_src :: proc() -> string {
+	return "fn c_init(initial: Int) -> Ref<Int>\n" +
+		"    Ref.new(initial)\n" +
+		"end\n\n" +
+		"fn c_inc(state: Ref<Int>, delta: Int) -> Int\n" +
+		"    next = state.get() + delta\n" +
+		"    state.set(next)\n" +
+		"    next\n" +
+		"end\n\n" +
+		"fn c_add_async(state: Ref<Int>, delta: Int) -> Int ! {Async}\n" +
+		"    Async.yield()\n" +
+		"    next = state.get() + delta\n" +
+		"    state.set(next)\n" +
+		"    next\n" +
+		"end\n\n" +
+		"#extern(js, export_class: \"Counter\")\n" +
+		"export fn counter_class()\n" +
+		"    { __init: c_init, inc: c_inc, addAsync: c_add_async }\n" +
+		"end\n\n" +
+		"fn box_shout(state: String, suffix: String) -> String ! {Async}\n" +
+		"    Async.yield()\n" +
+		"    state.toUpper() ++ suffix\n" +
+		"end\n\n" +
+		"#extern(js, export_class: \"SubBox\", extends_module: \"./base.mjs\", " +
+		"extends_name: \"BaseBox\")\n" +
+		"export fn sub_box_class()\n" +
+		"    { __init: (prefix: String) => prefix, shoutAsync: box_shout }\n" +
+		"end\n\n" +
+		"#extern(js, export_default: true)\n" +
+		"export fn greet(name: String) -> String\n" +
+		"    \"hi \" ++ name\n" +
+		"end\n"
+}
+
+@(test)
+test_js_export_default_and_export_class_node_exec :: proc(t: ^testing.T) {
+	tmp := "/tmp/exp_driver_test_export_class"
+	_ = os.remove_all(tmp)
+	_ = os.make_directory_all(tmp)
+	defer _ = os.remove_all(tmp)
+
+	exp_path := "/tmp/exp_driver_test_export_class/worker.exp"
+	testing.expect(t, os.write_entire_file(
+		exp_path, transmute([]u8)export_class_test_exp_src(),
+	) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, exp_path, Compile_Options{emit_js = true, emit_dts = true})
+	testing.expect(t, res.ok && res.error_count == 0)
+	dts := string(res.dts_bytes)
+	testing.expect(t, strings.contains(dts, "export declare class Counter"))
+	testing.expect(t, strings.contains(dts, "export declare class SubBox extends $__ext_cls_1"))
+	testing.expect(t, strings.contains(dts, "export default greet;"))
+
+	base_js := "export class BaseBox { constructor(v) { this.baseVal = v; } }\n"
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_export_class/base.mjs", transmute([]u8)base_js,
+	) == nil)
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_export_class/worker.mjs", res.js_bytes,
+	) == nil)
+	run_js := "import greet, { Counter, SubBox } from './worker.mjs';\n" +
+		"import { BaseBox } from './base.mjs';\n" +
+		"const c = new Counter(10n);\n" +
+		"if (c.inc(5n) !== 15n) throw new Error('inc failed');\n" +
+		"const a = await c.addAsync(7n);\n" +
+		"if (a !== 22n) throw new Error('addAsync failed: ' + a);\n" +
+		"const b = new SubBox('hello');\n" +
+		"if (!(b instanceof BaseBox) || b.baseVal !== 'hello') throw new Error('extends failed');\n" +
+		"const s = await b.shoutAsync('!');\n" +
+		"if (s !== 'HELLO!') throw new Error('shoutAsync failed: ' + s);\n" +
+		"if (greet('world') !== 'hi world') throw new Error('default export failed');\n" +
+		"console.log('NODE_CLASS_OK');\n"
+	run_path := "/tmp/exp_driver_test_export_class/run.mjs"
+	testing.expect(t, os.write_entire_file(run_path, transmute([]u8)run_js) == nil)
+	cmd := [?]string{"node", run_path}
+	state, stdout, stderr, err := os.process_exec(
+		os.Process_Desc{command = cmd[:]}, context.allocator,
+	)
+	defer delete(stdout)
+	defer delete(stderr)
+	testing.expect(t, err == nil && state.exit_code == 0)
+	testing.expect(t, strings.contains(string(stdout), "NODE_CLASS_OK"))
+}
+
+@(private = "file")
+val_macro_odin_src :: proc() -> string {
+	return "package val_macros\n\n" +
+		"import \"core:strings\"\n" +
+		"import m \"exp_sdk:exp_macro\"\n\n" +
+		"@(export, link_name = \"validate_all\")\n" +
+		"entry_validate_all :: proc \"contextless\" (req_ptr, req_len, out_len_ptr: u32) -> u32 {\n" +
+		"    return m.wasm_dispatch_entry(req_ptr, req_len, out_len_ptr, handle_validate)\n" +
+		"}\n\n" +
+		"handle_validate :: proc(ctx: ^m.Context) {\n" +
+		"    cfg, ok_cfg := m.cap_read_file(ctx, \"./config.json\")\n" +
+		"    if !ok_cfg || !strings.contains(cfg, \"enabled\") {\n" +
+		"        m.emit_error(ctx, \"val/config\", ctx.call_span, \"missing config\")\n" +
+		"        return\n" +
+		"    }\n" +
+		"    for call_ref in m.ast_find_all_kind(ctx, .Call) {\n" +
+		"        cv, cok := m.ast_call(ctx, call_ref)\n" +
+		"        if !cok || !cv.is_record_call { continue }\n" +
+		"        ti, tok := m.sema_type_info(ctx, cv.callee_name)\n" +
+		"        if !tok || ti.kind != \"struct\" { continue }\n" +
+		"        for arg in cv.args {\n" +
+		"            iv, iok := m.ast_lit_int(ctx, arg.value)\n" +
+		"            if !iok { continue }\n" +
+		"            for fld in ti.fields {\n" +
+		"                if fld.name != arg.name { continue }\n" +
+		"                for a in fld.attrs {\n" +
+		"                    if strings.contains(a.name, \"range\") && iv < 0 {\n" +
+		"                        sp := m.ast_span(ctx, arg.value)\n" +
+		"                        m.emit_error(\n" +
+		"                            ctx, \"val/range\", sp, \"value must be >= 0\",\n" +
+		"                            m.Fix_Edit{span = sp, replacement = \"0\"},\n" +
+		"                        )\n" +
+		"                    }\n" +
+		"                }\n" +
+		"            }\n" +
+		"        }\n" +
+		"    }\n" +
+		"}\n"
+}
+
+@(private = "file")
+write_validate_module_macro_fixture :: proc(t: ^testing.T, root: string) {
+	ta := context.temp_allocator
+	_ = os.make_directory_all(strings.concatenate({root, "/packages/exp_val/macros"}, ta))
+	testing.expect(t, os.write_entire_file(
+		strings.concatenate({root, "/packages/exp_val/macros/main.odin"}, ta),
+		transmute([]u8)val_macro_odin_src(),
+	) == nil)
+	mod_exp := "#macro(kind: \"inert\", targets: [\"field\"])\n" +
+		"export fn range(min: Int, max: Int)\nend\n\n" +
+		"#macro(package: \"./macros\", entry: \"validate_all\", kind: \"validate_module\", " +
+		"targets: [\"module\"], phases: [\"validate\"], caps: [\"read_files\"])\n" +
+		"export fn validate_all()\nend\n"
+	testing.expect(t, os.write_entire_file(
+		strings.concatenate({root, "/packages/exp_val/mod.exp"}, ta),
+		transmute([]u8)mod_exp,
+	) == nil)
+	toml_s := "[macros.permissions.\"exp/val\"]\n" +
+		"capabilities = [\"read_files\"]\n" +
+		"read_files = [\"config.json\"]\n"
+	testing.expect(t, os.write_entire_file(
+		strings.concatenate({root, "/exp.toml"}, ta), transmute([]u8)toml_s,
+	) == nil)
+	testing.expect(t, os.write_entire_file(
+		strings.concatenate({root, "/config.json"}, ta),
+		transmute([]u8)string("{\"enabled\":true}\n"),
+	) == nil)
+	api_src := "import val = \"exp/val\"\n\n" +
+		"export struct User\n" +
+		"    name: String\n" +
+		"    #val.range(min: 0, max: 120)\n" +
+		"    age: Int\n" +
+		"end\n"
+	testing.expect(t, os.write_entire_file(
+		strings.concatenate({root, "/api.exp"}, ta), transmute([]u8)api_src,
+	) == nil)
+}
+
+@(private = "file")
+verify_lsp_live_macro_bridge :: proc(t: ^testing.T, app_path: string, bad_src: string) {
+	bridge: Lsp_Macro_Bridge
+	testing.expect(t, lsp_macro_bridge_init(&bridge))
+	defer lsp_macro_bridge_destroy(&bridge)
+
+	lsp: server.Lsp_Server
+	testing.expect(t, server.lsp_server_init(&lsp, context.allocator, context.allocator))
+	defer server.lsp_server_destroy(&lsp)
+	server.lsp_server_set_macro_callback(&lsp, collect_lsp_macro_diagnostics, &bridge)
+
+	uri := strings.concatenate({"file://", app_path}, context.temp_allocator)
+	msgs: server.Rpc_Message_List
+	server.rpc_message_list_init(&msgs, context.allocator)
+	defer server.rpc_message_list_destroy(&msgs)
+
+	open_bb: base.Byte_Builder
+	base.builder_init(&open_bb, context.allocator)
+	defer base.builder_destroy(&open_bb)
+	_ = base.push_string(&open_bb, `{"jsonrpc":"2.0","method":"textDocument/didOpen",`)
+	_ = base.push_string(&open_bb, `"params":{"textDocument":{"uri":`)
+	_ = base.push_json_string(&open_bb, uri)
+	_ = base.push_string(&open_bb, `,"languageId":"exp","version":1,"text":`)
+	_ = base.push_json_string(&open_bb, bad_src)
+	_ = base.push_string(&open_bb, `}}}`)
+	testing.expect(t, server.lsp_handle_message(&lsp, base.get_builder_string(&open_bb), &msgs))
+	got_diag := false
+	for m in server.rpc_message_list_slice(&msgs) {
+		if strings.contains(m, "val/range") && strings.contains(m, "value must be >= 0") {
+			got_diag = true
+		}
+	}
+	testing.expect(t, got_diag)
+
+	server.rpc_message_list_reset(&msgs)
+	base.reset(&open_bb)
+	_ = base.push_string(&open_bb, `{"jsonrpc":"2.0","id":7,"method":"textDocument/codeAction",`)
+	_ = base.push_string(&open_bb, `"params":{"textDocument":{"uri":`)
+	_ = base.push_json_string(&open_bb, uri)
+	_ = base.push_string(&open_bb, `},"range":{"start":{"line":0,"character":0},`)
+	_ = base.push_string(&open_bb, `"end":{"line":10,"character":0}}}}`)
+	testing.expect(t, server.lsp_handle_message(&lsp, base.get_builder_string(&open_bb), &msgs))
+	got_fix := false
+	for m in server.rpc_message_list_slice(&msgs) {
+		if strings.contains(m, `"newText":"0"`) {
+			got_fix = true
+		}
+	}
+	testing.expect(t, got_fix)
+
+	good_src, _ := strings.replace_all(bad_src, "-5", "25", context.temp_allocator)
+	server.rpc_message_list_reset(&msgs)
+	base.reset(&open_bb)
+	_ = base.push_string(&open_bb, `{"jsonrpc":"2.0","method":"textDocument/didChange",`)
+	_ = base.push_string(&open_bb, `"params":{"textDocument":{"uri":`)
+	_ = base.push_json_string(&open_bb, uri)
+	_ = base.push_string(&open_bb, `,"version":2},"contentChanges":[{"text":`)
+	_ = base.push_json_string(&open_bb, good_src)
+	_ = base.push_string(&open_bb, `}]}}`)
+	testing.expect(t, server.lsp_handle_message(&lsp, base.get_builder_string(&open_bb), &msgs))
+	for m in server.rpc_message_list_slice(&msgs) {
+		testing.expect(t, !strings.contains(m, "val/range"))
+	}
+}
+
+@(test)
+test_validate_module_macro_sema_type_info_and_lsp_bridge :: proc(t: ^testing.T) {
+	root := "/tmp/exp_driver_test_val_mod"
+	_ = os.remove_all(root)
+	defer _ = os.remove_all(root)
+	write_validate_module_macro_fixture(t, root)
+
+	build_sess: Compile_Session
+	testing.expect(t, session_init(&build_sess))
+	defer session_destroy(&build_sess)
+	macro_dir := strings.concatenate({root, "/packages/exp_val/macros"}, context.temp_allocator)
+	rc := cmd_macro_build(&build_sess, Cli_Args{cmd = .Macro_Build, file_path = macro_dir})
+	testing.expect_value(t, rc, 0)
+
+	app_path := strings.concatenate({root, "/app.exp"}, context.temp_allocator)
+	bad_src := "import api = \"./api\"\n\n" +
+		"export fn makeUser() -> api.User\n" +
+		"    api.User { name: \"Ada\", age: -5 }\n" +
+		"end\n"
+	testing.expect(t, os.write_entire_file(app_path, transmute([]u8)bad_src) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, app_path, Compile_Options{})
+	testing.expect(t, !res.ok && res.error_count > 0)
+	found_err := false
+	neg_idx := u32(strings.index(bad_src, "-5"))
+	for md in res.diags {
+		if md.diag.macro_code == "val/range" && md.diag.span.start_bytes == neg_idx &&
+			md.diag.span.end_bytes == neg_idx + 2 && len(md.diag.edits) == 1 &&
+			md.diag.edits[0].replacement == "0" {
+			found_err = true
+			break
+		}
+	}
+	testing.expect(t, found_err)
+
+	verify_lsp_live_macro_bridge(t, app_path, bad_src)
+}
+
+@(test)
+test_js_export_default_binding_async_record_node_exec :: proc(t: ^testing.T) {
+	tmp := "/tmp/exp_driver_test_default_bind"
+	_ = os.remove_all(tmp)
+	_ = os.make_directory_all(tmp)
+	defer _ = os.remove_all(tmp)
+
+	exp_path := "/tmp/exp_driver_test_default_bind/worker.exp"
+	exp_src := "fn handle_fetch(url: String) -> String ! {Async}\n" +
+		"    Async.yield()\n" +
+		"    \"ok:\" ++ url\n" +
+		"end\n\n" +
+		"#extern(js, export_default: true)\n" +
+		"export app = { fetch: handle_fetch }\n"
+	testing.expect(t, os.write_entire_file(exp_path, transmute([]u8)exp_src) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, exp_path, Compile_Options{emit_js = true, emit_dts = true})
+	testing.expect(t, res.ok && res.error_count == 0)
+	testing.expect(t, strings.contains(string(res.js_bytes), "export default app;"))
+	testing.expect(t, strings.contains(string(res.dts_bytes), "export default app;"))
+
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_default_bind/worker.mjs", res.js_bytes,
+	) == nil)
+	run_js := "import worker from './worker.mjs';\n" +
+		"const out = await worker.fetch('/hello');\n" +
+		"if (out !== 'ok:/hello') throw new Error('got: ' + out);\n" +
+		"console.log('DEFAULT_BIND_OK');\n"
+	run_path := "/tmp/exp_driver_test_default_bind/run.mjs"
+	testing.expect(t, os.write_entire_file(run_path, transmute([]u8)run_js) == nil)
+	cmd := [?]string{"node", run_path}
+	state, stdout, stderr, err := os.process_exec(
+		os.Process_Desc{command = cmd[:]}, context.allocator,
+	)
+	defer delete(stdout)
+	defer delete(stderr)
+	testing.expect(t, err == nil && state.exit_code == 0)
+	testing.expect(t, strings.contains(string(stdout), "DEFAULT_BIND_OK"))
+}
+
+@(private = "file")
+run_node_script_expect :: proc(
+	t: ^testing.T,
+	dir: string,
+	run_js: string,
+	want_stdout: string,
+) {
+	run_path := strings.concatenate({dir, "/run.mjs"}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(run_path, transmute([]u8)run_js) == nil)
+	cmd := [?]string{"node", run_path}
+	state, stdout, stderr, err := os.process_exec(
+		os.Process_Desc{command = cmd[:]}, context.allocator,
+	)
+	defer delete(stdout)
+	defer delete(stderr)
+	testing.expectf(
+		t, err == nil && state.exit_code == 0,
+		"node failed (exit=%v): stdout=%s stderr=%s", state.exit_code, string(stdout), string(stderr),
+	)
+	testing.expect(t, strings.contains(string(stdout), want_stdout))
+}
+
+@(private = "file")
+FIELD_FN_FAIL_SRC :: `export enum AuthError
+    Unauthorized(String)
+    Expired
+end
+
+export struct Guard
+    verifier: (String) -> String ! {Fail<AuthError>}
+    asyncVerifier: (String) -> String ! {Async, Fail<AuthError>}
+end
+
+export type RecGuard = {
+    verify: (String) -> String ! {Fail<AuthError>}
+    withAuth: (String, (String) -> String) -> String ! {Fail<AuthError>}
+}
+
+fn runWithAuth(tok: String, k: (String) -> String) -> String ! {Fail<AuthError>}
+    p = checkSync(tok)
+    k(p)
+end
+
+fn checkSync(tok: String) -> String ! {Fail<AuthError>}
+    if tok == "bad" then fail(Unauthorized("nope")) end
+    if tok == "old" then fail(Expired) end
+    "user:" ++ tok
+end
+
+fn checkAsync(tok: String) -> String ! {Async, Fail<AuthError>}
+    Async.yield()
+    if tok == "bad" then fail(Unauthorized("async-nope")) end
+    "async:" ++ tok
+end
+
+export fn runStructGuard(tok: String) -> String
+    guard = Guard { verifier: checkSync, asyncVerifier: checkAsync }
+    handle
+        p = guard.verifier(tok)
+        "ok:" ++ p
+    with
+        fail(Unauthorized(msg)) => "err:" ++ msg
+        fail(Expired) => "err:expired"
+    end
+end
+
+export fn runStructAsyncGuard(tok: String) -> String ! {Async}
+    guard = Guard { verifier: checkSync, asyncVerifier: checkAsync }
+    handle
+        p = guard.asyncVerifier(tok)
+        "ok:" ++ p
+    with
+        fail(Unauthorized(msg)) => "err:" ++ msg
+        fail(Expired) => "err:expired"
+    end
+end
+
+export fn runRecordGuard(tok: String) -> String
+    rg: RecGuard = { verify: checkSync, withAuth: runWithAuth }
+    handle
+        p = rg.verify(tok)
+        "ok:" ++ p
+    with
+        fail(Unauthorized(msg)) => "err:" ++ msg
+        fail(Expired) => "err:expired"
+    end
+end
+
+export fn runUseRecordGuard(tok: String) -> String
+    rg: RecGuard = { verify: checkSync, withAuth: runWithAuth }
+    handle
+        use p = rg.withAuth(tok)
+        "use:" ++ p
+    with
+        fail(Unauthorized(msg)) => "err:" ++ msg
+        fail(Expired) => "err:expired"
+    end
+end
+`
+
+@(test)
+test_struct_and_record_field_fn_fail_async_propagation_node_exec :: proc(t: ^testing.T) {
+	tmp := "/tmp/exp_driver_test_field_fn_fail"
+	_ = os.remove_all(tmp)
+	_ = os.make_directory_all(tmp)
+	defer _ = os.remove_all(tmp)
+
+	exp_path := "/tmp/exp_driver_test_field_fn_fail/auth.exp"
+	testing.expect(t, os.write_entire_file(exp_path, transmute([]u8)string(FIELD_FN_FAIL_SRC)) == nil)
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, exp_path, Compile_Options{emit_js = true})
+	testing.expect(t, res.ok && res.error_count == 0)
+	testing.expect(t, strings.contains(string(res.js_bytes), "=== $FAIL"))
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_field_fn_fail/auth.mjs", res.js_bytes,
+	) == nil)
+	run_js := "import { runStructGuard, runStructAsyncGuard, runRecordGuard, " +
+		"runUseRecordGuard } from './auth.mjs';\n" +
+		"const chk = (a, b) => { if (a !== b) throw new Error(a + ' !== ' + b); };\n" +
+		"chk(runStructGuard('ada'), 'ok:user:ada');\n" +
+		"chk(runStructGuard('bad'), 'err:nope');\n" +
+		"chk(runStructGuard('old'), 'err:expired');\n" +
+		"chk(await runStructAsyncGuard('ada'), 'ok:async:ada');\n" +
+		"chk(await runStructAsyncGuard('bad'), 'err:async-nope');\n" +
+		"chk(runRecordGuard('ada'), 'ok:user:ada');\n" +
+		"chk(runRecordGuard('bad'), 'err:nope');\n" +
+		"chk(runUseRecordGuard('ada'), 'use:user:ada');\n" +
+		"chk(runUseRecordGuard('bad'), 'err:nope');\n" +
+		"console.log('FIELD_FAIL_OK');\n"
+	run_node_script_expect(t, tmp, run_js, "FIELD_FAIL_OK")
+}
+
+@(test)
+test_multi_module_dts_generic_worker_and_call_json :: proc(t: ^testing.T) {
+	tmp := "/tmp/exp_driver_test_dts_gen"
+	_ = os.remove_all(tmp)
+	_ = os.make_directory_all(tmp)
+	defer _ = os.remove_all(tmp)
+
+	rt_src := "export type Worker<env> = {\n" +
+		"    fetch: (String, env) -> String ! {Async}\n" +
+		"    scheduled: Option<(String, env) -> Unit ! {Async}> = None\n" +
+		"}\n" +
+		"export fn worker<env>(cfg: Worker<env>) -> Worker<env>\n    cfg\nend\n" +
+		"export type JsonCodec<t> = {\n" +
+		"    encodeJson: (t) -> String\n" +
+		"    decodeJson: (String) -> t\n" +
+		"}\n" +
+		"export enum RpcEnvelope<res, err>\n    RpcOk(res)\n    RpcErr(err)\nend\n"
+	app_src := "import rt = \"./rt\"\n" +
+		"export struct Env\n    name: String\nend\n" +
+		"export enum TransportErr\n    NetFail\nend\n" +
+		"export workerApp = rt.worker {\n" +
+		"    fetch: do |req, env: Env|\n" +
+		"        Async.yield()\n" +
+		"        env.name ++ req\n" +
+		"    end,\n" +
+		"}\n" +
+		"export fn callJson<req, res, err>(\n" +
+		"    payload: req,\n" +
+		"    reqC: rt.JsonCodec<req>,\n" +
+		"    resC: rt.JsonCodec<res>,\n" +
+		"    errC: rt.JsonCodec<err>,\n" +
+		") -> rt.RpcEnvelope<res, err> ! {Async, Fail<TransportErr>}\n" +
+		"    Async.yield()\n" +
+		"    raw = reqC.encodeJson(payload)\n" +
+		"    if raw == \"\" then\n" +
+		"        fail(NetFail)\n" +
+		"    end\n" +
+		"    if raw == \"err\" then\n" +
+		"        rt.RpcEnvelope.RpcErr(errC.decodeJson(raw))\n" +
+		"    else\n" +
+		"        rt.RpcEnvelope.RpcOk(resC.decodeJson(raw))\n" +
+		"    end\n" +
+		"end\n"
+	rt_path := "/tmp/exp_driver_test_dts_gen/rt.exp"
+	testing.expect(t, os.write_entire_file(rt_path, transmute([]u8)rt_src) == nil)
+	app_path := "/tmp/exp_driver_test_dts_gen/app.exp"
+	testing.expect(t, os.write_entire_file(app_path, transmute([]u8)app_src) == nil)
+
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, app_path, Compile_Options{emit_js = true, emit_dts = true})
+	testing.expect(t, res.ok && res.error_count == 0)
+	dts := string(res.dts_bytes)
+	want_app := "export declare const workerApp: { readonly fetch: (p0: string, p1: Env) => " +
+		"Promise<string>; readonly scheduled: ((p0: string, p1: Env) => Promise<void>) | undefined };"
+	testing.expect(t, strings.contains(dts, want_app))
+	want_cj := "export declare function callJson<T0, T1, T2>(payload: T0, " +
+		"reqC: { readonly decodeJson: (p0: string) => T0; readonly encodeJson: (p0: T0) => string }, " +
+		"resC: { readonly decodeJson: (p0: string) => T1; readonly encodeJson: (p0: T1) => string }, " +
+		"errC: { readonly decodeJson: (p0: string) => T2; readonly encodeJson: (p0: T2) => string }): " +
+		"Promise<ExpResult<{ readonly $tag: 0; readonly _0: T1 } | " +
+		"{ readonly $tag: 1; readonly _0: T2 }, unknown>>;"
+	testing.expect(t, strings.contains(dts, want_cj))
+}
+
+@(private = "file")
+STR_RT_TEST_SRC :: `export fn isEmptyCheck(s: String) -> Bool
+    s.len() == 0
+end
+
+export fn nonEmptyCheck(s: String) -> Bool
+    s.len() > 0
+end
+
+export fn checkUnicode() -> Bool
+    s = "a😀b🚀c"
+    assertEq(s.len(), 5)
+    assertEq(s.lenBytes(), 11)
+    assertEq(s.slice(0, 1), "a")
+    assertEq(s.slice(1, 2), "😀")
+    assertEq(s.slice(2, 3), "b")
+    assertEq(s.slice(3, 4), "🚀")
+    assertEq(s.slice(4, 5), "c")
+    assertEq(s.slice(1, 4), "😀b🚀")
+    assertEq(s.slice(-5, 99), "a😀b🚀c")
+    assertEq(s.slice(0, 9007199254740993), "a😀b🚀c")
+    assertEq(s.slice(3, 1), "")
+    assertEq(s.indexOf("🚀"), Some(3))
+    assertEq(s.indexOf("z"), None)
+    bmp = "héllo世界"
+    assertEq(bmp.len(), 7)
+    assertEq(bmp.lenBytes(), 12)
+    assertEq(bmp.slice(5, 7), "世界")
+    assertEq(bmp.indexOf("世"), Some(5))
+    assertEq("".len(), 0)
+    assertEq("x".slice(0, 1), "x")
+    assertEq("x".slice(1, 2), "")
+    b_ok = String.fromBytes(bmp.toBytes())
+    assertEq(b_ok, "héllo世界")
+    assertEq("ok".toBytes().toString(), "ok")
+    true
+end
+
+export fn scanInterleaved(a: String, b: String) -> Int
+    n = a.len()
+    hits = 0
+    for i in 0..n do
+        if a.slice(i, i + 1) == b.slice(i, i + 1) then
+            hits = hits + 1
+        end
+    end
+    hits
+end
+`
+
+@(test)
+test_js_string_runtime_unicode_and_linear_perf_node_exec :: proc(t: ^testing.T) {
+	tmp := "/tmp/exp_driver_test_str_rt"
+	_ = os.remove_all(tmp)
+	_ = os.make_directory_all(tmp)
+	defer _ = os.remove_all(tmp)
+
+	exp_path := "/tmp/exp_driver_test_str_rt/strtest.exp"
+	testing.expect(t, os.write_entire_file(exp_path, transmute([]u8)string(STR_RT_TEST_SRC)) == nil)
+	sess: Compile_Session
+	testing.expect(t, session_init(&sess))
+	defer session_destroy(&sess)
+	res := compile_file(&sess, exp_path, Compile_Options{emit_js = true})
+	testing.expect(t, res.ok && res.error_count == 0)
+	js := string(res.js_bytes)
+	testing.expect(t, !strings.contains(js, "Array.from(s)"))
+	testing.expect(t, strings.contains(js, ".length === 0"))
+	testing.expect(t, os.write_entire_file(
+		"/tmp/exp_driver_test_str_rt/strtest.mjs", res.js_bytes,
+	) == nil)
+	run_js := "import { isEmptyCheck, nonEmptyCheck, checkUnicode, scanInterleaved } " +
+		"from './strtest.mjs';\n" +
+		"if (!isEmptyCheck('') || isEmptyCheck('a')) throw new Error('empty');\n" +
+		"if (nonEmptyCheck('') || !nonEmptyCheck('😀')) throw new Error('nonempty');\n" +
+		"if (!checkUnicode()) throw new Error('unicode');\n" +
+		"const bigA = 'abcdefghij'.repeat(2000);\n" +
+		"const bigB = 'abcdeXghij'.repeat(2000);\n" +
+		"const h = scanInterleaved(bigA, bigB);\n" +
+		"if (h !== 18000n && h !== 18000) throw new Error('hits=' + h);\n" +
+		"const emA = 'a😀b🚀c'.repeat(2000);\n" +
+		"const emB = 'a😀X🚀c'.repeat(2000);\n" +
+		"const eh = scanInterleaved(emA, emB);\n" +
+		"if (eh !== 8000n && eh !== 8000) throw new Error('ehits=' + eh);\n" +
+		"console.log('STR_PERF_OK');\n"
+	run_node_script_expect(t, tmp, run_js, "STR_PERF_OK")
+}

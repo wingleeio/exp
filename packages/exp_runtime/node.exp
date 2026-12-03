@@ -1,0 +1,1645 @@
+-- exp/runtime/node: Full Native Node.js SDK with direct zero-overhead #extern(js)
+-- bindings for node:http, node:fs/promises, node:path, node:child_process,
+-- node:process, node:os, node:net, and node:sqlite, affine resource cleanup,
+-- and lightweight handlers implementing universal exp/platform effects.
+
+import p = "exp/platform"
+import col = "web/collections"
+import net = "web/network"
+
+-- ============================================================================
+-- Internal JS / Node Primitives
+-- ============================================================================
+
+struct RawJsEx
+    code: String
+    name: String
+    message: String
+end
+
+#extern(js, global: "Reflect.construct", raw: true)
+fn reflectConstruct<t>(ctor: col.JsObject, args: List<col.JsAny>) -> t
+end
+
+#extern(js, global: "BigInt.asIntN", raw: true)
+fn rawAsIntN(bits: Int, val: col.JsAny) -> Int
+end
+
+#extern(js, global: "Date.now", raw: true)
+fn rawDateNowFloat() -> Float
+end
+
+#extern(js, global: "Math.trunc", raw: true)
+fn rawMathTrunc(x: Float) -> Int
+end
+
+#extern(js, new: "Promise", raw: true)
+fn rawNewPromise<a>(exec: ((a) -> Unit, (col.JsAny) -> Unit) -> Unit) -> col.Promise<a>
+end
+
+#extern(js, identity: true, raw: true, async: true)
+fn rawAwaitPromise<a>(prom: col.Promise<a>) -> a ! {Async}
+end
+
+#extern(js, new: "AbortController", raw: true)
+fn rawNewAbortController() -> col.JsObject
+end
+
+#extern(js, get: "signal", raw: true)
+fn rawAcSignal(ac: col.JsObject) -> AbortSignal
+end
+
+#extern(js, method: "abort", raw: true)
+fn rawAcAbort(ac: col.JsObject)
+end
+
+#extern(js, method: "addEventListener", raw: true)
+fn rawAbortSignalListen(sig: AbortSignal, ev: String, cb: () -> Unit)
+end
+
+#extern(js, get: "aborted", raw: true)
+fn rawAbortSignalAborted(sig: AbortSignal) -> Bool
+end
+
+#extern(js, new: "Headers", raw: true)
+fn rawNewHeaders() -> net.Headers
+end
+
+#extern(js, method: "forEach", raw: true)
+fn rawHeadersForEach(h: net.Headers, cb: (String, String) -> Unit)
+end
+
+#extern(js, new: "Request", raw: true)
+fn rawNewRequest(url: String, init: col.JsObject) -> net.Request
+end
+
+#extern(js, method: "bytes", raw: true, async: true)
+fn rawResponseBytes(res: net.Response) -> Bytes ! {Async}
+end
+
+#extern(js, global: "Array.isArray", raw: true)
+fn rawIsArray(v: col.JsAny) -> Bool
+end
+
+#extern(js, identity: true, raw: true)
+fn rawAsStringArray(v: col.JsAny) -> col.MutArray<String>
+end
+
+#extern(js, identity: true, raw: true)
+fn rawAsString(v: col.JsAny) -> String
+end
+
+#extern(js, global: "Boolean", raw: true)
+fn rawTruthy(v: col.JsAny) -> Bool
+end
+
+#extern(js, get: "code", raw: true, null_none: true)
+fn rawErrCode(e: col.JsAny) -> Option<String>
+end
+
+#extern(js, get: "message", raw: true, null_none: true)
+fn rawErrMsg(e: col.JsAny) -> Option<String>
+end
+
+fn awaitSignalAbort(sig: AbortSignal) ! {Async}
+    if rawAbortSignalAborted(sig) then
+        return
+    end
+    wakeRef: Ref<Option<() -> Unit>> = Ref.new(None)
+    prom = rawNewPromise(do |resolve: (Unit) -> Unit, _: (col.JsAny) -> Unit|
+        wakeRef.set(Some(do
+            resolve(())
+        end))
+        rawAbortSignalListen(sig, "abort", do
+            resolve(())
+        end)
+    end)
+    unsub = Async.onCancel(do
+        match wakeRef.get() with
+            Some(f) then f()
+            None then ()
+        end
+    end)
+    defer unsub()
+    rawAwaitPromise(prom)
+end
+
+-- ============================================================================
+-- `node:http` — Native HTTP Server + Web-Standard Request/Response Adapter
+-- ============================================================================
+
+#extern(js, type: "http.Server", extends: col.JsObject)
+export type RawNodeHttpServer
+
+#extern(js, type: "http.IncomingMessage", extends: col.JsObject)
+export type NodeIncomingMessage
+
+#extern(js, type: "http.ServerResponse", extends: col.JsObject)
+export type NodeServerResponse
+
+export struct NodeHttpServer
+    raw: RawNodeHttpServer
+end
+
+#extern(js, module: "node:http", name: "createServer", raw: true)
+fn rawCreateHttpServer(
+    onRequest: (NodeIncomingMessage, NodeServerResponse) -> Unit,
+) -> RawNodeHttpServer
+end
+
+#extern(js, method: "listen", raw: true)
+fn rawHttpServerListen(srv: RawNodeHttpServer, port: Int, host: String, cb: () -> Unit)
+end
+
+#extern(js, method: "close", raw: true)
+fn rawHttpServerClose(srv: RawNodeHttpServer)
+end
+
+#extern(js, method: "close", raw: true)
+fn rawHttpServerCloseCb(srv: RawNodeHttpServer, cb: () -> Unit)
+end
+
+#extern(js, method: "address", raw: true, null_none: true)
+fn rawHttpServerAddress(srv: RawNodeHttpServer) -> Option<col.JsObject>
+end
+
+#extern(js, get: "port", raw: true, range: "u32")
+fn rawAddrPort(addr: col.JsObject) -> Int
+end
+
+#extern(js, get: "listening", raw: true)
+fn rawHttpServerListening(srv: RawNodeHttpServer) -> Bool
+end
+
+export fn createServer(
+    onRequest: (NodeIncomingMessage, NodeServerResponse) -> Unit,
+) -> NodeHttpServer
+    NodeHttpServer { raw: rawCreateHttpServer(onRequest) }
+end
+
+export fn NodeHttpServer.close(self)
+    rawHttpServerClose(self.raw)
+end
+
+export fn NodeHttpServer.closeAsync(self) -> Unit ! {Async}
+    raw = self.raw
+    prom = rawNewPromise(do |resolve: (Unit) -> Unit, _: (col.JsAny) -> Unit|
+        rawHttpServerCloseCb(raw, do
+            resolve(())
+        end)
+    end)
+    rawAwaitPromise(prom)
+end
+
+export fn NodeHttpServer.listenHost(self, port: Int, host: String) -> Unit ! {Async}
+    raw = self.raw
+    prom = rawNewPromise(do |resolve: (Unit) -> Unit, _: (col.JsAny) -> Unit|
+        rawHttpServerListen(raw, port, host, do
+            resolve(())
+        end)
+    end)
+    rawAwaitPromise(prom)
+end
+
+export fn NodeHttpServer.listen(self, port: Int) -> Unit ! {Async}
+    self.listenHost(port, "0.0.0.0")
+end
+
+export fn NodeHttpServer.address(self) -> Option<col.JsObject>
+    rawHttpServerAddress(self.raw)
+end
+
+export fn NodeHttpServer.addressPort(self) -> Int
+    match rawHttpServerAddress(self.raw) with
+        Some(a) then rawAddrPort(a)
+        None then 0
+    end
+end
+
+export fn NodeHttpServer.listening(self) -> Bool
+    rawHttpServerListening(self.raw)
+end
+
+-- NodeIncomingMessage bindings
+#extern(js, get: "method", raw: true)
+export fn NodeIncomingMessage.method(self) -> String
+end
+
+#extern(js, get: "url", raw: true)
+export fn NodeIncomingMessage.url(self) -> String
+end
+
+#extern(js, get: "headers", raw: true)
+export fn NodeIncomingMessage.headers(self) -> col.JsObject
+end
+
+#extern(js, get: "httpVersion", raw: true)
+export fn NodeIncomingMessage.httpVersion(self) -> String
+end
+
+#extern(js, method: "on", raw: true)
+export fn NodeIncomingMessage.onData(self, event: String, cb: (Bytes) -> Unit)
+end
+
+#extern(js, method: "on", raw: true)
+export fn NodeIncomingMessage.onEvent(self, event: String, cb: () -> Unit)
+end
+
+#extern(js, method: "on", raw: true)
+export fn NodeIncomingMessage.onError(self, event: String, cb: (col.JsError) -> Unit)
+end
+
+export fn NodeIncomingMessage.readBodyBytes(self) -> Bytes ! {Async}
+    prom = rawNewPromise(do |resolve: (Bytes) -> Unit, reject: (col.JsAny) -> Unit|
+        accRef = Ref.new(Bytes.new([]))
+        self.onData("data", do |chunk: Bytes|
+            cur: Bytes = accRef.get()
+            accRef.set(cur.concat(chunk))
+        end)
+        self.onEvent("end", do
+            resolve(accRef.get())
+        end)
+        self.onError("error", do |err: col.JsError|
+            reject(col.asJsAny(err))
+        end)
+    end)
+    rawAwaitPromise(prom)
+end
+
+export fn NodeIncomingMessage.readBodyText(self) -> String ! {Async}
+    self.readBodyBytes().toString()
+end
+
+-- NodeServerResponse bindings
+#extern(js, get: "statusCode", raw: true, range: "u32")
+export fn NodeServerResponse.statusCode(self) -> Int
+end
+
+#extern(js, set: "statusCode", raw: true)
+export fn NodeServerResponse.setStatusCode(self, code: Int)
+end
+
+#extern(js, method: "setHeader", raw: true)
+export fn NodeServerResponse.setHeader(self, name: String, value: String)
+end
+
+#extern(js, method: "writeHead", raw: true)
+export fn NodeServerResponse.writeHead(self, status: Int, headers: col.JsObject)
+end
+
+#extern(js, method: "write", raw: true)
+export fn NodeServerResponse.write(self, chunk: String) -> Bool
+end
+
+#extern(js, method: "write", raw: true)
+export fn NodeServerResponse.writeBytes(self, chunk: Bytes) -> Bool
+end
+
+#extern(js, method: "end", raw: true)
+export fn NodeServerResponse.endEmpty(self)
+end
+
+#extern(js, method: "end", raw: true)
+export fn NodeServerResponse.endWithText(self, text: String)
+end
+
+#extern(js, method: "end", raw: true)
+export fn NodeServerResponse.endWithBytes(self, data: Bytes)
+end
+
+#extern(js, get: "writableEnded", raw: true)
+export fn NodeServerResponse.writableEnded(self) -> Bool
+end
+
+#extern(js, method: "on", raw: true)
+export fn NodeServerResponse.onClose(self, event: String, cb: () -> Unit)
+end
+
+-- Web-Standard HTTP Server Bridge with socket-close abort propagation
+struct NodePendingReq
+    req: NodeIncomingMessage
+    res: NodeServerResponse
+    ac: col.JsObject
+end
+
+struct NodeReqQueue
+    mut items: List<NodePendingReq>
+    mut waiter: Option<(Option<NodePendingReq>) -> Unit>
+    mut closed: Bool
+end
+
+fn newNodeReqQueue() -> NodeReqQueue
+    NodeReqQueue { items: [], waiter: None, closed: false }
+end
+
+fn NodeReqQueue.enqueue(self, item: NodePendingReq)
+    if self.closed then
+        item.res.setStatusCode(503)
+        item.res.endWithText("Server closed")
+        return
+    end
+    match self.waiter with
+        Some(w) then
+            self.waiter = None
+            w(Some(item))
+        None then
+            self.items = self.items.push(item)
+    end
+end
+
+fn NodeReqQueue.closeQueue(self)
+    self.closed = true
+    match self.waiter with
+        Some(w) then
+            self.waiter = None
+            w(None)
+        None then ()
+    end
+end
+
+fn NodeReqQueue.dequeue(self) -> Option<NodePendingReq> ! {Async}
+    if not self.items.isEmpty() then
+        head = self.items[0]
+        self.items = self.items.slice(1, self.items.len())
+        return Some(head)
+    end
+    if self.closed then
+        return None
+    end
+    prom = rawNewPromise(do |resolve: (Option<NodePendingReq>) -> Unit, _: (col.JsAny) -> Unit|
+        self.waiter = Some(resolve)
+    end)
+    unsub = Async.onCancel(do
+        self.closeQueue()
+    end)
+    defer unsub()
+    rawAwaitPromise(prom)
+end
+
+fn buildWebRequestFromNode(
+    nodeReq: NodeIncomingMessage,
+    hostFallback: String,
+    sig: AbortSignal,
+) -> net.Request ! {Async}
+    nodeHdrs = nodeReq.headers
+    hdrs = rawNewHeaders()
+    keys = col.objectKeys(nodeHdrs)
+    klen = keys.length
+    hostVal = hostFallback
+    for i in 0..klen do
+        k = keys.at(i)
+        v = nodeHdrs.getProp(k)
+        if rawTruthy(v) then
+            if rawIsArray(v) then
+                arr = rawAsStringArray(v)
+                alen = arr.length
+                for j in 0..alen do
+                    hdrs.append(k, arr.at(j))
+                end
+            else
+                sv = rawAsString(v)
+                hdrs.append(k, sv)
+                if k.toLower() == "host" then
+                    hostVal = sv
+                end
+            end
+        end
+    end
+    fullUrl = "http://" ++ hostVal ++ nodeReq.url
+    meth = nodeReq.method
+    init = col.newJsObject()
+    init.setProp("method", meth)
+    init.setProp("headers", hdrs)
+    init.setProp("signal", sig)
+    if meth != "GET" and meth != "HEAD" then
+        bodyBytes = nodeReq.readBodyBytes()
+        if bodyBytes.len() > 0 then
+            init.setProp("body", bodyBytes)
+        end
+    end
+    rawNewRequest(fullUrl, init)
+end
+
+fn writeWebResponseToNode(webRes: net.Response, nodeRes: NodeServerResponse) ! {Async}
+    if nodeRes.writableEnded then
+        return
+    end
+    nodeRes.setStatusCode(webRes.status)
+    rawHeadersForEach(webRes.headers, do |v: String, k: String|
+        nodeRes.setHeader(k, v)
+    end)
+    body = rawResponseBytes(webRes)
+    if not nodeRes.writableEnded then
+        nodeRes.endWithBytes(body)
+    end
+end
+
+--- Starts a Node HTTP server serving a Web-Standard `(Request) -> Response ! {Async}` handler
+--- inside structured concurrency (`Async.scope`), propagating socket close to `req.signal` and
+--- cancelling the per-request EXP fiber automatically.
+export fn serveWebHandlerAt(
+    port: Int,
+    host: String,
+    onListening: (Int) -> Unit,
+    webHandler: (net.Request) -> net.Response ! {Async},
+) ! {Async}
+    queue = newNodeReqQueue()
+    server = createServer(do |nodeReq: NodeIncomingMessage, nodeRes: NodeServerResponse|
+        ac = rawNewAbortController()
+        nodeRes.onClose("close", do
+            if not nodeRes.writableEnded then
+                rawAcAbort(ac)
+            end
+        end)
+        queue.enqueue(NodePendingReq { req: nodeReq, res: nodeRes, ac: ac })
+    end)
+    server.listenHost(port, host)
+    boundPort = server.addressPort()
+    hostFallback = host ++ ":" ++ show(boundPort)
+    rawSrv = server.raw
+    defer do
+        queue.closeQueue()
+    end
+    _ = Async.onCancel(do
+        queue.closeQueue()
+        rawHttpServerClose(rawSrv)
+    end)
+    onListening(boundPort)
+    Async.scope do
+        loop do
+            nextItem = queue.dequeue()
+            match nextItem with
+                None then break
+                Some(item) then
+                    _ = Async.spawn do
+                        sig = rawAcSignal(item.ac)
+                        Async.race([
+                            do
+                                webReq = buildWebRequestFromNode(item.req, hostFallback, sig)
+                                webRes = webHandler(webReq)
+                                writeWebResponseToNode(webRes, item.res)
+                            end,
+                            do
+                                awaitSignalAbort(sig)
+                            end,
+                        ])
+                    end
+            end
+        end
+    end
+end
+
+export fn serveWebHandler(
+    port: Int,
+    onListening: (Int) -> Unit,
+    webHandler: (net.Request) -> net.Response ! {Async},
+) ! {Async}
+    serveWebHandlerAt(port, "127.0.0.1", onListening, webHandler)
+end
+
+-- ============================================================================
+-- `node:fs/promises` — Typed `FsError` & Affine `FileHandle`
+-- ============================================================================
+
+export enum FsError
+    NotFound(String, String)
+    PermissionDenied(String, String)
+    AlreadyExists(String, String)
+    IsDirectory(String, String)
+    NotDirectory(String, String)
+    NotEmpty(String, String)
+    Other(String, String)
+end
+
+fn classifyFsError(path: String, code: String, msg: String) -> FsError
+    if code == "ENOENT" then
+        FsError.NotFound(path, msg)
+    else if code == "EACCES" or code == "EPERM" then
+        FsError.PermissionDenied(path, msg)
+    else if code == "EEXIST" then
+        FsError.AlreadyExists(path, msg)
+    else if code == "EISDIR" then
+        FsError.IsDirectory(path, msg)
+    else if code == "ENOTDIR" then
+        FsError.NotDirectory(path, msg)
+    else if code == "ENOTEMPTY" then
+        FsError.NotEmpty(path, msg)
+    else
+        FsError.Other(code, msg)
+    end
+end
+
+#extern(js, type: "fs.FileHandle", extends: col.JsObject)
+export type RawFileHandle
+
+export struct FileHandle
+    raw: RawFileHandle
+    path: String
+end
+
+export struct FileStat
+    size: Int
+    mode: Int
+    mtimeMs: Float
+    ctimeMs: Float
+    birthtimeMs: Float
+    isFile: Bool
+    isDirectory: Bool
+    isSymbolicLink: Bool
+end
+
+#extern(js, type: "fs.Stats", extends: col.JsObject)
+type RawFsStats
+
+#extern(js, get: "size", raw: true)
+fn rawStatSize(st: RawFsStats) -> Int
+end
+
+#extern(js, get: "mode", raw: true, range: "u32")
+fn rawStatMode(st: RawFsStats) -> Int
+end
+
+#extern(js, get: "mtimeMs", raw: true)
+fn rawStatMtimeMs(st: RawFsStats) -> Float
+end
+
+#extern(js, get: "ctimeMs", raw: true)
+fn rawStatCtimeMs(st: RawFsStats) -> Float
+end
+
+#extern(js, get: "birthtimeMs", raw: true)
+fn rawStatBirthtimeMs(st: RawFsStats) -> Float
+end
+
+#extern(js, method: "isFile", raw: true)
+fn rawStatIsFile(st: RawFsStats) -> Bool
+end
+
+#extern(js, method: "isDirectory", raw: true)
+fn rawStatIsDir(st: RawFsStats) -> Bool
+end
+
+#extern(js, method: "isSymbolicLink", raw: true)
+fn rawStatIsSymlink(st: RawFsStats) -> Bool
+end
+
+fn wrapFsStats(st: RawFsStats) -> FileStat
+    FileStat {
+        size: rawStatSize(st),
+        mode: rawStatMode(st),
+        mtimeMs: rawStatMtimeMs(st),
+        ctimeMs: rawStatCtimeMs(st),
+        birthtimeMs: rawStatBirthtimeMs(st),
+        isFile: rawStatIsFile(st),
+        isDirectory: rawStatIsDir(st),
+        isSymbolicLink: rawStatIsSymlink(st),
+    }
+end
+
+#extern(js, module: "node:fs/promises", name: "open", raw: true, async: true, throws: RawJsEx)
+fn rawFsOpen(path: String, flags: String) -> RawFileHandle ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "readFile", raw: true, async: true, throws: RawJsEx)
+fn rawFsReadFileText(path: String, enc: String) -> String ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "readFile", raw: true, async: true, throws: RawJsEx)
+fn rawFsReadFileBytes(path: String) -> Bytes ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "writeFile", raw: true, async: true, throws: RawJsEx)
+fn rawFsWriteFileText(path: String, data: String, enc: String) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "writeFile", raw: true, async: true, throws: RawJsEx)
+fn rawFsWriteFileBytes(path: String, data: Bytes) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "appendFile", raw: true, async: true, throws: RawJsEx)
+fn rawFsAppendFile(path: String, data: String, enc: String) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "mkdir", raw: true, async: true, throws: RawJsEx)
+fn rawFsMkdir(path: String, opts: col.JsObject) -> Option<String> ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "readdir", raw: true, async: true, throws: RawJsEx)
+fn rawFsReaddir(path: String) -> col.MutArray<String> ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "stat", raw: true, async: true, throws: RawJsEx)
+fn rawFsStat(path: String) -> RawFsStats ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "lstat", raw: true, async: true, throws: RawJsEx)
+fn rawFsLstat(path: String) -> RawFsStats ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "rm", raw: true, async: true, throws: RawJsEx)
+fn rawFsRm(path: String, opts: col.JsObject) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "rename", raw: true, async: true, throws: RawJsEx)
+fn rawFsRename(oldPath: String, newPath: String) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "copyFile", raw: true, async: true, throws: RawJsEx)
+fn rawFsCopyFile(src: String, dst: String) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "access", raw: true, async: true, throws: RawJsEx)
+fn rawFsAccess(path: String) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "mkdtemp", raw: true, async: true, throws: RawJsEx)
+fn rawFsMkdtemp(prefix: String) -> String ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, module: "node:fs/promises", name: "realpath", raw: true, async: true, throws: RawJsEx)
+fn rawFsRealpath(path: String) -> String ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, method: "close", raw: true)
+fn rawFileHandleCloseSyncFire(fh: RawFileHandle)
+end
+
+#extern(js, method: "close", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleCloseAsync(fh: RawFileHandle) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, get: "fd", raw: true, range: "i32")
+fn rawFileHandleFd(fh: RawFileHandle) -> Int
+end
+
+#extern(js, method: "readFile", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleReadText(fh: RawFileHandle, enc: String) -> String ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, method: "readFile", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleReadBytes(fh: RawFileHandle) -> Bytes ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, method: "writeFile", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleWriteText(fh: RawFileHandle, data: String, enc: String) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, method: "writeFile", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleWriteBytes(fh: RawFileHandle, data: Bytes) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, method: "stat", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleStat(fh: RawFileHandle) -> RawFsStats ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, method: "sync", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleSync(fh: RawFileHandle) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+#extern(js, method: "truncate", raw: true, async: true, throws: RawJsEx)
+fn rawFileHandleTruncate(fh: RawFileHandle, len: Int) -> Unit ! {Async, Fail<RawJsEx>}
+end
+
+export fn openFile(path: String, flags: String) -> FileHandle ! {Async, Fail<FsError>}
+    raw = handle rawFsOpen(path, flags) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+    FileHandle { raw: raw, path: path }
+end
+
+--- Affine destructor: closes FileHandle deterministically on normal exit, Fail, cancel, or defect.
+export fn FileHandle.close(self)
+    rawFileHandleCloseSyncFire(self.raw)
+end
+
+export fn FileHandle.closeAsync(self) -> Unit ! {Async, Fail<FsError>}
+    handle rawFileHandleCloseAsync(self.raw) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+end
+
+export fn FileHandle.fd(self) -> Int
+    rawFileHandleFd(self.raw)
+end
+
+export fn FileHandle.readText(self) -> String ! {Async, Fail<FsError>}
+    handle rawFileHandleReadText(self.raw, "utf8") with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+end
+
+export fn FileHandle.readBytes(self) -> Bytes ! {Async, Fail<FsError>}
+    handle rawFileHandleReadBytes(self.raw) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+end
+
+export fn FileHandle.writeText(self, data: String) -> Unit ! {Async, Fail<FsError>}
+    handle rawFileHandleWriteText(self.raw, data, "utf8") with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+end
+
+export fn FileHandle.writeBytes(self, data: Bytes) -> Unit ! {Async, Fail<FsError>}
+    handle rawFileHandleWriteBytes(self.raw, data) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+end
+
+export fn FileHandle.stat(self) -> FileStat ! {Async, Fail<FsError>}
+    st = handle rawFileHandleStat(self.raw) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+    wrapFsStats(st)
+end
+
+export fn FileHandle.sync(self) -> Unit ! {Async, Fail<FsError>}
+    handle rawFileHandleSync(self.raw) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+end
+
+export fn FileHandle.truncate(self, len: Int) -> Unit ! {Async, Fail<FsError>}
+    handle rawFileHandleTruncate(self.raw, len) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(self.path, code, msg))
+    end
+end
+
+export fn readTextFile(path: String) -> String ! {Async, Fail<FsError>}
+    handle rawFsReadFileText(path, "utf8") with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn writeTextFile(path: String, data: String) -> Unit ! {Async, Fail<FsError>}
+    handle rawFsWriteFileText(path, data, "utf8") with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn appendTextFile(path: String, data: String) -> Unit ! {Async, Fail<FsError>}
+    handle rawFsAppendFile(path, data, "utf8") with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn readBytesFile(path: String) -> Bytes ! {Async, Fail<FsError>}
+    handle rawFsReadFileBytes(path) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn writeBytesFile(path: String, data: Bytes) -> Unit ! {Async, Fail<FsError>}
+    handle rawFsWriteFileBytes(path, data) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn mkdir(path: String) -> Unit ! {Async, Fail<FsError>}
+    opts = col.newJsObject()
+    opts.setProp("recursive", false)
+    _ = handle rawFsMkdir(path, opts) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn mkdirRecursive(path: String) -> Unit ! {Async, Fail<FsError>}
+    opts = col.newJsObject()
+    opts.setProp("recursive", true)
+    _ = handle rawFsMkdir(path, opts) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn readdir(path: String) -> List<String> ! {Async, Fail<FsError>}
+    arr = handle rawFsReaddir(path) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+    out: List<String> = []
+    n = arr.length
+    for i in 0..n do
+        out = out.push(arr.at(i))
+    end
+    out
+end
+
+export fn stat(path: String) -> FileStat ! {Async, Fail<FsError>}
+    st = handle rawFsStat(path) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+    wrapFsStats(st)
+end
+
+export fn lstat(path: String) -> FileStat ! {Async, Fail<FsError>}
+    st = handle rawFsLstat(path) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+    wrapFsStats(st)
+end
+
+export fn rm(path: String) -> Unit ! {Async, Fail<FsError>}
+    opts = col.newJsObject()
+    opts.setProp("recursive", false)
+    opts.setProp("force", false)
+    handle rawFsRm(path, opts) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn rmRecursive(path: String) -> Unit ! {Async, Fail<FsError>}
+    opts = col.newJsObject()
+    opts.setProp("recursive", true)
+    opts.setProp("force", true)
+    handle rawFsRm(path, opts) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn rename(oldPath: String, newPath: String) -> Unit ! {Async, Fail<FsError>}
+    handle rawFsRename(oldPath, newPath) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(oldPath, code, msg))
+    end
+end
+
+export fn copyFile(src: String, dst: String) -> Unit ! {Async, Fail<FsError>}
+    handle rawFsCopyFile(src, dst) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(src, code, msg))
+    end
+end
+
+export fn access(path: String) -> Unit ! {Async, Fail<FsError>}
+    handle rawFsAccess(path) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+export fn mkdtemp(prefix: String) -> String ! {Async, Fail<FsError>}
+    handle rawFsMkdtemp(prefix) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(prefix, code, msg))
+    end
+end
+
+export fn realpath(path: String) -> String ! {Async, Fail<FsError>}
+    handle rawFsRealpath(path) with
+        fail(RawJsEx(code, _, msg)) => fail(classifyFsError(path, code, msg))
+    end
+end
+
+-- ============================================================================
+-- `node:path`
+-- ============================================================================
+
+#extern(js, module: "node:path", name: "join", raw: true)
+export fn join(a: String, b: String) -> String
+end
+
+#extern(js, module: "node:path", name: "join", raw: true, variadic: true)
+export fn joinMany(parts: List<String>) -> String
+end
+
+#extern(js, module: "node:path", name: "resolve", raw: true)
+export fn resolve(a: String, b: String) -> String
+end
+
+#extern(js, module: "node:path", name: "resolve", raw: true, variadic: true)
+export fn resolveMany(parts: List<String>) -> String
+end
+
+#extern(js, module: "node:path", name: "dirname", raw: true)
+export fn dirname(p: String) -> String
+end
+
+#extern(js, module: "node:path", name: "basename", raw: true)
+export fn basename(p: String) -> String
+end
+
+#extern(js, module: "node:path", name: "basename", raw: true)
+export fn basenameExt(p: String, ext: String) -> String
+end
+
+#extern(js, module: "node:path", name: "extname", raw: true)
+export fn extname(p: String) -> String
+end
+
+#extern(js, module: "node:path", name: "normalize", raw: true)
+export fn normalize(p: String) -> String
+end
+
+#extern(js, module: "node:path", name: "relative", raw: true)
+export fn relative(from: String, to: String) -> String
+end
+
+#extern(js, module: "node:path", name: "isAbsolute", raw: true)
+export fn isAbsolute(p: String) -> Bool
+end
+
+#extern(js, module: "node:path", name: "sep", val: true, raw: true)
+export fn pathSep() -> String
+end
+
+-- ============================================================================
+-- `node:child_process` — Affine `ChildProcess` & `execFile`
+-- ============================================================================
+
+export enum ChildProcessError
+    SpawnFailed(String, String)
+    NonZeroExit(Int, String, String)
+end
+
+export struct ExecResult
+    stdout: String
+    stderr: String
+end
+
+#extern(js, type: "child_process.ChildProcess", extends: col.JsObject)
+export type RawChildProcess
+
+export struct ChildProcess
+    raw: RawChildProcess
+end
+
+#extern(js, module: "node:child_process", name: "spawn", raw: true, omit_undefined: true)
+fn rawCpSpawn(cmd: String, args: List<String>, opts: Option<col.JsObject>) -> RawChildProcess
+end
+
+#extern(js, module: "node:child_process", name: "execFile", raw: true)
+fn rawCpExecFileCb(
+    file: String,
+    args: List<String>,
+    opts: col.JsObject,
+    cb: (col.JsAny, String, String) -> Unit,
+)
+end
+
+#extern(js, get: "pid", raw: true, null_none: true)
+fn rawCpPid(cp: RawChildProcess) -> Option<Int>
+end
+
+#extern(js, get: "killed", raw: true)
+fn rawCpKilled(cp: RawChildProcess) -> Bool
+end
+
+#extern(js, get: "exitCode", raw: true, null_none: true)
+fn rawCpExitCode(cp: RawChildProcess) -> Option<Int>
+end
+
+#extern(js, get: "signalCode", raw: true, null_none: true)
+fn rawCpSignalCode(cp: RawChildProcess) -> Option<String>
+end
+
+#extern(js, method: "kill", raw: true)
+fn rawCpKill(cp: RawChildProcess) -> Bool
+end
+
+#extern(js, method: "kill", raw: true)
+fn rawCpKillSignal(cp: RawChildProcess, sig: String) -> Bool
+end
+
+#extern(js, get: "stdout", raw: true, null_none: true)
+fn rawCpStdout(cp: RawChildProcess) -> Option<col.JsObject>
+end
+
+#extern(js, get: "stderr", raw: true, null_none: true)
+fn rawCpStderr(cp: RawChildProcess) -> Option<col.JsObject>
+end
+
+#extern(js, get: "stdin", raw: true, null_none: true)
+fn rawCpStdin(cp: RawChildProcess) -> Option<col.JsObject>
+end
+
+#extern(js, method: "once", raw: true)
+fn rawCpOnceClose(cp: RawChildProcess, ev: String, cb: (Option<Int>) -> Unit)
+end
+
+export fn spawn(cmd: String, args: List<String>) -> ChildProcess
+    ChildProcess { raw: rawCpSpawn(cmd, args, None) }
+end
+
+export fn spawnOpts(cmd: String, args: List<String>, opts: col.JsObject) -> ChildProcess
+    ChildProcess { raw: rawCpSpawn(cmd, args, Some(opts)) }
+end
+
+export fn ChildProcess.pid(self) -> Option<Int>
+    rawCpPid(self.raw)
+end
+
+export fn ChildProcess.killed(self) -> Bool
+    rawCpKilled(self.raw)
+end
+
+export fn ChildProcess.exitCode(self) -> Option<Int>
+    rawCpExitCode(self.raw)
+end
+
+export fn ChildProcess.signalCode(self) -> Option<String>
+    rawCpSignalCode(self.raw)
+end
+
+export fn ChildProcess.kill(self) -> Bool
+    rawCpKill(self.raw)
+end
+
+export fn ChildProcess.killSignal(self, sig: String) -> Bool
+    rawCpKillSignal(self.raw, sig)
+end
+
+export fn ChildProcess.stdout(self) -> Option<col.JsObject>
+    rawCpStdout(self.raw)
+end
+
+export fn ChildProcess.stderr(self) -> Option<col.JsObject>
+    rawCpStderr(self.raw)
+end
+
+export fn ChildProcess.stdin(self) -> Option<col.JsObject>
+    rawCpStdin(self.raw)
+end
+
+export fn ChildProcess.waitExit(self) -> Int ! {Async}
+    raw = self.raw
+    match rawCpExitCode(raw) with
+        Some(c) then c
+        None then
+            prom = rawNewPromise(do |resolve: (Int) -> Unit, _: (col.JsAny) -> Unit|
+                rawCpOnceClose(raw, "close", do |code: Option<Int>|
+                    resolve(code.unwrapOr(-1))
+                end)
+            end)
+            rawAwaitPromise(prom)
+    end
+end
+
+--- Affine destructor: kills an active ChildProcess cleanly on scope exit, Fail, cancel, or defect.
+export fn ChildProcess.close(self)
+    if not rawCpKilled(self.raw) and rawCpExitCode(self.raw).isNone() then
+        _ = rawCpKill(self.raw)
+    end
+end
+
+enum ExecOutcome
+    ExecOk(ExecResult)
+    ExecErr(ChildProcessError)
+end
+
+export fn execFileOpts(
+    file: String,
+    args: List<String>,
+    opts: col.JsObject,
+) -> ExecResult ! {Async, Fail<ChildProcessError>}
+    prom = rawNewPromise(do |resolve: (ExecOutcome) -> Unit, _: (col.JsAny) -> Unit|
+        rawCpExecFileCb(file, args, opts, do |err: col.JsAny, stdout: String, stderr: String|
+            if rawTruthy(err) then
+                msg = rawErrMsg(err).unwrapOr("execFile failed")
+                match rawErrCode(err) with
+                    Some(c) then resolve(ExecOutcome.ExecErr(ChildProcessError.SpawnFailed(c, msg)))
+                    None then resolve(ExecOutcome.ExecErr(ChildProcessError.NonZeroExit(1, stdout, stderr)))
+                end
+            else
+                resolve(ExecOutcome.ExecOk(ExecResult { stdout: stdout, stderr: stderr }))
+            end
+        end)
+    end)
+    match rawAwaitPromise(prom) with
+        ExecOutcome.ExecOk(r) then r
+        ExecOutcome.ExecErr(e) then fail(e)
+    end
+end
+
+export fn execFile(file: String, args: List<String>) -> ExecResult ! {Async, Fail<ChildProcessError>}
+    opts = col.newJsObject()
+    opts.setProp("encoding", "utf8")
+    execFileOpts(file, args, opts)
+end
+
+-- ============================================================================
+-- `node:process`
+-- ============================================================================
+
+export enum NodeEnvError
+    MissingEnv(String)
+end
+
+#extern(js, module: "node:process", default: true, val: true, raw: true)
+fn rawNodeProcess() -> col.JsObject
+end
+
+#extern(js, get: "env", raw: true)
+fn rawProcessEnv(proc: col.JsObject) -> col.JsObject
+end
+
+#extern(js, index_get: true, raw: true, null_none: true)
+fn rawEnvIndexGet(envObj: col.JsObject, key: String) -> Option<String>
+end
+
+#extern(js, index_set: true, raw: true)
+fn rawEnvIndexSet(envObj: col.JsObject, key: String, val: String)
+end
+
+#extern(js, method: "cwd", raw: true)
+fn rawProcessCwd(proc: col.JsObject) -> String
+end
+
+#extern(js, method: "chdir", raw: true)
+fn rawProcessChdir(proc: col.JsObject, dir: String)
+end
+
+#extern(js, get: "argv", raw: true)
+fn rawProcessArgv(proc: col.JsObject) -> col.MutArray<String>
+end
+
+#extern(js, get: "execPath", raw: true)
+fn rawProcessExecPath(proc: col.JsObject) -> String
+end
+
+#extern(js, method: "exit", raw: true)
+fn rawProcessExit(proc: col.JsObject, code: Int)
+end
+
+#extern(js, get: "pid", raw: true, range: "i32")
+fn rawProcessPid(proc: col.JsObject) -> Int
+end
+
+#extern(js, get: "ppid", raw: true, range: "i32")
+fn rawProcessPpid(proc: col.JsObject) -> Int
+end
+
+#extern(js, get: "version", raw: true)
+fn rawProcessVersion(proc: col.JsObject) -> String
+end
+
+#extern(js, get: "hrtime", raw: true)
+fn rawProcessHrtimeObj(proc: col.JsObject) -> col.JsObject
+end
+
+#extern(js, method: "bigint", raw: true)
+fn rawHrtimeBigint(ht: col.JsObject) -> col.JsAny
+end
+
+#extern(js, method: "uptime", raw: true)
+fn rawProcessUptime(proc: col.JsObject) -> Float
+end
+
+#extern(js, method: "on", raw: true)
+fn rawProcessOn(proc: col.JsObject, signal: String, cb: () -> Unit)
+end
+
+#extern(js, method: "off", raw: true)
+fn rawProcessOff(proc: col.JsObject, signal: String, cb: () -> Unit)
+end
+
+export fn envGet(key: String) -> Option<String>
+    rawEnvIndexGet(rawProcessEnv(rawNodeProcess()), key)
+end
+
+export fn envRequire(key: String) -> String ! {Fail<NodeEnvError>}
+    match envGet(key) with
+        Some(v) then v
+        None then fail(NodeEnvError.MissingEnv(key))
+    end
+end
+
+export fn envSet(key: String, value: String)
+    rawEnvIndexSet(rawProcessEnv(rawNodeProcess()), key, value)
+end
+
+export fn cwd() -> String
+    rawProcessCwd(rawNodeProcess())
+end
+
+export fn chdir(dir: String)
+    rawProcessChdir(rawNodeProcess(), dir)
+end
+
+export fn argv() -> col.MutArray<String>
+    rawProcessArgv(rawNodeProcess())
+end
+
+export fn execPath() -> String
+    rawProcessExecPath(rawNodeProcess())
+end
+
+export fn exit(code: Int)
+    rawProcessExit(rawNodeProcess(), code)
+end
+
+export fn pid() -> Int
+    rawProcessPid(rawNodeProcess())
+end
+
+export fn ppid() -> Int
+    rawProcessPpid(rawNodeProcess())
+end
+
+export fn nodeVersion() -> String
+    rawProcessVersion(rawNodeProcess())
+end
+
+export fn hrtimeNs() -> Int
+    rawAsIntN(64, rawHrtimeBigint(rawProcessHrtimeObj(rawNodeProcess()))) ^ 0
+end
+
+export fn uptimeSec() -> Float
+    rawProcessUptime(rawNodeProcess())
+end
+
+export fn onSignal(signal: String, cb: () -> Unit)
+    rawProcessOn(rawNodeProcess(), signal, cb)
+end
+
+export fn offSignal(signal: String, cb: () -> Unit)
+    rawProcessOff(rawNodeProcess(), signal, cb)
+end
+
+-- ============================================================================
+-- `node:os`
+-- ============================================================================
+
+#extern(js, module: "node:os", name: "cpus", raw: true)
+export fn cpus() -> col.MutArray<col.JsObject>
+end
+
+export fn cpuCount() -> Int
+    cpus().length
+end
+
+#extern(js, module: "node:os", name: "platform", raw: true)
+export fn platform() -> String
+end
+
+#extern(js, module: "node:os", name: "arch", raw: true)
+export fn arch() -> String
+end
+
+#extern(js, module: "node:os", name: "release", raw: true)
+export fn osRelease() -> String
+end
+
+#extern(js, module: "node:os", name: "homedir", raw: true)
+export fn homedir() -> String
+end
+
+#extern(js, module: "node:os", name: "tmpdir", raw: true)
+export fn tmpdir() -> String
+end
+
+#extern(js, module: "node:os", name: "hostname", raw: true)
+export fn hostname() -> String
+end
+
+#extern(js, module: "node:os", name: "totalmem", raw: true)
+export fn totalmem() -> Int
+end
+
+#extern(js, module: "node:os", name: "freemem", raw: true)
+export fn freemem() -> Int
+end
+
+#extern(js, module: "node:os", name: "EOL", val: true, raw: true)
+export fn eol() -> String
+end
+
+-- ============================================================================
+-- `node:net` — Affine `TcpServer` & `TcpSocket`
+-- ============================================================================
+
+#extern(js, type: "net.Server", extends: col.JsObject)
+export type RawTcpServer
+
+#extern(js, type: "net.Socket", extends: col.JsObject)
+export type RawTcpSocket
+
+export struct TcpServer
+    raw: RawTcpServer
+end
+
+export struct TcpSocket
+    raw: RawTcpSocket
+end
+
+#extern(js, module: "node:net", name: "createServer", raw: true)
+fn rawNetCreateServer(onConn: (RawTcpSocket) -> Unit) -> RawTcpServer
+end
+
+#extern(js, module: "node:net", name: "createConnection", raw: true)
+fn rawNetCreateConn(opts: col.JsObject, onConnect: () -> Unit) -> RawTcpSocket
+end
+
+#extern(js, method: "listen", raw: true)
+fn rawTcpListen(srv: RawTcpServer, port: Int, host: String, cb: () -> Unit)
+end
+
+#extern(js, method: "close", raw: true)
+fn rawTcpServerClose(srv: RawTcpServer)
+end
+
+#extern(js, method: "close", raw: true)
+fn rawTcpServerCloseCb(srv: RawTcpServer, cb: () -> Unit)
+end
+
+#extern(js, method: "address", raw: true, null_none: true)
+fn rawTcpServerAddr(srv: RawTcpServer) -> Option<col.JsObject>
+end
+
+#extern(js, method: "write", raw: true)
+fn rawTcpWriteStr(sock: RawTcpSocket, data: String) -> Bool
+end
+
+#extern(js, method: "write", raw: true)
+fn rawTcpWriteBytes(sock: RawTcpSocket, data: Bytes) -> Bool
+end
+
+#extern(js, method: "end", raw: true)
+fn rawTcpEnd(sock: RawTcpSocket)
+end
+
+#extern(js, method: "destroy", raw: true)
+fn rawTcpDestroy(sock: RawTcpSocket)
+end
+
+#extern(js, get: "destroyed", raw: true)
+fn rawTcpDestroyed(sock: RawTcpSocket) -> Bool
+end
+
+#extern(js, method: "on", raw: true)
+fn rawTcpOnData(sock: RawTcpSocket, ev: String, cb: (Bytes) -> Unit)
+end
+
+#extern(js, method: "on", raw: true)
+fn rawTcpOnClose(sock: RawTcpSocket, ev: String, cb: (Bool) -> Unit)
+end
+
+#extern(js, method: "on", raw: true)
+fn rawTcpOnError(sock: RawTcpSocket, ev: String, cb: (col.JsError) -> Unit)
+end
+
+#extern(js, get: "remoteAddress", raw: true, null_none: true)
+fn rawTcpRemoteAddress(sock: RawTcpSocket) -> Option<String>
+end
+
+#extern(js, get: "remotePort", raw: true, null_none: true)
+fn rawTcpRemotePort(sock: RawTcpSocket) -> Option<Int>
+end
+
+export fn createTcpServer(onConnection: (RawTcpSocket) -> Unit) -> TcpServer
+    TcpServer { raw: rawNetCreateServer(onConnection) }
+end
+
+export fn connectTcp(port: Int, host: String) -> TcpSocket ! {Async}
+    opts = col.newJsObject()
+    opts.setProp("port", port)
+    opts.setProp("host", host)
+    prom = rawNewPromise(do |resolve: (RawTcpSocket) -> Unit, reject: (col.JsAny) -> Unit|
+        sockRef: Ref<Option<RawTcpSocket>> = Ref.new(None)
+        s = rawNetCreateConn(opts, do
+            match sockRef.get() with
+                Some(sk) then resolve(sk)
+                None then ()
+            end
+        end)
+        sockRef.set(Some(s))
+        rawTcpOnError(s, "error", do |err: col.JsError|
+            reject(col.asJsAny(err))
+        end)
+    end)
+    TcpSocket { raw: rawAwaitPromise(prom) }
+end
+
+export fn TcpServer.listen(self, port: Int, host: String) -> Unit ! {Async}
+    raw = self.raw
+    prom = rawNewPromise(do |resolve: (Unit) -> Unit, _: (col.JsAny) -> Unit|
+        rawTcpListen(raw, port, host, do
+            resolve(())
+        end)
+    end)
+    rawAwaitPromise(prom)
+end
+
+export fn TcpServer.addressPort(self) -> Int
+    match rawTcpServerAddr(self.raw) with
+        Some(a) then rawAddrPort(a)
+        None then 0
+    end
+end
+
+export fn TcpServer.closeAsync(self) -> Unit ! {Async}
+    raw = self.raw
+    prom = rawNewPromise(do |resolve: (Unit) -> Unit, _: (col.JsAny) -> Unit|
+        rawTcpServerCloseCb(raw, do
+            resolve(())
+        end)
+    end)
+    rawAwaitPromise(prom)
+end
+
+export fn TcpServer.close(self)
+    rawTcpServerClose(self.raw)
+end
+
+export fn TcpSocket.write(self, data: String) -> Bool
+    rawTcpWriteStr(self.raw, data)
+end
+
+export fn TcpSocket.writeBytes(self, data: Bytes) -> Bool
+    rawTcpWriteBytes(self.raw, data)
+end
+
+export fn TcpSocket.endSocket(self)
+    rawTcpEnd(self.raw)
+end
+
+export fn TcpSocket.destroy(self)
+    rawTcpDestroy(self.raw)
+end
+
+export fn TcpSocket.destroyed(self) -> Bool
+    rawTcpDestroyed(self.raw)
+end
+
+export fn TcpSocket.onData(self, cb: (Bytes) -> Unit)
+    rawTcpOnData(self.raw, "data", cb)
+end
+
+export fn TcpSocket.onClose(self, cb: (Bool) -> Unit)
+    rawTcpOnClose(self.raw, "close", cb)
+end
+
+export fn TcpSocket.onError(self, cb: (col.JsError) -> Unit)
+    rawTcpOnError(self.raw, "error", cb)
+end
+
+export fn TcpSocket.remoteAddress(self) -> Option<String>
+    rawTcpRemoteAddress(self.raw)
+end
+
+export fn TcpSocket.remotePort(self) -> Option<Int>
+    rawTcpRemotePort(self.raw)
+end
+
+export fn TcpSocket.close(self)
+    if not rawTcpDestroyed(self.raw) then
+        rawTcpDestroy(self.raw)
+    end
+end
+
+-- ============================================================================
+-- `node:sqlite` — Affine `DatabaseSync` & `StatementSync`
+-- ============================================================================
+
+#extern(js, type: "sqlite.DatabaseSync", extends: col.JsObject)
+export type RawDatabaseSync
+
+#extern(js, type: "sqlite.StatementSync", extends: col.JsObject)
+export type StatementSync
+
+export struct DatabaseSync
+    raw: RawDatabaseSync
+end
+
+#extern(js, module: "node:sqlite", name: "DatabaseSync", val: true, raw: true)
+fn rawNodeSqliteCtor() -> col.JsObject
+end
+
+#extern(js, method: "close", raw: true)
+fn rawNodeDbClose(db: RawDatabaseSync)
+end
+
+#extern(js, method: "exec", raw: true)
+fn rawNodeDbExec(db: RawDatabaseSync, sql: String)
+end
+
+#extern(js, method: "prepare", raw: true)
+fn rawNodeDbPrepare(db: RawDatabaseSync, sql: String) -> StatementSync
+end
+
+#extern(js, get: "isOpen", raw: true)
+fn rawNodeDbIsOpen(db: RawDatabaseSync) -> Bool
+end
+
+export fn openSqlite(path: String) -> DatabaseSync
+    raw: RawDatabaseSync = reflectConstruct(rawNodeSqliteCtor(), [col.asJsAny(path)])
+    DatabaseSync { raw: raw }
+end
+
+export fn openSqliteMemory() -> DatabaseSync
+    raw: RawDatabaseSync = reflectConstruct(rawNodeSqliteCtor(), [col.asJsAny(":memory:")])
+    DatabaseSync { raw: raw }
+end
+
+--- Affine destructor: automatically closes Node's DatabaseSync on scope exit, Fail, cancel, or defect.
+export fn DatabaseSync.close(self)
+    if rawNodeDbIsOpen(self.raw) then
+        rawNodeDbClose(self.raw)
+    end
+end
+
+export fn DatabaseSync.exec(self, sql: String)
+    rawNodeDbExec(self.raw, sql)
+end
+
+export fn DatabaseSync.prepare(self, sql: String) -> StatementSync
+    rawNodeDbPrepare(self.raw, sql)
+end
+
+export fn DatabaseSync.isOpen(self) -> Bool
+    rawNodeDbIsOpen(self.raw)
+end
+
+#extern(js, method: "all", raw: true)
+export fn StatementSync.all(self) -> col.MutArray<col.JsObject>
+end
+
+#extern(js, method: "all", raw: true, variadic: true)
+export fn StatementSync.allParams(self, params: List<col.JsAny>) -> col.MutArray<col.JsObject>
+end
+
+#extern(js, method: "get", raw: true, null_none: true)
+export fn StatementSync.get(self) -> Option<col.JsObject>
+end
+
+#extern(js, method: "get", raw: true, variadic: true, null_none: true)
+export fn StatementSync.getParams(self, params: List<col.JsAny>) -> Option<col.JsObject>
+end
+
+#extern(js, method: "run", raw: true)
+export fn StatementSync.run(self) -> col.JsObject
+end
+
+#extern(js, method: "run", raw: true, variadic: true)
+export fn StatementSync.runParams(self, params: List<col.JsAny>) -> col.JsObject
+end
+
+#extern(js, get: "sourceSQL", raw: true)
+export fn StatementSync.sourceSQL(self) -> String
+end
+
+#extern(js, get: "expandedSQL", raw: true)
+export fn StatementSync.expandedSQL(self) -> String
+end
+
+-- ============================================================================
+-- Universal `exp/platform` Handlers for Node + `runMain`
+-- ============================================================================
+
+export handler NodeClock: Clock
+    fn nowMs() => rawMathTrunc(rawDateNowFloat())
+    fn monotonicNs() => hrtimeNs()
+    fn sleepMs(ms)
+        if ms > 0 then
+            Async.sleep(ms)
+        end
+    end
+end
+
+export fn nodeClock() -> Handler<Clock>
+    NodeClock
+end
+
+export fn nodeRandom() -> Handler<Random>
+    p.webRandom()
+end
+
+export fn nodeLogger() -> Handler<Logger>
+    p.webConsoleLogger()
+end
+
+export fn nodeTracer() -> Handler<Tracer>
+    p.noopTracer()
+end
+
+export fn nodeConsoleTracer() -> Handler<Tracer>
+    p.webConsoleTracer()
+end
+
+export fn nodeCrypto() -> Handler<Crypto>
+    p.webCryptoHandler()
+end
+
+export fn nodeHttpClient() -> Handler<HttpClient>
+    p.webFetchHttpClient()
+end
+
+export type NodeRuntime = {
+    clock: Handler<Clock>
+    random: Handler<Random>
+    logger: Handler<Logger>
+    tracer: Handler<Tracer>
+    crypto: Handler<Crypto>
+    http: Handler<HttpClient>
+}
+
+export fn nodeRuntime() -> NodeRuntime
+    {
+        clock: nodeClock(),
+        random: nodeRandom(),
+        logger: nodeLogger(),
+        tracer: nodeTracer(),
+        crypto: nodeCrypto(),
+        http: nodeHttpClient(),
+    }
+end
+
+export fn runMain<a>(
+    app: (NodeRuntime) -> a ! {Async | e},
+) -> a ! {Async | e}
+    app(nodeRuntime())
+end

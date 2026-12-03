@@ -1,0 +1,240 @@
+-- exp/ui/kit/button: 100% portable Button primitive with loading/disabled semantics
+-- and semantic AgentBridge action ("press", blocked when disabled or loading).
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+
+export type ButtonConfig = {
+    id: String = ""
+    disabled: Bool = false
+    loading: Bool = false
+    focusableWhenDisabled: Bool = false
+    label: String = ""
+    onClick: Option<() -> Unit> = None
+}
+
+export struct ButtonController
+    id: String
+    disabled: ui.Signal<Bool>
+    loading: ui.Signal<Bool>
+    focusableWhenDisabled: Bool
+    mut label: String
+    mut onClick: Option<() -> Unit>
+    mut pressCount: Int
+end
+
+export fn buttonController(cfg: ButtonConfig) -> ButtonController
+    bid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("btn") end
+    ButtonController {
+        id: bid,
+        disabled: ui.signal(cfg.disabled),
+        loading: ui.signal(cfg.loading),
+        focusableWhenDisabled: cfg.focusableWhenDisabled,
+        label: cfg.label,
+        onClick: cfg.onClick,
+        pressCount: 0,
+    }
+end
+
+export fn ButtonController.isDisabled(self) -> Bool
+    self.disabled.get() or self.loading.get()
+end
+
+export fn ButtonController.isLoading(self) -> Bool
+    self.loading.get()
+end
+
+export fn ButtonController.setDisabled(self, next: Bool)
+    self.disabled.set(next)
+end
+
+export fn ButtonController.setLoading(self, next: Bool)
+    self.loading.set(next)
+end
+
+export fn ButtonController.press(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.loading.peek() then
+        return false
+    end
+    self.pressCount = self.pressCount + 1
+    match self.onClick with
+        Some(cb) then cb()
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "press", bt.inputSourceName(source))
+    true
+end
+
+export fn ButtonController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == "Enter" or ev.key == " " then
+        ev.preventDefault()
+        return self.press(bt.InputSource.Keyboard)
+    end
+    false
+end
+
+export fn ButtonController.partAttrs(
+    self,
+    className: String,
+    ariaLabel: String,
+    testId: String,
+    buttonType: String,
+) -> kit.PartAttrs
+    dis = self.disabled.get()
+    ld = self.loading.get()
+    effDis = dis or ld
+    extra: List<(String, String)> = []
+    if buttonType.len() > 0 then
+        extra = extra.push(("type", buttonType))
+    end
+    if ld then
+        extra = extra.push(("aria-busy", "true"))
+        extra = extra.push(("data-loading", ""))
+    end
+    ti = if effDis and not self.focusableWhenDisabled then None else Some(0) end
+    kit.PartAttrs {
+        tag: "button",
+        slot: "button",
+        id: self.id,
+        className: className,
+        role: "button",
+        ariaLabel: ariaLabel,
+        ariaDisabled: effDis,
+        tabIndex: ti,
+        disabled: effDis,
+        testId: testId,
+        extraAttrs: extra,
+    }
+end
+
+fn performButtonAction(ctrl: ButtonController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if req.action != "press" then
+        return kit.agentError("unknown button action: {req.action}")
+    end
+    if ctrl.loading.peek() then
+        return kit.agentError("button is loading")
+    end
+    if ctrl.disabled.peek() then
+        return kit.agentError("button is disabled")
+    end
+    if ctrl.press(req.source) then
+        kit.agentOk("pressed")
+    else
+        kit.agentError("button press blocked")
+    end
+end
+
+fn captureUiText(captured: Ref<String>, txt: String) ! {Ui}
+    cur = captured.get()
+    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+    Ui.emitText(txt)
+end
+
+export fn registerButtonAgent(ctrl: ButtonController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "button",
+        label: ctrl.label,
+        role: "button",
+        sensitive: false,
+        disabled: ctrl.disabled.peek() or ctrl.loading.peek(),
+        readState: do
+            dis = if ctrl.disabled.peek() then "true" else "false" end
+            ld = if ctrl.loading.peek() then "true" else "false" end
+            [
+                "disabled": dis,
+                "loading": ld,
+                "pressCount": "{ctrl.pressCount}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec {
+                name: "press",
+                description: "Press button",
+                paramNames: [],
+            },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performButtonAction(ctrl, req)
+        end,
+    })
+end
+
+export type ButtonProps<c> = {
+    id: String = ""
+    loading: Bool = false
+    disabled: Bool = false
+    focusableWhenDisabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    type: String = "button"
+    controller: Option<ButtonController> = None
+    onClick: Option<() -> Unit> = None
+    children: () -> c ! e
+}
+
+export fn Root<c>(props: ButtonProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.disabled then
+                existing.disabled.set(true)
+            end
+            if props.loading then
+                existing.loading.set(true)
+            end
+            if props.onClick.isSome() then
+                existing.onClick = props.onClick
+            end
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            buttonController {
+                id: props.id,
+                disabled: props.disabled,
+                loading: props.loading,
+                focusableWhenDisabled: props.focusableWhenDisabled,
+                label: props.ariaLabel,
+                onClick: props.onClick,
+            }
+    end
+
+    attrs = ctrl.partAttrs(props.class, props.ariaLabel, props.testId, props.type)
+    effDis = ctrl.disabled.peek() or ctrl.loading.peek()
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.press(bt.InputSource.Mouse)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(do
+            ctrl.partAttrs(props.class, props.ariaLabel, props.testId, props.type)
+        end),
+        focusable: (not effDis) or ctrl.focusableWhenDisabled,
+        scopeId: "",
+    }
+
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitInteractivePart(attrs, cbs, props.children) end,
+    )
+
+    if ctrl.label.len() == 0 and captured.get().len() > 0 then
+        ctrl.label = captured.get().trim()
+    end
+    registerButtonAgent(ctrl)
+    res
+end

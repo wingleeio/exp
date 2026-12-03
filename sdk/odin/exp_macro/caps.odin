@@ -140,3 +140,23 @@ host_parse_checked :: proc(ctx: ^Context, kind: u32, src: string) -> (Host_Statu
 		return .Ok, src
 	}
 }
+
+cap_read_file :: proc(ctx: ^Context, rel_path: string) -> (string, bool) {
+	data, st := read_workspace_file(ctx, rel_path)
+	if st != .Ok {
+		return "", false
+	}
+	return string(data), true
+}
+
+cap_read_file_bytes :: proc(ctx: ^Context, rel_path: string) -> ([]u8, Host_Status) {
+	return read_workspace_file(ctx, rel_path)
+}
+
+cap_read_env :: proc(ctx: ^Context, name: string) -> (string, bool) {
+	val, st := read_env_var(ctx, name)
+	if st != .Ok {
+		return "", false
+	}
+	return val, true
+}

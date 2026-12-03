@@ -1,0 +1,788 @@
+-- exp/ui/testing: 100% portable Headless Keyboard, Focus, ARIA & Agent Testing Kit.
+-- Pure EXP (ZERO web_dom / web/* imports): runs in sub-ms inside `./build/exp test`.
+-- Combines HeadlessBehaviorEnv, Debug TestHost, PartObserver, and AgentBridge.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "../kit/common"
+import toast = "../kit/toast"
+import hl = "../targets/headless"
+import dbg = "../debug"
+import ag = "../agent/mod"
+
+export struct RenderedPart
+    uid: Int
+    parentUid: Int
+    attrs: kit.PartAttrs
+    callbacks: kit.PartCallbacks
+    mut text: String
+    mut inputValue: String
+end
+
+export struct UiTestSession
+    env: hl.HeadlessBehaviorEnv
+    bridge: ag.AgentBridge
+    toastStore: toast.ToastStore
+    bundle: kit.HostBundle
+    mut host: dbg.TestHost
+    mut parts: List<RenderedPart>
+    mut openStack: List<Int>
+    mut nextPartUid: Int
+    mut pendingPartOpen: Bool
+    mut inputValues: Map<String, String>
+    mut renderFn: Option<(Handler<Ui>) -> Unit>
+end
+
+export fn createSessionWith(policy: ag.AgentPolicy, toasts: toast.ToastStore) -> UiTestSession
+    env = hl.newHeadlessEnv()
+    bridge = ag.createAgentBridge(policy)
+    bundle = kit.HostBundle {
+        focus: hl.headlessFocusHost(env),
+        overlay: hl.headlessOverlayHost(env),
+        announcer: hl.headlessAnnouncerHost(env),
+        media: hl.headlessMediaHost(env),
+        timer: hl.headlessTimerHost(env),
+    }
+    UiTestSession {
+        env: env,
+        bridge: bridge,
+        toastStore: toasts,
+        bundle: bundle,
+        host: dbg.newHost(),
+        parts: [],
+        openStack: [],
+        nextPartUid: 1,
+        pendingPartOpen: false,
+        inputValues: [:],
+        renderFn: None,
+    }
+end
+
+export fn createSessionWithPolicy(policy: ag.AgentPolicy) -> UiTestSession
+    createSessionWith(policy, toast.toastStore())
+end
+
+export fn createSessionWithToasts(toasts: toast.ToastStore) -> UiTestSession
+    createSessionWith(ag.allowAllPolicy(), toasts)
+end
+
+export fn createSession() -> UiTestSession
+    createSessionWith(ag.allowAllPolicy(), toast.toastStore())
+end
+
+export fn UiTestSession.focusHost(self) -> Handler<FocusHost>
+    self.bundle.focus
+end
+
+export fn UiTestSession.overlayHost(self) -> Handler<OverlayHost>
+    self.bundle.overlay
+end
+
+export fn UiTestSession.announcerHost(self) -> Handler<AnnouncerHost>
+    self.bundle.announcer
+end
+
+export fn UiTestSession.mediaHost(self) -> Handler<MediaHost>
+    self.bundle.media
+end
+
+export fn UiTestSession.timerHost(self) -> Handler<TimerHost>
+    self.bundle.timer
+end
+
+export fn UiTestSession.hostBundle(self) -> kit.HostBundle
+    self.bundle
+end
+
+export fn UiTestSession.activateHosts(self)
+    kit.setHostBundle(Some(self.bundle))
+    if not self.bridge.attached then
+        self.bridge.attach()
+    end
+end
+
+export fn UiTestSession.dispose(self)
+    kit.setPartObserver(None)
+    kit.setHostBundle(None)
+    self.bridge.detach()
+end
+
+fn findPartByUid(parts: List<RenderedPart>, uid: Int) -> Option<RenderedPart>
+    for p in parts do
+        if p.uid == uid then
+            return Some(p)
+        end
+    end
+    None
+end
+
+fn livePartAttrs(p: RenderedPart) -> kit.PartAttrs
+    match p.callbacks.readAttrs with
+        Some(rd) then rd()
+        None then p.attrs
+    end
+end
+
+fn findLabelTextForId(parts: List<RenderedPart>, controlId: String) -> String
+    if controlId.len() == 0 then
+        return ""
+    end
+    for p in parts do
+        a = livePartAttrs(p)
+        if a.tag == "label" or a.slot == "field-label" or a.slot == "label" then
+            for (k, v) in a.extraAttrs do
+                if k == "for" and v == controlId then
+                    return p.text.trim()
+                end
+            end
+        end
+    end
+    ""
+end
+
+fn findPartTextById(parts: List<RenderedPart>, targetId: String) -> String
+    if targetId.len() == 0 then
+        return ""
+    end
+    for p in parts do
+        a = livePartAttrs(p)
+        if a.id == targetId then
+            return p.text.trim()
+        end
+    end
+    ""
+end
+
+fn partAccessibleLabel(parts: List<RenderedPart>, p: RenderedPart) -> String
+    a = livePartAttrs(p)
+    if a.ariaLabel.len() > 0 then
+        return a.ariaLabel.trim()
+    end
+    if a.ariaLabelledBy.len() > 0 then
+        lbl = findPartTextById(parts, a.ariaLabelledBy)
+        if lbl.len() > 0 then
+            return lbl
+        end
+    end
+    if a.id.len() > 0 then
+        lbl = findLabelTextForId(parts, a.id)
+        if lbl.len() > 0 then
+            return lbl
+        end
+    end
+    p.text.trim()
+end
+
+fn strListHasLocal(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn syncFocusablesFromParts(self: UiTestSession)
+    scopeMap: Map<String, List<String>> = [:]
+    for p in self.parts do
+        a = livePartAttrs(p)
+        if a.id.len() > 0 and p.callbacks.focusable and not a.disabled then
+            self.env.registerFocusable(a.id)
+            if p.callbacks.scopeId.len() > 0 and a.slot != "dialog-content" and a.slot != "select-content" then
+                cur = match scopeMap.get(p.callbacks.scopeId) with
+                    Some(xs) then xs
+                    None then []
+                end
+                if not strListHasLocal(cur, a.id) then
+                    scopeMap = scopeMap.set(p.callbacks.scopeId, cur.push(a.id))
+                end
+            end
+        end
+    end
+    for (sid, ids) in scopeMap do
+        self.env.registerScopeFocusables(sid, ids)
+    end
+end
+
+fn handleSessionUiOpen(self: UiTestSession, tag: String, cls: String, eid: String)
+    if self.pendingPartOpen then
+        self.pendingPartOpen = false
+        return ()
+    end
+    uid = self.nextPartUid
+    self.nextPartUid = uid + 1
+    parentUid = match self.openStack.get(self.openStack.len() - 1) with
+        Some(pid) then pid
+        None then 0
+    end
+    rp = RenderedPart {
+        uid: uid,
+        parentUid: parentUid,
+        attrs: kit.PartAttrs { tag: tag, id: eid, className: cls },
+        callbacks: kit.emptyPartCallbacks(),
+        text: "",
+        inputValue: "",
+    }
+    self.parts = self.parts.push(rp)
+    self.openStack = self.openStack.push(uid)
+end
+
+fn handleSessionUiText(self: UiTestSession, txt: String)
+    if txt.len() == 0 then
+        return ()
+    end
+    kit.notifyObservedText(txt)
+    -- Append text to innermost open part (and propagate to parent button/label/option wrappers)
+    n = self.openStack.len()
+    if n > 0 then
+        match self.openStack.get(n - 1) with
+            Some(uid) then
+                match findPartByUid(self.parts, uid) with
+                    Some(p) then
+                        p.text = if p.text.len() > 0 then "{p.text} {txt}" else txt end
+                    None then ()
+                end
+            None then ()
+        end
+        if n > 1 then
+            match self.openStack.get(n - 2) with
+                Some(puid) then
+                    match findPartByUid(self.parts, puid) with
+                        Some(pp) then
+                            if pp.attrs.slot == "button" or pp.attrs.slot == "toggle" or pp.attrs.slot == "dialog-trigger" or pp.attrs.slot == "dialog-close" or pp.attrs.slot == "select-trigger" or pp.attrs.slot == "select-item" or pp.attrs.slot == "form-submit" then
+                                pp.text = if pp.text.len() > 0 then "{pp.text} {txt}" else txt end
+                            end
+                        None then ()
+                    end
+                None then ()
+            end
+        end
+    end
+end
+
+fn handleSessionUiClose(self: UiTestSession)
+    n = self.openStack.len()
+    if n > 0 then
+        self.openStack = self.openStack.slice(0, n - 1)
+    end
+end
+
+handler SessionUiHandler(session: UiTestSession): Ui
+    fn emitOpen(tag, cls, eid) => handleSessionUiOpen(session, tag, cls, eid)
+    fn emitText(txt) => handleSessionUiText(session, txt)
+    fn emitClose(_tag) => handleSessionUiClose(session)
+end
+
+export fn UiTestSession.uiHandler(self) -> Handler<Ui>
+    SessionUiHandler(self)
+end
+
+fn executeRenderPass(
+    self: UiTestSession,
+    body: (Handler<Ui>) -> Unit,
+)
+    self.parts = []
+    self.openStack = []
+    self.nextPartUid = 1
+    self.pendingPartOpen = false
+    self.bridge.clearNodes()
+    self.activateHosts()
+
+    kit.setPartObserver(Some(kit.PartObserver {
+        onPartOpen: do |attrs: kit.PartAttrs, cbs: kit.PartCallbacks|
+            uid = self.nextPartUid
+            self.nextPartUid = uid + 1
+            parentUid = match self.openStack.get(self.openStack.len() - 1) with
+                Some(pid) then pid
+                None then 0
+            end
+            rp = RenderedPart {
+                uid: uid,
+                parentUid: parentUid,
+                attrs: attrs,
+                callbacks: cbs,
+                text: "",
+                inputValue: "",
+            }
+            self.parts = self.parts.push(rp)
+            self.openStack = self.openStack.push(uid)
+            self.pendingPartOpen = true
+            if attrs.id.len() > 0 and cbs.focusable and not attrs.disabled then
+                self.env.registerFocusable(attrs.id)
+            end
+        end,
+        onPartText: do |_txt: String| () end,
+        onPartClose: do |_tag: String| () end,
+    }))
+    defer do
+        kit.setPartObserver(None)
+    end
+
+    uiH = SessionUiHandler(self)
+    body(uiH)
+
+    syncFocusablesFromParts(self)
+end
+
+-- Populates & returns an exp/ui/debug TestHost snapshot from the rendered part tree
+export fn UiTestSession.debugHost(self) -> dbg.TestHost
+    self.host = dbg.mountHeadless(do
+        for p in self.parts do
+            a = livePartAttrs(p)
+            _ = dbg.allocNode(
+                a.tag,
+                if a.slot.len() > 0 then "{a.slot}#{p.uid}" else "{a.tag}#{p.uid}" end,
+                "kit",
+                a.role,
+                a.testId,
+                a.id,
+                kit.partClassName(a),
+                a.ariaLabel,
+                "",
+                p.text,
+            )
+        end
+    end)
+    self.host
+end
+
+export fn UiTestSession.mount(
+    self,
+    body: (Handler<Ui>) -> Unit,
+)
+    self.renderFn = Some(body)
+    executeRenderPass(self, body)
+end
+
+export fn UiTestSession.rerender(self)
+    match self.renderFn with
+        Some(body) then executeRenderPass(self, body)
+        None then ()
+    end
+end
+
+export fn UiTestSession.withHosts<a>(
+    self,
+    body: (kit.HostBundle) -> a ! e,
+) -> a ! e
+    self.activateHosts()
+    body(self.hostBundle())
+end
+
+fn isLabelPart(a: kit.PartAttrs) -> Bool
+    a.tag == "label" or a.slot == "field-label" or a.slot == "label"
+end
+
+fn findPartByLabel(self: UiTestSession, label: String) -> Option<RenderedPart>
+    -- Exact accessible label match on non-label controls first (like getByLabel)
+    for p in self.parts do
+        a = livePartAttrs(p)
+        if not isLabelPart(a) and partAccessibleLabel(self.parts, p) == label then
+            return Some(p)
+        end
+    end
+    -- Exact id or testId match
+    for p in self.parts do
+        a = livePartAttrs(p)
+        if a.id == label or a.testId == label then
+            return Some(p)
+        end
+    end
+    -- Case-insensitive accessible label match on non-label controls
+    want = label.trim().toLower()
+    for p in self.parts do
+        a = livePartAttrs(p)
+        if not isLabelPart(a) and partAccessibleLabel(self.parts, p).toLower() == want then
+            return Some(p)
+        end
+    end
+    -- Fallback to label elements themselves
+    for p in self.parts do
+        if partAccessibleLabel(self.parts, p).toLower() == want then
+            return Some(p)
+        end
+    end
+    None
+end
+
+fn findPartBySlot(self: UiTestSession, slot: String) -> Option<RenderedPart>
+    for p in self.parts do
+        a = livePartAttrs(p)
+        if a.slot == slot then
+            return Some(p)
+        end
+    end
+    None
+end
+
+fn findPartById(self: UiTestSession, id: String) -> Option<RenderedPart>
+    for p in self.parts do
+        a = livePartAttrs(p)
+        if a.id == id then
+            return Some(p)
+        end
+    end
+    None
+end
+
+export fn UiTestSession.focusById(self, id: String) -> Bool
+    self.activateHosts()
+    use handle self.bundle.focus
+    FocusHost.focusById(id)
+end
+
+export fn UiTestSession.focusByLabel(self, label: String) -> Bool
+    match findPartByLabel(self, label) with
+        Some(p) then
+            a = livePartAttrs(p)
+            if a.id.len() > 0 then
+                self.focusById(a.id)
+            else
+                false
+            end
+        None then false
+    end
+end
+
+export fn UiTestSession.activeFocusId(self) -> Option<String>
+    self.env.activeFocus
+end
+
+export fn UiTestSession.clickByLabel(self, label: String) -> Bool
+    self.activateHosts()
+    match findPartByLabel(self, label) with
+        None then false
+        Some(p) then
+            a = livePartAttrs(p)
+            if a.disabled then
+                return false
+            end
+            if a.id.len() > 0 and p.callbacks.focusable then
+                _ = self.focusById(a.id)
+            end
+            beforeSurfaces = self.env.presentedSurfaces.len()
+            clicked = match p.callbacks.onClick with
+                Some(cb) then
+                    cb()
+                    true
+                None then false
+            end
+            if clicked and self.env.presentedSurfaces.len() != beforeSurfaces then
+                self.rerender()
+            end
+            clicked
+    end
+end
+
+export fn UiTestSession.clickBySlot(self, slot: String) -> Bool
+    self.activateHosts()
+    match findPartBySlot(self, slot) with
+        None then false
+        Some(p) then
+            a = livePartAttrs(p)
+            if a.disabled then
+                return false
+            end
+            if a.id.len() > 0 and p.callbacks.focusable then
+                _ = self.focusById(a.id)
+            end
+            beforeSurfaces = self.env.presentedSurfaces.len()
+            clicked = match p.callbacks.onClick with
+                Some(cb) then
+                    cb()
+                    true
+                None then false
+            end
+            if clicked and self.env.presentedSurfaces.len() != beforeSurfaces then
+                self.rerender()
+            end
+            clicked
+    end
+end
+
+fn intListHas(xs: List<Int>, needle: Int) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn dispatchKeyBubbling(
+    self: UiTestSession,
+    startPart: RenderedPart,
+    ev: bt.KeyEvent,
+    visited: Ref<List<Int>>,
+) -> Bool
+    curOpt = Some(startPart)
+    while true do
+        match curOpt with
+            None then break
+            Some(p) then
+                visited.set(visited.get().push(p.uid))
+                handled = match p.callbacks.onKeyDown with
+                    Some(cb) then cb(ev)
+                    None then false
+                end
+                if handled or ev.isDefaultPrevented() then
+                    return true
+                end
+                if p.parentUid > 0 then
+                    curOpt = findPartByUid(self.parts, p.parentUid)
+                else
+                    curOpt = None
+                end
+        end
+    end
+    false
+end
+
+fn moveDocumentTabFocus(self: UiTestSession, reverse: Bool) -> Bool
+    focusableIds: List<String> = []
+    for p in self.parts do
+        a = livePartAttrs(p)
+        if a.id.len() > 0 and p.callbacks.focusable and not a.disabled then
+            skipTab = match a.tabIndex with
+                Some(ti) then ti < 0
+                None then false
+            end
+            if not skipTab and not strListHasLocal(focusableIds, a.id) then
+                focusableIds = focusableIds.push(a.id)
+            end
+        end
+    end
+    n = focusableIds.len()
+    if n == 0 then
+        return false
+    end
+    curIdx = -1
+    match self.env.activeFocus with
+        Some(cur) then
+            for i in 0..n do
+                match focusableIds.get(i) with
+                    Some(fid) then
+                        if fid == cur then
+                            curIdx = i
+                            break
+                        end
+                    None then ()
+                end
+            end
+        None then ()
+    end
+    nextIdx = if reverse then
+        (if curIdx <= 0 then n - 1 else curIdx - 1 end)
+    else
+        (if curIdx < 0 or curIdx >= n - 1 then 0 else curIdx + 1 end)
+    end
+    match focusableIds.get(nextIdx) with
+        Some(tid) then self.focusById(tid)
+        None then false
+    end
+end
+
+export fn UiTestSession.pressKeyWith(
+    self,
+    key: String,
+    shift: Bool,
+    ctrl: Bool,
+    meta: Bool,
+    alt: Bool,
+) -> Bool
+    self.activateHosts()
+    beforeSurfaces = self.env.presentedSurfaces.len()
+    ev = bt.makeKeyEvent(key, key, ctrl, meta, alt, shift)
+    handled = false
+    visited: Ref<List<Int>> = Ref.new([])
+
+    match self.env.activeFocus with
+        Some(fid) then
+            match findPartById(self, fid) with
+                Some(p) then
+                    handled = dispatchKeyBubbling(self, p, ev, visited)
+                None then ()
+            end
+        None then ()
+    end
+
+    -- Topmost open overlay fallback (dialog-content / select-content) for Escape / Tab / arrows
+    if not handled then
+        i = self.parts.len() - 1
+        while i >= 0 do
+            match self.parts.get(i) with
+                Some(p) then
+                    a = livePartAttrs(p)
+                    if not intListHas(visited.get(), p.uid) and (a.slot == "dialog-content" or a.slot == "select-content") and a.open then
+                        handled = match p.callbacks.onKeyDown with
+                            Some(cb) then cb(ev)
+                            None then false
+                        end
+                        if handled or ev.isDefaultPrevented() then
+                            break
+                        end
+                    end
+                None then ()
+            end
+            i = i - 1
+        end
+    end
+
+    if not handled and key == "Tab" and not ctrl and not meta and not alt then
+        handled = moveDocumentTabFocus(self, shift)
+    end
+
+    if handled and self.env.presentedSurfaces.len() != beforeSurfaces then
+        self.rerender()
+    end
+    handled
+end
+
+export fn UiTestSession.pressKey(self, key: String) -> Bool
+    self.pressKeyWith(key, false, false, false, false)
+end
+
+export fn UiTestSession.typeText(self, str: String) -> Bool
+    self.activateHosts()
+    -- If an input is currently focused, route directly to its onInput callback
+    match self.env.activeFocus with
+        Some(fid) then
+            match findPartById(self, fid) with
+                Some(p) then
+                    match p.callbacks.onInput with
+                        Some(cb) then
+                            prev = match self.inputValues.get(fid) with
+                                Some(v) then v
+                                None then ""
+                            end
+                            next = prev ++ str
+                            self.inputValues = self.inputValues.set(fid, next)
+                            p.inputValue = next
+                            cb(next)
+                            self.rerender()
+                            return true
+                        None then ()
+                    end
+                None then ()
+            end
+        None then ()
+    end
+    -- Otherwise dispatch character-by-character key events (drives Select typeahead, etc.)
+    n = str.lenChars()
+    anyHandled = false
+    for i in 0..n do
+        ch = str.slice(i, i + 1)
+        if self.pressKey(ch) then
+            anyHandled = true
+        end
+    end
+    anyHandled
+end
+
+export fn UiTestSession.isPresented(self, surfaceId: String) -> Bool
+    self.env.isPresented(surfaceId)
+end
+
+export fn UiTestSession.isModalPresented(self, surfaceId: String) -> Bool
+    self.env.isModalPresented(surfaceId)
+end
+
+export fn UiTestSession.isInertOutside(self, scopeId: String) -> Bool
+    self.env.isInertOutside(scopeId)
+end
+
+export fn UiTestSession.setRect(self, id: String, rect: bt.Rect)
+    self.env.setRect(id, rect)
+end
+
+export fn UiTestSession.setViewport(self, width: Float, height: Float)
+    self.env.setViewport(width, height)
+end
+
+export fn UiTestSession.setMedia(
+    self,
+    reducedMotion: Bool,
+    coarsePointer: Bool,
+    isMac: Bool,
+    colorScheme: String,
+    highContrast: Bool,
+)
+    self.env.setMedia(reducedMotion, coarsePointer, isMac, colorScheme, highContrast)
+end
+
+export fn UiTestSession.announcements(self) -> List<hl.Announcement>
+    self.env.announcements
+end
+
+export fn UiTestSession.toasts(self) -> List<toast.ToastItem>
+    self.toastStore.list()
+end
+
+export fn UiTestSession.snapshot(self) -> List<kit.PrimitiveSnapshot>
+    self.bridge.snapshot()
+end
+
+export fn UiTestSession.snapshotJson(self) -> String
+    self.bridge.snapshotJson()
+end
+
+export fn UiTestSession.act(self, steps: List<ag.AgentStep>) -> ag.AgentBatchResult
+    self.activateHosts()
+    beforeSurfaces = self.env.presentedSurfaces.len()
+    res = self.bridge.act(steps)
+    if self.env.presentedSurfaces.len() != beforeSurfaces then
+        self.rerender()
+    end
+    res
+end
+
+export fn UiTestSession.advanceMs(self, ms: Int) -> Int
+    self.activateHosts()
+    beforeToasts = self.toastStore.items.peek().len()
+    ran = self.env.advanceMs(ms)
+    if self.toastStore.items.peek().len() != beforeToasts then
+        self.rerender()
+    end
+    ran
+end
+
+export fn UiTestSession.flushFrames(self) -> Int
+    self.activateHosts()
+    self.env.flushFrames()
+end
+
+export fn UiTestSession.getAria(self, label: String, attr: String) -> Option<String>
+    match findPartByLabel(self, label) with
+        None then None
+        Some(p) then
+            a = livePartAttrs(p)
+            pairs = kit.partSemanticAttrs(a)
+            for (k, v) in pairs do
+                if k == attr then
+                    return Some(v)
+                end
+            end
+            None
+    end
+end
+
+export fn UiTestSession.assertFocused(self, id: String)
+    assertEq(self.env.activeFocus, Some(id))
+end
+
+export fn UiTestSession.assertAria(self, label: String, attr: String, expected: String)
+    actual = self.getAria(label, attr)
+    assertEq(actual, Some(expected))
+end
+
+export fn UiTestSession.assertAnnounced(self, substr: String)
+    found = false
+    for ann in self.env.announcements do
+        if ann.message.contains(substr) then
+            found = true
+            break
+        end
+    end
+    assert(found)
+end

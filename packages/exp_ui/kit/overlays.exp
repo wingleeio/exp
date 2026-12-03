@@ -1,0 +1,198 @@
+-- exp/ui/kit/overlays: 100% portable OverlayManager, lexical OverlayStackScope,
+-- and OverlayHost rendering active toasts & imperative overlays with ordinary `for` loops.
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import kit = "./common"
+import toast = "./toast"
+
+export struct OverlayItem
+    id: String
+    kind: String
+    modal: Bool
+    label: String
+    title: String
+    description: String
+    onDismiss: Option<() -> Unit>
+end
+
+export fn overlayItem(
+    id: String,
+    kind: String,
+    modal: Bool,
+    label: String,
+    title: String,
+    description: String,
+) -> OverlayItem
+    OverlayItem {
+        id: id,
+        kind: kind,
+        modal: modal,
+        label: label,
+        title: title,
+        description: description,
+        onDismiss: None,
+    }
+end
+
+export struct OverlayManager
+    items: ui.Signal<List<OverlayItem>>
+    toasts: toast.ToastStore
+end
+
+export fn createOverlayManagerWithToasts(toasts: toast.ToastStore) -> OverlayManager
+    OverlayManager {
+        items: ui.signal([]),
+        toasts: toasts,
+    }
+end
+
+export fn createOverlayManager() -> OverlayManager
+    createOverlayManagerWithToasts(toast.toastStore())
+end
+
+export fn OverlayManager.push(self, item: OverlayItem) -> String
+    cur = self.items.peek()
+    next: List<OverlayItem> = []
+    for existing in cur do
+        if existing.id != item.id then
+            next = next.push(existing)
+        end
+    end
+    next = next.push(item)
+    self.items.setForce(next)
+    kit.notifyAgentEvent(item.id, "overlay:push", item.kind)
+    item.id
+end
+
+export fn OverlayManager.dismiss(self, id: String)
+    next: List<OverlayItem> = []
+    for it in self.items.peek() do
+        if it.id != id then
+            next = next.push(it)
+        end
+    end
+    self.items.setForce(next)
+    kit.notifyAgentEvent(id, "overlay:dismiss", id)
+end
+
+export fn OverlayManager.dismissTop(self) -> Option<String>
+    cur = self.items.peek()
+    n = cur.len()
+    if n == 0 then
+        return None
+    end
+    last = cur.get(n - 1)
+    self.items.setForce(cur.slice(0, n - 1))
+    match last with
+        Some(it) then
+            kit.notifyAgentEvent(it.id, "overlay:dismiss", it.id)
+            Some(it.id)
+        None then None
+    end
+end
+
+export fn OverlayManager.dismissAll(self)
+    self.items.setForce([])
+end
+
+export fn OverlayManager.activeItems(self) -> List<OverlayItem>
+    self.items.get()
+end
+
+export fn OverlayManager.count(self) -> Int
+    self.items.get().len()
+end
+
+-- Lexical OverlayStackScope effect
+export effect OverlayStackScope
+    manager() -> OverlayManager
+end
+
+export handler OverlayStackHandler(mgr: OverlayManager): OverlayStackScope
+    fn manager() => mgr
+end
+
+export fn overlayStackHandler(mgr: OverlayManager) -> Handler<OverlayStackScope>
+    OverlayStackHandler(mgr)
+end
+
+export type OverlayHostProps<c> = {
+    manager: Option<OverlayManager> = None
+    class: String = ""
+    testId: String = ""
+    children: Option<(Handler<OverlayStackScope>) -> c ! e> = None
+}
+
+fn emitOverlayItem(mgr: OverlayManager, item: OverlayItem) ! {Ui}
+    itemAttrs = kit.PartAttrs {
+        tag: "div",
+        slot: "overlay-item",
+        id: item.id,
+        role: if item.modal then "dialog" else "region" end,
+        ariaLabel: item.label,
+        ariaModal: item.modal,
+        open: true,
+        extraAttrs: [("data-overlay-kind", item.kind)],
+    }
+    kit.emitPart(itemAttrs, do
+        if item.title.len() > 0 then
+            kit.emitPartText(kit.PartAttrs { tag: "div", slot: "overlay-title" }, item.title)
+        end
+        if item.description.len() > 0 then
+            kit.emitPartText(kit.PartAttrs { tag: "div", slot: "overlay-description" }, item.description)
+        end
+    end)
+end
+
+export fn OverlayHost<c>(props: OverlayHostProps<c>) ! {Ui | e}
+    mgr = match props.manager with
+        Some(m) then m
+        None then createOverlayManager()
+    end
+    scopeH = OverlayStackHandler(mgr)
+
+    match props.children with
+        Some(renderChildren) then
+            _ = renderChildren(scopeH)
+        None then ()
+    end
+
+    hostAttrs = kit.PartAttrs {
+        tag: "div",
+        slot: "overlay-host",
+        id: "exp-overlay-host",
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(hostAttrs, do
+        -- Render imperative overlays using ordinary EXP `for` loop (no ui.For!)
+        for item in mgr.items.get() do
+            emitOverlayItem(mgr, item)
+        end
+        -- Render active toasts using ordinary EXP `for` loop
+        toast.Viewport { store: mgr.toasts }
+    end)
+end
+
+export type OverlayHostSimpleProps = {
+    manager: OverlayManager
+    class: String = ""
+    testId: String = ""
+}
+
+export fn renderOverlayHost(props: OverlayHostSimpleProps) ! {Ui}
+    hostAttrs = kit.PartAttrs {
+        tag: "div",
+        slot: "overlay-host",
+        id: "exp-overlay-host",
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(hostAttrs, do
+        for item in props.manager.items.get() do
+            emitOverlayItem(props.manager, item)
+        end
+        toast.Viewport { store: props.manager.toasts }
+    end)
+end

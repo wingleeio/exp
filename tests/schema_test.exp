@@ -1,0 +1,640 @@
+-- Comprehensive test suite for exp/schema:
+-- RFC-8259 JSON parser, AOT #derive(schema.Codec) on struct/enum/distinct,
+-- nested & recursive types, multi-error SchemaError.fieldErrors(),
+-- UnknownFieldPolicy (Strip/Reject/Preserve), #schema.alias evolution + defaults,
+-- 5 explicit orthogonal serialization policies (Logging/Public/Private/Database/Wire),
+-- #schema.model generated variants, HTTP decodeStringTree, and JSON Schema 2020-12.
+
+import schema = "exp/schema"
+import sjson = "exp/schema/json"
+
+-- ============================================================================
+-- Branded Distinct Types
+-- ============================================================================
+
+#derive(schema.Codec)
+#schema.uuidV4
+type ProjectId = distinct String
+
+#derive(schema.Codec)
+#schema.minLen(3)
+#schema.maxLen(40)
+#schema.pattern("^[a-z0-9-]+$")
+type ProjectSlug = distinct String
+
+#derive(schema.Codec)
+#schema.email
+type EmailAddr = distinct String
+
+#derive(schema.Codec)
+#schema.min(1)
+#schema.max(65535)
+type Port = distinct Int
+
+-- ============================================================================
+-- Tagged Union Enum + #schema.httpStatus
+-- ============================================================================
+
+#derive(schema.Codec)
+enum ApiError
+    #schema.httpStatus(404)
+    NotFound(id: String)
+    #schema.httpStatus(429)
+    RateLimited(retryAfterMs: Int, reason: String)
+    #schema.httpStatus(403)
+    Forbidden
+    #schema.rename("bad_request")
+    #schema.httpStatus(400)
+    BadInput(field: String)
+end
+
+-- ============================================================================
+-- Nested & Recursive Structs
+-- ============================================================================
+
+#derive(schema.Codec)
+struct Address
+    #schema.nonEmpty
+    city: String
+    #schema.pattern("^[0-9]{5}$")
+    zip: String
+end
+
+#derive(schema.Codec)
+struct Category
+    #schema.minLen(1)
+    #schema.maxLen(40)
+    name: String
+    tags: List<String> = []
+    meta: Map<String, Int> = [:]
+    parentName: Option<String>
+    children: List<Category> = []
+end
+
+-- ============================================================================
+-- Schema Evolution Struct (#schema.version, #schema.rename, #schema.alias, defaults)
+-- ============================================================================
+
+#derive(schema.Codec)
+#schema.version(2)
+struct UserV2
+    #schema.rename("display_name")
+    #schema.alias("full_name")
+    #schema.alias("username")
+    #schema.minLen(2)
+    #schema.maxLen(50)
+    displayName: String
+
+    #schema.email
+    email: String
+
+    #schema.min(0)
+    #schema.max(150)
+    age: Int = 18
+
+    role: String = "member"
+    bio: Option<String>
+end
+
+#derive(schema.Codec)
+struct FlexibleEvent
+    kind: String
+    extra: Map<String, schema.JsonVal> = [:]
+end
+
+-- ============================================================================
+-- HTTP String-Tree Query Params Struct
+-- ============================================================================
+
+#derive(schema.Codec)
+struct PageOpts
+    #schema.min(1)
+    #schema.max(100)
+    limit: Int = 20
+    #schema.min(0)
+    offset: Int = 0
+end
+
+#derive(schema.Codec)
+struct SearchQuery
+    slug: ProjectSlug
+    q: String
+    active: Bool = true
+    minScore: Float = 0.0
+    tags: List<String> = []
+    page: PageOpts
+    cursor: Option<Int>
+end
+
+-- ============================================================================
+-- 5 Explicit Serialization Policies (Secret<T>, #schema.secret, #schema.allowPublicSecret)
+-- ============================================================================
+
+#derive(schema.Codec)
+struct AccountRecord
+    id: String
+    #schema.email
+    email: String
+    #schema.secret
+    #schema.minLen(8)
+    apiKey: schema.Secret<String>
+    #schema.secret
+    passwordHash: String
+end
+
+#derive(schema.Codec)
+struct ApiKeyCreated
+    keyId: String
+    #schema.secret
+    #schema.allowPublicSecret
+    rawKey: schema.Secret<String>
+end
+
+-- ============================================================================
+-- #schema.model Generated Variants
+-- ============================================================================
+
+#schema.model(variants: ["select", "insert", "update", "public", "json", "create", "patch", "private", "database", "wire"])
+struct Project
+    #schema.generated(uuidV4: true)
+    id: ProjectId
+
+    #schema.minLen(2)
+    #schema.maxLen(64)
+    name: String
+
+    #schema.pattern("^[a-z0-9-]{3,40}$")
+    slug: String
+
+    #schema.min(0)
+    #schema.max(10000)
+    seats: Int = 5
+
+    #schema.secret
+    #schema.except(["create", "patch", "insert", "update"])
+    webhookSecret: schema.Secret<String>
+
+    #schema.generated(now: true)
+    createdAt: String
+end
+
+-- ============================================================================
+-- Generic Codec Helpers (verifying first-class Codec<t> / StringCodec<t>)
+-- ============================================================================
+
+fn roundTrip<t>(c: schema.Codec<t>, val: t) -> t ! {Fail<schema.SchemaError>}
+    encoded = c.encodeJson(val)
+    c.decodeJson(encoded)
+end
+
+fn roundTripStr<t>(c: schema.StringCodec<t>, val: t) -> t ! {Fail<schema.SchemaError>}
+    encoded = c.encodeStr(val)
+    c.decodeStr(encoded)
+end
+
+fn expectSchemaFail<a>(f: () -> a ! {Fail<schema.SchemaError>}) -> schema.SchemaError
+    match schema.tryDecode(f) with
+        schema.DecodeStep.OkVal(_) then panic("expected SchemaError failure, but succeeded")
+        schema.DecodeStep.ErrVal(e) then e
+    end
+end
+
+fn mustDecode<a>(f: () -> a ! {Fail<schema.SchemaError>}) -> a
+    match schema.tryDecode(f) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(e) then panic("unexpected SchemaError: " ++ e.format())
+    end
+end
+
+-- ============================================================================
+-- Tests
+-- ============================================================================
+
+test("RFC-8259 JSON parser: primitives, escapes, surrogates, nested structures, and syntax offsets") do
+    -- Primitives & escapes including \uXXXX and UTF-16 surrogate pair
+    raw = "\{\"s\":\"hi\\n\\t\\\"\\\\\\/\\u0041\\u03B1\\uD83D\\uDE00\",\"i\":-42,\"f\":3.5,\"e\":1.25e2,\"b\":true,\"n\":null,\"a\":[1,false,[]]\}"
+    val = mustDecode(=> schema.parseJson(raw))
+    match val with
+        sjson.JsonVal.JObj(entries) then
+            assertEq(entries.len(), 7)
+            match sjson.objLookup(entries, "s") with
+                Some(sjson.JsonVal.JStr(s)) then
+                    assert(s.startsWith("hi\n\t\"\\/A"))
+                    assert(s.contains("α"))
+                    assert(s.contains("😀"))
+                _ then panic("expected JStr")
+            end
+            assertEq(sjson.objLookup(entries, "i"), Some(sjson.JsonVal.JInt(-42)))
+            assertEq(sjson.objLookup(entries, "f"), Some(sjson.JsonVal.JNum(3.5)))
+            assertEq(sjson.objLookup(entries, "e"), Some(sjson.JsonVal.JNum(125.0)))
+            assertEq(sjson.objLookup(entries, "b"), Some(sjson.JsonVal.JBool(true)))
+            assertEq(sjson.objLookup(entries, "n"), Some(sjson.JsonVal.JNull))
+        _ then panic("expected JObj")
+    end
+
+    -- Round-trip stringifyJson -> parseJson
+    roundTripped = mustDecode(=> schema.parseJson(schema.stringifyJson(val)))
+    assertEq(roundTripped, val)
+
+    -- Syntax error offsets
+    e1 = expectSchemaFail(=> schema.parseJson("\{\"a\": 01\}"))
+    match e1 with
+        schema.SchemaError.InvalidJson(off, _) then assertEq(off, 7)
+        other then panic("expected InvalidJson, got: " ++ other.format())
+    end
+
+    e2 = expectSchemaFail(=> schema.parseJson("[1, 2,]"))
+    match e2 with
+        schema.SchemaError.InvalidJson(off, _) then assertEq(off, 6)
+        other then panic("expected InvalidJson, got: " ++ other.format())
+    end
+
+    e3 = expectSchemaFail(=> schema.parseJson("\{\"a\":1\} trailing"))
+    match e3 with
+        schema.SchemaError.InvalidJson(off, _) then assertEq(off, 8)
+        other then panic("expected InvalidJson, got: " ++ other.format())
+    end
+
+    e4 = expectSchemaFail(=> schema.parseJson("\"\\uDC00\""))
+    match e4 with
+        schema.SchemaError.InvalidJson(off, _) then assertEq(off, 1)
+        other then panic("expected InvalidJson, got: " ++ other.format())
+    end
+end
+
+test("AOT #derive(schema.Codec) on distinct branded types + StringCodec") do
+    validUuid = "550e8400-e29b-41d4-a716-446655440000"
+    pid = mustDecode(=> ProjectId.decodeJson("\"" ++ validUuid ++ "\""))
+    assertEq(pid.value(), validUuid)
+    assertEq(pid.encodeJson(), "\"" ++ validUuid ++ "\"")
+
+    -- Invalid UUID v4 (version nibble is 1, not 4)
+    badUuidErr = expectSchemaFail(=> ProjectId.decodeStr("550e8400-e29b-11d4-a716-446655440000"))
+    match badUuidErr with
+        schema.SchemaError.Refinement(_, rule, _) then assertEq(rule, "uuidV4")
+        other then panic("expected uuidV4 error: " ++ other.format())
+    end
+
+    -- ProjectSlug pattern & length
+    slug = mustDecode(=> roundTripStr(ProjectSlug.stringCodec(), ProjectSlug("my-app-42")))
+    assertEq(slug.value(), "my-app-42")
+    assert(ProjectSlug.jsonSchema().contains("\"pattern\":\"^[a-z0-9-]+$\""))
+
+    badSlugErr = expectSchemaFail(=> ProjectSlug.decodeStr("NO"))
+    assertEq(badSlugErr.allErrors().len(), 2)
+
+    -- Port numeric bounds
+    port = mustDecode(=> roundTrip(Port.codec(), Port(8080)))
+    assertEq(port.value(), 8080)
+    badPortErr = expectSchemaFail(=> Port.decodeJson("70000"))
+    match badPortErr with
+        schema.SchemaError.Refinement(_, rule, _) then assertEq(rule, "max")
+        other then panic("expected max error: " ++ other.format())
+    end
+end
+
+test("AOT #derive(schema.Codec) on enum tagged unions & #schema.httpStatus") do
+    nf = ApiError.NotFound("proj_123")
+    nfJson = nf.encodeJson()
+    assertEq(nfJson, "\{\"tag\":\"NotFound\",\"id\":\"proj_123\"\}")
+    assertEq(nf.httpStatus(), 404)
+    nfDec = mustDecode(=> ApiError.decodeJson(nfJson))
+    assertEq(nfDec, nf)
+
+    rl = ApiError.RateLimited(1500, "burst")
+    assertEq(rl.httpStatus(), 429)
+    rlDec = mustDecode(=> roundTrip(ApiError.codec(), rl))
+    assertEq(rlDec, rl)
+
+    -- Renamed constructor tag
+    bi = ApiError.BadInput("email")
+    assertEq(bi.encodeJson(), "\{\"tag\":\"bad_request\",\"field\":\"email\"\}")
+    assertEq(bi.httpStatus(), 400)
+    biDec = mustDecode(=> ApiError.decodeJson(bi.encodeJson()))
+    assertEq(biDec, bi)
+
+    -- Unit constructor accepts both tagged object and bare string
+    fb = ApiError.Forbidden
+    assertEq(fb.httpStatus(), 403)
+    fb1 = mustDecode(=> ApiError.decodeJson("\{\"tag\":\"Forbidden\"\}"))
+    fb2 = mustDecode(=> ApiError.decodeJson("\"Forbidden\""))
+    assertEq(fb1, fb)
+    assertEq(fb2, fb)
+
+    assert(ApiError.jsonSchema().contains("\"oneOf\""))
+end
+
+test("Nested & recursive structs + recursive JSON Schema termination") do
+    tree = Category {
+        name: "Root",
+        tags: ["top", "main"],
+        meta: ["order": 1, "depth": 0],
+        parentName: None,
+        children: [
+            Category {
+                name: "ChildA",
+                tags: ["leaf"],
+                meta: ["order": 2],
+                parentName: Some("Root"),
+                children: [
+                    Category {
+                        name: "GrandChild",
+                        tags: [],
+                        meta: [:],
+                        parentName: Some("ChildA"),
+                        children: [],
+                    },
+                ],
+            },
+        ],
+    }
+
+    decTree = mustDecode(=> roundTrip(Category.codec(), tree))
+    assertEq(decTree, tree)
+
+    -- Recursive JSON Schema terminates and emits $ref:#
+    jsch = Category.jsonSchema()
+    assert(jsch.contains("\"$schema\":\"https://json-schema.org/draft/2020-12/schema\""))
+    assert(jsch.contains("\"$ref\":\"#\""))
+
+    -- Deep nested path error reporting
+    badTreeJson = "\{\"name\":\"Root\",\"children\":[\{\"name\":\"ChildA\",\"children\":[\{\"name\":\"\",\"meta\":\{\"bad\":\"nope\"\}\}]\}]\}"
+    err = expectSchemaFail(=> Category.decodeJson(badTreeJson))
+    fmap = err.fieldErrors()
+    assert(fmap.contains("children[0].children[0].name"))
+    assert(fmap.contains("children[0].children[0].meta.bad"))
+end
+
+test("Multi-error collection & SchemaError.fieldErrors()") do
+    -- Simultaneous errors: display_name too short, email invalid, age negative
+    badJson = "\{\"display_name\":\"A\",\"email\":\"not-an-email\",\"age\":-10\}"
+    err = expectSchemaFail(=> UserV2.decodeJson(badJson))
+    match err with
+        schema.SchemaError.Multiple(es) then
+            assertEq(es.len(), 3)
+        other then panic("expected Multiple(3), got: " ++ other.format())
+    end
+    fe = err.fieldErrors()
+    assertEq(fe.len(), 3)
+    assert(fe.contains("display_name"))
+    assert(fe.contains("email"))
+    assert(fe.contains("age"))
+end
+
+test("Schema evolution: UnknownFieldPolicy (Strip/Reject/Preserve), #schema.alias, defaults, #schema.version") do
+    assertEq(UserV2.schemaVersion(), 2)
+    assert(UserV2.jsonSchema().contains("\"x-version\":2"))
+
+    -- Legacy payload using alias "full_name", omitted defaults ("age", "role", "bio"), plus unknown field
+    legacyJson = "\{\"full_name\":\"Ada Lovelace\",\"email\":\"ada@example.com\",\"legacy_flag\":true,\"extra_num\":99\}"
+
+    -- 1. Strip (default): succeeds and ignores unknown fields
+    uStrip = mustDecode(=> UserV2.decodeJson(legacyJson))
+    assertEq(uStrip.displayName, "Ada Lovelace")
+    assertEq(uStrip.age, 18)
+    assertEq(uStrip.role, "member")
+    assertEq(uStrip.bio, None)
+    -- Re-encoding uses canonical #schema.rename("display_name")
+    assert(uStrip.encodeJson().contains("\"display_name\":\"Ada Lovelace\""))
+
+    -- 2. Reject: collects ALL unknown field errors
+    errReject = expectSchemaFail(=> UserV2.decodeJsonWith(legacyJson, schema.strictDecodeOptions()))
+    fe = errReject.fieldErrors()
+    assert(fe.contains("legacy_flag"))
+    assert(fe.contains("extra_num"))
+
+    -- 3. Preserve: succeeds and preserves unknown fields intact
+    uPresOk = mustDecode(=> UserV2.decodeJsonWith(legacyJson, schema.preserveDecodeOptions()))
+    assertEq(uPresOk.displayName, "Ada Lovelace")
+
+    (uPres, extras) = mustDecode(=> UserV2.decodeJsonPreserving(legacyJson))
+    assertEq(uPres.displayName, "Ada Lovelace")
+    assertEq(extras.get("legacy_flag"), Some(sjson.JsonVal.JBool(true)))
+    assertEq(extras.get("extra_num"), Some(sjson.JsonVal.JInt(99)))
+    reEncoded = uPres.encodeJsonWithExtra(extras)
+    assert(reEncoded.contains("\"legacy_flag\":true"))
+    assert(reEncoded.contains("\"extra_num\":99"))
+
+    -- Explicit extra field on FlexibleEvent populated via UnknownFieldPolicy.Preserve
+    ev = mustDecode(=> FlexibleEvent.decodeJsonWith("\{\"kind\":\"deploy\",\"region\":\"iad\",\"v\":3\}", schema.preserveDecodeOptions()))
+    assertEq(ev.kind, "deploy")
+    assertEq(ev.extra.get("region"), Some(sjson.JsonVal.JStr("iad")))
+    assertEq(ev.extra.get("v"), Some(sjson.JsonVal.JInt(3)))
+    assert(ev.encodeJson().contains("\"region\":\"iad\""))
+end
+
+test("HTTP decodeStringTree coercion & multi-error reporting") do
+    params: Map<String, String> = [
+        "slug": "core-api",
+        "q": "widgets",
+        "active": "false",
+        "minScore": "0.75",
+        "tags": "alpha, beta, gamma",
+        "page.limit": "50",
+        "page.offset": "10",
+        "cursor": "999",
+    ]
+    sq = mustDecode(=> SearchQuery.decodeStringTree(params))
+    assertEq(sq.slug.value(), "core-api")
+    assertEq(sq.q, "widgets")
+    assertEq(sq.active, false)
+    assertEq(sq.minScore, 0.75)
+    assertEq(sq.tags, ["alpha", "beta", "gamma"])
+    assertEq(sq.page.limit, 50)
+    assertEq(sq.page.offset, 10)
+    assertEq(sq.cursor, Some(999))
+
+    badParams: Map<String, String> = [
+        "slug": "BAD SLUG!",
+        "q": "ok",
+        "minScore": "not-a-float",
+        "page.limit": "500",
+    ]
+    badErr = expectSchemaFail(=> SearchQuery.decodeStringTree(badParams))
+    bfe = badErr.fieldErrors()
+    assert(bfe.contains("slug"))
+    assert(bfe.contains("minScore"))
+    assert(bfe.contains("page.limit"))
+end
+
+test("5 explicit orthogonal serialization policies for Secret<T> and #schema.secret") do
+    secVal = "sk_live_super_secret_999"
+    pwdVal = "argon2id$very_secret_hash"
+    sec = schema.Secret.wrap(secVal)
+    acct = AccountRecord {
+        id: "acct_1",
+        email: "ops@example.com",
+        apiKey: sec,
+        passwordHash: pwdVal,
+    }
+
+    -- Policy 1: Logging (Show / string interpolation / formatForLog) ALWAYS returns "[REDACTED]"
+    assertEq(show(sec), "[REDACTED]")
+    assertEq("{sec}", "[REDACTED]")
+    assertEq(sec.show(), "[REDACTED]")
+    assertEq(sec.formatForLog(), "[REDACTED]")
+    assertEq(schema.formatForLog(sec), "[REDACTED]")
+    logged = show(acct)
+    loggedInterp = "{acct}"
+    loggedMethod = acct.formatForLog()
+    assertEq(logged, loggedInterp)
+    assertEq(logged, loggedMethod)
+    assert(logged.contains("[REDACTED]"))
+    assert(not logged.contains(secVal))
+    assert(not logged.contains(pwdVal))
+
+    -- Secret refinement error NEVER leaks the secret value!
+    shortSecret = "tiny_pw"
+    shortErr = expectSchemaFail(=> AccountRecord.decodeJson("\{\"id\":\"1\",\"email\":\"a@b.co\",\"apiKey\":\"" ++ shortSecret ++ "\",\"passwordHash\":\"x\"\}"))
+    assert(not shortErr.format().contains(shortSecret))
+
+    -- Policy 2: Public (encodePublicJson / default encodeJson) OMITS secret fields completely
+    pubJson = acct.encodePublicJson()
+    assertEq(acct.encodeJson(), pubJson)
+    assert(pubJson.contains("\"id\":\"acct_1\""))
+    assert(pubJson.contains("\"email\":\"ops@example.com\""))
+    assert(not pubJson.contains("apiKey"))
+    assert(not pubJson.contains("passwordHash"))
+    assert(not pubJson.contains(secVal))
+    assert(not pubJson.contains(pwdVal))
+    assert(not AccountRecord.jsonSchema().contains("apiKey"))
+
+    -- Explicit opt-in #schema.allowPublicSecret includes secret in one-time public response
+    created = ApiKeyCreated { keyId: "k1", rawKey: schema.Secret.wrap("exp_key_once_only") }
+    assert(created.encodePublicJson().contains("exp_key_once_only"))
+    -- Yet Logging policy STILL redacts it!
+    assert(not show(created).contains("exp_key_once_only"))
+    assert(show(created).contains("[REDACTED]"))
+
+    -- Policy 3: Private (trusted internal service-to-service) preserves secret values
+    privJson = acct.encodePrivateJson()
+    assert(privJson.contains(secVal))
+    assert(privJson.contains(pwdVal))
+    assertEq(sec.exposePrivate(), secVal)
+    acctFromPriv = mustDecode(=> AccountRecord.decodeJson(privJson))
+    assertEq(acctFromPriv.apiKey.exposePrivate(), secVal)
+
+    -- Policy 4: Database (persistence — NEVER writes "[REDACTED]", supports ciphertext hooks!)
+    dbJson = acct.encodeDbJson()
+    assert(dbJson.contains(secVal))
+    assert(dbJson.contains(pwdVal))
+    assert(not dbJson.contains("[REDACTED]"))
+    assertEq(sec.exposeForDb(), secVal)
+    cipher = sec.exposeForDbWith(plain => "enc:" ++ plain)
+    assertEq(cipher, "enc:" ++ secVal)
+    restored = schema.Secret.fromDbWith(cipher, c => c.slice(4, c.len()))
+    assertEq(restored.exposeForDb(), secVal)
+    acctFromDb = mustDecode(=> AccountRecord.decodeJson(dbJson))
+    assertEq(acctFromDb.apiKey.exposeForDb(), secVal)
+
+    -- Policy 5: Wire (trusted wire boundaries, Authorization headers, signed RPCs)
+    wireJson = acct.encodeWireJson()
+    assert(wireJson.contains(secVal))
+    assert(wireJson.contains(pwdVal))
+    assertEq(sec.exposeForWire(), secVal)
+    assertEq(schema.Secret.fromWire(secVal).exposeForWire(), secVal)
+end
+
+test("#schema.model generated variants: Project, Create, Patch, Json, Public, Select, Insert, Update, Private, Database, Wire") do
+    pid = ProjectId("550e8400-e29b-41d4-a716-446655440000")
+    proj = Project {
+        id: pid,
+        name: "Exp Cloud",
+        slug: "exp-cloud",
+        seats: 25,
+        webhookSecret: schema.Secret.wrap("whsec_live_abc12345"),
+        createdAt: "2026-12-03T00:00:00Z",
+    }
+
+    -- ProjectCreate omits generated id/createdAt and excluded webhookSecret
+    pc = ProjectCreate { name: "New Proj", slug: "new-proj", seats: 10 }
+    pcDec = mustDecode(=> roundTrip(ProjectCreate.codec(), pc))
+    assertEq(pcDec, pc)
+
+    -- ProjectPatch & ProjectUpdate make fields partial Option<T> = None
+    patch = ProjectPatch { name: Some("Renamed Proj") }
+    assertEq(patch.slug, None)
+    assertEq(patch.seats, None)
+    patchDec = mustDecode(=> ProjectPatch.decodeJson("\{\"name\":\"Renamed Proj\"\}"))
+    assertEq(patchDec.name, Some("Renamed Proj"))
+    assertEq(patchDec.slug, None)
+
+    upd = ProjectUpdate { seats: Some(42) }
+    updDec = mustDecode(=> roundTrip(ProjectUpdate.codec(), upd))
+    assertEq(updDec.seats, Some(42))
+
+    -- ProjectInsert omits generated id/createdAt
+    ins = ProjectInsert { name: "Inserted", slug: "inserted-1", seats: 3 }
+    insDec = mustDecode(=> roundTrip(ProjectInsert.codec(), ins))
+    assertEq(insDec, ins)
+
+    -- ProjectJson & ProjectPublic statically omit webhookSecret
+    pJson = proj.toJson()
+    pPub = proj.toPublic()
+    assertEq(pJson.name, "Exp Cloud")
+    assertEq(pPub.slug, "exp-cloud")
+    assert(not pJson.encodeJson().contains("whsec_live_abc12345"))
+    assert(not pPub.encodeJson().contains("whsec_live_abc12345"))
+    pJsonDec = mustDecode(=> roundTrip(ProjectJson.codec(), pJson))
+    assertEq(pJsonDec, pJson)
+
+    -- ProjectPrivate, ProjectDatabase, ProjectWire preserve webhookSecret by default in encodeJson()
+    pPriv = proj.toPrivate()
+    pDb = proj.toDatabase()
+    pWire = proj.toWire()
+    assert(pPriv.encodeJson().contains("whsec_live_abc12345"))
+    assert(pDb.encodeJson().contains("whsec_live_abc12345"))
+    assert(pWire.encodeJson().contains("whsec_live_abc12345"))
+    assert(not show(pDb).contains("whsec_live_abc12345"))
+
+    -- ProjectSelect preserves full row and round-trips via dbCodec
+    pSel = proj.toSelect()
+    pSelDec = mustDecode(=> roundTrip(ProjectSelect.dbCodec(), pSel))
+    assertEq(pSelDec.webhookSecret.exposeForDb(), "whsec_live_abc12345")
+end
+
+-- Exported entry point for Node.js parity execution test
+export fn runAllNodeChecks() -> String
+    pid = ProjectId("550e8400-e29b-41d4-a716-446655440000")
+    proj = Project {
+        id: pid,
+        name: "Node Cloud",
+        slug: "node-cloud",
+        seats: 12,
+        webhookSecret: schema.Secret.wrap("whsec_node_secret_1"),
+        createdAt: "2026-12-03T00:00:00Z",
+    }
+    assert(not show(proj).contains("whsec_node_secret_1"))
+    assert(show(proj).contains("[REDACTED]"))
+    assert(not proj.toJson().encodeJson().contains("whsec_node_secret_1"))
+    assert(proj.toDatabase().encodeJson().contains("whsec_node_secret_1"))
+    assert(proj.toPrivate().encodeJson().contains("whsec_node_secret_1"))
+    assert(proj.toWire().encodeJson().contains("whsec_node_secret_1"))
+
+    dec = mustDecode(=> Project.decodeJson(proj.encodeDbJson()))
+    assertEq(dec.webhookSecret.exposeForDb(), "whsec_node_secret_1")
+
+    -- Multi-error check
+    err = expectSchemaFail(=> UserV2.decodeJson("\{\"display_name\":\"A\",\"email\":\"bad\",\"age\":-1\}"))
+    assertEq(err.fieldErrors().len(), 3)
+
+    -- Recursive check
+    cat = Category {
+        name: "Top",
+        tags: ["a"],
+        meta: ["x": 1],
+        parentName: None,
+        children: [Category { name: "Sub", tags: [], meta: [:], parentName: Some("Top"), children: [] }],
+    }
+    catDec = mustDecode(=> roundTrip(Category.codec(), cat))
+    assertEq(catDec, cat)
+    assert(Category.jsonSchema().contains("\"$ref\":\"#\""))
+
+    -- Tagged enum + httpStatus
+    ae = ApiError.NotFound("p9")
+    assertEq(ae.httpStatus(), 404)
+    aeDec = mustDecode(=> ApiError.decodeJson(ae.encodeJson()))
+    assertEq(aeDec, ae)
+
+    "SCHEMA_NODE_OK"
+end

@@ -1,0 +1,1898 @@
+-- exp/durable: First-class Durable Objects with portable algebraic effects,
+-- distributed-systems correctness primitives, real Cloudflare Durable Object
+-- JS class bindings, and a failure-injecting TestNamespace.
+--
+-- Core distributed-systems invariants:
+--   1. Ephemeral in-memory actor state (lost on eviction/hibernation) is strictly
+--      separated from durable storage (DoStorage / DoSql + SchemaVersion migrations).
+--   2. Atomic local transactions (transaction do ... end) roll back on Fail or defect
+--      via lexical defer cleanup. Outbound remote calls NEVER hold open a local tx.
+--   3. IdempotencyStore persists (key, status, responseJson, expiresAt) atomically with
+--      mutation writes so retries after UnknownOutcome or eviction replay the exact
+--      committed result without double-executing side effects.
+--   4. Versioned<t> + ConflictError provides optimistic CAS fencing.
+--   5. TransactionalOutbox atomically enqueues outbound events inside the business tx
+--      and flushes them asynchronously & idempotently from alarm() with at-least-once
+--      delivery and a dead-letter cap.
+
+import http = "exp/http"
+
+-- Shared HTTP wire/retry type re-exports (so #durable.export_class needs no duplicate exp/http import)
+export type JsonCodec<t> = http.JsonCodec<t>
+export type TransportError = http.TransportError
+export type IdempotencyKey = http.IdempotencyKey
+export type RetryPolicy = http.RetryPolicy
+
+-- ============================================================================
+-- 1. Compile-Time Macro (#durable.export_class)
+-- ============================================================================
+
+#macro(package: "./macros", entry: "durable_export_class", kind: "attribute", targets: ["fn", "struct"], phases: ["syntax"])
+export fn export_class(name: String)
+end
+
+-- ============================================================================
+-- 2. Portable Durable Object Effects (Ordinary EXP Effects)
+-- ============================================================================
+
+export effect DoStorage
+    get(key: String) -> Option<String>
+    put(key: String, val: String) -> Unit
+    delete(key: String) -> Bool
+    listPrefix(prefix: String) -> List<(String, String)>
+    beginTx() -> Int
+    commitTx(txId: Int) -> Unit
+    rollbackTx(txId: Int) -> Unit
+end
+
+export effect DoSql
+    exec(sql: String, params: List<String>) -> Int
+    query(sql: String, params: List<String>) -> List<List<String>>
+end
+
+export effect DoAlarms
+    setAlarmAt(epochMs: Int) -> Unit
+    setAlarmAfter(delayMs: Int) -> Unit
+    getAlarm() -> Option<Int>
+    deleteAlarm() -> Unit
+end
+
+export effect DoSockets
+    accept(socketId: String, tag: String, attachment: String) -> Unit
+    send(socketId: String, payload: String) -> Bool
+    broadcast(tag: Option<String>, payload: String) -> Int
+    close(socketId: String, code: Int, reason: String) -> Unit
+    count(tag: Option<String>) -> Int
+    getAttachment(socketId: String) -> Option<String>
+end
+
+export effect DoClock
+    nowMs() -> Int
+end
+
+-- Atomic storage transaction combinator:
+-- Rolls back ALL DoStorage writes automatically on Fail, return, escape, cancellation, or defect!
+export fn transaction(body)
+    txId = DoStorage.beginTx()
+    committed = Ref.new(false)
+    defer do
+        if not committed.get() then
+            DoStorage.rollbackTx(txId)
+        end
+    end
+    res = body()
+    DoStorage.commitTx(txId)
+    committed.set(true)
+    res
+end
+
+-- ============================================================================
+-- 3. Distributed-Systems Correctness Primitives
+-- ============================================================================
+
+-- 3a. IdempotencyStore (durable at-least-once deduplication)
+
+export enum IdempotencyStatus
+    InProgress
+    Committed
+    Failed
+end
+
+export struct IdempotencyRecord
+    key: String
+    status: IdempotencyStatus
+    responseJson: String
+    createdAtMs: Int
+    expiresAtMs: Int
+end
+
+export struct IdempotencyStore
+    prefix: String = "__exp_idem:"
+end
+
+export fn IdempotencyStore.new() -> IdempotencyStore
+    IdempotencyStore {}
+end
+
+export fn IdempotencyStore.withPrefix(prefix: String) -> IdempotencyStore
+    IdempotencyStore { prefix: prefix }
+end
+
+fn idemStatusToStr(st: IdempotencyStatus) -> String
+    match st with
+        IdempotencyStatus.InProgress then "in_progress"
+        IdempotencyStatus.Committed then "committed"
+        IdempotencyStatus.Failed then "failed"
+    end
+end
+
+fn parseIdemStatus(s: String) -> IdempotencyStatus
+    if s == "committed" then
+        IdempotencyStatus.Committed
+    else if s == "failed" then
+        IdempotencyStatus.Failed
+    else
+        IdempotencyStatus.InProgress
+    end
+end
+
+fn encodeIdemRecord(rec: IdempotencyRecord) -> String
+    "\{\"k\":" ++ http.jsonQuote(rec.key) ++
+        ",\"st\":" ++ http.jsonQuote(idemStatusToStr(rec.status)) ++
+        ",\"r\":" ++ rec.responseJson ++
+        ",\"c\":" ++ show(rec.createdAtMs) ++
+        ",\"e\":" ++ show(rec.expiresAtMs) ++ "\}"
+end
+
+fn decodeJsonStrBytes(raw: String, isAscii: Bool, bs: Bytes, startIdx: Int, endIdx: Int) -> Option<String>
+    if endIdx - startIdx < 2 then
+        return None
+    end
+    if bs.get(startIdx).unwrapOr(-1) != 34 or bs.get(endIdx - 1).unwrapOr(-1) != 34 then
+        return None
+    end
+    if endIdx - startIdx == 2 then
+        return Some("")
+    end
+    inner = if isAscii then raw.slice(startIdx + 1, endIdx - 1) else String.fromBytes(bs.slice(startIdx + 1, endIdx - 1)) end
+    Some(http.jsonUnescape(inner))
+end
+
+fn decodeIdemStatusBytes(raw: String, isAscii: Bool, bs: Bytes, startIdx: Int, endIdx: Int) -> Option<IdempotencyStatus>
+    if endIdx - startIdx < 2 or bs.get(startIdx).unwrapOr(-1) != 34 or bs.get(endIdx - 1).unwrapOr(-1) != 34 then
+        return None
+    end
+    s = startIdx + 1
+    sl = endIdx - 1 - s
+    if sl == 9 and
+        bs.get(s).unwrapOr(-1) == 99 and
+        bs.get(s + 1).unwrapOr(-1) == 111 and
+        bs.get(s + 2).unwrapOr(-1) == 109 and
+        bs.get(s + 3).unwrapOr(-1) == 109 and
+        bs.get(s + 4).unwrapOr(-1) == 105 and
+        bs.get(s + 5).unwrapOr(-1) == 116 and
+        bs.get(s + 6).unwrapOr(-1) == 116 and
+        bs.get(s + 7).unwrapOr(-1) == 101 and
+        bs.get(s + 8).unwrapOr(-1) == 100
+    then
+        return Some(IdempotencyStatus.Committed)
+    end
+    if sl == 6 and
+        bs.get(s).unwrapOr(-1) == 102 and
+        bs.get(s + 1).unwrapOr(-1) == 97 and
+        bs.get(s + 2).unwrapOr(-1) == 105 and
+        bs.get(s + 3).unwrapOr(-1) == 108 and
+        bs.get(s + 4).unwrapOr(-1) == 101 and
+        bs.get(s + 5).unwrapOr(-1) == 100
+    then
+        return Some(IdempotencyStatus.Failed)
+    end
+    if sl == 11 and
+        bs.get(s).unwrapOr(-1) == 105 and
+        bs.get(s + 1).unwrapOr(-1) == 110 and
+        bs.get(s + 2).unwrapOr(-1) == 95
+    then
+        return Some(IdempotencyStatus.InProgress)
+    end
+    match decodeJsonStrBytes(raw, isAscii, bs, startIdx, endIdx) with
+        Some(strVal) then Some(parseIdemStatus(strVal))
+        None then None
+    end
+end
+
+fn decodeIdemRecord(raw: String) -> Option<IdempotencyRecord>
+    bs = raw.toBytes()
+    n = bs.len()
+    isAscii = n == raw.lenChars()
+    i = http.jsonSkipWsBytes(bs, n, 0)
+    if i >= n or bs.get(i).unwrapOr(-1) != 123 then
+        return None
+    end
+    i = http.jsonSkipWsBytes(bs, n, i + 1)
+    k = ""
+    hasK = false
+    st = IdempotencyStatus.InProgress
+    hasSt = false
+    r = ""
+    hasR = false
+    c = 0
+    hasC = false
+    e = 0
+    hasE = false
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 125 then
+            break
+        end
+        if b == 44 then
+            i = http.jsonSkipWsBytes(bs, n, i + 1)
+            continue
+        end
+        if b != 34 then
+            return None
+        end
+        endKey = http.jsonFindStringEndBytes(bs, n, i)
+        if endKey < 0 then
+            return None
+        end
+        kStart = i + 1
+        kLen = endKey - kStart
+        colonPos = http.jsonSkipWsBytes(bs, n, endKey + 1)
+        if colonPos >= n or bs.get(colonPos).unwrapOr(-1) != 58 then
+            return None
+        end
+        valStart = http.jsonSkipWsBytes(bs, n, colonPos + 1)
+        valEnd = http.jsonFindValueEndBytes(bs, n, valStart)
+        if valEnd < 0 then
+            return None
+        end
+        if kLen == 1 then
+            k0 = bs.get(kStart).unwrapOr(-1)
+            if k0 == 107 then
+                match decodeJsonStrBytes(raw, isAscii, bs, valStart, valEnd) with
+                    Some(v) then
+                        k = v
+                        hasK = true
+                    None then return None
+                end
+            else if k0 == 114 then
+                r = if isAscii then raw.slice(valStart, valEnd) else String.fromBytes(bs.slice(valStart, valEnd)) end
+                hasR = true
+            else if k0 == 99 then
+                match http.jsonParseIntBytes(bs, valStart, valEnd) with
+                    Some(v) then
+                        c = v
+                        hasC = true
+                    None then return None
+                end
+            else if k0 == 101 then
+                match http.jsonParseIntBytes(bs, valStart, valEnd) with
+                    Some(v) then
+                        e = v
+                        hasE = true
+                    None then return None
+                end
+            end
+        else if kLen == 2 and bs.get(kStart).unwrapOr(-1) == 115 and bs.get(kStart + 1).unwrapOr(-1) == 116 then
+            match decodeIdemStatusBytes(raw, isAscii, bs, valStart, valEnd) with
+                Some(v) then
+                    st = v
+                    hasSt = true
+                None then return None
+            end
+        end
+        i = http.jsonSkipWsBytes(bs, n, valEnd)
+    end
+    if hasK and hasSt and hasR and hasC and hasE then
+        Some(
+            IdempotencyRecord {
+                key: k,
+                status: st,
+                responseJson: r,
+                createdAtMs: c,
+                expiresAtMs: e,
+            },
+        )
+    else
+        None
+    end
+end
+
+export fn IdempotencyStore.lookup(
+    self: IdempotencyStore,
+    key: http.IdempotencyKey,
+    nowMs: Int,
+) -> Option<IdempotencyRecord> ! {DoStorage}
+    storageKey = self.prefix ++ key.value()
+    match DoStorage.get(storageKey) with
+        None then None
+        Some(raw) then
+            match decodeIdemRecord(raw) with
+                None then None
+                Some(rec) then
+                    if rec.expiresAtMs <= nowMs then
+                        _ = DoStorage.delete(storageKey)
+                        None
+                    else
+                        Some(rec)
+                    end
+            end
+    end
+end
+
+export fn IdempotencyStore.record(
+    self: IdempotencyStore,
+    key: http.IdempotencyKey,
+    responseJson: String,
+    nowMs: Int,
+    ttlMs: Int,
+) -> Unit ! {DoStorage}
+    rec = IdempotencyRecord {
+        key: key.value(),
+        status: IdempotencyStatus.Committed,
+        responseJson: responseJson,
+        createdAtMs: nowMs,
+        expiresAtMs: nowMs + ttlMs,
+    }
+    DoStorage.put(self.prefix ++ key.value(), encodeIdemRecord(rec))
+end
+
+export fn IdempotencyStore.pruneExpired(self: IdempotencyStore, nowMs: Int) -> Int ! {DoStorage}
+    removed = 0
+    for (k, raw) in DoStorage.listPrefix(self.prefix) do
+        match decodeIdemRecord(raw) with
+            Some(rec) then
+                if rec.expiresAtMs <= nowMs then
+                    if DoStorage.delete(k) then
+                        removed = removed + 1
+                    end
+                end
+            None then ()
+        end
+    end
+    removed
+end
+
+-- Execute `work` at-most-once per non-expired IdempotencyKey:
+--   * If key was already committed (even prior to UnknownOutcome or DO eviction),
+--     replays the exact cached result (replayed = true) without running `work`.
+--   * Otherwise executes `work` AND persists the idempotency record ATOMICALLY
+--     inside the same DoStorage transaction!
+export fn runIdempotent<t>(
+    store: IdempotencyStore,
+    key: http.IdempotencyKey,
+    ttlMs: Int,
+    nowMs: Int,
+    encode: (t) -> String,
+    decode: (String) -> t ! {Fail<http.WireDecodeError>},
+    work,
+)
+    match store.lookup(key, nowMs) with
+        Some(rec) then
+            if rec.status == IdempotencyStatus.Committed then
+                cached = decode(rec.responseJson)
+                return (cached, true)
+            end
+        None then ()
+    end
+    result = transaction do
+        val = work()
+        encoded = encode(val)
+        store.record(key, encoded, nowMs, ttlMs)
+        val
+    end
+    (result, false)
+end
+
+-- 3b. Versioned<t> + ConflictError (Optimistic CAS Fencing)
+
+export struct ConflictError
+    key: String
+    expected: Int
+    actual: Int
+end
+
+export struct Versioned<t>
+    version: Int
+    value: t
+end
+
+fn encodeVersionedEnvelope(version: Int, valueJson: String) -> String
+    "\{\"v\":" ++ show(version) ++ ",\"d\":" ++ valueJson ++ "\}"
+end
+
+fn readCurrentVersion(key: String) -> Int ! {DoStorage}
+    match DoStorage.get(key) with
+        None then 0
+        Some(raw) then
+            handle
+                http.jsonRequireIntField(raw, "v")
+            with
+                fail(http.WireDecodeError.InvalidJson(_)) => 0
+                fail(http.WireDecodeError.MissingField(_)) => 0
+                fail(http.WireDecodeError.InvalidFormat(_)) => 0
+                fail(http.WireDecodeError.UnexpectedStatus(_, _)) => 0
+            end
+    end
+end
+
+export fn loadVersioned<t>(
+    key: String,
+    decode: (String) -> t ! {Fail<http.WireDecodeError>},
+) -> Option<Versioned<t>> ! {DoStorage, Fail<http.WireDecodeError>}
+    match DoStorage.get(key) with
+        None then None
+        Some(raw) then
+            bs = raw.toBytes()
+            n = bs.len()
+            i = http.jsonSkipWsBytes(bs, n, 0)
+            if i >= n or bs.get(i).unwrapOr(-1) != 123 then
+                fail(http.WireDecodeError.MissingField("v"))
+            end
+            i = http.jsonSkipWsBytes(bs, n, i + 1)
+            ver = 0
+            hasV = false
+            dStart = 0
+            dEnd = 0
+            hasD = false
+            while i < n do
+                b = bs.get(i).unwrapOr(-1)
+                if b == 125 then
+                    break
+                end
+                if b == 44 then
+                    i = http.jsonSkipWsBytes(bs, n, i + 1)
+                    continue
+                end
+                if b != 34 then
+                    break
+                end
+                endKey = http.jsonFindStringEndBytes(bs, n, i)
+                if endKey < 0 then
+                    break
+                end
+                kStart = i + 1
+                kLen = endKey - kStart
+                colonPos = http.jsonSkipWsBytes(bs, n, endKey + 1)
+                if colonPos >= n or bs.get(colonPos).unwrapOr(-1) != 58 then
+                    break
+                end
+                valStart = http.jsonSkipWsBytes(bs, n, colonPos + 1)
+                valEnd = http.jsonFindValueEndBytes(bs, n, valStart)
+                if valEnd < 0 then
+                    break
+                end
+                if kLen == 1 then
+                    k0 = bs.get(kStart).unwrapOr(-1)
+                    if k0 == 118 then
+                        match http.jsonParseIntBytes(bs, valStart, valEnd) with
+                            Some(v) then
+                                ver = v
+                                hasV = true
+                            None then
+                                fail(http.WireDecodeError.InvalidJson("expected JSON Int for field v"))
+                        end
+                    else if k0 == 100 then
+                        dStart = valStart
+                        dEnd = valEnd
+                        hasD = true
+                    end
+                end
+                i = http.jsonSkipWsBytes(bs, n, valEnd)
+            end
+            if not hasV then
+                fail(http.WireDecodeError.MissingField("v"))
+            end
+            if not hasD then
+                fail(http.WireDecodeError.MissingField("d"))
+            end
+            dataRaw = String.fromBytes(bs.slice(dStart, dEnd))
+            val = decode(dataRaw)
+            Some(Versioned { version: ver, value: val })
+    end
+end
+
+export fn initVersioned<t>(
+    key: String,
+    initial: t,
+    encode: (t) -> String,
+) -> Versioned<t> ! {DoStorage, Fail<ConflictError>}
+    casPut(key, 0, initial, encode)
+end
+
+export fn casPut<t>(
+    key: String,
+    expectedVersion: Int,
+    nextVal: t,
+    encode: (t) -> String,
+) -> Versioned<t> ! {DoStorage, Fail<ConflictError>}
+    transaction do
+        actual = readCurrentVersion(key)
+        if actual != expectedVersion then
+            fail(ConflictError { key: key, expected: expectedVersion, actual: actual })
+        end
+        nextVer = expectedVersion + 1
+        DoStorage.put(key, encodeVersionedEnvelope(nextVer, encode(nextVal)))
+        Versioned { version: nextVer, value: nextVal }
+    end
+end
+
+-- 3c. TransactionalOutbox (Atomic Local Enqueue + Asynchronous At-Least-Once Alarm Flush)
+
+export enum OutboxStatus
+    Pending
+    Delivered
+    DeadLetter
+end
+
+export struct OutboxEntry
+    eventId: String
+    topic: String
+    payloadJson: String
+    attempts: Int = 0
+    maxAttempts: Int = 5
+    status: OutboxStatus = OutboxStatus.Pending
+    lastError: Option<String> = None
+    createdAtMs: Int = 0
+end
+
+export struct OutboxFlushReport
+    attempted: Int
+    delivered: Int
+    retried: Int
+    deadLettered: Int
+end
+
+export struct TransactionalOutbox
+    prefix: String = "__exp_outbox:"
+    maxAttempts: Int = 5
+    retryDelayMs: Int = 1000
+end
+
+export fn TransactionalOutbox.new() -> TransactionalOutbox
+    TransactionalOutbox {}
+end
+
+export fn TransactionalOutbox.withConfig(
+    prefix: String,
+    maxAttempts: Int,
+    retryDelayMs: Int,
+) -> TransactionalOutbox
+    TransactionalOutbox {
+        prefix: prefix,
+        maxAttempts: maxAttempts,
+        retryDelayMs: retryDelayMs,
+    }
+end
+
+fn outboxStatusToStr(st: OutboxStatus) -> String
+    match st with
+        OutboxStatus.Pending then "pending"
+        OutboxStatus.Delivered then "delivered"
+        OutboxStatus.DeadLetter then "dead_letter"
+    end
+end
+
+fn parseOutboxStatus(s: String) -> OutboxStatus
+    if s == "delivered" then
+        OutboxStatus.Delivered
+    else if s == "dead_letter" then
+        OutboxStatus.DeadLetter
+    else
+        OutboxStatus.Pending
+    end
+end
+
+fn encodeOutboxEntry(e: OutboxEntry) -> String
+    errField = match e.lastError with
+        Some(m) then ",\"err\":" ++ http.jsonQuote(m)
+        None then ""
+    end
+    "\{\"id\":" ++ http.jsonQuote(e.eventId) ++
+        ",\"t\":" ++ http.jsonQuote(e.topic) ++
+        ",\"p\":" ++ e.payloadJson ++
+        ",\"a\":" ++ show(e.attempts) ++
+        ",\"m\":" ++ show(e.maxAttempts) ++
+        ",\"s\":" ++ http.jsonQuote(outboxStatusToStr(e.status)) ++
+        ",\"c\":" ++ show(e.createdAtMs) ++ errField ++ "\}"
+end
+
+fn decodeOutboxEntry(raw: String) -> Option<OutboxEntry>
+    bs = raw.toBytes()
+    n = bs.len()
+    isAscii = n == raw.lenChars()
+    i = http.jsonSkipWsBytes(bs, n, 0)
+    if i >= n or bs.get(i).unwrapOr(-1) != 123 then
+        return None
+    end
+    i = http.jsonSkipWsBytes(bs, n, i + 1)
+    id = ""
+    hasId = false
+    t = ""
+    hasT = false
+    p = ""
+    hasP = false
+    a = 0
+    hasA = false
+    m = 0
+    hasM = false
+    s = OutboxStatus.Pending
+    hasS = false
+    c = 0
+    hasC = false
+    lastErr: Option<String> = None
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 125 then
+            break
+        end
+        if b == 44 then
+            i = http.jsonSkipWsBytes(bs, n, i + 1)
+            continue
+        end
+        if b != 34 then
+            return None
+        end
+        endKey = http.jsonFindStringEndBytes(bs, n, i)
+        if endKey < 0 then
+            return None
+        end
+        kStart = i + 1
+        kLen = endKey - kStart
+        colonPos = http.jsonSkipWsBytes(bs, n, endKey + 1)
+        if colonPos >= n or bs.get(colonPos).unwrapOr(-1) != 58 then
+            return None
+        end
+        valStart = http.jsonSkipWsBytes(bs, n, colonPos + 1)
+        valEnd = http.jsonFindValueEndBytes(bs, n, valStart)
+        if valEnd < 0 then
+            return None
+        end
+        if kLen == 1 then
+            k0 = bs.get(kStart).unwrapOr(-1)
+            if k0 == 116 then
+                match decodeJsonStrBytes(raw, isAscii, bs, valStart, valEnd) with
+                    Some(v) then
+                        t = v
+                        hasT = true
+                    None then return None
+                end
+            else if k0 == 112 then
+                p = if isAscii then raw.slice(valStart, valEnd) else String.fromBytes(bs.slice(valStart, valEnd)) end
+                hasP = true
+            else if k0 == 97 then
+                match http.jsonParseIntBytes(bs, valStart, valEnd) with
+                    Some(v) then
+                        a = v
+                        hasA = true
+                    None then return None
+                end
+            else if k0 == 109 then
+                match http.jsonParseIntBytes(bs, valStart, valEnd) with
+                    Some(v) then
+                        m = v
+                        hasM = true
+                    None then return None
+                end
+            else if k0 == 115 then
+                match decodeJsonStrBytes(raw, isAscii, bs, valStart, valEnd) with
+                    Some(v) then
+                        s = parseOutboxStatus(v)
+                        hasS = true
+                    None then return None
+                end
+            else if k0 == 99 then
+                match http.jsonParseIntBytes(bs, valStart, valEnd) with
+                    Some(v) then
+                        c = v
+                        hasC = true
+                    None then return None
+                end
+            end
+        else if kLen == 2 and bs.get(kStart).unwrapOr(-1) == 105 and bs.get(kStart + 1).unwrapOr(-1) == 100 then
+            match decodeJsonStrBytes(raw, isAscii, bs, valStart, valEnd) with
+                Some(v) then
+                    id = v
+                    hasId = true
+                None then return None
+            end
+        else if kLen == 3 and
+            bs.get(kStart).unwrapOr(-1) == 101 and
+            bs.get(kStart + 1).unwrapOr(-1) == 114 and
+            bs.get(kStart + 2).unwrapOr(-1) == 114
+        then
+            match decodeJsonStrBytes(raw, isAscii, bs, valStart, valEnd) with
+                Some(v) then lastErr = Some(v)
+                None then return None
+            end
+        end
+        i = http.jsonSkipWsBytes(bs, n, valEnd)
+    end
+    if hasId and hasT and hasP and hasA and hasM and hasS and hasC then
+        Some(
+            OutboxEntry {
+                eventId: id,
+                topic: t,
+                payloadJson: p,
+                attempts: a,
+                maxAttempts: m,
+                status: s,
+                lastError: lastErr,
+                createdAtMs: c,
+            },
+        )
+    else
+        None
+    end
+end
+
+-- Enqueue an outbound event ATOMICALLY inside the caller's DoStorage transaction.
+-- Schedules an alarm (if none is set) so flush() runs asynchronously without
+-- holding open the local storage transaction across remote I/O!
+export fn TransactionalOutbox.enqueue(
+    self: TransactionalOutbox,
+    eventId: String,
+    topic: String,
+    payloadJson: String,
+    nowMs: Int,
+) -> Unit ! {DoStorage, DoAlarms}
+    entryKey = self.prefix ++ eventId
+    -- Deduplicate by eventId if already persisted
+    match DoStorage.get(entryKey) with
+        Some(_) then ()
+        None then
+            entry = OutboxEntry {
+                eventId: eventId,
+                topic: topic,
+                payloadJson: payloadJson,
+                attempts: 0,
+                maxAttempts: self.maxAttempts,
+                status: OutboxStatus.Pending,
+                createdAtMs: nowMs,
+            }
+            DoStorage.put(entryKey, encodeOutboxEntry(entry))
+            if DoAlarms.getAlarm().isNone() then
+                DoAlarms.setAlarmAfter(0)
+            end
+    end
+end
+
+fn listOutboxByStatus(prefix: String, target: OutboxStatus) -> List<OutboxEntry> ! {DoStorage}
+    out: List<OutboxEntry> = []
+    for (_, raw) in DoStorage.listPrefix(prefix) do
+        match decodeOutboxEntry(raw) with
+            Some(e) then
+                if e.status == target then
+                    out = out.push(e)
+                end
+            None then ()
+        end
+    end
+    out
+end
+
+export fn TransactionalOutbox.listPending(self: TransactionalOutbox) -> List<OutboxEntry> ! {DoStorage}
+    listOutboxByStatus(self.prefix, OutboxStatus.Pending)
+end
+
+export fn TransactionalOutbox.listDeadLetters(self: TransactionalOutbox) -> List<OutboxEntry> ! {DoStorage}
+    listOutboxByStatus(self.prefix, OutboxStatus.DeadLetter)
+end
+
+export fn TransactionalOutbox.pendingCount(self: TransactionalOutbox) -> Int ! {DoStorage}
+    self.listPending().len()
+end
+
+export fn TransactionalOutbox.deadLetterCount(self: TransactionalOutbox) -> Int ! {DoStorage}
+    self.listDeadLetters().len()
+end
+
+export fn TransactionalOutbox.deliveredCount(self: TransactionalOutbox) -> Int ! {DoStorage}
+    listOutboxByStatus(self.prefix, OutboxStatus.Delivered).len()
+end
+
+-- Flush pending outbox entries from alarm() OUTSIDE any business transaction.
+-- `deliverFn` returns None on success, or Some(errMessage) on transient failure.
+-- Safe under duplicate alarm delivery (already-delivered entries are skipped).
+export fn TransactionalOutbox.flush(
+    self: TransactionalOutbox,
+    deliverFn: (OutboxEntry) -> Option<String>,
+) -> OutboxFlushReport ! {DoStorage, DoAlarms}
+    pending = self.listPending()
+    attempted = 0
+    delivered = 0
+    retried = 0
+    deadLettered = 0
+    needsRetryAlarm = false
+
+    for entry in pending do
+        -- Re-read status right before delivery in case of concurrent/duplicate alarm flush
+        entryKey = self.prefix ++ entry.eventId
+        fresh = match DoStorage.get(entryKey) with
+            Some(raw) then decodeOutboxEntry(raw)
+            None then None
+        end
+        match fresh with
+            Some(cur) then
+                if cur.status != OutboxStatus.Pending then
+                    continue
+                end
+                attempted = attempted + 1
+                -- Network/remote delivery occurs strictly OUTSIDE DoStorage transaction!
+                deliverErr = deliverFn(cur)
+                match deliverErr with
+                    None then
+                        done = { ...cur, attempts: cur.attempts + 1, status: OutboxStatus.Delivered, lastError: None }
+                        DoStorage.put(entryKey, encodeOutboxEntry(done))
+                        delivered = delivered + 1
+                    Some(errMsg) then
+                        nextAttempts = cur.attempts + 1
+                        if nextAttempts >= cur.maxAttempts then
+                            dl = {
+                                ...cur,
+                                attempts: nextAttempts,
+                                status: OutboxStatus.DeadLetter,
+                                lastError: Some(errMsg),
+                            }
+                            DoStorage.put(entryKey, encodeOutboxEntry(dl))
+                            deadLettered = deadLettered + 1
+                        else
+                            pend = {
+                                ...cur,
+                                attempts: nextAttempts,
+                                status: OutboxStatus.Pending,
+                                lastError: Some(errMsg),
+                            }
+                            DoStorage.put(entryKey, encodeOutboxEntry(pend))
+                            retried = retried + 1
+                            needsRetryAlarm = true
+                        end
+                end
+            None then ()
+        end
+    end
+
+    if needsRetryAlarm then
+        DoAlarms.setAlarmAfter(self.retryDelayMs)
+    end
+    OutboxFlushReport {
+        attempted: attempted,
+        delivered: delivered,
+        retried: retried,
+        deadLettered: deadLettered,
+    }
+end
+
+-- 3d. MigrationRunner (Explicit SchemaVersion Migrations inside blockInit)
+
+export struct SqlTable
+    columns: List<String>
+    rows: List<List<String>>
+end
+
+export struct HibernatedSocket
+    socketId: String
+    tag: String
+    attachment: String
+    closed: Bool = false
+    closeCode: Int = 0
+    closeReason: String = ""
+    sentMessages: List<String> = []
+end
+
+-- First-class host state passed to TestNamespace / in-memory Durable Object handlers.
+-- Install the 5 portable effects lexically with:
+--   use handle durable.MemDoStorage(env), durable.MemDoSql(env),
+--       durable.MemDoAlarms(env), durable.MemDoSockets(env), durable.MemDoClock(env)
+export struct DoEnv
+    actorId: String
+    kv: Ref<Map<String, String>>
+    txStack: Ref<List<Map<String, String>>>
+    nextTxId: Ref<Int>
+    sqlTables: Ref<Map<String, SqlTable>>
+    alarmAtMs: Ref<Option<Int>>
+    sockets: Ref<Map<String, HibernatedSocket>>
+    clockMs: Ref<Int>
+end
+
+export struct Migration
+    version: Int
+    name: String
+    up: (DoEnv) -> Unit
+end
+
+export fn migration(
+    version: Int,
+    name: String,
+    up: (DoEnv) -> Unit,
+) -> Migration
+    Migration { version: version, name: name, up: up }
+end
+
+export struct MigrationReport
+    previousVersion: Int
+    currentVersion: Int
+    appliedCount: Int
+    appliedNames: List<String>
+end
+
+export fn currentSchemaVersion() -> Int ! {DoStorage}
+    match DoStorage.get("__exp_do_schema_version") with
+        None then 0
+        Some(raw) then
+            match raw.trim().toInt() with
+                Some(v) then v
+                None then 0
+            end
+    end
+end
+
+fn sortMigrations(migs: List<Migration>) -> List<Migration>
+    out = migs
+    n = out.len()
+    i = 1
+    while i < n do
+        cur = out[i]
+        j = i - 1
+        while j >= 0 and out[j].version > cur.version do
+            out = out.set(j + 1, out[j])
+            j = j - 1
+        end
+        out = out.set(j + 1, cur)
+        i = i + 1
+    end
+    out
+end
+
+export fn runMigrations(env: DoEnv, migrations: List<Migration>) -> MigrationReport ! {DoStorage}
+    prev = currentSchemaVersion()
+    cur = prev
+    applied: List<String> = []
+    ordered = sortMigrations(migrations)
+    for mig in ordered do
+        if mig.version > cur then
+            transaction do
+                mig.up(env)
+                DoStorage.put("__exp_do_schema_version", show(mig.version))
+            end
+            cur = mig.version
+            applied = applied.push(mig.name)
+        end
+    end
+    MigrationReport {
+        previousVersion: prev,
+        currentVersion: cur,
+        appliedCount: applied.len(),
+        appliedNames: applied,
+    }
+end
+
+-- ============================================================================
+-- 4. Wire-Safe RPC Envelopes & Cloudflare Durable Object JS Runtime Bindings
+-- ============================================================================
+
+export enum RpcEnvelope<v, e>
+    Ok(v)
+    Err(e)
+end
+
+export fn wrapRpcOk(valueJson: String) -> String
+    "\{\"ok\":true,\"v\":" ++ valueJson ++ "\}"
+end
+
+export fn wrapRpcErr(errorJson: String) -> String
+    "\{\"ok\":false,\"e\":" ++ errorJson ++ "\}"
+end
+
+export fn unwrapRpcEnvelope<v, e>(
+    rawJson: String,
+    decodeVal: (String) -> v ! {Fail<http.WireDecodeError>},
+    decodeErr: (String) -> e ! {Fail<http.WireDecodeError>},
+) -> RpcEnvelope<v, e> ! {Fail<http.TransportError>}
+    bs = rawJson.toBytes()
+    n = bs.len()
+    isAscii = n == rawJson.lenChars()
+    i = http.jsonSkipWsBytes(bs, n, 0)
+    if i >= n or bs.get(i).unwrapOr(-1) != 123 then
+        fail(http.TransportError.DecodeError("DO RPC envelope missing field: ok"))
+    end
+    i = http.jsonSkipWsBytes(bs, n, i + 1)
+    isOk = false
+    hasOk = false
+    vStart = 0
+    vEnd = 0
+    hasV = false
+    eStart = 0
+    eEnd = 0
+    hasE = false
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 125 then
+            break
+        end
+        if b == 44 then
+            i = http.jsonSkipWsBytes(bs, n, i + 1)
+            continue
+        end
+        if b != 34 then
+            break
+        end
+        endKey = http.jsonFindStringEndBytes(bs, n, i)
+        if endKey < 0 then
+            break
+        end
+        kStart = i + 1
+        kLen = endKey - kStart
+        colonPos = http.jsonSkipWsBytes(bs, n, endKey + 1)
+        if colonPos >= n or bs.get(colonPos).unwrapOr(-1) != 58 then
+            break
+        end
+        valStart = http.jsonSkipWsBytes(bs, n, colonPos + 1)
+        valEnd = http.jsonFindValueEndBytes(bs, n, valStart)
+        if valEnd < 0 then
+            break
+        end
+        if kLen == 2 and bs.get(kStart).unwrapOr(-1) == 111 and bs.get(kStart + 1).unwrapOr(-1) == 107 then
+            vl = valEnd - valStart
+            if vl == 4 and
+                bs.get(valStart).unwrapOr(-1) == 116 and
+                bs.get(valStart + 1).unwrapOr(-1) == 114 and
+                bs.get(valStart + 2).unwrapOr(-1) == 117 and
+                bs.get(valStart + 3).unwrapOr(-1) == 101
+            then
+                isOk = true
+                hasOk = true
+            else if vl == 5 and
+                bs.get(valStart).unwrapOr(-1) == 102 and
+                bs.get(valStart + 1).unwrapOr(-1) == 97 and
+                bs.get(valStart + 2).unwrapOr(-1) == 108 and
+                bs.get(valStart + 3).unwrapOr(-1) == 115 and
+                bs.get(valStart + 4).unwrapOr(-1) == 101
+            then
+                isOk = false
+                hasOk = true
+            else
+                fail(http.TransportError.DecodeError("DO RPC envelope: expected JSON Bool for ok"))
+            end
+        else if kLen == 1 then
+            k0 = bs.get(kStart).unwrapOr(-1)
+            if k0 == 118 then
+                vStart = valStart
+                vEnd = valEnd
+                hasV = true
+            else if k0 == 101 then
+                eStart = valStart
+                eEnd = valEnd
+                hasE = true
+            end
+        end
+        i = http.jsonSkipWsBytes(bs, n, valEnd)
+    end
+    if not hasOk then
+        fail(http.TransportError.DecodeError("DO RPC envelope missing field: ok"))
+    end
+    if isOk then
+        if not hasV then
+            fail(http.TransportError.DecodeError("DO RPC envelope missing field: v"))
+        end
+        vRaw = if isAscii then rawJson.slice(vStart, vEnd) else String.fromBytes(bs.slice(vStart, vEnd)) end
+        return handle
+            RpcEnvelope.Ok(decodeVal(vRaw))
+        with
+            fail(http.WireDecodeError.InvalidJson(m)) =>
+                fail(http.TransportError.DecodeError("DO RPC envelope: " ++ m))
+            fail(http.WireDecodeError.MissingField(f)) =>
+                fail(http.TransportError.DecodeError("DO RPC envelope missing field: " ++ f))
+            fail(http.WireDecodeError.InvalidFormat(m)) =>
+                fail(http.TransportError.DecodeError("DO RPC envelope invalid: " ++ m))
+            fail(http.WireDecodeError.UnexpectedStatus(st, m)) =>
+                fail(http.TransportError.DecodeError("DO RPC envelope status " ++ show(st) ++ ": " ++ m))
+        end
+    end
+    if not hasE then
+        fail(http.TransportError.DecodeError("DO RPC envelope missing field: e"))
+    end
+    eRaw = if isAscii then rawJson.slice(eStart, eEnd) else String.fromBytes(bs.slice(eStart, eEnd)) end
+    handle
+        RpcEnvelope.Err(decodeErr(eRaw))
+    with
+        fail(http.WireDecodeError.InvalidJson(m)) =>
+            fail(http.TransportError.DecodeError("DO RPC envelope: " ++ m))
+        fail(http.WireDecodeError.MissingField(f)) =>
+            fail(http.TransportError.DecodeError("DO RPC envelope missing field: " ++ f))
+        fail(http.WireDecodeError.InvalidFormat(m)) =>
+            fail(http.TransportError.DecodeError("DO RPC envelope invalid: " ++ m))
+        fail(http.WireDecodeError.UnexpectedStatus(st, m)) =>
+            fail(http.TransportError.DecodeError("DO RPC envelope status " ++ show(st) ++ ": " ++ m))
+    end
+end
+
+-- Classify raw Cloudflare Workers RPC thrown error messages into typed TransportError.
+export fn classifyCfTransportError(errMessage: String) -> http.TransportError
+    low = errMessage.toLower()
+    if low.contains("evict") or low.contains("restarted") or low.contains("code was updated") then
+        http.TransportError.Evicted(errMessage)
+    else if low.contains("timeout") or low.contains("timed out") or low.contains("deadline") then
+        http.TransportError.Timeout(0)
+    else if low.contains("overload") or low.contains("rate limit") or low.contains("too many") then
+        http.TransportError.Overloaded(1000)
+    else if low.contains("network") or low.contains("disconnected") or low.contains("lost") then
+        http.TransportError.UnknownOutcome(errMessage)
+    else
+        http.TransportError.Reset(errMessage)
+    end
+end
+
+-- Zero-overhead Cloudflare Workers Durable Object opaque host types & bindings
+#extern(js, type: "DurableObjectId")
+export type CfDurableObjectId
+
+#extern(js, type: "SqlStorage")
+export type CfSqlStorage
+
+#extern(js, type: "DurableObjectStorage")
+export type CfDurableObjectStorage
+
+#extern(js, type: "DurableObjectState")
+export type CfDurableObjectState
+
+#extern(js, type: "DurableObjectStub")
+export type CfDurableObjectStub
+
+#extern(js, type: "DurableObjectNamespace")
+export type CfDurableObjectNamespace
+
+-- Transparent aliases so module-qualified lookups resolve regardless of import order with exp/runtime/workerd
+export type DoStub = CfDurableObjectStub
+export type DoNamespace = CfDurableObjectNamespace
+
+#extern(js, type: "WebSocket")
+export type CfWebSocket
+
+#extern(js, type: "CfEnv")
+export type CfEnv
+
+#extern(js, get: "id", raw: true)
+export fn CfDurableObjectState.id(self) -> CfDurableObjectId
+end
+
+#extern(js, get: "storage", raw: true)
+export fn CfDurableObjectState.storage(self) -> CfDurableObjectStorage
+end
+
+#extern(js, method: "acceptWebSocket", raw: true)
+export fn CfDurableObjectState.acceptWebSocket(self, ws: CfWebSocket, tags: List<String>)
+end
+
+#extern(js, method: "toString", raw: true)
+export fn CfDurableObjectId.toString(self) -> String
+end
+
+#extern(js, method: "idFromName", raw: true)
+export fn CfDurableObjectNamespace.idFromName(self, name: String) -> CfDurableObjectId
+end
+
+#extern(js, method: "get", raw: true)
+export fn CfDurableObjectNamespace.get(self, id: CfDurableObjectId) -> CfDurableObjectStub
+end
+
+#extern(js, get: "sql", raw: true)
+export fn CfDurableObjectStorage.sql(self) -> CfSqlStorage
+end
+
+#extern(js, method: "get", async: true, raw: true, null_none: true)
+export fn CfDurableObjectStorage.getStr(self, key: String) -> Option<String> ! {Async}
+end
+
+#extern(js, method: "put", async: true, raw: true)
+export fn CfDurableObjectStorage.putStr(self, key: String, val: String) -> Unit ! {Async}
+end
+
+#extern(js, method: "delete", async: true, raw: true)
+export fn CfDurableObjectStorage.deleteKey(self, key: String) -> Bool ! {Async}
+end
+
+#extern(js, method: "setAlarm", async: true, raw: true)
+export fn CfDurableObjectStorage.setAlarm(self, epochMs: Int) -> Unit ! {Async}
+end
+
+#extern(js, method: "getAlarm", async: true, raw: true, null_none: true)
+export fn CfDurableObjectStorage.getAlarm(self) -> Option<Int> ! {Async}
+end
+
+#extern(js, method: "deleteAlarm", async: true, raw: true)
+export fn CfDurableObjectStorage.deleteAlarm(self) -> Unit ! {Async}
+end
+
+#extern(js, method: "serializeAttachment", raw: true)
+export fn CfWebSocket.serializeAttachment(self, attachment: String)
+end
+
+#extern(js, method: "deserializeAttachment", raw: true, null_none: true)
+export fn CfWebSocket.deserializeAttachment(self) -> Option<String>
+end
+
+#extern(js, method: "send", raw: true)
+export fn CfWebSocket.sendText(self, payload: String)
+end
+
+#extern(js, method: "close", raw: true)
+export fn CfWebSocket.closeSocket(self, code: Int, reason: String)
+end
+
+export enum CfRpcJsError
+    Error(String)
+end
+
+-- Invoke a JSON-envelope RPC method `invokeJson(method, payloadJson)` on a Cloudflare DO stub,
+-- mapping JS thrown errors cleanly to typed TransportError.
+#extern(js, method: "invokeJson", async: true, throws: CfRpcJsError)
+export fn CfDurableObjectStub.rawInvokeJson(
+    self,
+    method: String,
+    payloadJson: String,
+) -> String ! {Async, Fail<CfRpcJsError>}
+end
+
+export fn callCfStub<req, res, err>(
+    stub: CfDurableObjectStub,
+    method: String,
+    payload: req,
+    reqCodec: http.JsonCodec<req>,
+    resCodec: http.JsonCodec<res>,
+    errCodec: http.JsonCodec<err>,
+) -> RpcEnvelope<res, err> ! {Async, Fail<http.TransportError>}
+    reqJson = reqCodec.encodeJson(payload)
+    rawReply = handle
+        stub.rawInvokeJson(method, reqJson)
+    with
+        fail(CfRpcJsError.Error(msg)) => fail(classifyCfTransportError(msg))
+    end
+    unwrapRpcEnvelope(rawReply, resCodec.decodeJson, errCodec.decodeJson)
+end
+
+export fn callCfStubWithKey<req, res, err>(
+    stub: CfDurableObjectStub,
+    method: String,
+    payload: req,
+    key: http.IdempotencyKey,
+    policy: http.RetryPolicy,
+    reqCodec: http.JsonCodec<req>,
+    resCodec: http.JsonCodec<res>,
+    errCodec: http.JsonCodec<err>,
+) -> RpcEnvelope<res, err> ! {Async, Fail<http.TransportError>}
+    http.executeWithKeyAsync(
+        policy,
+        key,
+        (_, _) => callCfStub(stub, method, payload, reqCodec, resCodec, errCodec),
+    )
+end
+
+-- ============================================================================
+-- 5. Failure-Injecting TestNamespace (Real Distributed-Systems Fault Model)
+-- ============================================================================
+
+export enum Fault
+    -- Executes and commits mutation on the actor, THEN drops the response -> UnknownOutcome!
+    DropReplyAfterCommit(String)
+    Timeout(Int)
+    -- Evicts the actor (wiping ephemeral memory, keeping durable storage) and fails call!
+    Evicted(String)
+    Reset(String)
+    Overloaded(Int)
+    -- Fires the next due alarm TWICE (at-least-once alarm delivery)!
+    DuplicateAlarm
+end
+
+export enum ActorOutcome<res, err>
+    Ok(res)
+    DomainErr(err)
+end
+
+export struct ActorSpec<s, req, res, err>
+    init: (DoEnv) -> s
+    handleCall: (DoEnv, s, req) -> ActorOutcome<res, err>
+    onAlarm: (DoEnv, s) -> Unit
+end
+
+export fn actorSpec<s, req, res, err>(
+    init: (DoEnv) -> s,
+    handleCall: (DoEnv, s, req) -> ActorOutcome<res, err>,
+    onAlarm: (DoEnv, s) -> Unit,
+) -> ActorSpec<s, req, res, err>
+    ActorSpec { init: init, handleCall: handleCall, onAlarm: onAlarm }
+end
+
+struct ActorInstance<s>
+    actorId: String
+    -- Ephemeral in-memory state: WIPED on evict() / cold restart!
+    ephemeral: Ref<Option<s>>
+    -- Durable state & host environment: SURVIVES evict() / cold restart!
+    env: DoEnv
+    -- Turn serialization & telemetry
+    inTurn: Ref<Bool>
+    turnCount: Ref<Int>
+    coldStarts: Ref<Int>
+    alarmFires: Ref<Int>
+    -- Fault injection queues
+    callFaults: Ref<List<Fault>>
+    dupNextAlarm: Ref<Bool>
+end
+
+fn newActorInstance<s>(actorId: String, clockMs: Ref<Int>) -> ActorInstance<s>
+    env = DoEnv {
+        actorId: actorId,
+        kv: Ref.new([:]),
+        txStack: Ref.new([]),
+        nextTxId: Ref.new(0),
+        sqlTables: Ref.new([:]),
+        alarmAtMs: Ref.new(None),
+        sockets: Ref.new([:]),
+        clockMs: clockMs,
+    }
+    ActorInstance {
+        actorId: actorId,
+        ephemeral: Ref.new(None),
+        env: env,
+        inTurn: Ref.new(false),
+        turnCount: Ref.new(0),
+        coldStarts: Ref.new(0),
+        alarmFires: Ref.new(0),
+        callFaults: Ref.new([]),
+        dupNextAlarm: Ref.new(false),
+    }
+end
+
+-- In-memory DoStorage Service handler with atomic nested snapshot rollback
+export handler MemDoStorage(env: DoEnv): DoStorage
+    fn get(key) => env.kv.get().get(key)
+    fn put(key, val) => env.kv.set(env.kv.get().set(key, val))
+    fn delete(key)
+        cur = env.kv.get()
+        existed = cur.contains(key)
+        if existed then
+            env.kv.set(cur.delete(key))
+        end
+        existed
+    end
+    fn listPrefix(prefix)
+        out: List<(String, String)> = []
+        for (k, v) in env.kv.get().entries() do
+            if k.startsWith(prefix) then
+                out = out.push((k, v))
+            end
+        end
+        out
+    end
+    fn beginTx()
+        id = env.nextTxId.get() + 1
+        env.nextTxId.set(id)
+        env.txStack.set(env.txStack.get().push(env.kv.get()))
+        id
+    end
+    fn commitTx(_)
+        st = env.txStack.get()
+        if not st.isEmpty() then
+            env.txStack.set(st.slice(0, st.len() - 1))
+        end
+    end
+    fn rollbackTx(_)
+        st = env.txStack.get()
+        if not st.isEmpty() then
+            snap = st[st.len() - 1]
+            env.txStack.set(st.slice(0, st.len() - 1))
+            env.kv.set(snap)
+        end
+    end
+end
+
+-- Lightweight in-memory SQL table engine for TestNamespace DoSql
+fn extractWordAfter(sql: String, keyword: String) -> Option<String>
+    up = sql.toUpper()
+    needle = keyword.toUpper()
+    match up.indexOf(needle) with
+        None then None
+        Some(pos) then
+            rest = sql.slice(pos + needle.len(), sql.len()).trim()
+            if rest.len() == 0 then
+                return None
+            end
+            i = 0
+            n = rest.len()
+            while i < n do
+                ch = rest.slice(i, i + 1)
+                if ch == " " or ch == "(" or ch == ";" or ch == "\n" or ch == "\t" then
+                    break
+                end
+                i = i + 1
+            end
+            if i == 0 then None else Some(rest.slice(0, i)) end
+    end
+end
+
+export handler MemDoSql(env: DoEnv): DoSql
+    fn exec(sql, params)
+        t = sql.trim()
+        up = t.toUpper()
+        if up.startsWith("CREATE TABLE") then
+            tname = match extractWordAfter(t, "IF NOT EXISTS") with
+                Some(w) then w
+                None then
+                    match extractWordAfter(t, "CREATE TABLE") with
+                        Some(w2) then w2
+                        None then "default_tbl"
+                    end
+            end
+            cur = env.sqlTables.get()
+            if not cur.contains(tname) then
+                env.sqlTables.set(cur.set(tname, SqlTable { columns: [], rows: [] }))
+            end
+            0
+        else if up.startsWith("INSERT INTO") then
+            tname = match extractWordAfter(t, "INSERT INTO") with
+                Some(w) then w
+                None then "default_tbl"
+            end
+            cur = env.sqlTables.get()
+            tbl = match cur.get(tname) with
+                Some(existing) then existing
+                None then SqlTable { columns: [], rows: [] }
+            end
+            updated = { ...tbl, rows: tbl.rows.push(params) }
+            env.sqlTables.set(cur.set(tname, updated))
+            1
+        else if up.startsWith("DELETE FROM") then
+            tname = match extractWordAfter(t, "DELETE FROM") with
+                Some(w) then w
+                None then "default_tbl"
+            end
+            cur = env.sqlTables.get()
+            match cur.get(tname) with
+                None then 0
+                Some(tbl) then
+                    if params.isEmpty() then
+                        removed = tbl.rows.len()
+                        env.sqlTables.set(cur.set(tname, { ...tbl, rows: [] }))
+                        removed
+                    else
+                        target = params[0]
+                        kept: List<List<String>> = []
+                        removed = 0
+                        for row in tbl.rows do
+                            if not row.isEmpty() and row[0] == target then
+                                removed = removed + 1
+                            else
+                                kept = kept.push(row)
+                            end
+                        end
+                        env.sqlTables.set(cur.set(tname, { ...tbl, rows: kept }))
+                        removed
+                    end
+            end
+        else
+            0
+        end
+    end
+    fn query(sql, params)
+        t = sql.trim()
+        tname = match extractWordAfter(t, "FROM") with
+            Some(w) then w
+            None then "default_tbl"
+        end
+        match env.sqlTables.get().get(tname) with
+            None then []
+            Some(tbl) then
+                if params.isEmpty() then
+                    tbl.rows
+                else
+                    target = params[0]
+                    matched: List<List<String>> = []
+                    for row in tbl.rows do
+                        if not row.isEmpty() and row[0] == target then
+                            matched = matched.push(row)
+                        end
+                    end
+                    matched
+                end
+        end
+    end
+end
+
+export handler MemDoAlarms(env: DoEnv): DoAlarms
+    fn setAlarmAt(epochMs) => env.alarmAtMs.set(Some(epochMs))
+    fn setAlarmAfter(delayMs)
+        d = if delayMs < 0 then 0 else delayMs end
+        env.alarmAtMs.set(Some(env.clockMs.get() + d))
+    end
+    fn getAlarm() => env.alarmAtMs.get()
+    fn deleteAlarm() => env.alarmAtMs.set(None)
+end
+
+export handler MemDoSockets(env: DoEnv): DoSockets
+    fn accept(socketId, tag, attachment)
+        s = HibernatedSocket {
+            socketId: socketId,
+            tag: tag,
+            attachment: attachment,
+        }
+        env.sockets.set(env.sockets.get().set(socketId, s))
+    end
+    fn send(socketId, payload)
+        cur = env.sockets.get()
+        match cur.get(socketId) with
+            None then false
+            Some(s) then
+                if s.closed then
+                    false
+                else
+                    updated = { ...s, sentMessages: s.sentMessages.push(payload) }
+                    env.sockets.set(cur.set(socketId, updated))
+                    true
+                end
+        end
+    end
+    fn broadcast(tagOpt, payload)
+        cur = env.sockets.get()
+        nextMap = cur
+        sent = 0
+        for (sid, s) in cur.entries() do
+            if s.closed then
+                continue
+            end
+            tagMatches = match tagOpt with
+                None then true
+                Some(want) then s.tag == want
+            end
+            if tagMatches then
+                updated = { ...s, sentMessages: s.sentMessages.push(payload) }
+                nextMap = nextMap.set(sid, updated)
+                sent = sent + 1
+            end
+        end
+        env.sockets.set(nextMap)
+        sent
+    end
+    fn close(socketId, code, reason)
+        cur = env.sockets.get()
+        match cur.get(socketId) with
+            None then ()
+            Some(s) then
+                updated = { ...s, closed: true, closeCode: code, closeReason: reason }
+                env.sockets.set(cur.set(socketId, updated))
+        end
+    end
+    fn count(tagOpt)
+        n = 0
+        for (_, s) in env.sockets.get().entries() do
+            if s.closed then
+                continue
+            end
+            tagMatches = match tagOpt with
+                None then true
+                Some(want) then s.tag == want
+            end
+            if tagMatches then
+                n = n + 1
+            end
+        end
+        n
+    end
+    fn getAttachment(socketId)
+        match env.sockets.get().get(socketId) with
+            None then None
+            Some(s) then Some(s.attachment)
+        end
+    end
+end
+
+export handler MemDoClock(env: DoEnv): DoClock
+    fn nowMs() => env.clockMs.get()
+end
+
+export fn storageHandler(env: DoEnv) -> Handler<DoStorage>
+    MemDoStorage(env)
+end
+
+export fn sqlHandler(env: DoEnv) -> Handler<DoSql>
+    MemDoSql(env)
+end
+
+export fn alarmsHandler(env: DoEnv) -> Handler<DoAlarms>
+    MemDoAlarms(env)
+end
+
+export fn socketsHandler(env: DoEnv) -> Handler<DoSockets>
+    MemDoSockets(env)
+end
+
+export fn clockHandler(env: DoEnv) -> Handler<DoClock>
+    MemDoClock(env)
+end
+
+export struct TestNamespace<s, req, res, err>
+    spec: ActorSpec<s, req, res, err>
+    clockMs: Ref<Int>
+    actors: Ref<Map<String, ActorInstance<s>>>
+end
+
+export fn TestNamespace.new<s, req, res, err>(
+    spec: ActorSpec<s, req, res, err>,
+) -> TestNamespace<s, req, res, err>
+    TestNamespace {
+        spec: spec,
+        clockMs: Ref.new(1000),
+        actors: Ref.new([:]),
+    }
+end
+
+export fn TestNamespace.withStartTime<s, req, res, err>(
+    spec: ActorSpec<s, req, res, err>,
+    startEpochMs: Int,
+) -> TestNamespace<s, req, res, err>
+    TestNamespace {
+        spec: spec,
+        clockMs: Ref.new(startEpochMs),
+        actors: Ref.new([:]),
+    }
+end
+
+fn getOrCreateActor<s, req, res, err>(
+    ns: TestNamespace<s, req, res, err>,
+    actorId: String,
+) -> ActorInstance<s>
+    cur = ns.actors.get()
+    match cur.get(actorId) with
+        Some(inst) then inst
+        None then
+            fresh = newActorInstance(actorId, ns.clockMs)
+            ns.actors.set(cur.set(actorId, fresh))
+            fresh
+    end
+end
+
+fn popActorFault<s>(inst: ActorInstance<s>) -> Option<Fault>
+    cur = inst.callFaults.get()
+    if cur.isEmpty() then
+        None
+    else
+        f = cur[0]
+        inst.callFaults.set(cur.slice(1, cur.len()))
+        Some(f)
+    end
+end
+
+fn wakeIfEvicted<s, req, res, err>(
+    ns: TestNamespace<s, req, res, err>,
+    inst: ActorInstance<s>,
+) -> s
+    match inst.ephemeral.get() with
+        Some(st) then st
+        None then
+            inst.coldStarts.set(inst.coldStarts.get() + 1)
+            st = ns.spec.init(inst.env)
+            inst.ephemeral.set(Some(st))
+            st
+    end
+end
+
+fn executeActorTurn<s, req, res, err>(
+    ns: TestNamespace<s, req, res, err>,
+    inst: ActorInstance<s>,
+    reqVal: req,
+) -> ActorOutcome<res, err>
+    assert(not inst.inTurn.get())
+    inst.inTurn.set(true)
+    defer inst.inTurn.set(false)
+    inst.turnCount.set(inst.turnCount.get() + 1)
+    st = wakeIfEvicted(ns, inst)
+    ns.spec.handleCall(inst.env, st, reqVal)
+end
+
+-- Invoke an actor turn through TestNamespace with full single-threaded turn
+-- serialization and real fault injection!
+export fn TestNamespace.call<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+    reqVal: req,
+) -> ActorOutcome<res, err> ! {Fail<http.TransportError>}
+    inst = getOrCreateActor(self, actorId)
+    match popActorFault(inst) with
+        None then
+            executeActorTurn(self, inst, reqVal)
+        Some(Fault.Timeout(ms)) then
+            fail(http.TransportError.Timeout(ms))
+        Some(Fault.Reset(detail)) then
+            fail(http.TransportError.Reset(detail))
+        Some(Fault.Overloaded(ms)) then
+            fail(http.TransportError.Overloaded(ms))
+        Some(Fault.Evicted(detail)) then
+            -- Real eviction: wipes ephemeral memory while retaining durable storage!
+            inst.ephemeral.set(None)
+            fail(http.TransportError.Evicted(detail))
+        Some(Fault.DropReplyAfterCommit(detail)) then
+            -- Real partial failure: commits mutation on actor, THEN drops response!
+            _ = executeActorTurn(self, inst, reqVal)
+            fail(http.TransportError.UnknownOutcome(detail))
+        Some(Fault.DuplicateAlarm) then
+            inst.dupNextAlarm.set(true)
+            executeActorTurn(self, inst, reqVal)
+    end
+end
+
+-- Simulate Durable Object eviction / cold restart:
+-- Destroys ephemeral in-memory actor state while retaining durable KV, SQL,
+-- alarms, and hibernated WebSocket attachments!
+export fn TestNamespace.evict<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+)
+    inst = getOrCreateActor(self, actorId)
+    inst.ephemeral.set(None)
+end
+
+-- Arm a fault for the specified actor.
+export fn TestNamespace.injectNextFault<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+    fault: Fault,
+)
+    inst = getOrCreateActor(self, actorId)
+    match fault with
+        Fault.DuplicateAlarm then inst.dupNextAlarm.set(true)
+        _ then inst.callFaults.set(inst.callFaults.get().push(fault))
+    end
+end
+
+fn runSingleAlarmTurn<s, req, res, err>(
+    ns: TestNamespace<s, req, res, err>,
+    inst: ActorInstance<s>,
+)
+    assert(not inst.inTurn.get())
+    inst.inTurn.set(true)
+    defer inst.inTurn.set(false)
+    inst.turnCount.set(inst.turnCount.get() + 1)
+    inst.alarmFires.set(inst.alarmFires.get() + 1)
+    st = wakeIfEvicted(ns, inst)
+    ns.spec.onAlarm(inst.env, st)
+end
+
+-- Advance virtual clock by `deltaMs` and fire all due alarms (waking evicted actors!).
+-- Returns total number of alarm invocations executed.
+export fn TestNamespace.advanceTimeMs<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    deltaMs: Int,
+) -> Int
+    d = if deltaMs < 0 then 0 else deltaMs end
+    self.clockMs.set(self.clockMs.get() + d)
+    now = self.clockMs.get()
+    fired = 0
+    for (_, inst) in self.actors.get().entries() do
+        match inst.env.alarmAtMs.get() with
+            Some(dueAt) then
+                if dueAt <= now then
+                    -- Clear alarm BEFORE running onAlarm (allows onAlarm to reschedule!)
+                    inst.env.alarmAtMs.set(None)
+                    runSingleAlarmTurn(self, inst)
+                    fired = fired + 1
+                    if inst.dupNextAlarm.get() then
+                        inst.dupNextAlarm.set(false)
+                        -- At-least-once duplicate alarm delivery simulation!
+                        runSingleAlarmTurn(self, inst)
+                        fired = fired + 1
+                    end
+                end
+            None then ()
+        end
+    end
+    fired
+end
+
+export fn TestNamespace.nowMs<s, req, res, err>(self: TestNamespace<s, req, res, err>) -> Int
+    self.clockMs.get()
+end
+
+export fn TestNamespace.isResident<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+) -> Bool
+    match self.actors.get().get(actorId) with
+        None then false
+        Some(inst) then inst.ephemeral.get().isSome()
+    end
+end
+
+export fn TestNamespace.coldStarts<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+) -> Int
+    match self.actors.get().get(actorId) with
+        None then 0
+        Some(inst) then inst.coldStarts.get()
+    end
+end
+
+export fn TestNamespace.turnCount<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+) -> Int
+    match self.actors.get().get(actorId) with
+        None then 0
+        Some(inst) then inst.turnCount.get()
+    end
+end
+
+export fn TestNamespace.alarmFires<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+) -> Int
+    match self.actors.get().get(actorId) with
+        None then 0
+        Some(inst) then inst.alarmFires.get()
+    end
+end
+
+export fn TestNamespace.inspectKv<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+    key: String,
+) -> Option<String>
+    match self.actors.get().get(actorId) with
+        None then None
+        Some(inst) then inst.env.kv.get().get(key)
+    end
+end
+
+export fn TestNamespace.socketAttachment<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+    socketId: String,
+) -> Option<String>
+    match self.actors.get().get(actorId) with
+        None then None
+        Some(inst) then
+            match inst.env.sockets.get().get(socketId) with
+                None then None
+                Some(s) then Some(s.attachment)
+            end
+    end
+end
+
+export fn TestNamespace.socketMessages<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+    socketId: String,
+) -> List<String>
+    match self.actors.get().get(actorId) with
+        None then []
+        Some(inst) then
+            match inst.env.sockets.get().get(socketId) with
+                None then []
+                Some(s) then s.sentMessages
+            end
+    end
+end
+
+export fn TestNamespace.socketCount<s, req, res, err>(
+    self: TestNamespace<s, req, res, err>,
+    actorId: String,
+    tagOpt: Option<String>,
+) -> Int
+    match self.actors.get().get(actorId) with
+        None then 0
+        Some(inst) then
+            n = 0
+            for (_, s) in inst.env.sockets.get().entries() do
+                if s.closed then
+                    continue
+                end
+                tagOk = match tagOpt with
+                    None then true
+                    Some(want) then s.tag == want
+                end
+                if tagOk then
+                    n = n + 1
+                end
+            end
+            n
+    end
+end

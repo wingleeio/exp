@@ -1,0 +1,882 @@
+-- exp/ui/kit/date_input: 100% portable DateInput primitive with pure Gregorian calendar
+-- math (isLeapYear, daysInMonth, dayOfWeek, compareDate, addDays, addMonths,
+-- formatIsoDate, parseIsoDate), lexical DateInputScope, locale-ordered spinbutton
+-- segments (Ymd | Mdy | Dmy), ArrowUp/Down clamping, ArrowLeft/Right segment movement,
+-- numeric typing, FieldScope/FormScope wiring, and AgentBridge action ("setDate").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "./common"
+import form = "./form"
+import field = "./field"
+
+export struct CalendarDate
+    year: Int
+    month: Int
+    day: Int
+end
+
+export fn calendarDate(year: Int, month: Int, day: Int) -> CalendarDate
+    CalendarDate { year: year, month: month, day: day }
+end
+
+export fn isLeapYear(year: Int) -> Bool
+    (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+end
+
+export fn daysInMonth(year: Int, month: Int) -> Int
+    if month == 1 or month == 3 or month == 5 or month == 7 or month == 8 or month == 10 or month == 12 then
+        31
+    else if month == 4 or month == 6 or month == 9 or month == 11 then
+        30
+    else if month == 2 then
+        if isLeapYear(year) then 29 else 28 end
+    else
+        30
+    end
+end
+
+export fn isValidDate(year: Int, month: Int, day: Int) -> Bool
+    if year < 1 or year > 9999 then
+        return false
+    end
+    if month < 1 or month > 12 then
+        return false
+    end
+    day >= 1 and day <= daysInMonth(year, month)
+end
+
+-- Howard Hinnant's exact Gregorian civil <-> epoch day (1970-01-01 = 0, Thursday)
+export fn toEpochDay(d: CalendarDate) -> Int
+    y = if d.month <= 2 then d.year - 1 else d.year end
+    era = if y >= 0 then y / 400 else (y - 399) / 400 end
+    yoe = y - era * 400
+    mp = if d.month > 2 then d.month - 3 else d.month + 9 end
+    doy = (153 * mp + 2) / 5 + d.day - 1
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+end
+
+export fn fromEpochDay(z: Int) -> CalendarDate
+    zz = z + 719468
+    era = if zz >= 0 then zz / 146097 else (zz - 146096) / 146097 end
+    doe = zz - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    d = doy - (153 * mp + 2) / 5 + 1
+    m = if mp < 10 then mp + 3 else mp - 9 end
+    yr = if m <= 2 then y + 1 else y end
+    CalendarDate { year: yr, month: m, day: d }
+end
+
+-- 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+export fn dayOfWeek(d: CalendarDate) -> Int
+    z = toEpochDay(d)
+    r = (z + 4) % 7
+    if r < 0 then r + 7 else r end
+end
+
+export fn compareDate(a: CalendarDate, b: CalendarDate) -> Int
+    if a.year != b.year then
+        if a.year < b.year then -1 else 1 end
+    else if a.month != b.month then
+        if a.month < b.month then -1 else 1 end
+    else if a.day != b.day then
+        if a.day < b.day then -1 else 1 end
+    else
+        0
+    end
+end
+
+export fn addDays(d: CalendarDate, delta: Int) -> CalendarDate
+    fromEpochDay(toEpochDay(d) + delta)
+end
+
+export fn addMonths(d: CalendarDate, delta: Int) -> CalendarDate
+    totalMonths = (d.year * 12 + (d.month - 1)) + delta
+    yr = if totalMonths >= 0 then totalMonths / 12 else (totalMonths - 11) / 12 end
+    mo = totalMonths - yr * 12 + 1
+    maxD = daysInMonth(yr, mo)
+    day = if d.day > maxD then maxD else d.day end
+    CalendarDate { year: yr, month: mo, day: day }
+end
+
+fn padZero(n: Int, width: Int) -> String
+    s = "{n}"
+    while s.lenChars() < width do
+        s = "0" ++ s
+    end
+    s
+end
+
+export fn formatIsoDate(d: CalendarDate) -> String
+    "{padZero(d.year, 4)}-{padZero(d.month, 2)}-{padZero(d.day, 2)}"
+end
+
+export fn parseIsoDate(raw: String) -> Option<CalendarDate>
+    s = raw.trim()
+    parts = s.split("-")
+    if parts.len() != 3 then
+        return None
+    end
+    yStr = match parts.get(0) with
+        Some(v) then v
+        None then return None
+    end
+    mStr = match parts.get(1) with
+        Some(v) then v
+        None then return None
+    end
+    dStr = match parts.get(2) with
+        Some(v) then v
+        None then return None
+    end
+    yr = match yStr.toInt() with
+        Some(v) then v
+        None then return None
+    end
+    mo = match mStr.toInt() with
+        Some(v) then v
+        None then return None
+    end
+    dy = match dStr.toInt() with
+        Some(v) then v
+        None then return None
+    end
+    if not isValidDate(yr, mo, dy) then
+        return None
+    end
+    Some(CalendarDate { year: yr, month: mo, day: dy })
+end
+
+export enum DateSegment
+    Year
+    Month
+    Day
+end
+
+export fn dateSegmentName(seg: DateSegment) -> String
+    match seg with
+        DateSegment.Year then "year"
+        DateSegment.Month then "month"
+        DateSegment.Day then "day"
+    end
+end
+
+export enum DateOrder
+    Ymd
+    Mdy
+    Dmy
+end
+
+export fn orderedSegments(order: DateOrder) -> List<DateSegment>
+    match order with
+        DateOrder.Ymd then [DateSegment.Year, DateSegment.Month, DateSegment.Day]
+        DateOrder.Mdy then [DateSegment.Month, DateSegment.Day, DateSegment.Year]
+        DateOrder.Dmy then [DateSegment.Day, DateSegment.Month, DateSegment.Year]
+    end
+end
+
+export type DateInputConfig = {
+    id: String = ""
+    name: String = ""
+    defaultValue: Option<CalendarDate> = None
+    value: Option<ui.Signal<Option<CalendarDate>>> = None
+    controlledValue: Option<() -> Option<CalendarDate>> = None
+    onValueChange: Option<(Option<CalendarDate>, bt.ChangeDetails<String>) -> Unit> = None
+    order: DateOrder = DateOrder.Ymd
+    minDate: Option<CalendarDate> = None
+    maxDate: Option<CalendarDate> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    label: String = ""
+}
+
+export struct DateInputController
+    id: String
+    name: String
+    valueState: kit.ControlledOption<CalendarDate>
+    order: DateOrder
+    minDate: Option<CalendarDate>
+    maxDate: Option<CalendarDate>
+    activeSegment: ui.Signal<DateSegment>
+    draftYear: ui.Signal<Option<Int>>
+    draftMonth: ui.Signal<Option<Int>>
+    draftDay: ui.Signal<Option<Int>>
+    typingBuf: ui.Signal<String>
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    mut label: String
+    mut form: Option<form.FormController>
+end
+
+export fn dateInputController(cfg: DateInputConfig) -> DateInputController
+    did = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("date-input") end
+    st = kit.controlledOption(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    segs = orderedSegments(cfg.order)
+    firstSeg = match segs.get(0) with
+        Some(s) then s
+        None then DateSegment.Year
+    end
+    initY = match st.peek() with
+        Some(d) then Some(d.year)
+        None then None
+    end
+    initM = match st.peek() with
+        Some(d) then Some(d.month)
+        None then None
+    end
+    initD = match st.peek() with
+        Some(d) then Some(d.day)
+        None then None
+    end
+    DateInputController {
+        id: did,
+        name: cfg.name,
+        valueState: st,
+        order: cfg.order,
+        minDate: cfg.minDate,
+        maxDate: cfg.maxDate,
+        activeSegment: ui.signal(firstSeg),
+        draftYear: ui.signal(initY),
+        draftMonth: ui.signal(initM),
+        draftDay: ui.signal(initD),
+        typingBuf: ui.signal(""),
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        label: cfg.label,
+        form: None,
+    }
+end
+
+export fn DateInputController.segmentId(self, seg: DateSegment) -> String
+    "{self.id}-{dateSegmentName(seg)}"
+end
+
+export fn DateInputController.getDate(self) -> Option<CalendarDate>
+    self.valueState.get()
+end
+
+export fn DateInputController.peekDate(self) -> Option<CalendarDate>
+    self.valueState.peek()
+end
+
+export fn DateInputController.isOutOfRange(self) -> Bool
+    match self.valueState.get() with
+        None then false
+        Some(d) then
+            below = match self.minDate with
+                Some(mn) then compareDate(d, mn) < 0
+                None then false
+            end
+            above = match self.maxDate with
+                Some(mx) then compareDate(d, mx) > 0
+                None then false
+            end
+            below or above
+    end
+end
+
+export fn DateInputController.segmentValue(self, seg: DateSegment) -> Option<Int>
+    match self.valueState.get() with
+        Some(d) then
+            match seg with
+                DateSegment.Year then Some(d.year)
+                DateSegment.Month then Some(d.month)
+                DateSegment.Day then Some(d.day)
+            end
+        None then
+            match seg with
+                DateSegment.Year then self.draftYear.get()
+                DateSegment.Month then self.draftMonth.get()
+                DateSegment.Day then self.draftDay.get()
+            end
+    end
+end
+
+export fn DateInputController.segmentText(self, seg: DateSegment) -> String
+    match self.segmentValue(seg) with
+        Some(v) then
+            match seg with
+                DateSegment.Year then padZero(v, 4)
+                DateSegment.Month then padZero(v, 2)
+                DateSegment.Day then padZero(v, 2)
+            end
+        None then
+            match seg with
+                DateSegment.Year then "yyyy"
+                DateSegment.Month then "mm"
+                DateSegment.Day then "dd"
+            end
+    end
+end
+
+export fn DateInputController.setDate(
+    self,
+    next: Option<CalendarDate>,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if not self.valueState.request(next, reason, source) then
+        return false
+    end
+    nowDate = self.valueState.peek()
+    match nowDate with
+        Some(d) then
+            self.draftYear.set(Some(d.year))
+            self.draftMonth.set(Some(d.month))
+            self.draftDay.set(Some(d.day))
+        None then
+            self.draftYear.set(None)
+            self.draftMonth.set(None)
+            self.draftDay.set(None)
+    end
+    self.typingBuf.set("")
+    iso = match nowDate with
+        Some(d) then formatIsoDate(d)
+        None then ""
+    end
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                f.setField(self.name, iso)
+            end
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "dateChange", iso)
+    true
+end
+
+export fn DateInputController.setIsoDate(
+    self,
+    iso: String,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if iso.trim().len() == 0 then
+        return self.setDate(None, reason, source)
+    end
+    match parseIsoDate(iso) with
+        Some(d) then self.setDate(Some(d), reason, source)
+        None then false
+    end
+end
+
+fn commitDraftIfComplete(ctrl: DateInputController, reason: String, source: bt.InputSource) -> Bool
+    match (ctrl.draftYear.peek(), ctrl.draftMonth.peek(), ctrl.draftDay.peek()) with
+        (Some(yr), Some(mo), Some(dy)) then
+            maxD = daysInMonth(yr, mo)
+            clampedD = if dy < 1 then 1 else if dy > maxD then maxD else dy end
+            ctrl.draftDay.set(Some(clampedD))
+            ctrl.setDate(Some(CalendarDate { year: yr, month: mo, day: clampedD }), reason, source)
+        _ then true
+    end
+end
+
+export fn DateInputController.moveSegment(self, delta: Int) -> DateSegment
+    segs = orderedSegments(self.order)
+    cur = self.activeSegment.peek()
+    idx = 0
+    for i in 0..segs.len() do
+        match segs.get(i) with
+            Some(s) then
+                if s == cur then
+                    idx = i
+                    break
+                end
+            None then ()
+        end
+    end
+    nextIdx = idx + delta
+    if nextIdx < 0 then nextIdx = 0 end
+    if nextIdx >= segs.len() then nextIdx = segs.len() - 1 end
+    nextSeg = match segs.get(nextIdx) with
+        Some(s) then s
+        None then cur
+    end
+    self.activeSegment.set(nextSeg)
+    self.typingBuf.set("")
+    nextSeg
+end
+
+export fn DateInputController.stepSegment(
+    self,
+    seg: DateSegment,
+    delta: Int,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    self.typingBuf.set("")
+    base = match self.valueState.peek() with
+        Some(d) then d
+        None then
+            y = match self.draftYear.peek() with
+                Some(v) then v
+                None then 2026
+            end
+            m = match self.draftMonth.peek() with
+                Some(v) then v
+                None then 1
+            end
+            day = match self.draftDay.peek() with
+                Some(v) then v
+                None then 1
+            end
+            CalendarDate { year: y, month: m, day: day }
+    end
+    nextDate = match seg with
+        DateSegment.Year then
+            ny = base.year + delta
+            cy = if ny < 1 then 1 else if ny > 9999 then 9999 else ny end
+            maxD = daysInMonth(cy, base.month)
+            cd = if base.day > maxD then maxD else base.day end
+            CalendarDate { year: cy, month: base.month, day: cd }
+        DateSegment.Month then
+            nm = base.month + delta
+            cm = if nm < 1 then 12 else if nm > 12 then 1 else nm end
+            maxD = daysInMonth(base.year, cm)
+            cd = if base.day > maxD then maxD else base.day end
+            CalendarDate { year: base.year, month: cm, day: cd }
+        DateSegment.Day then
+            maxD = daysInMonth(base.year, base.month)
+            nd = base.day + delta
+            cd = if nd < 1 then maxD else if nd > maxD then 1 else nd end
+            CalendarDate { year: base.year, month: base.month, day: cd }
+    end
+    self.setDate(Some(nextDate), "step-key", source)
+end
+
+export fn DateInputController.inputDigit(
+    self,
+    seg: DateSegment,
+    digitChar: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if digitChar.lenChars() != 1 or digitChar < "0" or digitChar > "9" then
+        return false
+    end
+    self.activeSegment.set(seg)
+    maxLen = match seg with
+        DateSegment.Year then 4
+        DateSegment.Month then 2
+        DateSegment.Day then 2
+    end
+    buf = self.typingBuf.peek() ++ digitChar
+    if buf.lenChars() > maxLen then
+        buf = digitChar
+    end
+    num = match buf.toInt() with
+        Some(n) then n
+        None then return false
+    end
+    advance = false
+    match seg with
+        DateSegment.Year then
+            cy = if num < 1 then 1 else if num > 9999 then 9999 else num end
+            self.draftYear.set(Some(cy))
+            advance = buf.lenChars() >= 4
+        DateSegment.Month then
+            cm = if num > 12 then
+                match digitChar.toInt() with
+                    Some(d) then if d == 0 then 1 else d end
+                    None then 1
+                end
+            else if num == 0 then
+                1
+            else
+                num
+            end
+            self.draftMonth.set(Some(cm))
+            advance = buf.lenChars() >= 2 or num >= 2
+        DateSegment.Day then
+            refY = match self.draftYear.peek() with
+                Some(y) then y
+                None then 2026
+            end
+            refM = match self.draftMonth.peek() with
+                Some(m) then m
+                None then 1
+            end
+            maxD = daysInMonth(refY, refM)
+            cd = if num > maxD then maxD else if num == 0 then 1 else num end
+            self.draftDay.set(Some(cd))
+            advance = buf.lenChars() >= 2 or num >= 4
+    end
+    _ = commitDraftIfComplete(self, "input-change", source)
+    if advance then
+        _ = self.moveSegment(1)
+    else
+        self.typingBuf.set(buf)
+    end
+    true
+end
+
+export fn DateInputController.clearSegment(
+    self,
+    seg: DateSegment,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    self.typingBuf.set("")
+    match seg with
+        DateSegment.Year then self.draftYear.set(None)
+        DateSegment.Month then self.draftMonth.set(None)
+        DateSegment.Day then self.draftDay.set(None)
+    end
+    if self.valueState.peek().isSome() then
+        _ = self.valueState.request(None, "clear-segment", source)
+    end
+    true
+end
+
+export fn DateInputController.handleKeyDown(
+    self,
+    seg: DateSegment,
+    ev: bt.KeyEvent,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    self.activeSegment.set(seg)
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        return self.stepSegment(seg, 1, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        return self.stepSegment(seg, -1, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowRight" then
+        ev.preventDefault()
+        _ = self.moveSegment(1)
+        return true
+    end
+    if ev.key == "ArrowLeft" then
+        ev.preventDefault()
+        _ = self.moveSegment(-1)
+        return true
+    end
+    if ev.key == "Backspace" or ev.key == "Delete" then
+        ev.preventDefault()
+        return self.clearSegment(seg, bt.InputSource.Keyboard)
+    end
+    if ev.key.lenChars() == 1 and ev.key >= "0" and ev.key <= "9" then
+        ev.preventDefault()
+        return self.inputDigit(seg, ev.key, bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical DateInputScope Effect
+-- ============================================================================
+
+export effect DateInputScope
+    controller() -> DateInputController
+end
+
+handler DateInputScopeHandler(ctrl: DateInputController): DateInputScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: DateInputController) -> Handler<DateInputScope>
+    DateInputScopeHandler(ctrl)
+end
+
+fn focusActiveSegment(ctrl: DateInputController)
+    use handle kit.activeFocusHost()
+    _ = FocusHost.focusById(ctrl.segmentId(ctrl.activeSegment.peek()))
+end
+
+fn performDateInputAction(ctrl: DateInputController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("date input is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("date input is readOnly")
+    end
+    if req.action == "setDate" then
+        iso = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if iso.trim().len() == 0 then
+            if not ctrl.setDate(None, "agent", req.source) then
+                return kit.agentCancelled()
+            end
+            return kit.agentOk("")
+        end
+        parsed = match parseIsoDate(iso) with
+            Some(d) then d
+            None then return kit.agentError("invalid ISO date: {iso}")
+        end
+        if not ctrl.setDate(Some(parsed), "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(formatIsoDate(parsed))
+    end
+    kit.agentError("unknown date input action: {req.action}")
+end
+
+fn registerDateInputAgent(ctrl: DateInputController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "date-input",
+        label: ctrl.label,
+        role: "group",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            iso = match ctrl.peekDate() with
+                Some(d) then formatIsoDate(d)
+                None then ""
+            end
+            [
+                "value": iso,
+                "activeSegment": dateSegmentName(ctrl.activeSegment.peek()),
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setDate", description: "Set ISO date (YYYY-MM-DD)", paramNames: ["isoDate"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performDateInputAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Segment
+-- ============================================================================
+
+export type DateInputRootProps<c> = {
+    id: String = ""
+    name: String = ""
+    controller: Option<DateInputController> = None
+    defaultValue: Option<CalendarDate> = None
+    value: Option<ui.Signal<Option<CalendarDate>>> = None
+    controlledValue: Option<() -> Option<CalendarDate>> = None
+    onValueChange: Option<(Option<CalendarDate>, bt.ChangeDetails<String>) -> Unit> = None
+    order: DateOrder = DateOrder.Ymd
+    minDate: Option<CalendarDate> = None
+    maxDate: Option<CalendarDate> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<DateInputScope>) -> c ! e
+}
+
+export fn Root<c>(props: DateInputRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effName = if props.name.len() > 0 then
+        props.name
+    else
+        match fieldOpt with
+            Some(fc) then fc.name
+            None then ""
+        end
+    end
+    linkedForm = match fieldOpt with
+        Some(fc) then
+            match fc.form with
+                Some(f) then Some(f)
+                None then if effName.len() > 0 then form.currentForm() else None end
+            end
+        None then if effName.len() > 0 then form.currentForm() else None end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then if fc.labelText.len() > 0 then fc.labelText else effName end
+            None then effName
+        end
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then existing.disabled.set(true) end
+            if props.readOnly then existing.readOnly.set(true) end
+            if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
+            if linkedForm.isSome() then existing.form = linkedForm end
+            existing
+        None then
+            c = dateInputController {
+                id: props.id,
+                name: effName,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                order: props.order,
+                minDate: props.minDate,
+                maxDate: props.maxDate,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                label: effLabel,
+            }
+            c.form = linkedForm
+            c
+    end
+
+    buildAttrs = do
+        isInv = ctrl.isOutOfRange() or match fieldOpt with
+            Some(fc) then fc.isInvalid()
+            None then false
+        end
+        extra: List<(String, String)> = []
+        if isInv then
+            extra = extra.push(("aria-invalid", "true"))
+            extra = extra.push(("data-invalid", ""))
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("data-readonly", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "date-input",
+            id: ctrl.id,
+            className: props.class,
+            role: "group",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end,
+            ariaDescribedBy: match fieldOpt with
+                Some(fc) then fc.describedBy()
+                None then ""
+            end,
+            disabled: ctrl.disabled.get(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    scopeH = DateInputScopeHandler(ctrl)
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerDateInputAgent(ctrl)
+    res
+end
+
+export type DateSegmentProps = {
+    segment: DateSegment
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Segment(props: DateSegmentProps) ! {Ui, DateInputScope}
+    ctrl = DateInputScope.controller()
+    sid = ctrl.segmentId(props.segment)
+    segType = dateSegmentName(props.segment)
+    buildAttrs = do
+        isDis = ctrl.disabled.get()
+        valOpt = ctrl.segmentValue(props.segment)
+        minV = match props.segment with
+            DateSegment.Year then 1
+            DateSegment.Month then 1
+            DateSegment.Day then 1
+        end
+        maxV = match props.segment with
+            DateSegment.Year then 9999
+            DateSegment.Month then 12
+            DateSegment.Day then
+                refY = match ctrl.draftYear.get() with
+                    Some(y) then y
+                    None then 2026
+                end
+                refM = match ctrl.draftMonth.get() with
+                    Some(m) then m
+                    None then 1
+                end
+                daysInMonth(refY, refM)
+        end
+        extra: List<(String, String)> = [
+            ("data-type", segType),
+            ("aria-valuemin", "{minV}"),
+            ("aria-valuemax", "{maxV}"),
+        ]
+        match valOpt with
+            Some(v) then
+                extra = extra.push(("aria-valuenow", "{v}"))
+                extra = extra.push(("aria-valuetext", ctrl.segmentText(props.segment)))
+            None then
+                extra = extra.push(("data-empty", ""))
+        end
+        kit.PartAttrs {
+            tag: "span",
+            slot: "date-input-segment",
+            id: sid,
+            className: props.class,
+            role: "spinbutton",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not ctrl.disabled.peek() then
+                ctrl.activeSegment.set(props.segment)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handled = ctrl.handleKeyDown(props.segment, ev)
+            if handled then
+                focusActiveSegment(ctrl)
+            end
+            handled
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    txt = ctrl.segmentText(props.segment)
+    kit.emitInteractivePart(buildAttrs(), cbs, do
+        Ui.emitText(txt)
+    end)
+end

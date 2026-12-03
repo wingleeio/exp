@@ -1,0 +1,613 @@
+-- exp/ui/targets/headless: Deterministic in-memory HeadlessBehaviorEnv and host handlers.
+-- 100% pure EXP (zero browser/DOM/JS externs): runs identically in T0 (`exp test`),
+-- Node/Bun, and native C99!
+
+import t = "../behaviors/types"
+import "../behaviors/hosts"
+
+export struct Announcement
+    message: String
+    politeness: t.AnnouncePoliteness
+    timeMs: Int
+end
+
+export struct PendingTimer
+    id: Int
+    dueMs: Int
+    cb: () -> Unit
+    mut cancelled: Bool
+end
+
+export struct PendingFrame
+    id: Int
+    cb: () -> Unit
+    mut cancelled: Bool
+end
+
+export struct PendingExit
+    surfaceId: String
+    onDone: () -> Unit
+    mut completed: Bool
+end
+
+export struct HeadlessBehaviorEnv
+    mut nowMs: Int
+    mut nextId: Int
+    mut activeFocus: Option<String>
+    mut focusHistory: List<String>
+    mut focusHistoryLimit: Int = 64
+    mut focusables: List<String>
+    mut scopeFocusables: Map<String, List<String>>
+    mut inertOutsideScopes: List<String>
+    mut presentedSurfaces: List<String>
+    mut modalSurfaces: List<String>
+    mut rects: Map<String, t.Rect>
+    mut viewport: t.Size
+    mut visualViewportH: Float
+    mut deferExitTransitions: Bool
+    mut pendingExits: List<PendingExit>
+    mut announcements: List<Announcement>
+    mut announcementLimit: Int = 64
+    mut reducedMotion: Bool
+    mut coarsePointer: Bool
+    mut macPlatform: Bool
+    mut scheme: String
+    mut highContrastMode: Bool
+    mut timers: List<PendingTimer>
+    mut frames: List<PendingFrame>
+end
+
+fn strListContains(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn strListRemove(xs: List<String>, needle: String) -> List<String>
+    n = xs.len()
+    if n == 0 then
+        return xs
+    end
+    if n == 1 then
+        if xs[0] == needle then
+            return []
+        end
+        return xs
+    end
+    if n == 2 then
+        if xs[1] == needle then
+            return [xs[0]]
+        end
+        if xs[0] == needle then
+            return [xs[1]]
+        end
+        return xs
+    end
+    if xs[n - 1] == needle then
+        return xs.slice(0, n - 1)
+    end
+    if not strListContains(xs, needle) then
+        return xs
+    end
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+fn strListAddUnique(xs: List<String>, val: String) -> List<String>
+    n = xs.len()
+    if n == 0 then
+        return [val]
+    end
+    if n == 1 then
+        if xs[0] == val then
+            return xs
+        end
+        return [xs[0], val]
+    end
+    if strListContains(xs, val) then xs else xs.push(val) end
+end
+
+fn recordFocus(env: HeadlessBehaviorEnv, id: String)
+    env.activeFocus = Some(id)
+    lim = env.focusHistoryLimit
+    if lim <= 0 then
+        return ()
+    end
+    n = env.focusHistory.len()
+    if n == 0 then
+        env.focusHistory = [id]
+    else if n < lim then
+        env.focusHistory = env.focusHistory.push(id)
+    else
+        env.focusHistory = env.focusHistory.slice(n - lim + 1, n).push(id)
+    end
+end
+
+fn recordAnnouncement(env: HeadlessBehaviorEnv, ann: Announcement)
+    lim = env.announcementLimit
+    if lim <= 0 then
+        return ()
+    end
+    n = env.announcements.len()
+    if n == 0 then
+        env.announcements = [ann]
+    else if n < lim then
+        env.announcements = env.announcements.push(ann)
+    else
+        env.announcements = env.announcements.slice(n - lim + 1, n).push(ann)
+    end
+end
+
+fn compactTimers(xs: List<PendingTimer>) -> List<PendingTimer>
+    out: List<PendingTimer> = []
+    for tm in xs do
+        if not tm.cancelled then
+            out = out.push(tm)
+        end
+    end
+    out
+end
+
+fn compactFrames(xs: List<PendingFrame>) -> List<PendingFrame>
+    out: List<PendingFrame> = []
+    for fr in xs do
+        if not fr.cancelled then
+            out = out.push(fr)
+        end
+    end
+    out
+end
+
+export fn newHeadlessEnv() -> HeadlessBehaviorEnv
+    HeadlessBehaviorEnv {
+        nowMs: 0,
+        nextId: 1,
+        activeFocus: None,
+        focusHistory: [],
+        focusHistoryLimit: 64,
+        focusables: [],
+        scopeFocusables: [:],
+        inertOutsideScopes: [],
+        presentedSurfaces: [],
+        modalSurfaces: [],
+        rects: [:],
+        viewport: t.Size { width: 1280.0, height: 720.0 },
+        visualViewportH: 720.0,
+        deferExitTransitions: false,
+        pendingExits: [],
+        announcements: [],
+        announcementLimit: 64,
+        reducedMotion: false,
+        coarsePointer: false,
+        macPlatform: false,
+        scheme: "light",
+        highContrastMode: false,
+        timers: [],
+        frames: [],
+    }
+end
+
+export fn HeadlessBehaviorEnv.setFocusHistoryLimit(self, limit: Int)
+    self.focusHistoryLimit = if limit > 0 then limit else 0 end
+    if self.focusHistoryLimit == 0 then
+        self.focusHistory = []
+    else if self.focusHistory.len() > self.focusHistoryLimit then
+        n = self.focusHistory.len()
+        self.focusHistory = self.focusHistory.slice(n - self.focusHistoryLimit, n)
+    end
+end
+
+export fn HeadlessBehaviorEnv.setAnnouncementLimit(self, limit: Int)
+    self.announcementLimit = if limit > 0 then limit else 0 end
+    if self.announcementLimit == 0 then
+        self.announcements = []
+    else if self.announcements.len() > self.announcementLimit then
+        n = self.announcements.len()
+        self.announcements = self.announcements.slice(n - self.announcementLimit, n)
+    end
+end
+
+export fn HeadlessBehaviorEnv.registerFocusable(self, id: String)
+    self.focusables = strListAddUnique(self.focusables, id)
+end
+
+export fn HeadlessBehaviorEnv.unregisterFocusable(self, id: String)
+    self.focusables = strListRemove(self.focusables, id)
+    match self.activeFocus with
+        Some(cur) then
+            if cur == id then
+                self.activeFocus = None
+            end
+        None then ()
+    end
+end
+
+export fn HeadlessBehaviorEnv.registerScopeFocusables(self, scopeId: String, ids: List<String>)
+    for id in ids do
+        self.focusables = strListAddUnique(self.focusables, id)
+    end
+    self.scopeFocusables = self.scopeFocusables.set(scopeId, ids)
+end
+
+export fn HeadlessBehaviorEnv.setRect(self, id: String, rect: t.Rect)
+    self.rects = self.rects.set(id, rect)
+end
+
+export fn HeadlessBehaviorEnv.setViewport(self, width: Float, height: Float)
+    self.viewport = t.Size { width: width, height: height }
+    self.visualViewportH = height
+end
+
+export fn HeadlessBehaviorEnv.setVisualViewportHeight(self, height: Float)
+    self.visualViewportH = height
+end
+
+export fn HeadlessBehaviorEnv.setMedia(
+    self,
+    reducedMotion: Bool,
+    coarsePointer: Bool,
+    isMac: Bool,
+    colorScheme: String,
+    highContrast: Bool,
+)
+    self.reducedMotion = reducedMotion
+    self.coarsePointer = coarsePointer
+    self.macPlatform = isMac
+    self.scheme = colorScheme
+    self.highContrastMode = highContrast
+end
+
+export fn HeadlessBehaviorEnv.setDeferExitTransitions(self, deferExit: Bool)
+    self.deferExitTransitions = deferExit
+end
+
+export fn HeadlessBehaviorEnv.isPresented(self, surfaceId: String) -> Bool
+    strListContains(self.presentedSurfaces, surfaceId)
+end
+
+export fn HeadlessBehaviorEnv.isModalPresented(self, surfaceId: String) -> Bool
+    strListContains(self.modalSurfaces, surfaceId)
+end
+
+export fn HeadlessBehaviorEnv.isInertOutside(self, scopeId: String) -> Bool
+    strListContains(self.inertOutsideScopes, scopeId)
+end
+
+export fn HeadlessBehaviorEnv.lastAnnouncement(self) -> Option<Announcement>
+    n = self.announcements.len()
+    if n == 0 then None else self.announcements.get(n - 1) end
+end
+
+export fn HeadlessBehaviorEnv.pendingExitCount(self) -> Int
+    count = 0
+    for ex in self.pendingExits do
+        if not ex.completed then
+            count = count + 1
+        end
+    end
+    count
+end
+
+export fn HeadlessBehaviorEnv.finishExitTransition(self, surfaceId: String) -> Bool
+    fired = false
+    for ex in self.pendingExits do
+        if not ex.completed and ex.surfaceId == surfaceId then
+            ex.completed = true
+            cb = ex.onDone
+            cb()
+            fired = true
+        end
+    end
+    remaining: List<PendingExit> = []
+    for ex in self.pendingExits do
+        if not ex.completed then
+            remaining = remaining.push(ex)
+        end
+    end
+    self.pendingExits = remaining
+    fired
+end
+
+export fn HeadlessBehaviorEnv.finishAllExitTransitions(self) -> Int
+    fired = 0
+    exits = self.pendingExits
+    self.pendingExits = []
+    for ex in exits do
+        if not ex.completed then
+            ex.completed = true
+            cb = ex.onDone
+            cb()
+            fired = fired + 1
+        end
+    end
+    fired
+end
+
+export fn HeadlessBehaviorEnv.flushFrames(self) -> Int
+    if self.frames.isEmpty() then
+        return 0
+    end
+    batch = self.frames
+    self.frames = []
+    ran = 0
+    for fr in batch do
+        if not fr.cancelled then
+            cb = fr.cb
+            cb()
+            ran = ran + 1
+        end
+    end
+    ran
+end
+
+-- Deterministic virtual clock: advances nowMs to target and runs due timers
+-- in strict (dueMs, id) order, including timers scheduled during callbacks.
+export fn HeadlessBehaviorEnv.advanceMs(self, deltaMs: Int) -> Int
+    if deltaMs < 0 then
+        return 0
+    end
+    targetMs = self.nowMs + deltaMs
+    if self.timers.isEmpty() then
+        self.nowMs = targetMs
+        return 0
+    end
+    ran = 0
+    loop do
+        n = self.timers.len()
+        if n == 0 then
+            break
+        end
+        bestIdx = -1
+        bestDue = targetMs + 1
+        bestId = 0
+        for i in 0..n do
+            tm = self.timers[i]
+            if not tm.cancelled and tm.dueMs <= targetMs then
+                if bestIdx < 0 or tm.dueMs < bestDue or (tm.dueMs == bestDue and tm.id < bestId) then
+                    bestIdx = i
+                    bestDue = tm.dueMs
+                    bestId = tm.id
+                end
+            end
+        end
+        if bestIdx < 0 then
+            break
+        end
+        chosen = self.timers[bestIdx]
+        if n == 1 then
+            self.timers = []
+        else
+            nextTimers: List<PendingTimer> = []
+            for i in 0..n do
+                if i != bestIdx then
+                    tm = self.timers[i]
+                    if not tm.cancelled then
+                        nextTimers = nextTimers.push(tm)
+                    end
+                end
+            end
+            self.timers = nextTimers
+        end
+        if chosen.dueMs > self.nowMs then
+            self.nowMs = chosen.dueMs
+        end
+        cb = chosen.cb
+        cb()
+        ran = ran + 1
+    end
+    self.nowMs = targetMs
+    ran
+end
+
+fn canFocusInEnv(env: HeadlessBehaviorEnv, id: String) -> Bool
+    strListContains(env.focusables, id)
+end
+
+export handler HeadlessFocusHost(env: HeadlessBehaviorEnv): FocusHost
+    fn focusById(id)
+        if not canFocusInEnv(env, id) then
+            return false
+        end
+        recordFocus(env, id)
+        true
+    end
+
+    fn blurActive()
+        env.activeFocus = None
+    end
+
+    fn activeId()
+        env.activeFocus
+    end
+
+    fn focusFirstIn(scopeId)
+        match env.scopeFocusables.get(scopeId) with
+            Some(ids) then
+                for id in ids do
+                    if canFocusInEnv(env, id) then
+                        recordFocus(env, id)
+                        return true
+                    end
+                end
+                false
+            None then false
+        end
+    end
+
+    fn focusLastIn(scopeId)
+        match env.scopeFocusables.get(scopeId) with
+            Some(ids) then
+                i = ids.len() - 1
+                while i >= 0 do
+                    match ids.get(i) with
+                        Some(id) then
+                            if canFocusInEnv(env, id) then
+                                recordFocus(env, id)
+                                return true
+                            end
+                        None then ()
+                    end
+                    i = i - 1
+                end
+                false
+            None then false
+        end
+    end
+
+    fn setInertOutside(scopeId, inert)
+        if inert then
+            env.inertOutsideScopes = strListAddUnique(env.inertOutsideScopes, scopeId)
+        else
+            env.inertOutsideScopes = strListRemove(env.inertOutsideScopes, scopeId)
+        end
+    end
+end
+
+export handler HeadlessOverlayHost(env: HeadlessBehaviorEnv): OverlayHost
+    fn presentTopLayer(surfaceId, modal)
+        env.presentedSurfaces = strListAddUnique(env.presentedSurfaces, surfaceId)
+        if modal then
+            env.modalSurfaces = strListAddUnique(env.modalSurfaces, surfaceId)
+        end
+    end
+
+    fn dismissTopLayer(surfaceId)
+        if not env.presentedSurfaces.isEmpty() then
+            env.presentedSurfaces = strListRemove(env.presentedSurfaces, surfaceId)
+        end
+        if not env.modalSurfaces.isEmpty() then
+            env.modalSurfaces = strListRemove(env.modalSurfaces, surfaceId)
+        end
+    end
+
+    fn measureRect(id)
+        env.rects.get(id)
+    end
+
+    fn viewportSize()
+        env.viewport
+    end
+
+    fn visualViewportHeight()
+        env.visualViewportH
+    end
+
+    fn waitExitTransition(surfaceId, onDone)
+        if env.deferExitTransitions then
+            env.pendingExits = env.pendingExits.push(PendingExit {
+                surfaceId: surfaceId,
+                onDone: onDone,
+                completed: false,
+            })
+        else
+            onDone()
+        end
+    end
+end
+
+export handler HeadlessAnnouncerHost(env: HeadlessBehaviorEnv): AnnouncerHost
+    fn announce(message, politeness)
+        recordAnnouncement(env, Announcement {
+            message: message,
+            politeness: politeness,
+            timeMs: env.nowMs,
+        })
+    end
+end
+
+export handler HeadlessMediaHost(env: HeadlessBehaviorEnv): MediaHost
+    fn prefersReducedMotion() => env.reducedMotion
+    fn isCoarsePointer() => env.coarsePointer
+    fn isMacPlatform() => env.macPlatform
+    fn colorScheme() => env.scheme
+    fn highContrast() => env.highContrastMode
+end
+
+export handler HeadlessTimerHost(env: HeadlessBehaviorEnv): TimerHost
+    fn scheduleMs(ms, cb)
+        tid = env.nextId
+        env.nextId = tid + 1
+        delay = if ms > 0 then ms else 0 end
+        entry = PendingTimer {
+            id: tid,
+            dueMs: env.nowMs + delay,
+            cb: cb,
+            cancelled: false,
+        }
+        if env.timers.isEmpty() then
+            env.timers = [entry]
+        else
+            env.timers = env.timers.push(entry)
+        end
+        do
+            if not entry.cancelled then
+                entry.cancelled = true
+                n = env.timers.len()
+                if n == 1 and env.timers[0].id == tid then
+                    env.timers = []
+                else if n > 1 and env.timers[n - 1].id == tid then
+                    env.timers = env.timers.slice(0, n - 1)
+                else if n > 0 then
+                    env.timers = compactTimers(env.timers)
+                end
+            end
+        end
+    end
+
+    fn nextFrame(cb)
+        fid = env.nextId
+        env.nextId = fid + 1
+        entry = PendingFrame {
+            id: fid,
+            cb: cb,
+            cancelled: false,
+        }
+        if env.frames.isEmpty() then
+            env.frames = [entry]
+        else
+            env.frames = env.frames.push(entry)
+        end
+        do
+            if not entry.cancelled then
+                entry.cancelled = true
+                n = env.frames.len()
+                if n == 1 and env.frames[0].id == fid then
+                    env.frames = []
+                else if n > 1 and env.frames[n - 1].id == fid then
+                    env.frames = env.frames.slice(0, n - 1)
+                else if n > 0 then
+                    env.frames = compactFrames(env.frames)
+                end
+            end
+        end
+    end
+end
+
+-- Factory helpers for cross-module `use handle` composition
+export fn headlessFocusHost(env: HeadlessBehaviorEnv) -> Handler<FocusHost>
+    HeadlessFocusHost(env)
+end
+
+export fn headlessOverlayHost(env: HeadlessBehaviorEnv) -> Handler<OverlayHost>
+    HeadlessOverlayHost(env)
+end
+
+export fn headlessAnnouncerHost(env: HeadlessBehaviorEnv) -> Handler<AnnouncerHost>
+    HeadlessAnnouncerHost(env)
+end
+
+export fn headlessMediaHost(env: HeadlessBehaviorEnv) -> Handler<MediaHost>
+    HeadlessMediaHost(env)
+end
+
+export fn headlessTimerHost(env: HeadlessBehaviorEnv) -> Handler<TimerHost>
+    HeadlessTimerHost(env)
+end

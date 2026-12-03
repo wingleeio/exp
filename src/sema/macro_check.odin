@@ -10,6 +10,7 @@ Macro_Kind :: enum u8 {
 	Item,
 	Expr,
 	Inert,
+	Validate_Module,
 }
 
 Macro_Phase_Flag :: enum u8 {
@@ -34,6 +35,7 @@ Macro_Target_Flag :: enum u8 {
 	Ctor,
 	Effect_Op,
 	Trait_Method,
+	Module,
 }
 
 Macro_Target_Flags :: bit_set[Macro_Target_Flag; u16]
@@ -79,6 +81,9 @@ parse_macro_kind_str :: proc(txt: string) -> Macro_Kind {
 	}
 	if txt == "inert" {
 		return .Inert
+	}
+	if txt == "validate_module" {
+		return .Validate_Module
 	}
 	return .Invalid
 }
@@ -171,6 +176,9 @@ parse_single_macro_target :: proc(txt: string) -> (Macro_Target_Flag, bool) {
 	}
 	if txt == "trait_method" {
 		return .Trait_Method, true
+	}
+	if txt == "module" {
+		return .Module, true
 	}
 	return .Fn, false
 }
@@ -307,6 +315,7 @@ validate_macro_fn_decl :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
 		span          = fd.span,
 	}
 	attr_cnt := ex[5]
+	has_phases := false
 	for i := u32(0); i < attr_cnt; i += 1 {
 		an := base.Node_Id(ex[9 + i])
 		ad := ast.ast_get_data(s.ast_mod, an)
@@ -315,7 +324,22 @@ validate_macro_fn_decl :: proc(s: ^Sema, fn_id: Fn_Def_Id) {
 			continue
 		}
 		for raw_arg in aitems[1:] {
-			_ = parse_macro_attr_arg(s, base.Node_Id(raw_arg), &md)
+			arg := base.Node_Id(raw_arg)
+			if ast.ast_get_kind(s.ast_mod, arg) == .Named_Arg {
+				ad2 := ast.ast_get_data(s.ast_mod, arg)
+				if get_sym_text(s, map_ast_str(s, base.Str_Id(ad2.a))) == "phases" {
+					has_phases = true
+				}
+			}
+			_ = parse_macro_attr_arg(s, arg, &md)
+		}
+	}
+	if md.kind == .Validate_Module {
+		if !has_phases {
+			md.phases = {.Semantic_Validate}
+		}
+		if md.targets == {} {
+			md.targets = {.Module}
 		}
 	}
 	if md.kind != .Inert && md.entry_name == base.INVALID_STR {

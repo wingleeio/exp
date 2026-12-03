@@ -1,0 +1,1176 @@
+-- exp/ui/kit/checkbox: 100% portable Checkbox & CheckboxGroup primitives.
+-- Tri-state CheckState (Unchecked | Checked | Indeterminate), Space toggling,
+-- FieldScope ARIA wiring, CheckboxGroup with CheckboxGroupScope + parent
+-- "select all" indeterminate synchronization (skipping disabled children),
+-- details.cancel(), and AgentBridge actions ("toggle", "setChecked").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+import field = "./field"
+
+export enum CheckState
+    Unchecked
+    Checked
+    Indeterminate
+end
+
+export fn checkStateName(s: CheckState) -> String
+    match s with
+        CheckState.Unchecked then "unchecked"
+        CheckState.Checked then "checked"
+        CheckState.Indeterminate then "indeterminate"
+    end
+end
+
+export fn checkStateAria(s: CheckState) -> String
+    match s with
+        CheckState.Unchecked then "false"
+        CheckState.Checked then "true"
+        CheckState.Indeterminate then "mixed"
+    end
+end
+
+export enum CheckboxReason
+    Click
+    Keyboard
+    Programmatic
+    Agent
+    GroupChange
+    ParentToggle
+end
+
+export fn checkboxReasonName(reason: CheckboxReason) -> String
+    match reason with
+        CheckboxReason.Click then "click"
+        CheckboxReason.Keyboard then "keyboard"
+        CheckboxReason.Programmatic then "programmatic"
+        CheckboxReason.Agent then "agent"
+        CheckboxReason.GroupChange then "group-change"
+        CheckboxReason.ParentToggle then "parent-toggle"
+    end
+end
+
+export type CheckboxConfig = {
+    id: String = ""
+    name: String = ""
+    value: String = "on"
+    defaultChecked: CheckState = CheckState.Unchecked
+    checked: Option<ui.Signal<CheckState>> = None
+    controlledChecked: Option<() -> CheckState> = None
+    onCheckedChange: Option<(CheckState, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    required: Bool = false
+    parent: Bool = false
+    label: String = ""
+}
+
+export struct CheckboxController
+    id: String
+    name: String
+    value: String
+    state: kit.ControlledState<CheckState>
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    required: ui.Signal<Bool>
+    parent: Bool
+    mut label: String
+end
+
+export fn checkboxController(cfg: CheckboxConfig) -> CheckboxController
+    cid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("checkbox") end
+    st = kit.controlledState(
+        cfg.defaultChecked,
+        cfg.checked,
+        cfg.controlledChecked,
+        cfg.onCheckedChange,
+    )
+    CheckboxController {
+        id: cid,
+        name: cfg.name,
+        value: if cfg.value.len() > 0 then cfg.value else "on" end,
+        state: st,
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        required: ui.signal(cfg.required),
+        parent: cfg.parent,
+        label: cfg.label,
+    }
+end
+
+export fn CheckboxController.checkState(self) -> CheckState
+    self.state.get()
+end
+
+export fn CheckboxController.peekState(self) -> CheckState
+    self.state.peek()
+end
+
+export fn CheckboxController.isChecked(self) -> Bool
+    self.state.get() == CheckState.Checked
+end
+
+export fn CheckboxController.isIndeterminate(self) -> Bool
+    self.state.get() == CheckState.Indeterminate
+end
+
+export fn CheckboxController.isDisabled(self) -> Bool
+    self.disabled.get()
+end
+
+export fn CheckboxController.setDisabled(self, next: Bool)
+    self.disabled.set(next)
+end
+
+export fn CheckboxController.setChecked(
+    self,
+    next: CheckState,
+    reason: CheckboxReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    ok = self.state.request(next, checkboxReasonName(reason), source)
+    if ok then
+        kit.notifyAgentEvent(self.id, "checkedChange", checkStateName(self.state.peek()))
+    end
+    ok
+end
+
+export fn CheckboxController.toggle(
+    self,
+    reason: CheckboxReason,
+    source: bt.InputSource,
+) -> Bool
+    next = match self.state.peek() with
+        CheckState.Checked then CheckState.Unchecked
+        CheckState.Unchecked then CheckState.Checked
+        CheckState.Indeterminate then CheckState.Checked
+    end
+    self.setChecked(next, reason, source)
+end
+
+export fn CheckboxController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == " " then
+        ev.preventDefault()
+        return self.toggle(CheckboxReason.Keyboard, bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- CheckboxGroup: multi-value selection + parent "select all" indeterminate sync
+-- ============================================================================
+
+export struct CheckboxGroupItem
+    value: String
+    id: String
+    disabled: Bool
+end
+
+export type CheckboxGroupConfig = {
+    id: String = ""
+    name: String = ""
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    allValues: List<String> = []
+    disabled: Bool = false
+    readOnly: Bool = false
+    required: Bool = false
+    label: String = ""
+}
+
+export struct CheckboxGroupController
+    id: String
+    name: String
+    state: kit.ControlledList<String>
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    required: ui.Signal<Bool>
+    mut allValues: List<String>
+    mut items: List<CheckboxGroupItem>
+    mut label: String
+end
+
+fn cbListHas(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn cbListDrop(xs: List<String>, needle: String) -> List<String>
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+fn cbOrderedValues(ctrl: CheckboxGroupController, raw: List<String>) -> List<String>
+    order: List<String> = if ctrl.items.len() > 0 then
+        ks: List<String> = []
+        for it in ctrl.items do
+            ks = ks.push(it.value)
+        end
+        ks
+    else
+        ctrl.allValues
+    end
+    if order.len() == 0 then
+        return raw
+    end
+    out: List<String> = []
+    for k in order do
+        if cbListHas(raw, k) and not cbListHas(out, k) then
+            out = out.push(k)
+        end
+    end
+    for r in raw do
+        if not cbListHas(out, r) then
+            out = out.push(r)
+        end
+    end
+    out
+end
+
+export fn checkboxGroupController(cfg: CheckboxGroupConfig) -> CheckboxGroupController
+    gid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("checkbox-group") end
+    st = kit.controlledList(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    CheckboxGroupController {
+        id: gid,
+        name: cfg.name,
+        state: st,
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        required: ui.signal(cfg.required),
+        allValues: cfg.allValues,
+        items: [],
+        label: cfg.label,
+    }
+end
+
+export fn CheckboxGroupController.values(self) -> List<String>
+    self.state.get()
+end
+
+export fn CheckboxGroupController.peekValues(self) -> List<String>
+    self.state.peek()
+end
+
+export fn CheckboxGroupController.isValueChecked(self, val: String) -> Bool
+    cbListHas(self.state.get(), val)
+end
+
+export fn CheckboxGroupController.registerChild(
+    self,
+    val: String,
+    itemId: String,
+    disabled: Bool,
+)
+    next: List<CheckboxGroupItem> = []
+    found = false
+    for it in self.items do
+        if it.value == val then
+            next = next.push(CheckboxGroupItem { value: val, id: itemId, disabled: disabled })
+            found = true
+        else
+            next = next.push(it)
+        end
+    end
+    if not found then
+        next = next.push(CheckboxGroupItem { value: val, id: itemId, disabled: disabled })
+    end
+    self.items = next
+    if not cbListHas(self.allValues, val) then
+        self.allValues = self.allValues.push(val)
+    end
+end
+
+export fn CheckboxGroupController.childIds(self) -> List<String>
+    out: List<String> = []
+    for it in self.items do
+        if it.id.len() > 0 then
+            out = out.push(it.id)
+        end
+    end
+    out
+end
+
+fn isGroupItemDisabled(ctrl: CheckboxGroupController, val: String) -> Bool
+    for it in ctrl.items do
+        if it.value == val then
+            return it.disabled
+        end
+    end
+    false
+end
+
+export fn CheckboxGroupController.parentState(self) -> CheckState
+    vals = self.state.get()
+    universe: List<String> = if self.items.len() > 0 then
+        u: List<String> = []
+        for it in self.items do
+            u = u.push(it.value)
+        end
+        u
+    else
+        self.allValues
+    end
+    total = universe.len()
+    if total == 0 then
+        return CheckState.Unchecked
+    end
+    checkedCount = 0
+    for v in universe do
+        if cbListHas(vals, v) then
+            checkedCount = checkedCount + 1
+        end
+    end
+    if checkedCount == 0 then
+        CheckState.Unchecked
+    else if checkedCount == total then
+        CheckState.Checked
+    else
+        CheckState.Indeterminate
+    end
+end
+
+export fn CheckboxGroupController.peekParentState(self) -> CheckState
+    vals = self.state.peek()
+    universe: List<String> = if self.items.len() > 0 then
+        u: List<String> = []
+        for it in self.items do
+            u = u.push(it.value)
+        end
+        u
+    else
+        self.allValues
+    end
+    total = universe.len()
+    if total == 0 then
+        return CheckState.Unchecked
+    end
+    checkedCount = 0
+    for v in universe do
+        if cbListHas(vals, v) then
+            checkedCount = checkedCount + 1
+        end
+    end
+    if checkedCount == 0 then
+        CheckState.Unchecked
+    else if checkedCount == total then
+        CheckState.Checked
+    else
+        CheckState.Indeterminate
+    end
+end
+
+export fn CheckboxGroupController.setValues(
+    self,
+    next: List<String>,
+    reason: CheckboxReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    ordered = cbOrderedValues(self, next)
+    ok = self.state.request(ordered, checkboxReasonName(reason), source)
+    if ok then
+        kit.notifyAgentEvent(self.id, "valueChange", self.state.peek().join(","))
+    end
+    ok
+end
+
+export fn CheckboxGroupController.setValueChecked(
+    self,
+    val: String,
+    checked: Bool,
+    reason: CheckboxReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() or isGroupItemDisabled(self, val) then
+        return false
+    end
+    cur = self.state.peek()
+    next = if checked then
+        if cbListHas(cur, val) then cur else cur.push(val) end
+    else
+        cbListDrop(cur, val)
+    end
+    self.setValues(next, reason, source)
+end
+
+export fn CheckboxGroupController.toggleValue(
+    self,
+    val: String,
+    reason: CheckboxReason,
+    source: bt.InputSource,
+) -> Bool
+    curChecked = cbListHas(self.state.peek(), val)
+    self.setValueChecked(val, not curChecked, reason, source)
+end
+
+-- Parent "Select all" toggle: modifies ONLY enabled children, preserving disabled children!
+export fn CheckboxGroupController.setParentChecked(
+    self,
+    checked: Bool,
+    reason: CheckboxReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    cur = self.state.peek()
+    next: List<String> = []
+    if self.items.len() > 0 then
+        for it in self.items do
+            if it.disabled then
+                if cbListHas(cur, it.value) then
+                    next = next.push(it.value)
+                end
+            else if checked then
+                next = next.push(it.value)
+            else
+                ()
+            end
+        end
+    else if checked then
+        next = self.allValues
+    else
+        ()
+    end
+    self.setValues(next, reason, source)
+end
+
+export fn CheckboxGroupController.toggleParent(
+    self,
+    reason: CheckboxReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    cur = self.state.peek()
+    allEnabledChecked = true
+    hasEnabled = false
+    if self.items.len() > 0 then
+        for it in self.items do
+            if not it.disabled then
+                hasEnabled = true
+                if not cbListHas(cur, it.value) then
+                    allEnabledChecked = false
+                end
+            end
+        end
+    else
+        for v in self.allValues do
+            hasEnabled = true
+            if not cbListHas(cur, v) then
+                allEnabledChecked = false
+            end
+        end
+    end
+    if not hasEnabled then
+        return false
+    end
+    self.setParentChecked(not allEnabledChecked, reason, source)
+end
+
+-- ============================================================================
+-- Lexical CheckboxGroupScope + Ambient Stacks for standalone/grouped Root & Indicator
+-- ============================================================================
+
+export effect CheckboxGroupScope
+    group() -> CheckboxGroupController
+end
+
+handler CheckboxGroupScopeHandler(ctrl: CheckboxGroupController): CheckboxGroupScope
+    fn group() => ctrl
+end
+
+export fn groupScope(ctrl: CheckboxGroupController) -> Handler<CheckboxGroupScope>
+    CheckboxGroupScopeHandler(ctrl)
+end
+
+struct CheckboxGroupStack
+    mut stack: List<CheckboxGroupController>
+end
+
+cbGroupStack = CheckboxGroupStack { stack: [] }
+
+fn currentCheckboxGroup() -> Option<CheckboxGroupController>
+    n = cbGroupStack.stack.len()
+    if n == 0 then None else cbGroupStack.stack.get(n - 1) end
+end
+
+fn pushCheckboxGroup(g: CheckboxGroupController)
+    cbGroupStack.stack = cbGroupStack.stack.push(g)
+end
+
+fn popCheckboxGroup()
+    n = cbGroupStack.stack.len()
+    if n > 0 then
+        cbGroupStack.stack = cbGroupStack.stack.slice(0, n - 1)
+    end
+end
+
+struct ActiveCheckboxCtx
+    readState: () -> CheckState
+    isDisabled: () -> Bool
+end
+
+struct ActiveCheckboxStack
+    mut stack: List<ActiveCheckboxCtx>
+end
+
+cbActiveStack = ActiveCheckboxStack { stack: [] }
+
+fn currentCheckboxCtx() -> Option<ActiveCheckboxCtx>
+    n = cbActiveStack.stack.len()
+    if n == 0 then None else cbActiveStack.stack.get(n - 1) end
+end
+
+fn pushCheckboxCtx(ctx: ActiveCheckboxCtx)
+    cbActiveStack.stack = cbActiveStack.stack.push(ctx)
+end
+
+fn popCheckboxCtx()
+    n = cbActiveStack.stack.len()
+    if n > 0 then
+        cbActiveStack.stack = cbActiveStack.stack.slice(0, n - 1)
+    end
+end
+
+fn parseCheckStateArg(s: String) -> Option<CheckState>
+    low = s.trim().toLower()
+    if low == "true" or low == "1" or low == "checked" or low == "on" then
+        Some(CheckState.Checked)
+    else if low == "false" or low == "0" or low == "unchecked" or low == "off" then
+        Some(CheckState.Unchecked)
+    else if low == "indeterminate" or low == "mixed" then
+        Some(CheckState.Indeterminate)
+    else
+        None
+    end
+end
+
+fn performCheckboxAction(
+    ctrl: CheckboxController,
+    groupOpt: Option<CheckboxGroupController>,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    isDis = ctrl.disabled.peek() or match groupOpt with
+        Some(g) then g.disabled.peek()
+        None then false
+    end
+    isRo = ctrl.readOnly.peek() or match groupOpt with
+        Some(g) then g.readOnly.peek()
+        None then false
+    end
+    if isDis then
+        return kit.agentError("checkbox is disabled")
+    end
+    if isRo then
+        return kit.agentError("checkbox is readOnly")
+    end
+    if req.action == "toggle" then
+        ok = match groupOpt with
+            Some(g) then
+                if ctrl.parent then
+                    g.toggleParent(CheckboxReason.Agent, req.source)
+                else
+                    g.toggleValue(ctrl.value, CheckboxReason.Agent, req.source)
+                end
+            None then ctrl.toggle(CheckboxReason.Agent, req.source)
+        end
+        if not ok then
+            return kit.agentCancelled()
+        end
+        st = match groupOpt with
+            Some(g) then
+                if ctrl.parent then
+                    g.peekParentState()
+                else if cbListHas(g.peekValues(), ctrl.value) then
+                    CheckState.Checked
+                else
+                    CheckState.Unchecked
+                end
+            None then ctrl.peekState()
+        end
+        return kit.agentOk(checkStateName(st))
+    end
+    if req.action == "setChecked" then
+        argStr = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("setChecked requires state argument")
+        end
+        target = match parseCheckStateArg(argStr) with
+            Some(s) then s
+            None then return kit.agentError("invalid check state: {argStr}")
+        end
+        if groupOpt.isSome() and target == CheckState.Indeterminate then
+            if ctrl.parent then
+                return kit.agentError("parent checkbox indeterminate state is derived from group")
+            end
+            return kit.agentError("grouped checkbox cannot be directly set to indeterminate")
+        end
+        ok = match groupOpt with
+            Some(g) then
+                if ctrl.parent then
+                    g.setParentChecked(target == CheckState.Checked, CheckboxReason.Agent, req.source)
+                else
+                    g.setValueChecked(ctrl.value, target == CheckState.Checked, CheckboxReason.Agent, req.source)
+                end
+            None then ctrl.setChecked(target, CheckboxReason.Agent, req.source)
+        end
+        if not ok then
+            return kit.agentCancelled()
+        end
+        st = match groupOpt with
+            Some(g) then
+                if ctrl.parent then
+                    g.peekParentState()
+                else if cbListHas(g.peekValues(), ctrl.value) then
+                    CheckState.Checked
+                else
+                    CheckState.Unchecked
+                end
+            None then ctrl.peekState()
+        end
+        return kit.agentOk(checkStateName(st))
+    end
+    kit.agentError("unknown checkbox action: {req.action}")
+end
+
+fn registerCheckboxAgent(
+    ctrl: CheckboxController,
+    groupOpt: Option<CheckboxGroupController>,
+)
+    effDis = ctrl.disabled.peek() or match groupOpt with
+        Some(g) then g.disabled.peek()
+        None then false
+    end
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "checkbox",
+        label: ctrl.label,
+        role: "checkbox",
+        sensitive: false,
+        disabled: effDis,
+        readState: do
+            st = match groupOpt with
+                Some(g) then
+                    if ctrl.parent then
+                        g.peekParentState()
+                    else if cbListHas(g.peekValues(), ctrl.value) then
+                        CheckState.Checked
+                    else
+                        CheckState.Unchecked
+                    end
+                None then ctrl.peekState()
+            end
+            isDis = ctrl.disabled.peek() or match groupOpt with
+                Some(g) then g.disabled.peek()
+                None then false
+            end
+            isRo = ctrl.readOnly.peek() or match groupOpt with
+                Some(g) then g.readOnly.peek()
+                None then false
+            end
+            [
+                "checked": checkStateAria(st),
+                "state": checkStateName(st),
+                "value": ctrl.value,
+                "disabled": if isDis then "true" else "false" end,
+                "readOnly": if isRo then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "toggle", description: "Toggle checkbox state", paramNames: [] },
+            kit.ActionSpec { name: "setChecked", description: "Set checkbox state (true/false/indeterminate)", paramNames: ["checked"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performCheckboxAction(ctrl, groupOpt, req)
+        end,
+    })
+end
+
+export type CheckboxProps<c> = {
+    id: String = ""
+    name: String = ""
+    value: String = "on"
+    defaultChecked: CheckState = CheckState.Unchecked
+    checked: Option<ui.Signal<CheckState>> = None
+    controlledChecked: Option<() -> CheckState> = None
+    onCheckedChange: Option<(CheckState, bt.ChangeDetails<String>) -> Unit> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    required: Bool = false
+    parent: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    controller: Option<CheckboxController> = None
+    children: () -> c ! e
+}
+
+export fn Root<c>(props: CheckboxProps<c>) -> c ! {Ui | e}
+    groupOpt = currentCheckboxGroup()
+    fieldOpt = if groupOpt.isNone() then field.currentField() else None end
+
+    effId = if props.id.len() > 0 then
+        props.id
+    else
+        match fieldOpt with
+            Some(fc) then fc.controlId
+            None then kit.nextKitId("checkbox")
+        end
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then fc.labelText
+            None then ""
+        end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then
+                existing.disabled.set(true)
+            end
+            if props.readOnly then
+                existing.readOnly.set(true)
+            end
+            if existing.label.len() == 0 and effLabel.len() > 0 then
+                existing.label = effLabel
+            end
+            existing
+        None then
+            checkboxController {
+                id: effId,
+                name: props.name,
+                value: props.value,
+                defaultChecked: props.defaultChecked,
+                checked: props.checked,
+                controlledChecked: props.controlledChecked,
+                onCheckedChange: props.onCheckedChange,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                required: props.required,
+                parent: props.parent,
+                label: effLabel,
+            }
+    end
+
+    match groupOpt with
+        Some(g) then
+            if not ctrl.parent then
+                g.registerChild(ctrl.value, ctrl.id, ctrl.disabled.peek())
+            end
+        None then ()
+    end
+
+    readCurState = do
+        match groupOpt with
+            Some(g) then
+                if ctrl.parent then
+                    g.parentState()
+                else if g.isValueChecked(ctrl.value) then
+                    CheckState.Checked
+                else
+                    CheckState.Unchecked
+                end
+            None then ctrl.checkState()
+        end
+    end
+
+    readIsDisabled = do
+        ctrl.disabled.get() or match groupOpt with
+            Some(g) then g.disabled.get()
+            None then match fieldOpt with
+                Some(fc) then fc.disabled.get()
+                None then false
+            end
+        end
+    end
+
+    toggleSelf = do |reason: CheckboxReason, source: bt.InputSource|
+        if ctrl.disabled.peek() or ctrl.readOnly.peek() then
+            false
+        else
+            match groupOpt with
+                Some(g) then
+                    if ctrl.parent then
+                        g.toggleParent(reason, source)
+                    else
+                        g.toggleValue(ctrl.value, reason, source)
+                    end
+                None then ctrl.toggle(reason, source)
+            end
+        end
+    end
+
+    buildAttrs = do
+        st = readCurState()
+        isDis = readIsDisabled()
+        isRo = ctrl.readOnly.get() or match groupOpt with
+            Some(g) then g.readOnly.get()
+            None then false
+        end
+        lblBy = match fieldOpt with
+            Some(fc) then if fc.hasLabel then fc.labelId else "" end
+            None then ""
+        end
+        descBy = match fieldOpt with
+            Some(fc) then fc.describedBy()
+            None then ""
+        end
+        controls = match groupOpt with
+            Some(g) then if ctrl.parent then g.childIds().join(" ") else "" end
+            None then ""
+        end
+        extra: List<(String, String)> = [("type", "button"), ("data-value", ctrl.value)]
+        if st == CheckState.Indeterminate then
+            extra = extra.push(("data-indeterminate", ""))
+        else if st == CheckState.Unchecked then
+            extra = extra.push(("data-unchecked", ""))
+        else
+            ()
+        end
+        if isRo then
+            extra = extra.push(("aria-readonly", "true"))
+            extra = extra.push(("data-readonly", ""))
+        end
+        isReq = ctrl.required.get() or match fieldOpt with
+            Some(fc) then fc.required.get()
+            None then false
+        end
+        if isReq then
+            extra = extra.push(("aria-required", "true"))
+        end
+        match fieldOpt with
+            Some(fc) then
+                if fc.isInvalid() then
+                    extra = extra.push(("aria-invalid", "true"))
+                end
+            None then ()
+        end
+        kit.PartAttrs {
+            tag: "button",
+            slot: "checkbox",
+            id: ctrl.id,
+            className: props.class,
+            role: "checkbox",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaControls: controls,
+            ariaChecked: checkStateAria(st),
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            checked: st == CheckState.Checked,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = toggleSelf(CheckboxReason.Click, bt.InputSource.Mouse)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not ev.ctrl and not ev.meta and not ev.alt and ev.key == " " then
+                ev.preventDefault()
+                toggleSelf(CheckboxReason.Keyboard, bt.InputSource.Keyboard)
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not (ctrl.disabled.peek() or match groupOpt with
+            Some(g) then g.disabled.peek()
+            None then false
+        end),
+        scopeId: match groupOpt with
+            Some(g) then g.id
+            None then ""
+        end,
+    }
+
+    pushCheckboxCtx(ActiveCheckboxCtx {
+        readState: readCurState,
+        isDisabled: readIsDisabled,
+    })
+    defer do
+        popCheckboxCtx()
+    end
+
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
+    )
+    if ctrl.label.len() == 0 and captured.get().len() > 0 then
+        ctrl.label = captured.get().trim()
+    end
+    registerCheckboxAgent(ctrl, groupOpt)
+    res
+end
+
+export type CheckboxIndicatorProps<c> = {
+    keepMounted: Bool = false
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Indicator<c>(props: CheckboxIndicatorProps<c>) ! {Ui | e}
+    ctxOpt = currentCheckboxCtx()
+    st = match ctxOpt with
+        Some(ctx) then
+            rd = ctx.readState
+            rd()
+        None then CheckState.Unchecked
+    end
+    shown = st == CheckState.Checked or st == CheckState.Indeterminate
+    if not shown and not props.keepMounted then
+        return ()
+    end
+    buildAttrs = do
+        curSt = match ctxOpt with
+            Some(ctx) then
+                rd = ctx.readState
+                rd()
+            None then CheckState.Unchecked
+        end
+        isDis = match ctxOpt with
+            Some(ctx) then
+                rd = ctx.isDisabled
+                rd()
+            None then false
+        end
+        extra: List<(String, String)> = []
+        if curSt == CheckState.Indeterminate then
+            extra = extra.push(("data-indeterminate", ""))
+        else if curSt == CheckState.Unchecked then
+            extra = extra.push(("data-unchecked", ""))
+        else
+            ()
+        end
+        kit.PartAttrs {
+            tag: "span",
+            slot: "checkbox-indicator",
+            className: props.class,
+            ariaHidden: true,
+            checked: curSt == CheckState.Checked,
+            disabled: isDis,
+            hidden: curSt == CheckState.Unchecked,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+fn performCheckboxGroupAction(
+    ctrl: CheckboxGroupController,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("checkbox group is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("checkbox group is readOnly")
+    end
+    if req.action == "selectAll" then
+        if not ctrl.setParentChecked(true, CheckboxReason.Agent, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.peekValues().join(","))
+    end
+    if req.action == "clear" then
+        if not ctrl.setParentChecked(false, CheckboxReason.Agent, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.peekValues().join(","))
+    end
+    if req.action == "setValues" then
+        if not ctrl.setValues(req.args, CheckboxReason.Agent, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.peekValues().join(","))
+    end
+    kit.agentError("unknown checkbox-group action: {req.action}")
+end
+
+fn registerCheckboxGroupAgent(ctrl: CheckboxGroupController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "checkbox-group",
+        label: ctrl.label,
+        role: "group",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            [
+                "value": ctrl.peekValues().join(","),
+                "parentState": checkStateName(ctrl.peekParentState()),
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "selectAll", description: "Check all enabled items", paramNames: [] },
+            kit.ActionSpec { name: "clear", description: "Uncheck all enabled items", paramNames: [] },
+            kit.ActionSpec { name: "setValues", description: "Set selected values", paramNames: ["values"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performCheckboxGroupAction(ctrl, req)
+        end,
+    })
+end
+
+export type CheckboxGroupProps<c> = {
+    id: String = ""
+    name: String = ""
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    allValues: List<String> = []
+    disabled: Bool = false
+    readOnly: Bool = false
+    required: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    ariaLabelledBy: String = ""
+    testId: String = ""
+    controller: Option<CheckboxGroupController> = None
+    children: (Handler<CheckboxGroupScope>) -> c ! e
+}
+
+export fn CheckboxGroup<c>(props: CheckboxGroupProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then fc.labelText
+            None then ""
+        end
+    end
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.disabled then
+                existing.disabled.set(true)
+            end
+            if existing.label.len() == 0 and effLabel.len() > 0 then
+                existing.label = effLabel
+            end
+            existing
+        None then
+            checkboxGroupController {
+                id: props.id,
+                name: props.name,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                allValues: props.allValues,
+                disabled: props.disabled or match fieldOpt with
+                    Some(fc) then fc.disabled.peek()
+                    None then false
+                end,
+                readOnly: props.readOnly,
+                required: props.required,
+                label: effLabel,
+            }
+    end
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or match fieldOpt with
+            Some(fc) then fc.disabled.get()
+            None then false
+        end
+        lblBy = if props.ariaLabelledBy.len() > 0 then
+            props.ariaLabelledBy
+        else
+            match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end
+        end
+        descBy = match fieldOpt with
+            Some(fc) then fc.describedBy()
+            None then ""
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "checkbox-group",
+            id: ctrl.id,
+            className: props.class,
+            role: "group",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaDisabled: isDis,
+            disabled: isDis,
+            testId: props.testId,
+        }
+    end
+    pushCheckboxGroup(ctrl)
+    defer do
+        popCheckboxGroup()
+    end
+    scopeH = CheckboxGroupScopeHandler(ctrl)
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerCheckboxGroupAgent(ctrl)
+    res
+end

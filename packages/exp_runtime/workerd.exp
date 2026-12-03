@@ -1,0 +1,1546 @@
+-- exp/runtime/workerd: Full Native Cloudflare Workers SDK with direct zero-overhead
+-- #extern(js) bindings (KV, R2, D1, Queues, Durable Objects + SQLite + Hibernatable WS,
+-- Service Bindings, Caches, Hyperdrive, RateLimiter, Workers AI, Analytics Engine),
+-- ordinary EXP `worker { fetch, scheduled, queue }` builder, `#workerd.env` compile-time
+-- wrangler.jsonc/wrangler.toml validator, and universal `exp/platform` handlers.
+
+import p = "exp/platform"
+import col = "web/collections"
+import bin = "web/binary"
+import net = "web/network"
+
+-- ============================================================================
+-- Compile-Time Wrangler Environment Validator Macro (`#workerd.env`)
+-- ============================================================================
+
+#macro(package: "./macros", entry: "workerd_env", kind: "attribute", targets: ["struct"], phases: ["validate"], caps: ["read_files"])
+export fn env(wrangler: String)
+end
+
+#macro(kind: "inert", targets: ["field"])
+export fn binding(name: String)
+end
+
+#extern(js, index_get: true, raw: true)
+export fn getBinding<t>(rawEnv: col.JsObject, name: String) -> t
+end
+
+-- ============================================================================
+-- Internal JS Helpers
+-- ============================================================================
+
+#extern(js, new: "Uint8Array", raw: true)
+fn rawBytesFromAb(ab: bin.ArrayBuffer) -> Bytes
+end
+
+#extern(js, new: "Response", raw: true, omit_undefined: true)
+fn rawNewResponseStr(body: String, init: Option<col.JsObject>) -> CfResponse
+end
+
+#extern(js, new: "Response", raw: true, omit_undefined: true)
+fn rawNewResponseBytes(body: Bytes, init: Option<col.JsObject>) -> CfResponse
+end
+
+#extern(js, new: "Response", raw: true, omit_undefined: true)
+fn rawNewResponseStream(body: bin.ReadableStream, init: Option<col.JsObject>) -> CfResponse
+end
+
+#extern(js, new: "Response", raw: true, null_none: true)
+fn rawNewResponseNull(body: Option<String>, init: col.JsObject) -> CfResponse
+end
+
+#extern(js, global: "Response.redirect", raw: true)
+fn rawResponseRedirect(url: String, status: Int) -> CfResponse
+end
+
+-- ============================================================================
+-- Standard Workers Request / Response / Headers / URL / CfProperties / Context
+-- ============================================================================
+
+#extern(js, type: "IncomingRequestCfProperties", extends: col.JsObject)
+export type CfProperties
+
+#extern(js, type: "CfHeaders", extends: net.Headers)
+export type CfHeaders
+
+#extern(js, type: "CfURL", extends: net.URL)
+export type CfURL
+
+#extern(js, type: "CfRequest", extends: net.Request)
+export type CfRequest
+
+#extern(js, type: "CfResponse", extends: net.Response)
+export type CfResponse
+
+#extern(js, type: "ExecutionContext", extends: col.JsObject)
+export type ExecutionContext
+
+#extern(js, type: "ScheduledController", extends: col.JsObject)
+export type ScheduledController
+
+-- CfProperties getters
+#extern(js, get: "colo", raw: true)
+export fn CfProperties.colo(self) -> String
+end
+
+#extern(js, get: "country", raw: true, null_none: true)
+export fn CfProperties.country(self) -> Option<String>
+end
+
+#extern(js, get: "asn", raw: true, null_none: true)
+export fn CfProperties.asn(self) -> Option<Int>
+end
+
+#extern(js, get: "asOrganization", raw: true, null_none: true)
+export fn CfProperties.asOrganization(self) -> Option<String>
+end
+
+#extern(js, get: "city", raw: true, null_none: true)
+export fn CfProperties.city(self) -> Option<String>
+end
+
+#extern(js, get: "continent", raw: true, null_none: true)
+export fn CfProperties.continent(self) -> Option<String>
+end
+
+#extern(js, get: "latitude", raw: true, null_none: true)
+export fn CfProperties.latitude(self) -> Option<String>
+end
+
+#extern(js, get: "longitude", raw: true, null_none: true)
+export fn CfProperties.longitude(self) -> Option<String>
+end
+
+#extern(js, get: "postalCode", raw: true, null_none: true)
+export fn CfProperties.postalCode(self) -> Option<String>
+end
+
+#extern(js, get: "region", raw: true, null_none: true)
+export fn CfProperties.region(self) -> Option<String>
+end
+
+#extern(js, get: "regionCode", raw: true, null_none: true)
+export fn CfProperties.regionCode(self) -> Option<String>
+end
+
+#extern(js, get: "timezone", raw: true, null_none: true)
+export fn CfProperties.timezone(self) -> Option<String>
+end
+
+#extern(js, get: "tlsVersion", raw: true)
+export fn CfProperties.tlsVersion(self) -> String
+end
+
+#extern(js, get: "tlsCipher", raw: true)
+export fn CfProperties.tlsCipher(self) -> String
+end
+
+#extern(js, get: "httpProtocol", raw: true)
+export fn CfProperties.httpProtocol(self) -> String
+end
+
+#extern(js, get: "clientTcpRtt", raw: true, null_none: true)
+export fn CfProperties.clientTcpRtt(self) -> Option<Int>
+end
+
+-- CfHeaders
+#extern(js, new: "Headers", raw: true)
+export fn newCfHeaders() -> CfHeaders
+end
+
+#extern(js, method: "get", raw: true, null_none: true)
+export fn CfHeaders.get(self, name: String) -> Option<String>
+end
+
+#extern(js, method: "set", raw: true)
+export fn CfHeaders.set(self, name: String, value: String)
+end
+
+#extern(js, method: "append", raw: true)
+export fn CfHeaders.append(self, name: String, value: String)
+end
+
+#extern(js, method: "delete", raw: true)
+export fn CfHeaders.delete(self, name: String)
+end
+
+#extern(js, method: "has", raw: true)
+export fn CfHeaders.has(self, name: String) -> Bool
+end
+
+#extern(js, method: "forEach", raw: true)
+export fn CfHeaders.forEach(self, cb: (String, String) -> Unit)
+end
+
+-- CfURL
+#extern(js, new: "URL", raw: true)
+export fn newCfURL(url: String) -> CfURL
+end
+
+#extern(js, get: "href", raw: true)
+export fn CfURL.href(self) -> String
+end
+
+#extern(js, get: "origin", raw: true)
+export fn CfURL.origin(self) -> String
+end
+
+#extern(js, get: "protocol", raw: true)
+export fn CfURL.protocol(self) -> String
+end
+
+#extern(js, get: "hostname", raw: true)
+export fn CfURL.hostname(self) -> String
+end
+
+#extern(js, get: "port", raw: true)
+export fn CfURL.port(self) -> String
+end
+
+#extern(js, get: "pathname", raw: true)
+export fn CfURL.pathname(self) -> String
+end
+
+#extern(js, get: "search", raw: true)
+export fn CfURL.search(self) -> String
+end
+
+#extern(js, get: "hash", raw: true)
+export fn CfURL.hash(self) -> String
+end
+
+#extern(js, get: "searchParams", raw: true)
+export fn CfURL.searchParams(self) -> net.URLSearchParams
+end
+
+-- CfRequest
+#extern(js, new: "Request", raw: true, omit_undefined: true)
+export fn newCfRequest(url: String, init: Option<col.JsObject>) -> CfRequest
+end
+
+#extern(js, get: "cf", raw: true, null_none: true)
+export fn CfRequest.cf(self) -> Option<CfProperties>
+end
+
+#extern(js, get: "url", raw: true)
+export fn CfRequest.url(self) -> String
+end
+
+#extern(js, get: "method", raw: true)
+export fn CfRequest.method(self) -> String
+end
+
+#extern(js, get: "headers", raw: true)
+export fn CfRequest.headers(self) -> CfHeaders
+end
+
+#extern(js, get: "signal", raw: true)
+export fn CfRequest.signal(self) -> AbortSignal
+end
+
+#extern(js, get: "body", raw: true, null_none: true)
+export fn CfRequest.body(self) -> Option<bin.ReadableStream>
+end
+
+#extern(js, method: "text", raw: true, async: true)
+export fn CfRequest.text(self) -> String ! {Async}
+end
+
+#extern(js, method: "json", raw: true, async: true)
+export fn CfRequest.json(self) -> col.JsAny ! {Async}
+end
+
+#extern(js, method: "arrayBuffer", raw: true, async: true)
+export fn CfRequest.arrayBuffer(self) -> bin.ArrayBuffer ! {Async}
+end
+
+export fn CfRequest.bytes(self) -> Bytes ! {Async}
+    rawBytesFromAb(self.arrayBuffer())
+end
+
+#extern(js, method: "clone", raw: true)
+export fn CfRequest.clone(self) -> CfRequest
+end
+
+-- CfResponse
+#extern(js, get: "status", raw: true, range: "u32")
+export fn CfResponse.status(self) -> Int
+end
+
+#extern(js, get: "statusText", raw: true)
+export fn CfResponse.statusText(self) -> String
+end
+
+#extern(js, get: "ok", raw: true)
+export fn CfResponse.ok(self) -> Bool
+end
+
+#extern(js, get: "headers", raw: true)
+export fn CfResponse.headers(self) -> CfHeaders
+end
+
+#extern(js, get: "body", raw: true, null_none: true)
+export fn CfResponse.body(self) -> Option<bin.ReadableStream>
+end
+
+#extern(js, get: "webSocket", raw: true, null_none: true)
+export fn CfResponse.webSocket(self) -> Option<CfWebSocket>
+end
+
+#extern(js, method: "text", raw: true, async: true)
+export fn CfResponse.text(self) -> String ! {Async}
+end
+
+#extern(js, method: "json", raw: true, async: true)
+export fn CfResponse.json(self) -> col.JsAny ! {Async}
+end
+
+#extern(js, method: "arrayBuffer", raw: true, async: true)
+export fn CfResponse.arrayBuffer(self) -> bin.ArrayBuffer ! {Async}
+end
+
+export fn CfResponse.bytes(self) -> Bytes ! {Async}
+    rawBytesFromAb(self.arrayBuffer())
+end
+
+#extern(js, method: "clone", raw: true)
+export fn CfResponse.clone(self) -> CfResponse
+end
+
+-- Ergonomic Workers Response Builders
+export fn newResponse(body: String, status: Int, headers: Option<col.JsObject>) -> CfResponse
+    init = col.newJsObject()
+    init.setProp("status", status)
+    match headers with
+        Some(h) then init.setProp("headers", h)
+        None then ()
+    end
+    rawNewResponseStr(body, Some(init))
+end
+
+export fn newResponseBytes(body: Bytes, status: Int, headers: Option<col.JsObject>) -> CfResponse
+    init = col.newJsObject()
+    init.setProp("status", status)
+    match headers with
+        Some(h) then init.setProp("headers", h)
+        None then ()
+    end
+    rawNewResponseBytes(body, Some(init))
+end
+
+export fn newResponseStream(
+    body: bin.ReadableStream,
+    status: Int,
+    headers: Option<col.JsObject>,
+) -> CfResponse
+    init = col.newJsObject()
+    init.setProp("status", status)
+    match headers with
+        Some(h) then init.setProp("headers", h)
+        None then ()
+    end
+    rawNewResponseStream(body, Some(init))
+end
+
+export fn textResponse(body: String) -> CfResponse
+    hdrs = col.newJsObject()
+    hdrs.setProp("content-type", "text/plain; charset=utf-8")
+    newResponse(body, 200, Some(hdrs))
+end
+
+export fn textResponseStatus(status: Int, body: String) -> CfResponse
+    hdrs = col.newJsObject()
+    hdrs.setProp("content-type", "text/plain; charset=utf-8")
+    newResponse(body, status, Some(hdrs))
+end
+
+export fn jsonResponse(jsonBody: String) -> CfResponse
+    hdrs = col.newJsObject()
+    hdrs.setProp("content-type", "application/json; charset=utf-8")
+    newResponse(jsonBody, 200, Some(hdrs))
+end
+
+export fn jsonResponseStatus(status: Int, jsonBody: String) -> CfResponse
+    hdrs = col.newJsObject()
+    hdrs.setProp("content-type", "application/json; charset=utf-8")
+    newResponse(jsonBody, status, Some(hdrs))
+end
+
+export fn htmlResponse(htmlBody: String) -> CfResponse
+    hdrs = col.newJsObject()
+    hdrs.setProp("content-type", "text/html; charset=utf-8")
+    newResponse(htmlBody, 200, Some(hdrs))
+end
+
+export fn emptyResponse(status: Int) -> CfResponse
+    init = col.newJsObject()
+    init.setProp("status", status)
+    rawNewResponseNull(None, init)
+end
+
+export fn redirectResponse(url: String, status: Int) -> CfResponse
+    rawResponseRedirect(url, status)
+end
+
+export fn newWebSocketResponse(client: CfWebSocket) -> CfResponse
+    init = col.newJsObject()
+    init.setProp("status", 101)
+    init.setProp("webSocket", client)
+    rawNewResponseNull(None, init)
+end
+
+-- ExecutionContext & ScheduledController
+#extern(js, method: "waitUntil", raw: true)
+export fn ExecutionContext.waitUntil(self, promise: col.JsAny)
+end
+
+#extern(js, method: "passThroughOnException", raw: true)
+export fn ExecutionContext.passThroughOnException(self)
+end
+
+#extern(js, get: "cron", raw: true)
+export fn ScheduledController.cron(self) -> String
+end
+
+#extern(js, get: "scheduledTime", raw: true)
+export fn ScheduledController.scheduledTime(self) -> Int
+end
+
+#extern(js, method: "noRetry", raw: true)
+export fn ScheduledController.noRetry(self)
+end
+
+-- ============================================================================
+-- Workers KV (`KVNamespace` / `KV`)
+-- ============================================================================
+
+#extern(js, type: "KVNamespace", extends: col.JsObject)
+export type KVNamespace
+
+export type KV = KVNamespace
+
+#extern(js, type: "KVNamespaceGetWithMetadataResult", extends: col.JsObject)
+export type KVValueWithMetadata
+
+#extern(js, type: "KVNamespaceListResult", extends: col.JsObject)
+export type KVListResult
+
+#extern(js, type: "KVNamespaceListKey", extends: col.JsObject)
+export type KVListKey
+
+export struct KVPutOptions
+    expirationTtl: Option<Int> = None
+    expiration: Option<Int> = None
+    metadata: Option<col.JsAny> = None
+end
+
+export struct KVListOptions
+    prefix: Option<String> = None
+    limit: Option<Int> = None
+    cursor: Option<String> = None
+end
+
+#extern(js, method: "get", raw: true, async: true, null_none: true)
+export fn KVNamespace.get(self, key: String) -> Option<String> ! {Async}
+end
+
+#extern(js, method: "get", raw: true, async: true, null_none: true)
+fn rawKvGetTyped(kv: KVNamespace, key: String, format: String) -> Option<col.JsAny> ! {Async}
+end
+
+#extern(js, method: "get", raw: true, async: true, null_none: true)
+fn rawKvGetAb(kv: KVNamespace, key: String, format: String) -> Option<bin.ArrayBuffer> ! {Async}
+end
+
+export fn KVNamespace.getJson(self, key: String) -> Option<col.JsAny> ! {Async}
+    rawKvGetTyped(self, key, "json")
+end
+
+export fn KVNamespace.getBytes(self, key: String) -> Option<Bytes> ! {Async}
+    match rawKvGetAb(self, key, "arrayBuffer") with
+        Some(ab) then Some(rawBytesFromAb(ab))
+        None then None
+    end
+end
+
+#extern(js, method: "getWithMetadata", raw: true, async: true, omit_undefined: true)
+export fn KVNamespace.getWithMetadata(
+    self,
+    key: String,
+    format: Option<String>,
+) -> KVValueWithMetadata ! {Async}
+end
+
+#extern(js, get: "value", raw: true, null_none: true)
+export fn KVValueWithMetadata.value(self) -> Option<col.JsAny>
+end
+
+#extern(js, get: "metadata", raw: true, null_none: true)
+export fn KVValueWithMetadata.metadata(self) -> Option<col.JsAny>
+end
+
+#extern(js, get: "cacheStatus", raw: true, null_none: true)
+export fn KVValueWithMetadata.cacheStatus(self) -> Option<String>
+end
+
+#extern(js, method: "put", raw: true, async: true)
+export fn KVNamespace.put(self, key: String, value: String) -> Unit ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true)
+export fn KVNamespace.putBytes(self, key: String, value: Bytes) -> Unit ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true)
+fn rawKvPutOpts(kv: KVNamespace, key: String, value: String, opts: col.JsObject) -> Unit ! {Async}
+end
+
+export fn KVNamespace.putWithOpts(
+    self,
+    key: String,
+    value: String,
+    opts: KVPutOptions,
+) -> Unit ! {Async}
+    jo = col.newJsObject()
+    match opts.expirationTtl with
+        Some(ttl) then jo.setProp("expirationTtl", ttl)
+        None then ()
+    end
+    match opts.expiration with
+        Some(exp) then jo.setProp("expiration", exp)
+        None then ()
+    end
+    match opts.metadata with
+        Some(m) then jo.setProp("metadata", m)
+        None then ()
+    end
+    rawKvPutOpts(self, key, value, jo)
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn KVNamespace.delete(self, key: String) -> Unit ! {Async}
+end
+
+#extern(js, method: "list", raw: true, async: true)
+export fn KVNamespace.list(self) -> KVListResult ! {Async}
+end
+
+#extern(js, method: "list", raw: true, async: true)
+fn rawKvListOpts(kv: KVNamespace, opts: col.JsObject) -> KVListResult ! {Async}
+end
+
+export fn KVNamespace.listWithOpts(self, opts: KVListOptions) -> KVListResult ! {Async}
+    jo = col.newJsObject()
+    match opts.prefix with
+        Some(pf) then jo.setProp("prefix", pf)
+        None then ()
+    end
+    match opts.limit with
+        Some(lim) then jo.setProp("limit", lim)
+        None then ()
+    end
+    match opts.cursor with
+        Some(cur) then jo.setProp("cursor", cur)
+        None then ()
+    end
+    rawKvListOpts(self, jo)
+end
+
+#extern(js, get: "keys", raw: true)
+export fn KVListResult.keys(self) -> col.MutArray<KVListKey>
+end
+
+#extern(js, get: "list_complete", raw: true)
+export fn KVListResult.listComplete(self) -> Bool
+end
+
+#extern(js, get: "cursor", raw: true, null_none: true)
+export fn KVListResult.cursor(self) -> Option<String>
+end
+
+#extern(js, get: "name", raw: true)
+export fn KVListKey.name(self) -> String
+end
+
+#extern(js, get: "expiration", raw: true, null_none: true)
+export fn KVListKey.expiration(self) -> Option<Int>
+end
+
+#extern(js, get: "metadata", raw: true, null_none: true)
+export fn KVListKey.metadata(self) -> Option<col.JsAny>
+end
+
+-- ============================================================================
+-- Cloudflare R2 Object Storage (`R2Bucket` / `R2`, `R2Object`, `R2ObjectBody`)
+-- ============================================================================
+
+#extern(js, type: "R2Bucket", extends: col.JsObject)
+export type R2Bucket
+
+export type R2 = R2Bucket
+
+#extern(js, type: "R2Object", extends: col.JsObject)
+export type R2Object
+
+#extern(js, type: "R2ObjectBody", extends: R2Object)
+export type R2ObjectBody
+
+#extern(js, type: "R2Objects", extends: col.JsObject)
+export type R2Objects
+
+#extern(js, type: "R2MultipartUpload", extends: col.JsObject)
+export type R2MultipartUpload
+
+#extern(js, type: "R2UploadedPart", extends: col.JsObject)
+export type R2UploadedPart
+
+export struct R2PutOptions
+    httpMetadata: Option<col.JsObject> = None
+    customMetadata: Option<col.JsObject> = None
+    onlyIf: Option<col.JsObject> = None
+    storageClass: Option<String> = None
+end
+
+fn buildR2PutJsOpts(opts: R2PutOptions) -> col.JsObject
+    jo = col.newJsObject()
+    match opts.httpMetadata with
+        Some(hm) then jo.setProp("httpMetadata", hm)
+        None then ()
+    end
+    match opts.customMetadata with
+        Some(cm) then jo.setProp("customMetadata", cm)
+        None then ()
+    end
+    match opts.onlyIf with
+        Some(cond) then jo.setProp("onlyIf", cond)
+        None then ()
+    end
+    match opts.storageClass with
+        Some(sc) then jo.setProp("storageClass", sc)
+        None then ()
+    end
+    jo
+end
+
+#extern(js, method: "get", raw: true, async: true, null_none: true)
+export fn R2Bucket.get(self, key: String) -> Option<R2ObjectBody> ! {Async}
+end
+
+#extern(js, method: "get", raw: true, async: true, null_none: true)
+export fn R2Bucket.getWithOpts(
+    self,
+    key: String,
+    opts: col.JsObject,
+) -> Option<R2ObjectBody> ! {Async}
+end
+
+#extern(js, method: "head", raw: true, async: true, null_none: true)
+export fn R2Bucket.head(self, key: String) -> Option<R2Object> ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true, null_none: true)
+export fn R2Bucket.put(self, key: String, value: String) -> Option<R2Object> ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true, null_none: true)
+export fn R2Bucket.putBytes(self, key: String, value: Bytes) -> Option<R2Object> ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true, null_none: true)
+export fn R2Bucket.putStream(
+    self,
+    key: String,
+    value: bin.ReadableStream,
+) -> Option<R2Object> ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true, null_none: true)
+fn rawR2PutStrOpts(
+    b: R2Bucket,
+    key: String,
+    value: String,
+    opts: col.JsObject,
+) -> Option<R2Object> ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true, null_none: true)
+fn rawR2PutBytesOpts(
+    b: R2Bucket,
+    key: String,
+    value: Bytes,
+    opts: col.JsObject,
+) -> Option<R2Object> ! {Async}
+end
+
+export fn R2Bucket.putWithOpts(
+    self,
+    key: String,
+    value: String,
+    opts: R2PutOptions,
+) -> Option<R2Object> ! {Async}
+    rawR2PutStrOpts(self, key, value, buildR2PutJsOpts(opts))
+end
+
+export fn R2Bucket.putBytesWithOpts(
+    self,
+    key: String,
+    value: Bytes,
+    opts: R2PutOptions,
+) -> Option<R2Object> ! {Async}
+    rawR2PutBytesOpts(self, key, value, buildR2PutJsOpts(opts))
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn R2Bucket.delete(self, key: String) -> Unit ! {Async}
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn R2Bucket.deleteMany(self, keys: List<String>) -> Unit ! {Async}
+end
+
+#extern(js, method: "list", raw: true, async: true)
+export fn R2Bucket.list(self) -> R2Objects ! {Async}
+end
+
+#extern(js, method: "list", raw: true, async: true)
+export fn R2Bucket.listWithOpts(self, opts: col.JsObject) -> R2Objects ! {Async}
+end
+
+#extern(js, method: "createMultipartUpload", raw: true, async: true, omit_undefined: true)
+export fn R2Bucket.createMultipartUpload(
+    self,
+    key: String,
+    opts: Option<col.JsObject>,
+) -> R2MultipartUpload ! {Async}
+end
+
+#extern(js, method: "resumeMultipartUpload", raw: true)
+export fn R2Bucket.resumeMultipartUpload(self, key: String, uploadId: String) -> R2MultipartUpload
+end
+
+-- R2Object & R2ObjectBody
+#extern(js, get: "key", raw: true)
+export fn R2Object.key(self) -> String
+end
+
+#extern(js, get: "version", raw: true)
+export fn R2Object.version(self) -> String
+end
+
+#extern(js, get: "size", raw: true)
+export fn R2Object.size(self) -> Int
+end
+
+#extern(js, get: "etag", raw: true)
+export fn R2Object.etag(self) -> String
+end
+
+#extern(js, get: "httpEtag", raw: true)
+export fn R2Object.httpEtag(self) -> String
+end
+
+#extern(js, get: "uploaded", raw: true)
+export fn R2Object.uploaded(self) -> col.Date
+end
+
+#extern(js, get: "httpMetadata", raw: true, null_none: true)
+export fn R2Object.httpMetadata(self) -> Option<col.JsObject>
+end
+
+#extern(js, get: "customMetadata", raw: true, null_none: true)
+export fn R2Object.customMetadata(self) -> Option<col.JsObject>
+end
+
+#extern(js, method: "writeHttpMetadata", raw: true)
+export fn R2Object.writeHttpMetadata(self, headers: CfHeaders)
+end
+
+#extern(js, get: "body", raw: true)
+export fn R2ObjectBody.body(self) -> bin.ReadableStream
+end
+
+#extern(js, get: "bodyUsed", raw: true)
+export fn R2ObjectBody.bodyUsed(self) -> Bool
+end
+
+#extern(js, method: "arrayBuffer", raw: true, async: true)
+export fn R2ObjectBody.arrayBuffer(self) -> bin.ArrayBuffer ! {Async}
+end
+
+export fn R2ObjectBody.bytes(self) -> Bytes ! {Async}
+    rawBytesFromAb(self.arrayBuffer())
+end
+
+#extern(js, method: "text", raw: true, async: true)
+export fn R2ObjectBody.text(self) -> String ! {Async}
+end
+
+#extern(js, method: "json", raw: true, async: true)
+export fn R2ObjectBody.json(self) -> col.JsAny ! {Async}
+end
+
+-- R2Objects & R2MultipartUpload
+#extern(js, get: "objects", raw: true)
+export fn R2Objects.objects(self) -> col.MutArray<R2Object>
+end
+
+#extern(js, get: "truncated", raw: true)
+export fn R2Objects.truncated(self) -> Bool
+end
+
+#extern(js, get: "cursor", raw: true, null_none: true)
+export fn R2Objects.cursor(self) -> Option<String>
+end
+
+#extern(js, get: "delimitedPrefixes", raw: true)
+export fn R2Objects.delimitedPrefixes(self) -> col.MutArray<String>
+end
+
+#extern(js, get: "key", raw: true)
+export fn R2MultipartUpload.key(self) -> String
+end
+
+#extern(js, get: "uploadId", raw: true)
+export fn R2MultipartUpload.uploadId(self) -> String
+end
+
+#extern(js, method: "uploadPart", raw: true, async: true)
+export fn R2MultipartUpload.uploadPart(
+    self,
+    partNumber: Int,
+    value: Bytes,
+) -> R2UploadedPart ! {Async}
+end
+
+#extern(js, method: "abort", raw: true, async: true)
+export fn R2MultipartUpload.abort(self) -> Unit ! {Async}
+end
+
+#extern(js, method: "complete", raw: true, async: true)
+export fn R2MultipartUpload.complete(self, parts: List<R2UploadedPart>) -> R2Object ! {Async}
+end
+
+-- ============================================================================
+-- Cloudflare D1 SQLite Database (`D1Database` / `D1`)
+-- ============================================================================
+
+#extern(js, type: "D1Database", extends: col.JsObject)
+export type D1Database
+
+export type D1 = D1Database
+
+#extern(js, type: "D1PreparedStatement", extends: col.JsObject)
+export type D1PreparedStatement
+
+#extern(js, type: "D1Result", extends: col.JsObject)
+export type D1Result
+
+#extern(js, type: "D1ExecResult", extends: col.JsObject)
+export type D1ExecResult
+
+#extern(js, type: "D1Meta", extends: col.JsObject)
+export type D1Meta
+
+#extern(js, method: "prepare", raw: true)
+export fn D1Database.prepare(self, query: String) -> D1PreparedStatement
+end
+
+#extern(js, method: "batch", raw: true, async: true)
+export fn D1Database.batch(
+    self,
+    stmts: List<D1PreparedStatement>,
+) -> col.MutArray<D1Result> ! {Async}
+end
+
+#extern(js, method: "exec", raw: true, async: true)
+export fn D1Database.exec(self, query: String) -> D1ExecResult ! {Async}
+end
+
+#extern(js, method: "dump", raw: true, async: true)
+export fn D1Database.dump(self) -> bin.ArrayBuffer ! {Async}
+end
+
+#extern(js, method: "bind", raw: true, variadic: true)
+export fn D1PreparedStatement.bind(self, values: List<col.JsAny>) -> D1PreparedStatement
+end
+
+#extern(js, method: "bind", raw: true)
+export fn D1PreparedStatement.bind1(self, v1: col.JsAny) -> D1PreparedStatement
+end
+
+#extern(js, method: "bind", raw: true)
+export fn D1PreparedStatement.bind2(self, v1: col.JsAny, v2: col.JsAny) -> D1PreparedStatement
+end
+
+#extern(js, method: "bind", raw: true)
+export fn D1PreparedStatement.bind3(
+    self,
+    v1: col.JsAny,
+    v2: col.JsAny,
+    v3: col.JsAny,
+) -> D1PreparedStatement
+end
+
+#extern(js, method: "bind", raw: true)
+export fn D1PreparedStatement.bind4(
+    self,
+    v1: col.JsAny,
+    v2: col.JsAny,
+    v3: col.JsAny,
+    v4: col.JsAny,
+) -> D1PreparedStatement
+end
+
+#extern(js, method: "first", raw: true, async: true, null_none: true)
+export fn D1PreparedStatement.first(self) -> Option<col.JsObject> ! {Async}
+end
+
+#extern(js, method: "first", raw: true, async: true, null_none: true)
+export fn D1PreparedStatement.firstCol(self, colName: String) -> Option<col.JsAny> ! {Async}
+end
+
+#extern(js, method: "all", raw: true, async: true)
+export fn D1PreparedStatement.all(self) -> D1Result ! {Async}
+end
+
+#extern(js, method: "run", raw: true, async: true)
+export fn D1PreparedStatement.run(self) -> D1Result ! {Async}
+end
+
+#extern(js, method: "raw", raw: true, async: true)
+export fn D1PreparedStatement.raw(self) -> col.MutArray<col.MutArray<col.JsAny>> ! {Async}
+end
+
+#extern(js, get: "results", raw: true)
+export fn D1Result.results(self) -> col.MutArray<col.JsObject>
+end
+
+#extern(js, get: "success", raw: true)
+export fn D1Result.success(self) -> Bool
+end
+
+#extern(js, get: "meta", raw: true)
+export fn D1Result.meta(self) -> D1Meta
+end
+
+#extern(js, get: "error", raw: true, null_none: true)
+export fn D1Result.error(self) -> Option<String>
+end
+
+#extern(js, get: "duration", raw: true)
+export fn D1Meta.duration(self) -> Float
+end
+
+#extern(js, get: "changes", raw: true, range: "i32")
+export fn D1Meta.changes(self) -> Int
+end
+
+#extern(js, get: "last_row_id", raw: true)
+export fn D1Meta.lastRowId(self) -> Int
+end
+
+#extern(js, get: "rows_read", raw: true)
+export fn D1Meta.rowsRead(self) -> Int
+end
+
+#extern(js, get: "rows_written", raw: true)
+export fn D1Meta.rowsWritten(self) -> Int
+end
+
+#extern(js, get: "changed_db", raw: true)
+export fn D1Meta.changedDb(self) -> Bool
+end
+
+#extern(js, get: "size_after", raw: true)
+export fn D1Meta.sizeAfter(self) -> Int
+end
+
+#extern(js, get: "count", raw: true, range: "u32")
+export fn D1ExecResult.count(self) -> Int
+end
+
+#extern(js, get: "duration", raw: true)
+export fn D1ExecResult.duration(self) -> Float
+end
+
+-- ============================================================================
+-- Cloudflare Queues (`Queue<t>`, `MessageBatch<t>`, `QueueMessage<t>`)
+-- ============================================================================
+
+#extern(js, type: "Queue", extends: col.JsObject)
+export type Queue<t>
+
+#extern(js, type: "MessageBatch", extends: col.JsObject)
+export type MessageBatch<t>
+
+#extern(js, type: "Message", extends: col.JsObject)
+export type QueueMessage<t>
+
+#extern(js, method: "send", raw: true, async: true)
+export fn Queue.send<t>(self, message: t) -> Unit ! {Async}
+end
+
+#extern(js, method: "send", raw: true, async: true)
+export fn Queue.sendWithOpts<t>(self, message: t, opts: col.JsObject) -> Unit ! {Async}
+end
+
+#extern(js, method: "sendBatch", raw: true, async: true)
+export fn Queue.sendBatch<t>(self, messages: List<col.JsObject>) -> Unit ! {Async}
+end
+
+#extern(js, get: "queue", raw: true)
+export fn MessageBatch.queue<t>(self) -> String
+end
+
+#extern(js, get: "messages", raw: true)
+export fn MessageBatch.messages<t>(self) -> col.MutArray<QueueMessage<t>>
+end
+
+#extern(js, method: "ackAll", raw: true)
+export fn MessageBatch.ackAll<t>(self)
+end
+
+#extern(js, method: "retryAll", raw: true)
+export fn MessageBatch.retryAll<t>(self)
+end
+
+#extern(js, method: "retryAll", raw: true)
+fn rawBatchRetryAllOpts<t>(b: MessageBatch<t>, opts: col.JsObject)
+end
+
+export fn MessageBatch.retryAllWithDelay<t>(self, delaySeconds: Int)
+    jo = col.newJsObject()
+    jo.setProp("delaySeconds", delaySeconds)
+    rawBatchRetryAllOpts(self, jo)
+end
+
+#extern(js, get: "id", raw: true)
+export fn QueueMessage.id<t>(self) -> String
+end
+
+#extern(js, get: "timestamp", raw: true)
+export fn QueueMessage.timestamp<t>(self) -> col.Date
+end
+
+#extern(js, get: "body", raw: true)
+export fn QueueMessage.body<t>(self) -> t
+end
+
+#extern(js, get: "attempts", raw: true, range: "u32")
+export fn QueueMessage.attempts<t>(self) -> Int
+end
+
+#extern(js, method: "ack", raw: true)
+export fn QueueMessage.ack<t>(self)
+end
+
+#extern(js, method: "retry", raw: true)
+export fn QueueMessage.retry<t>(self)
+end
+
+#extern(js, method: "retry", raw: true)
+fn rawMsgRetryOpts<t>(msg: QueueMessage<t>, opts: col.JsObject)
+end
+
+export fn QueueMessage.retryWithDelay<t>(self, delaySeconds: Int)
+    jo = col.newJsObject()
+    jo.setProp("delaySeconds", delaySeconds)
+    rawMsgRetryOpts(self, jo)
+end
+
+-- ============================================================================
+-- Cloudflare Durable Objects + SQLite Storage + Hibernatable WebSockets
+-- ============================================================================
+
+#extern(js, type: "DurableObjectNamespace", extends: col.JsObject)
+export type DurableObjectNamespace
+
+export type DO = DurableObjectNamespace
+
+#extern(js, type: "DurableObjectId", extends: col.JsObject)
+export type DurableObjectId
+
+#extern(js, type: "DurableObjectStub", extends: col.JsObject)
+export type DurableObjectStub
+
+#extern(js, type: "DurableObjectState", extends: col.JsObject)
+export type DurableObjectState
+
+#extern(js, type: "DurableObjectStorage", extends: col.JsObject)
+export type DurableObjectStorage
+
+#extern(js, type: "SqlStorage", extends: col.JsObject)
+export type SqlStorage
+
+#extern(js, type: "SqlStorageCursor", extends: col.JsObject)
+export type SqlStorageCursor
+
+#extern(js, type: "WebSocketPair", extends: col.JsObject)
+export type WebSocketPair
+
+#extern(js, type: "CfWebSocket", extends: col.JsObject)
+export type CfWebSocket
+
+#extern(js, type: "WebSocketRequestResponsePair", extends: col.JsObject)
+export type WebSocketRequestResponsePair
+
+-- DurableObjectNamespace
+#extern(js, method: "idFromName", raw: true)
+export fn DurableObjectNamespace.idFromName(self, name: String) -> DurableObjectId
+end
+
+#extern(js, method: "idFromString", raw: true)
+export fn DurableObjectNamespace.idFromString(self, hexId: String) -> DurableObjectId
+end
+
+#extern(js, method: "newUniqueId", raw: true, omit_undefined: true)
+export fn DurableObjectNamespace.newUniqueId(self, opts: Option<col.JsObject>) -> DurableObjectId
+end
+
+#extern(js, method: "get", raw: true)
+export fn DurableObjectNamespace.get(self, id: DurableObjectId) -> DurableObjectStub
+end
+
+#extern(js, method: "getByName", raw: true)
+export fn DurableObjectNamespace.getByName(self, name: String) -> DurableObjectStub
+end
+
+#extern(js, method: "jurisdiction", raw: true)
+export fn DurableObjectNamespace.jurisdiction(self, region: String) -> DurableObjectNamespace
+end
+
+-- DurableObjectId
+#extern(js, method: "toString", raw: true)
+export fn DurableObjectId.toString(self) -> String
+end
+
+#extern(js, method: "equals", raw: true)
+export fn DurableObjectId.equals(self, other: DurableObjectId) -> Bool
+end
+
+#extern(js, get: "name", raw: true, null_none: true)
+export fn DurableObjectId.name(self) -> Option<String>
+end
+
+-- DurableObjectStub
+#extern(js, get: "id", raw: true)
+export fn DurableObjectStub.id(self) -> DurableObjectId
+end
+
+#extern(js, get: "name", raw: true, null_none: true)
+export fn DurableObjectStub.name(self) -> Option<String>
+end
+
+#extern(js, method: "fetch", raw: true, async: true)
+export fn DurableObjectStub.fetch(self, req: CfRequest) -> CfResponse ! {Async}
+end
+
+#extern(js, method: "fetch", raw: true, async: true, omit_undefined: true)
+export fn DurableObjectStub.fetchUrl(
+    self,
+    url: String,
+    init: Option<col.JsObject>,
+) -> CfResponse ! {Async}
+end
+
+-- DurableObjectState
+#extern(js, get: "id", raw: true)
+export fn DurableObjectState.id(self) -> DurableObjectId
+end
+
+#extern(js, get: "storage", raw: true)
+export fn DurableObjectState.storage(self) -> DurableObjectStorage
+end
+
+#extern(js, method: "blockConcurrencyWhile", raw: true, async: true)
+export fn DurableObjectState.blockConcurrencyWhile<a>(self, cb: () -> col.Promise<a>) -> a ! {Async}
+end
+
+#extern(js, method: "waitUntil", raw: true)
+export fn DurableObjectState.waitUntil(self, promise: col.JsAny)
+end
+
+#extern(js, method: "acceptWebSocket", raw: true)
+export fn DurableObjectState.acceptWebSocket(self, ws: CfWebSocket)
+end
+
+#extern(js, method: "acceptWebSocket", raw: true)
+export fn DurableObjectState.acceptWebSocketTags(self, ws: CfWebSocket, tags: List<String>)
+end
+
+#extern(js, method: "getWebSockets", raw: true)
+export fn DurableObjectState.getWebSockets(self) -> col.MutArray<CfWebSocket>
+end
+
+#extern(js, method: "getWebSockets", raw: true)
+export fn DurableObjectState.getWebSocketsByTag(self, tag: String) -> col.MutArray<CfWebSocket>
+end
+
+#extern(js, method: "setWebSocketAutoResponse", raw: true, omit_undefined: true)
+export fn DurableObjectState.setWebSocketAutoResponse(
+    self,
+    pair: Option<WebSocketRequestResponsePair>,
+)
+end
+
+#extern(js, method: "getWebSocketAutoResponse", raw: true, null_none: true)
+export fn DurableObjectState.getWebSocketAutoResponse(self) -> Option<WebSocketRequestResponsePair>
+end
+
+#extern(js, method: "abort", raw: true, omit_undefined: true)
+export fn DurableObjectState.abort(self, reason: Option<String>)
+end
+
+-- DurableObjectStorage
+#extern(js, method: "get", raw: true, async: true, null_none: true)
+export fn DurableObjectStorage.get<a>(self, key: String) -> Option<a> ! {Async}
+end
+
+#extern(js, method: "get", raw: true, async: true)
+export fn DurableObjectStorage.getMany<a>(self, keys: List<String>) -> col.MutMap<String, a> ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true)
+export fn DurableObjectStorage.put<a>(self, key: String, value: a) -> Unit ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true)
+export fn DurableObjectStorage.putMany(self, entries: col.JsObject) -> Unit ! {Async}
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn DurableObjectStorage.delete(self, key: String) -> Bool ! {Async}
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn DurableObjectStorage.deleteMany(self, keys: List<String>) -> Int ! {Async}
+end
+
+#extern(js, method: "deleteAll", raw: true, async: true)
+export fn DurableObjectStorage.deleteAll(self) -> Unit ! {Async}
+end
+
+#extern(js, method: "list", raw: true, async: true, omit_undefined: true)
+export fn DurableObjectStorage.list<a>(
+    self,
+    opts: Option<col.JsObject>,
+) -> col.MutMap<String, a> ! {Async}
+end
+
+#extern(js, method: "setAlarm", raw: true, async: true)
+export fn DurableObjectStorage.setAlarm(self, scheduledTimeMs: Int) -> Unit ! {Async}
+end
+
+#extern(js, method: "getAlarm", raw: true, async: true, null_none: true)
+export fn DurableObjectStorage.getAlarm(self) -> Option<Int> ! {Async}
+end
+
+#extern(js, method: "deleteAlarm", raw: true, async: true)
+export fn DurableObjectStorage.deleteAlarm(self) -> Unit ! {Async}
+end
+
+#extern(js, method: "sync", raw: true, async: true)
+export fn DurableObjectStorage.sync(self) -> Unit ! {Async}
+end
+
+#extern(js, method: "transactionSync", raw: true)
+export fn DurableObjectStorage.transactionSync<a>(self, closure: () -> a) -> a
+end
+
+#extern(js, get: "sql", raw: true)
+export fn DurableObjectStorage.sql(self) -> SqlStorage
+end
+
+-- SqlStorage & SqlStorageCursor
+#extern(js, method: "exec", raw: true)
+export fn SqlStorage.exec(self, query: String) -> SqlStorageCursor
+end
+
+#extern(js, method: "exec", raw: true, variadic: true)
+export fn SqlStorage.execParams(self, query: String, bindings: List<col.JsAny>) -> SqlStorageCursor
+end
+
+#extern(js, get: "databaseSize", raw: true)
+export fn SqlStorage.databaseSize(self) -> Int
+end
+
+#extern(js, method: "toArray", raw: true)
+export fn SqlStorageCursor.toArray(self) -> col.MutArray<col.JsObject>
+end
+
+#extern(js, method: "one", raw: true)
+export fn SqlStorageCursor.one(self) -> col.JsObject
+end
+
+#extern(js, method: "next", raw: true)
+export fn SqlStorageCursor.next(self) -> col.JsObject
+end
+
+#extern(js, get: "columnNames", raw: true)
+export fn SqlStorageCursor.columnNames(self) -> col.MutArray<String>
+end
+
+#extern(js, get: "rowsRead", raw: true)
+export fn SqlStorageCursor.rowsRead(self) -> Int
+end
+
+#extern(js, get: "rowsWritten", raw: true)
+export fn SqlStorageCursor.rowsWritten(self) -> Int
+end
+
+-- WebSocketPair & CfWebSocket
+#extern(js, new: "WebSocketPair", raw: true)
+export fn newWebSocketPair() -> WebSocketPair
+end
+
+#extern(js, new: "WebSocketRequestResponsePair", raw: true)
+export fn newWebSocketAutoResponsePair(
+    request: String,
+    response: String,
+) -> WebSocketRequestResponsePair
+end
+
+#extern(js, index_get: true, raw: true)
+fn rawWsPairAt(pair: WebSocketPair, idx: Int) -> CfWebSocket
+end
+
+export fn WebSocketPair.client(self) -> CfWebSocket
+    rawWsPairAt(self, 0)
+end
+
+export fn WebSocketPair.server(self) -> CfWebSocket
+    rawWsPairAt(self, 1)
+end
+
+#extern(js, method: "accept", raw: true)
+export fn CfWebSocket.accept(self)
+end
+
+#extern(js, method: "send", raw: true)
+export fn CfWebSocket.send(self, message: String)
+end
+
+#extern(js, method: "send", raw: true)
+export fn CfWebSocket.sendBytes(self, message: Bytes)
+end
+
+#extern(js, method: "close", raw: true)
+export fn CfWebSocket.close(self)
+end
+
+#extern(js, method: "close", raw: true)
+export fn CfWebSocket.closeWith(self, code: Int, reason: String)
+end
+
+#extern(js, method: "serializeAttachment", raw: true)
+export fn CfWebSocket.serializeAttachment<a>(self, attachment: a)
+end
+
+#extern(js, method: "deserializeAttachment", raw: true, null_none: true)
+export fn CfWebSocket.deserializeAttachment<a>(self) -> Option<a>
+end
+
+#extern(js, get: "readyState", raw: true, range: "u32")
+export fn CfWebSocket.readyState(self) -> Int
+end
+
+#extern(js, method: "addEventListener", raw: true)
+export fn CfWebSocket.addEventListener(self, event: String, cb: (col.JsObject) -> Unit)
+end
+
+-- ============================================================================
+-- Additional Workers Bindings: Fetcher/ServiceBinding, Caches, Hyperdrive,
+-- RateLimiter, Workers AI, Analytics Engine
+-- ============================================================================
+
+#extern(js, type: "Fetcher", extends: col.JsObject)
+export type Fetcher
+
+export type ServiceBinding = Fetcher
+
+#extern(js, method: "fetch", raw: true, async: true)
+export fn Fetcher.fetch(self, req: CfRequest) -> CfResponse ! {Async}
+end
+
+#extern(js, method: "fetch", raw: true, async: true, omit_undefined: true)
+export fn Fetcher.fetchUrl(
+    self,
+    url: String,
+    init: Option<col.JsObject>,
+) -> CfResponse ! {Async}
+end
+
+#extern(js, type: "CfCache", extends: col.JsObject)
+export type CfCache
+
+#extern(js, val: "caches.default", raw: true)
+export fn cachesDefault() -> CfCache
+end
+
+#extern(js, global: "caches.open", raw: true, async: true)
+export fn cachesOpen(cacheName: String) -> CfCache ! {Async}
+end
+
+#extern(js, method: "match", raw: true, async: true, null_none: true)
+export fn CfCache.match(self, req: CfRequest) -> Option<CfResponse> ! {Async}
+end
+
+#extern(js, method: "match", raw: true, async: true, null_none: true)
+export fn CfCache.matchUrl(self, url: String) -> Option<CfResponse> ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true)
+export fn CfCache.put(self, req: CfRequest, res: CfResponse) -> Unit ! {Async}
+end
+
+#extern(js, method: "put", raw: true, async: true)
+export fn CfCache.putUrl(self, url: String, res: CfResponse) -> Unit ! {Async}
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn CfCache.delete(self, req: CfRequest) -> Bool ! {Async}
+end
+
+#extern(js, type: "Hyperdrive", extends: col.JsObject)
+export type Hyperdrive
+
+#extern(js, get: "connectionString", raw: true)
+export fn Hyperdrive.connectionString(self) -> String
+end
+
+#extern(js, get: "host", raw: true)
+export fn Hyperdrive.host(self) -> String
+end
+
+#extern(js, get: "port", raw: true, range: "u32")
+export fn Hyperdrive.port(self) -> Int
+end
+
+#extern(js, get: "user", raw: true)
+export fn Hyperdrive.user(self) -> String
+end
+
+#extern(js, get: "password", raw: true)
+export fn Hyperdrive.password(self) -> String
+end
+
+#extern(js, get: "database", raw: true)
+export fn Hyperdrive.database(self) -> String
+end
+
+#extern(js, type: "RateLimit", extends: col.JsObject)
+export type RateLimiter
+
+#extern(js, type: "RateLimitOutcome", extends: col.JsObject)
+export type RateLimitOutcome
+
+#extern(js, method: "limit", raw: true, async: true)
+fn rawRateLimitObj(rl: RateLimiter, opts: col.JsObject) -> RateLimitOutcome ! {Async}
+end
+
+export fn RateLimiter.limit(self, key: String) -> RateLimitOutcome ! {Async}
+    jo = col.newJsObject()
+    jo.setProp("key", key)
+    rawRateLimitObj(self, jo)
+end
+
+#extern(js, get: "success", raw: true)
+export fn RateLimitOutcome.success(self) -> Bool
+end
+
+#extern(js, type: "Ai", extends: col.JsObject)
+export type Ai
+
+#extern(js, method: "run", raw: true, async: true)
+export fn Ai.run(self, model: String, inputs: col.JsObject) -> col.JsAny ! {Async}
+end
+
+#extern(js, type: "AnalyticsEngineDataset", extends: col.JsObject)
+export type AnalyticsEngine
+
+#extern(js, method: "writeDataPoint", raw: true)
+export fn AnalyticsEngine.writeDataPoint(self, point: col.JsObject)
+end
+
+-- ============================================================================
+-- Ordinary EXP Cloudflare Worker Builder (`worker { fetch, scheduled, queue }`)
+-- Combine cleanly with `#extern(js, export_default: true)` in user entrypoints!
+-- ============================================================================
+
+export type Worker<env> = {
+    fetch: (CfRequest, env, ExecutionContext) -> CfResponse ! {Async}
+    scheduled: Option<(ScheduledController, env, ExecutionContext) -> Unit ! {Async}> = None
+    queue: Option<(MessageBatch<col.JsAny>, env, ExecutionContext) -> Unit ! {Async}> = None
+}
+
+export fn worker<env>(cfg: Worker<env>) -> Worker<env>
+    cfg
+end
+
+export type TypedWorker<env, msg> = {
+    fetch: (CfRequest, env, ExecutionContext) -> CfResponse ! {Async}
+    scheduled: Option<(ScheduledController, env, ExecutionContext) -> Unit ! {Async}> = None
+    queue: Option<(MessageBatch<msg>, env, ExecutionContext) -> Unit ! {Async}> = None
+}
+
+export fn typedWorker<env, msg>(cfg: TypedWorker<env, msg>) -> TypedWorker<env, msg>
+    cfg
+end
+
+-- ============================================================================
+-- Universal `exp/platform` Handlers for Cloudflare Workers (`workerd`)
+-- ============================================================================
+
+export fn workerdClock() -> Handler<Clock>
+    p.webClock()
+end
+
+export fn workerdRandom() -> Handler<Random>
+    p.webRandom()
+end
+
+export fn workerdLogger() -> Handler<Logger>
+    p.webConsoleLogger()
+end
+
+export fn workerdTracer() -> Handler<Tracer>
+    p.noopTracer()
+end
+
+export fn workerdConsoleTracer() -> Handler<Tracer>
+    p.webConsoleTracer()
+end
+
+export fn workerdCrypto() -> Handler<Crypto>
+    p.webCryptoHandler()
+end
+
+export fn workerdHttpClient() -> Handler<HttpClient>
+    p.webFetchHttpClient()
+end
+
+export type WorkerdRuntime = {
+    clock: Handler<Clock>
+    random: Handler<Random>
+    logger: Handler<Logger>
+    tracer: Handler<Tracer>
+    crypto: Handler<Crypto>
+    http: Handler<HttpClient>
+}
+
+export fn workerdRuntime() -> WorkerdRuntime
+    {
+        clock: workerdClock(),
+        random: workerdRandom(),
+        logger: workerdLogger(),
+        tracer: workerdTracer(),
+        crypto: workerdCrypto(),
+        http: workerdHttpClient(),
+    }
+end
+
+export fn runWithWorkerd<a>(
+    body: (WorkerdRuntime) -> a ! {Async | e},
+) -> a ! {Async | e}
+    body(workerdRuntime())
+end

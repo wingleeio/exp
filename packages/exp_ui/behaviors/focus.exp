@@ -1,0 +1,514 @@
+-- exp/ui/behaviors/focus: Portable FocusScope & RovingFocus engines.
+-- Zero browser or DOM assumptions: works across Web, Headless, SSR, and Aether.
+
+import ui = "exp/ui"
+import t = "./types"
+import "./hosts"
+
+-- ============================================================================
+-- FocusScope: touch-aware initialFocus, Tab/Shift+Tab trapping, and
+-- finalFocus fallback chain (trigger -> prior active -> parent return -> fallback).
+-- ============================================================================
+
+export type FocusScopeConfig = {
+    scopeId: String
+    contentId: String = ""
+    triggerId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+    autofocusId: Option<String> = None
+    focusableIds: List<String> = []
+    modal: Bool = false
+    trapFocus: Bool = false
+    initialFocus: t.InitialFocus = t.InitialFocus.AutoFocus
+    finalFocus: t.FinalFocus = t.FinalFocus.RestoreFocus
+}
+
+export struct FocusScope
+    scopeId: String
+    contentId: String
+    mut triggerId: Option<String>
+    mut parentReturnId: Option<String>
+    mut fallbackIds: List<String>
+    mut autofocusId: Option<String>
+    mut focusableIds: List<String>
+    mut modal: Bool
+    mut trapFocus: Bool
+    mut initialFocus: t.InitialFocus
+    mut finalFocus: t.FinalFocus
+    mut active: Bool
+    mut priorActiveId: Option<String>
+    mut openedByController: Bool
+end
+
+export fn createFocusScope(cfg: FocusScopeConfig) -> FocusScope
+    cid = if cfg.contentId.len() > 0 then cfg.contentId else cfg.scopeId end
+    FocusScope {
+        scopeId: cfg.scopeId,
+        contentId: cid,
+        triggerId: cfg.triggerId,
+        parentReturnId: cfg.parentReturnId,
+        fallbackIds: cfg.fallbackIds,
+        autofocusId: cfg.autofocusId,
+        focusableIds: cfg.focusableIds,
+        modal: cfg.modal,
+        trapFocus: cfg.trapFocus,
+        initialFocus: cfg.initialFocus,
+        finalFocus: cfg.finalFocus,
+        active: false,
+        priorActiveId: None,
+        openedByController: false,
+    }
+end
+
+export fn FocusScope.isActive(self) -> Bool
+    self.active
+end
+
+export fn FocusScope.setTriggerId(self, id: Option<String>)
+    self.triggerId = id
+end
+
+export fn FocusScope.setParentReturnId(self, id: Option<String>)
+    self.parentReturnId = id
+end
+
+export fn FocusScope.setFallbackIds(self, ids: List<String>)
+    self.fallbackIds = ids
+end
+
+export fn FocusScope.setFocusableIds(self, ids: List<String>)
+    self.focusableIds = ids
+end
+
+export fn FocusScope.setAutofocusId(self, id: Option<String>)
+    self.autofocusId = id
+end
+
+fn tryFocusOpt(cand: Option<String>) -> Bool ! {FocusHost}
+    match cand with
+        Some(id) then
+            if id.len() > 0 then FocusHost.focusById(id) else false end
+        None then false
+    end
+end
+
+fn isIdInScope(scope: FocusScope, id: String) -> Bool
+    if id == scope.scopeId or id == scope.contentId then
+        return true
+    end
+    for fid in scope.focusableIds do
+        if fid == id then
+            return true
+        end
+    end
+    false
+end
+
+-- Activates the focus scope and applies touch-aware initialFocus rules:
+-- * Touch openings focus the content container itself (avoiding unwanted on-screen
+--   keyboards) unless initialFocus explicitly names ById(id) or NoFocus.
+-- * Keyboard/Mouse/Pen/Virtual/Programmatic/Agent follow initialFocus directly.
+export fn FocusScope.activateWithMode(
+    self,
+    source: t.InputSource,
+    openedByController: Bool,
+) -> Bool ! {FocusHost}
+    self.priorActiveId = FocusHost.activeId()
+    self.active = true
+    self.openedByController = openedByController
+    if self.modal then
+        FocusHost.setInertOutside(self.scopeId, true)
+    end
+    if t.isTouchSource(source) then
+        return match self.initialFocus with
+            t.InitialFocus.NoFocus then false
+            t.InitialFocus.ById(targetId) then
+                if FocusHost.focusById(targetId) then
+                    true
+                else
+                    FocusHost.focusById(self.contentId)
+                end
+            t.InitialFocus.ContentFocus then FocusHost.focusById(self.contentId)
+            t.InitialFocus.AutoFocus then FocusHost.focusById(self.contentId)
+        end
+    end
+    match self.initialFocus with
+        t.InitialFocus.NoFocus then false
+        t.InitialFocus.ContentFocus then FocusHost.focusById(self.contentId)
+        t.InitialFocus.ById(targetId) then
+            if FocusHost.focusById(targetId) then
+                true
+            else
+                FocusHost.focusById(self.contentId)
+            end
+        t.InitialFocus.AutoFocus then
+            if tryFocusOpt(self.autofocusId) then
+                true
+            else if FocusHost.focusFirstIn(self.scopeId) then
+                true
+            else if self.focusableIds.len() > 0 then
+                match self.focusableIds.get(0) with
+                    Some(firstId) then
+                        if FocusHost.focusById(firstId) then
+                            true
+                        else
+                            FocusHost.focusById(self.contentId)
+                        end
+                    None then FocusHost.focusById(self.contentId)
+                end
+            else
+                FocusHost.focusById(self.contentId)
+            end
+    end
+end
+
+export fn FocusScope.activate(self, source: t.InputSource) -> Bool ! {FocusHost}
+    self.activateWithMode(source, false)
+end
+
+-- Deactivates the scope, clears outside inert state, and restores focus using the
+-- finalFocus fallback chain:
+--   1. Normal trigger opening: trigger -> priorActive -> parentReturn -> fallbackIds
+--   2. Controller opening:     priorActive -> trigger -> parentReturn -> fallbackIds
+-- FocusOut never pulls focus back; non-modal OutsidePress onto an outside focusable
+-- also leaves focus where the user pressed.
+export fn FocusScope.deactivate(self, reason: t.DismissReason) -> Bool ! {FocusHost}
+    if not self.active then
+        return false
+    end
+    self.active = false
+    if self.modal then
+        FocusHost.setInertOutside(self.scopeId, false)
+    end
+    if reason == t.DismissReason.FocusOut then
+        return false
+    end
+    if not self.modal and reason == t.DismissReason.OutsidePress then
+        match FocusHost.activeId() with
+            Some(curId) then
+                if not isIdInScope(self, curId) then
+                    return false
+                end
+            None then ()
+        end
+    end
+    match self.finalFocus with
+        t.FinalFocus.NoRestore then false
+        t.FinalFocus.ReturnToId(targetId) then FocusHost.focusById(targetId)
+        t.FinalFocus.RestoreFocus then
+            firstCand = if self.openedByController then self.priorActiveId else self.triggerId end
+            secondCand = if self.openedByController then self.triggerId else self.priorActiveId end
+            if tryFocusOpt(firstCand) then
+                return true
+            end
+            if tryFocusOpt(secondCand) then
+                return true
+            end
+            if tryFocusOpt(self.parentReturnId) then
+                return true
+            end
+            for fb in self.fallbackIds do
+                if FocusHost.focusById(fb) then
+                    return true
+                end
+            end
+            false
+    end
+end
+
+-- Wraps Tab / Shift+Tab inside modal or trapFocus scopes.
+export fn FocusScope.handleKeyDown(self, ev: t.KeyEvent) -> Bool ! {FocusHost}
+    if not self.active then
+        return false
+    end
+    if not self.modal and not self.trapFocus then
+        return false
+    end
+    if ev.key != "Tab" or ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    n = self.focusableIds.len()
+    if n > 0 then
+        curIdx = -1
+        match FocusHost.activeId() with
+            Some(cur) then
+                for i in 0..n do
+                    match self.focusableIds.get(i) with
+                        Some(fid) then
+                            if fid == cur then
+                                curIdx = i
+                                break
+                            end
+                        None then ()
+                    end
+                end
+            None then ()
+        end
+        nextIdx = if ev.shift then
+            (if curIdx <= 0 then n - 1 else curIdx - 1 end)
+        else
+            (if curIdx < 0 or curIdx >= n - 1 then 0 else curIdx + 1 end)
+        end
+        ev.preventDefault()
+        match self.focusableIds.get(nextIdx) with
+            Some(targetId) then FocusHost.focusById(targetId)
+            None then false
+        end
+    else
+        ev.preventDefault()
+        if ev.shift then
+            FocusHost.focusLastIn(self.scopeId)
+        else
+            FocusHost.focusFirstIn(self.scopeId)
+        end
+    end
+end
+
+export fn FocusScope.wrapBoundary(self, reverse: Bool) -> Bool ! {FocusHost}
+    if not self.active then
+        return false
+    end
+    if not self.modal and not self.trapFocus then
+        return false
+    end
+    if reverse then
+        FocusHost.focusLastIn(self.scopeId)
+    else
+        FocusHost.focusFirstIn(self.scopeId)
+    end
+end
+
+-- ============================================================================
+-- RovingFocus: single-tab-stop arrow/Home/End navigation with RTL mirroring
+-- and automatic disabled-item skipping.
+-- ============================================================================
+
+export struct RovingItem
+    id: String
+    disabled: Bool
+end
+
+export fn rovingItem(id: String, disabled: Bool) -> RovingItem
+    RovingItem { id: id, disabled: disabled }
+end
+
+export struct RovingFocus
+    mut orientation: t.Orientation
+    mut dir: t.Direction
+    mut loop: Bool
+    items: ui.Signal<List<RovingItem>>
+    activeId: ui.Signal<Option<String>>
+end
+
+fn findFirstEnabled(xs: List<RovingItem>) -> Option<String>
+    for it in xs do
+        if not it.disabled then
+            return Some(it.id)
+        end
+    end
+    None
+end
+
+fn findLastEnabled(xs: List<RovingItem>) -> Option<String>
+    i = xs.len() - 1
+    while i >= 0 do
+        match xs.get(i) with
+            Some(it) then
+                if not it.disabled then
+                    return Some(it.id)
+                end
+            None then ()
+        end
+        i = i - 1
+    end
+    None
+end
+
+fn isEnabledItem(xs: List<RovingItem>, id: String) -> Bool
+    for it in xs do
+        if it.id == id then
+            return not it.disabled
+        end
+    end
+    false
+end
+
+fn indexOfItem(xs: List<RovingItem>, id: String) -> Int
+    n = xs.len()
+    for i in 0..n do
+        match xs.get(i) with
+            Some(it) then
+                if it.id == id then
+                    return i
+                end
+            None then ()
+        end
+    end
+    -1
+end
+
+export fn createRovingFocus(
+    orientation: t.Orientation,
+    dir: t.Direction,
+    loopNav: Bool,
+    initialItems: List<RovingItem>,
+) -> RovingFocus
+    first = findFirstEnabled(initialItems)
+    RovingFocus {
+        orientation: orientation,
+        dir: dir,
+        loop: loopNav,
+        items: ui.signal(initialItems),
+        activeId: ui.signal(first),
+    }
+end
+
+export fn RovingFocus.setItems(self, nextItems: List<RovingItem>)
+    self.items.setForce(nextItems)
+    keep = match self.activeId.peek() with
+        Some(cur) then isEnabledItem(nextItems, cur)
+        None then false
+    end
+    if not keep then
+        self.activeId.set(findFirstEnabled(nextItems))
+    end
+end
+
+export fn RovingFocus.firstEnabled(self) -> Option<String>
+    findFirstEnabled(self.items.peek())
+end
+
+export fn RovingFocus.lastEnabled(self) -> Option<String>
+    findLastEnabled(self.items.peek())
+end
+
+export fn RovingFocus.isActive(self, id: String) -> Bool
+    match self.activeId.get() with
+        Some(cur) then cur == id
+        None then false
+    end
+end
+
+-- Single tab stop: active enabled item gets tabIndex 0, all others get -1.
+export fn RovingFocus.tabIndexFor(self, id: String) -> Int
+    xs = self.items.get()
+    if not isEnabledItem(xs, id) then
+        return -1
+    end
+    match self.activeId.get() with
+        Some(cur) then
+            if cur == id then 0 else -1 end
+        None then
+            match findFirstEnabled(xs) with
+                Some(first) then if first == id then 0 else -1 end
+                None then -1
+            end
+    end
+end
+
+export fn RovingFocus.setActive(self, id: String) -> Bool
+    xs = self.items.peek()
+    if isEnabledItem(xs, id) then
+        self.activeId.set(Some(id))
+        true
+    else
+        false
+    end
+end
+
+export fn RovingFocus.focusItem(self, id: String) -> Bool ! {FocusHost}
+    if not self.setActive(id) then
+        return false
+    end
+    FocusHost.focusById(id)
+end
+
+export fn RovingFocus.move(self, delta: Int) -> Option<String>
+    xs = self.items.peek()
+    n = xs.len()
+    if n == 0 or delta == 0 then
+        return None
+    end
+    step = if delta > 0 then 1 else -1 end
+    startIdx = match self.activeId.peek() with
+        Some(cur) then indexOfItem(xs, cur)
+        None then if step > 0 then -1 else n end
+    end
+    idx = startIdx
+    steps = 0
+    while steps < n do
+        idx = idx + step
+        if idx < 0 then
+            if self.loop then idx = n - 1 else return None end
+        else if idx >= n then
+            if self.loop then idx = 0 else return None end
+        end
+        steps = steps + 1
+        match xs.get(idx) with
+            Some(it) then
+                if not it.disabled then
+                    self.activeId.set(Some(it.id))
+                    return Some(it.id)
+                end
+            None then ()
+        end
+    end
+    None
+end
+
+export fn RovingFocus.handleKey(self, ev: t.KeyEvent) -> Option<String>
+    if ev.ctrl or ev.meta or ev.alt then
+        return None
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        res = findFirstEnabled(self.items.peek())
+        match res with
+            Some(id) then self.activeId.set(Some(id))
+            None then ()
+        end
+        return res
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        res = findLastEnabled(self.items.peek())
+        match res with
+            Some(id) then self.activeId.set(Some(id))
+            None then ()
+        end
+        return res
+    end
+    delta = match self.orientation with
+        t.Orientation.Horizontal then
+            if ev.key == "ArrowRight" then
+                if self.dir == t.Direction.Rtl then -1 else 1 end
+            else if ev.key == "ArrowLeft" then
+                if self.dir == t.Direction.Rtl then 1 else -1 end
+            else
+                0
+            end
+        t.Orientation.Vertical then
+            if ev.key == "ArrowDown" then
+                1
+            else if ev.key == "ArrowUp" then
+                -1
+            else
+                0
+            end
+    end
+    if delta == 0 then
+        return None
+    end
+    ev.preventDefault()
+    self.move(delta)
+end
+
+export fn RovingFocus.handleKeyAndFocus(self, ev: t.KeyEvent) -> Option<String> ! {FocusHost}
+    res = self.handleKey(ev)
+    match res with
+        Some(id) then _ = FocusHost.focusById(id)
+        None then ()
+    end
+    res
+end

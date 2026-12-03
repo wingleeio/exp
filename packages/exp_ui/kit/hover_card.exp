@@ -1,0 +1,710 @@
+-- exp/ui/kit/hover_card: 100% portable HoverCard primitive with lexical
+-- HoverCardScope, typed HoverCardController<p>, configurable openDelayMs
+-- (default 400) and closeDelayMs (default 200) via TimerHost, PositionSolver,
+-- PresenceMachine, clean timer cancellation on pointer re-enter, NEVER moving
+-- focus (preserving normal link navigation), and AgentBridge actions ("open", "close").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bo = "../behaviors/overlay"
+import kit = "./common"
+
+export type HoverCardConfig = {
+    id: String = ""
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    openDelayMs: Int = 400
+    closeDelayMs: Int = 200
+    disabled: Bool = false
+    keepMounted: Bool = false
+    side: bt.Side = bt.Side.Bottom
+    align: bt.Align = bt.Align.Center
+    sideOffset: Float = 4.0
+    alignOffset: Float = 0.0
+    collisionPadding: Float = 8.0
+    arrowPadding: Float = 4.0
+    dir: bt.Direction = bt.Direction.Ltr
+    flip: Bool = true
+    shift: Bool = true
+    label: String = ""
+}
+
+export struct HoverCardCore
+    id: String
+    contentId: String
+    openDelayMs: Int
+    closeDelayMs: Int
+    disabled: ui.Signal<Bool>
+    openState: kit.ControlledBool
+    presence: bo.PresenceMachine
+    mut placementCfg: bt.PlacementConfig
+    lastPlacement: ui.Signal<Option<bt.PlacementResult>>
+    mut activeTriggerId: Option<String>
+    mut pointerInTrigger: Bool
+    mut pointerInContent: Bool
+    mut triggerFocused: Bool
+    mut cancelOpenTimer: Option<() -> Unit>
+    mut cancelCloseTimer: Option<() -> Unit>
+    mut label: String
+end
+
+export struct HoverCardController<p>
+    core: HoverCardCore
+    payload: ui.Signal<Option<p>>
+end
+
+export fn hoverCardController<p>(cfg: HoverCardConfig) -> HoverCardController<p>
+    hid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("hover-card") end
+    cid = "{hid}-content"
+    openSt = kit.controlledBool(
+        cfg.defaultOpen,
+        cfg.open,
+        cfg.controlledOpen,
+        cfg.onOpenChange,
+    )
+    pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
+    pCfg = bt.PlacementConfig {
+        side: cfg.side,
+        align: cfg.align,
+        sideOffset: cfg.sideOffset,
+        alignOffset: cfg.alignOffset,
+        collisionPadding: cfg.collisionPadding,
+        arrowPadding: cfg.arrowPadding,
+        dir: cfg.dir,
+        flip: cfg.flip,
+        shift: cfg.shift,
+    }
+    core = HoverCardCore {
+        id: hid,
+        contentId: cid,
+        openDelayMs: if cfg.openDelayMs >= 0 then cfg.openDelayMs else 400 end,
+        closeDelayMs: if cfg.closeDelayMs >= 0 then cfg.closeDelayMs else 200 end,
+        disabled: ui.signal(cfg.disabled),
+        openState: openSt,
+        presence: pres,
+        placementCfg: pCfg,
+        lastPlacement: ui.signal(None),
+        activeTriggerId: None,
+        pointerInTrigger: false,
+        pointerInContent: false,
+        triggerFocused: false,
+        cancelOpenTimer: None,
+        cancelCloseTimer: None,
+        label: cfg.label,
+    }
+    HoverCardController {
+        core: core,
+        payload: ui.signal(None),
+    }
+end
+
+fn cancelHoverOpenTimer(core: HoverCardCore)
+    match core.cancelOpenTimer with
+        Some(cancel) then
+            core.cancelOpenTimer = None
+            cancel()
+        None then ()
+    end
+end
+
+fn cancelHoverCloseTimer(core: HoverCardCore)
+    match core.cancelCloseTimer with
+        Some(cancel) then
+            core.cancelCloseTimer = None
+            cancel()
+        None then ()
+    end
+end
+
+export fn HoverCardCore.cancelTimers(self)
+    cancelHoverOpenTimer(self)
+    cancelHoverCloseTimer(self)
+end
+
+export fn HoverCardCore.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn HoverCardCore.peekOpen(self) -> Bool
+    self.openState.peek()
+end
+
+export fn HoverCardCore.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn HoverCardCore.registerTrigger(self, trigId: String)
+    if trigId.len() > 0 then
+        self.activeTriggerId = Some(trigId)
+    end
+end
+
+export fn HoverCardCore.recomputePosition(self) -> bt.PlacementResult ! {OverlayHost}
+    vp = OverlayHost.viewportSize()
+    anchorRect = match self.activeTriggerId with
+        Some(tid) then
+            match OverlayHost.measureRect(tid) with
+                Some(r) then r
+                None then bt.Rect { left: 0.0, top: 0.0, width: 100.0, height: 24.0 }
+            end
+        None then bt.Rect { left: 0.0, top: 0.0, width: 100.0, height: 24.0 }
+    end
+    contentSz = match OverlayHost.measureRect(self.contentId) with
+        Some(r) then bt.Size { width: r.width, height: r.height }
+        None then bt.Size { width: 280.0, height: 140.0 }
+    end
+    placed = bo.solvePosition(anchorRect, contentSz, vp, self.placementCfg)
+    self.lastPlacement.setForce(Some(placed))
+    placed
+end
+
+-- HoverCard NEVER moves focus (keeps link navigation intact!)
+export fn HoverCardCore.openCore(
+    self,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    self.cancelTimers()
+    if not self.openState.peek() then
+        if not self.openState.request(true, reason, source) then
+            return false
+        end
+    end
+    _ = self.recomputePosition()
+    OverlayHost.presentTopLayer(self.contentId, false)
+    self.presence.setOpen(true)
+    kit.notifyAgentEvent(self.id, "open", reason)
+    true
+end
+
+export fn HoverCardCore.closeCore(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    self.cancelTimers()
+    if not self.openState.peek() then
+        return false
+    end
+    if not self.openState.requestDismiss(false, reason, source) then
+        return false
+    end
+    self.presence.setOpen(false)
+    OverlayHost.dismissTopLayer(self.contentId)
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+fn openHoverCoreWithActiveHosts(core: HoverCardCore, reason: String, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.openCore(reason, source)
+end
+
+fn closeHoverCoreWithActiveHosts(
+    core: HoverCardCore,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.closeCore(reason, source)
+end
+
+fn scheduleHoverOpen(core: HoverCardCore, reason: String, source: bt.InputSource) ! {OverlayHost, TimerHost}
+    if core.disabled.peek() then
+        return ()
+    end
+    cancelHoverCloseTimer(core)
+    if core.openState.peek() then
+        return ()
+    end
+    cancelHoverOpenTimer(core)
+    if core.openDelayMs <= 0 then
+        _ = core.openCore(reason, source)
+        return ()
+    end
+    cancel = TimerHost.scheduleMs(core.openDelayMs, do
+        core.cancelOpenTimer = None
+        if core.pointerInTrigger or core.triggerFocused then
+            _ = openHoverCoreWithActiveHosts(core, reason, source)
+        end
+    end)
+    core.cancelOpenTimer = Some(cancel)
+end
+
+fn scheduleHoverClose(core: HoverCardCore, reason: bt.DismissReason, source: bt.InputSource) ! {OverlayHost, TimerHost}
+    cancelHoverOpenTimer(core)
+    if not core.openState.peek() then
+        return ()
+    end
+    if core.pointerInTrigger or core.pointerInContent or core.triggerFocused then
+        return ()
+    end
+    cancelHoverCloseTimer(core)
+    if core.closeDelayMs <= 0 then
+        _ = core.closeCore(reason, source)
+        return ()
+    end
+    cancel = TimerHost.scheduleMs(core.closeDelayMs, do
+        core.cancelCloseTimer = None
+        if not core.pointerInTrigger and not core.pointerInContent and not core.triggerFocused then
+            _ = closeHoverCoreWithActiveHosts(core, reason, source)
+        end
+    end)
+    core.cancelCloseTimer = Some(cancel)
+end
+
+export fn HoverCardCore.pointerEnterTrigger(self) ! {OverlayHost, TimerHost}
+    self.pointerInTrigger = true
+    cancelHoverCloseTimer(self)
+    scheduleHoverOpen(self, "trigger-hover", bt.InputSource.Mouse)
+end
+
+export fn HoverCardCore.pointerLeaveTrigger(self) ! {OverlayHost, TimerHost}
+    self.pointerInTrigger = false
+    scheduleHoverClose(self, bt.DismissReason.OutsidePress, bt.InputSource.Mouse)
+end
+
+export fn HoverCardCore.pointerEnterContent(self)
+    self.pointerInContent = true
+    cancelHoverCloseTimer(self)
+end
+
+export fn HoverCardCore.pointerLeaveContent(self) ! {OverlayHost, TimerHost}
+    self.pointerInContent = false
+    scheduleHoverClose(self, bt.DismissReason.OutsidePress, bt.InputSource.Mouse)
+end
+
+export fn HoverCardCore.focusTrigger(self) ! {OverlayHost, TimerHost}
+    self.triggerFocused = true
+    cancelHoverCloseTimer(self)
+    scheduleHoverOpen(self, "trigger-focus", bt.InputSource.Keyboard)
+end
+
+export fn HoverCardCore.blurTrigger(self) ! {OverlayHost, TimerHost}
+    self.triggerFocused = false
+    scheduleHoverClose(self, bt.DismissReason.FocusOut, bt.InputSource.Keyboard)
+end
+
+export fn HoverCardCore.handleKeyDown(self, ev: bt.KeyEvent) -> Bool ! {OverlayHost, TimerHost}
+    if ev.key == "Escape" and self.openState.peek() then
+        if ev.isDefaultPrevented() then
+            return false
+        end
+        if self.closeCore(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+    end
+    false
+end
+
+-- Typed HoverCardController<p> methods
+export fn HoverCardController.isOpen<p>(self) -> Bool
+    self.core.isOpen()
+end
+
+export fn HoverCardController.isMounted<p>(self) -> Bool
+    self.core.isMounted()
+end
+
+export fn HoverCardController.open<p>(
+    self,
+    payload: Option<p>,
+) -> Bool ! {OverlayHost, TimerHost}
+    self.payload.setForce(payload)
+    self.core.openCore("programmatic", bt.InputSource.Programmatic)
+end
+
+export fn HoverCardController.dismiss<p>(
+    self,
+    reason: bt.DismissReason,
+) -> Bool ! {OverlayHost, TimerHost}
+    self.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+-- Module-level close helper (instance method `.close` is reserved for affine resources in EXP)
+export fn close<p>(
+    ctrl: HoverCardController<p>,
+    reason: bt.DismissReason,
+) -> Bool ! {OverlayHost, TimerHost}
+    ctrl.core.closeCore(reason, bt.InputSource.Programmatic)
+end
+
+export fn HoverCardController.pointerEnterTrigger<p>(self) ! {OverlayHost, TimerHost}
+    self.core.pointerEnterTrigger()
+end
+
+export fn HoverCardController.pointerLeaveTrigger<p>(self) ! {OverlayHost, TimerHost}
+    self.core.pointerLeaveTrigger()
+end
+
+export fn HoverCardController.pointerEnterContent<p>(self)
+    self.core.pointerEnterContent()
+end
+
+export fn HoverCardController.pointerLeaveContent<p>(self) ! {OverlayHost, TimerHost}
+    self.core.pointerLeaveContent()
+end
+
+export fn HoverCardController.focusTrigger<p>(self) ! {OverlayHost, TimerHost}
+    self.core.focusTrigger()
+end
+
+export fn HoverCardController.blurTrigger<p>(self) ! {OverlayHost, TimerHost}
+    self.core.blurTrigger()
+end
+
+-- ============================================================================
+-- Lexical HoverCardScope Effect & AgentBridge Integration
+-- ============================================================================
+
+export effect HoverCardScope
+    core() -> HoverCardCore
+end
+
+handler HoverCardScopeHandler(core: HoverCardCore): HoverCardScope
+    fn core() => core
+end
+
+export fn scope<p>(ctrl: HoverCardController<p>) -> Handler<HoverCardScope>
+    HoverCardScopeHandler(ctrl.core)
+end
+
+fn handleHoverKeyWithActiveHosts(core: HoverCardCore, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    core.handleKeyDown(ev)
+end
+
+fn performHoverCardAction(core: HoverCardCore, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if core.disabled.peek() then
+        return kit.agentError("hover card is disabled")
+    end
+    if req.action == "open" then
+        ok = openHoverCoreWithActiveHosts(core, "agent", req.source)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("open")
+    end
+    if req.action == "close" then
+        if not core.peekOpen() then
+            return kit.agentOk("closed")
+        end
+        ok = closeHoverCoreWithActiveHosts(core, bt.DismissReason.Agent, req.source)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("closed")
+    end
+    kit.agentError("unknown hover-card action: {req.action}")
+end
+
+fn registerHoverCardAgent(core: HoverCardCore)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: core.id,
+        component: "hover-card",
+        label: core.label,
+        role: "region",
+        sensitive: false,
+        disabled: core.disabled.peek(),
+        readState: do
+            sideStr = match core.lastPlacement.peek() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(core.placementCfg.side)
+            end
+            alignStr = match core.lastPlacement.peek() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(core.placementCfg.align)
+            end
+            [
+                "open": if core.peekOpen() then "true" else "false" end,
+                "phase": bt.presencePhaseName(core.presence.phase.peek()),
+                "openDelayMs": "{core.openDelayMs}",
+                "closeDelayMs": "{core.closeDelayMs}",
+                "side": sideStr,
+                "align": alignStr,
+                "disabled": if core.disabled.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "open", description: "Open hover card preview", paramNames: [] },
+            kit.ActionSpec { name: "close", description: "Close hover card preview", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performHoverCardAction(core, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- HoverCard Parts: Root, Trigger, Content, Arrow
+-- ============================================================================
+
+export type HoverCardRootProps<p, c> = {
+    id: String = ""
+    controller: Option<HoverCardController<p>> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    openDelayMs: Int = 400
+    closeDelayMs: Int = 200
+    disabled: Bool = false
+    keepMounted: Bool = false
+    side: bt.Side = bt.Side.Bottom
+    align: bt.Align = bt.Align.Center
+    sideOffset: Float = 4.0
+    alignOffset: Float = 0.0
+    collisionPadding: Float = 8.0
+    arrowPadding: Float = 4.0
+    dir: bt.Direction = bt.Direction.Ltr
+    flip: Bool = true
+    shift: Bool = true
+    label: String = ""
+    children: (Handler<HoverCardScope>) -> c ! e
+}
+
+export fn Root<p, c>(props: HoverCardRootProps<p, c>) -> c ! {Ui | e}
+    ctrl: HoverCardController<p> = match props.controller with
+        Some(existing) then existing
+        None then
+            hoverCardController {
+                id: props.id,
+                defaultOpen: props.defaultOpen,
+                open: props.open,
+                controlledOpen: props.controlledOpen,
+                onOpenChange: props.onOpenChange,
+                openDelayMs: props.openDelayMs,
+                closeDelayMs: props.closeDelayMs,
+                disabled: props.disabled,
+                keepMounted: props.keepMounted,
+                side: props.side,
+                align: props.align,
+                sideOffset: props.sideOffset,
+                alignOffset: props.alignOffset,
+                collisionPadding: props.collisionPadding,
+                arrowPadding: props.arrowPadding,
+                dir: props.dir,
+                flip: props.flip,
+                shift: props.shift,
+                label: props.label,
+            }
+    end
+    scopeH = HoverCardScopeHandler(ctrl.core)
+    res = props.children(scopeH)
+    registerHoverCardAgent(ctrl.core)
+    res
+end
+
+export type TriggerProps<c> = {
+    id: String = ""
+    href: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    onClick: Option<() -> Unit> = None
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, HoverCardScope | e}
+    core = HoverCardScope.core()
+    trigId = if props.id.len() > 0 then props.id else "{core.id}-trigger" end
+    core.registerTrigger(trigId)
+
+    buildAttrs = do
+        isOpen = core.isOpen()
+        extra: List<(String, String)> = []
+        if props.href.len() > 0 then
+            extra = extra.push(("href", props.href))
+        end
+        if not isOpen then
+            extra = extra.push(("data-closed", ""))
+        end
+        kit.PartAttrs {
+            tag: "a",
+            slot: "hover-card-trigger",
+            id: trigId,
+            className: props.class,
+            role: "link",
+            ariaLabel: props.ariaLabel,
+            tabIndex: Some(0),
+            open: isOpen,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        -- Clicking follows the link normally without trapping focus!
+        onClick: props.onClick,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleHoverKeyWithActiveHosts(core, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: "",
+    }
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
+    )
+    if core.label.len() == 0 then
+        if props.ariaLabel.len() > 0 then
+            core.label = props.ariaLabel
+        else if captured.get().len() > 0 then
+            core.label = captured.get().trim()
+        else
+            ()
+        end
+    end
+    res
+end
+
+export type ContentProps<c> = {
+    class: String = ""
+    side: Option<bt.Side> = None
+    align: Option<bt.Align> = None
+    sideOffset: Option<Float> = None
+    alignOffset: Option<Float> = None
+    collisionPadding: Option<Float> = None
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: ContentProps<c>) ! {Ui, HoverCardScope | e}
+    core = HoverCardScope.core()
+    effSide = match props.side with
+        Some(s) then s
+        None then core.placementCfg.side
+    end
+    effAlign = match props.align with
+        Some(a) then a
+        None then core.placementCfg.align
+    end
+    effSideOff = match props.sideOffset with
+        Some(v) then v
+        None then core.placementCfg.sideOffset
+    end
+    effAlignOff = match props.alignOffset with
+        Some(v) then v
+        None then core.placementCfg.alignOffset
+    end
+    effColPad = match props.collisionPadding with
+        Some(v) then v
+        None then core.placementCfg.collisionPadding
+    end
+    core.placementCfg = bt.PlacementConfig {
+        side: effSide,
+        align: effAlign,
+        sideOffset: effSideOff,
+        alignOffset: effAlignOff,
+        collisionPadding: effColPad,
+        arrowPadding: core.placementCfg.arrowPadding,
+        dir: core.placementCfg.dir,
+        flip: core.placementCfg.flip,
+        shift: core.placementCfg.shift,
+    }
+
+    if not core.isMounted() then
+        return ()
+    end
+
+    buildAttrs = do
+        isOpen = core.isOpen()
+        sideStr = match core.lastPlacement.get() with
+            Some(p) then bt.sideName(p.side)
+            None then bt.sideName(core.placementCfg.side)
+        end
+        alignStr = match core.lastPlacement.get() with
+            Some(p) then bt.alignName(p.align)
+            None then bt.alignName(core.placementCfg.align)
+        end
+        extra: List<(String, String)> = []
+        if not isOpen then
+            extra = extra.push(("data-closed", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "hover-card-content",
+            id: core.contentId,
+            className: props.class,
+            open: isOpen,
+            startingStyle: core.presence.isStartingStyle(),
+            endingStyle: core.presence.isEndingStyle(),
+            hidden: core.presence.isHidden(),
+            side: sideStr,
+            align: alignStr,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleHoverKeyWithActiveHosts(core, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type ArrowProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Arrow(props: ArrowProps) ! {Ui, HoverCardScope}
+    core = HoverCardScope.core()
+    buildAttrs = do
+        sideStr = match core.lastPlacement.get() with
+            Some(p) then bt.sideName(p.side)
+            None then bt.sideName(core.placementCfg.side)
+        end
+        alignStr = match core.lastPlacement.get() with
+            Some(p) then bt.alignName(p.align)
+            None then bt.alignName(core.placementCfg.align)
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "hover-card-arrow",
+            className: props.class,
+            ariaHidden: true,
+            open: core.isOpen(),
+            side: sideStr,
+            align: alignStr,
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

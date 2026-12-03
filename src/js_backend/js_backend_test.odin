@@ -1277,3 +1277,277 @@ test_dts_empty_exports_emits_module_marker :: proc(t: ^testing.T) {
 	testing.expect(t, res.ok)
 	testing.expect_value(t, base.get_builder_string(&bufs.dts_buf), "export {};\n")
 }
+
+@(private = "file")
+build_export_class_test_module :: proc(env: ^Test_Env, b: ^core_ir.Core_Builder) {
+	pt := init_prim_types(b)
+	init_ps, init_pl, _ := core_ir.add_type_id_list(b, []base.Type_Id{pt.int_ty})
+	init_ty := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = init_ps, fn_params_len = init_pl,
+		fn_ret = pt.int_ty, fn_abi_mode = .Pure,
+	}))
+	inc_ps, inc_pl, _ := core_ir.add_type_id_list(b, []base.Type_Id{pt.int_ty, pt.int_ty})
+	inc_ty := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = inc_ps, fn_params_len = inc_pl,
+		fn_ret = pt.int_ty, fn_abi_mode = .Pure,
+	}))
+	ping_ps, ping_pl, _ := core_ir.add_type_id_list(b, []base.Type_Id{pt.int_ty, pt.str_ty})
+	ping_ty := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = ping_ps, fn_params_len = ping_pl,
+		fn_ret = pt.str_ty, fn_effects = {.Async}, fn_abi_mode = .Async,
+	}))
+	fs, fl, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "__init"), type_id = init_ty},
+		{name = intern_req(env, "inc"), type_id = inc_ty},
+		{name = intern_req(env, "asyncPing"), type_id = ping_ty},
+	})
+	rec_ty := must_id(core_ir.add_type(b, {kind = .Record, fields_start = fs, fields_len = fl}))
+
+	f_init := must_id(core_ir.reserve_func(b, intern_req(env, "c_init"), pt.int_ty, {}, .Pure))
+	core_ir.begin_func_locals(b, f_init)
+	p0 := add_param_req(env, b, f_init, "x", pt.int_ty)
+	core_ir.set_func_body(b, f_init, must_id(core_ir.emit_local_get(b, p0, pt.int_ty)))
+
+	f_inc := must_id(core_ir.reserve_func(b, intern_req(env, "c_inc"), pt.int_ty, {}, .Pure))
+	core_ir.begin_func_locals(b, f_inc)
+	ls := add_param_req(env, b, f_inc, "s", pt.int_ty)
+	ld := add_param_req(env, b, f_inc, "d", pt.int_ty)
+	gs := must_id(core_ir.emit_local_get(b, ls, pt.int_ty))
+	gd := must_id(core_ir.emit_local_get(b, ld, pt.int_ty))
+	core_ir.set_func_body(b, f_inc, must_id(core_ir.emit_binary(b, .Add_Int, gs, gd, pt.int_ty)))
+
+	f_ping := must_id(core_ir.reserve_func(
+		b, intern_req(env, "c_ping"), pt.str_ty, {.Async}, .Async,
+	))
+	core_ir.begin_func_locals(b, f_ping)
+	_ = add_param_req(env, b, f_ping, "s", pt.int_ty)
+	lm := add_param_req(env, b, f_ping, "msg", pt.str_ty)
+	core_ir.set_func_body(b, f_ping, must_id(core_ir.emit_local_get(b, lm, pt.str_ty)))
+
+	fac := must_id(core_ir.reserve_func(b, intern_req(env, "makeCounter"), rec_ty, {}, .Pure))
+	core_ir.begin_func_locals(b, fac)
+	r0 := must_id(core_ir.emit_node(b, .Fn_Ref, init_ty, {a = u32(f_init)}, {}, {}, .Pure))
+	r1 := must_id(core_ir.emit_node(b, .Fn_Ref, inc_ty, {a = u32(f_inc)}, {}, {}, .Pure))
+	r2 := must_id(core_ir.emit_node(b, .Fn_Ref, ping_ty, {a = u32(f_ping)}, {}, {}, .Pure))
+	rec_n := must_id(core_ir.emit_record_new(b, []base.Core_Id{r0, r1, r2}, rec_ty))
+	core_ir.set_func_body(b, fac, rec_n)
+
+	assert(core_ir.add_export(b, core_ir.Core_Export_Desc{
+		name = intern_req(env, "makeCounter"), kind = .Func, func_id = fac,
+		js_export = core_ir.Js_Export_Meta{
+			export_default = true,
+			class_name     = intern_req(env, "Counter"),
+			extends_module = intern_req(env, "cloudflare:workers"),
+			extends_name   = intern_req(env, "DurableObject"),
+		},
+	}))
+}
+
+@(test)
+test_js_export_default_and_export_class_dts :: proc(t: ^testing.T) {
+	env: Test_Env
+	env_init(t, &env)
+	defer env_destroy(t, &env)
+	b: core_ir.Core_Builder
+	init_builder(t, &env, &b, "cls_mod")
+	defer core_ir.builder_destroy(&b)
+	build_export_class_test_module(&env, &b)
+	mod := core_ir.builder_finish(&b)
+	bufs: Emit_Out_Bufs
+	bufs_init(&env, &bufs)
+	defer bufs_destroy(&bufs)
+	res := verify_and_emit(t, &env, &mod, "", Emit_Options{emit_dts = true}, &bufs)
+	testing.expect(t, res.ok)
+	js := base.get_builder_string(&bufs.js_buf)
+	dts := base.get_builder_string(&bufs.dts_buf)
+	testing.expect(t, strings.contains(
+		js, "import { DurableObject as $__ext_cls_1 } from \"cloudflare:workers\";",
+	))
+	testing.expect(t, strings.contains(js, "const $__cls_desc_Counter = "))
+	testing.expect(t, strings.contains(js, "export class Counter extends $__ext_cls_1 {"))
+	testing.expect(t, strings.contains(js, "super(...args);"))
+	testing.expect(t, strings.contains(js, "this.__exp_state = $__cls_desc_Counter.__init ?"))
+	testing.expect(t, strings.contains(js, "async asyncPing(...args) {"))
+	testing.expect(t, strings.contains(js, "const $fiber = $rootFiber(null);"))
+	testing.expect(t, strings.contains(js, "export default Counter;"))
+	testing.expect(t, strings.contains(
+		dts, "import type { DurableObject as $__ext_cls_1 } from \"cloudflare:workers\";",
+	))
+	testing.expect(t, strings.contains(dts, "export declare class Counter extends $__ext_cls_1 {"))
+	testing.expect(t, strings.contains(dts, "constructor(p0: bigint);"))
+	testing.expect(t, strings.contains(dts, "inc(p0: bigint): bigint;"))
+	testing.expect(t, strings.contains(dts, "asyncPing(p0: string): Promise<string>;"))
+	testing.expect(t, strings.contains(dts, "export default Counter;"))
+}
+
+@(private = "file")
+build_dts_codec_fn :: proc(
+	env: ^Test_Env,
+	b: ^core_ir.Core_Builder,
+	pt: Prim_Types,
+	t0, t1, t2: base.Type_Id,
+) {
+	p0s, p0l, _ := core_ir.add_type_id_list(b, []base.Type_Id{t0})
+	enc0 := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = p0s, fn_params_len = p0l, fn_ret = pt.str_ty,
+	}))
+	ps_str, pl_str, _ := core_ir.add_type_id_list(b, []base.Type_Id{pt.str_ty})
+	dec1 := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = ps_str, fn_params_len = pl_str, fn_ret = t1,
+	}))
+	dec2 := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = ps_str, fn_params_len = pl_str, fn_ret = t2,
+	}))
+	cf0s, cf0l, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "encode"), type_id = enc0},
+	})
+	cf1s, cf1l, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "decode"), type_id = dec1},
+	})
+	cf2s, cf2l, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "decode"), type_id = dec2},
+	})
+	c0_ty := must_id(core_ir.add_type(b, {kind = .Record, fields_start = cf0s, fields_len = cf0l}))
+	c1_ty := must_id(core_ir.add_type(b, {kind = .Record, fields_start = cf1s, fields_len = cf1l}))
+	c2_ty := must_id(core_ir.add_type(b, {kind = .Record, fields_start = cf2s, fields_len = cf2l}))
+	vf1s, vf1l, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{{type_id = t1}})
+	vf2s, vf2l, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{{type_id = t2}})
+	cs, cl, _ := core_ir.add_type_ctors(b, []core_ir.Core_Ctor_Desc{
+		{name = intern_req(env, "Ok"), tag = 0, fields_start = vf1s, fields_len = vf1l},
+		{name = intern_req(env, "Err"), tag = 1, fields_start = vf2s, fields_len = vf2l},
+	})
+	env_ret := must_id(core_ir.add_type(b, {kind = .Variant, ctors_start = cs, ctors_len = cl}))
+	fn_cj := must_id(core_ir.reserve_func(
+		b, intern_req(env, "callJson"), env_ret, {.Async, .Fail}, .Async_Fail, {.Is_Exported},
+	))
+	core_ir.begin_func_locals(b, fn_cj)
+	_ = add_param_req(env, b, fn_cj, "payload", t0)
+	_ = add_param_req(env, b, fn_cj, "reqCodec", c0_ty)
+	_ = add_param_req(env, b, fn_cj, "resCodec", c1_ty)
+	_ = add_param_req(env, b, fn_cj, "errCodec", c2_ty)
+	core_ir.set_func_body(b, fn_cj, must_id(core_ir.emit_node(
+		b, .Defect_Trap, pt.never_ty, {a = u32(core_ir.Defect_Kind.Panic)},
+	)))
+	assert(core_ir.add_export(b, {name = intern_req(env, "callJson"), kind = .Func, func_id = fn_cj}))
+}
+
+@(private = "file")
+build_dts_generic_and_codec_test_module :: proc(env: ^Test_Env, b: ^core_ir.Core_Builder) {
+	pt := init_prim_types(b)
+	t0 := must_id(core_ir.add_type(b, {kind = .Poly_Var, poly_var_index = 0}))
+	t1 := must_id(core_ir.add_type(b, {kind = .Poly_Var, poly_var_index = 1}))
+	t2 := must_id(core_ir.add_type(b, {kind = .Poly_Var, poly_var_index = 2}))
+	ef_s, ef_l, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "db"), type_id = pt.str_ty},
+	})
+	env_ty := must_id(core_ir.add_type(b, {
+		kind = .Record, name = intern_req(env, "Env"), fields_start = ef_s, fields_len = ef_l,
+	}))
+	assert(core_ir.add_export(b, {name = intern_req(env, "Env"), kind = .Type, type_id = env_ty}))
+	fp_s, fp_l, _ := core_ir.add_type_id_list(b, []base.Type_Id{pt.str_ty, env_ty})
+	fetch_ty := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = fp_s, fn_params_len = fp_l,
+		fn_ret = pt.str_ty, fn_abi_mode = .Async,
+	}))
+	sched_ty := must_id(core_ir.add_type(b, {
+		kind = .Fn, fn_params_start = fp_s, fn_params_len = fp_l,
+		fn_ret = pt.unit_ty, fn_abi_mode = .Async,
+	}))
+	opt_sched := must_id(core_ir.add_type(b, {kind = .Option, elem_type = sched_ty}))
+	wf_s, wf_l, _ := core_ir.add_type_fields(b, []core_ir.Core_Type_Field{
+		{name = intern_req(env, "fetch"), type_id = fetch_ty},
+		{name = intern_req(env, "scheduled"), type_id = opt_sched},
+	})
+	w_ty := must_id(core_ir.add_type(b, {kind = .Record, fields_start = wf_s, fields_len = wf_l}))
+	f_w := must_id(core_ir.reserve_func(b, intern_req(env, "w_fetch"), pt.str_ty, {.Async}, .Async))
+	core_ir.begin_func_locals(b, f_w)
+	lr := add_param_req(env, b, f_w, "req", pt.str_ty)
+	_ = add_param_req(env, b, f_w, "env", env_ty)
+	core_ir.set_func_body(b, f_w, must_id(core_ir.emit_local_get(b, lr, pt.str_ty)))
+	fn_r := must_id(core_ir.emit_node(b, .Fn_Ref, fetch_ty, {a = u32(f_w)}))
+	none_s := must_id(core_ir.emit_node(b, .Option_None, opt_sched, {}))
+	w_init := must_id(core_ir.emit_record_new(b, []base.Core_Id{fn_r, none_s}, w_ty))
+	g_app := must_id(core_ir.add_global(
+		b, intern_req(env, "workerApp"), w_ty, w_init, {.Is_Exported},
+	))
+	assert(core_ir.add_export(b, {
+		name = intern_req(env, "workerApp"), kind = .Global, global_id = g_app,
+	}))
+	list_t0 := must_id(core_ir.add_type(b, {kind = .List, elem_type = t0}))
+	g_u := must_id(core_ir.add_global(
+		b, intern_req(env, "unboundList"), list_t0, must_id(core_ir.emit_list_new(b, nil, list_t0)),
+		{.Is_Exported},
+	))
+	assert(core_ir.add_export(b, {
+		name = intern_req(env, "unboundList"), kind = .Global, global_id = g_u,
+	}))
+	build_dts_codec_fn(env, b, pt, t0, t1, t2)
+}
+
+@(test)
+test_dts_generic_instantiation_and_multi_tparams :: proc(t: ^testing.T) {
+	env: Test_Env
+	env_init(t, &env)
+	defer env_destroy(t, &env)
+	b: core_ir.Core_Builder
+	init_builder(t, &env, &b, "dts_gen")
+	defer core_ir.builder_destroy(&b)
+	build_dts_generic_and_codec_test_module(&env, &b)
+	mod := core_ir.builder_finish(&b)
+	bufs: Emit_Out_Bufs
+	bufs_init(&env, &bufs)
+	defer bufs_destroy(&bufs)
+	res := verify_and_emit(t, &env, &mod, "", Emit_Options{emit_dts = true}, &bufs)
+	testing.expect(t, res.ok)
+	dts := base.get_builder_string(&bufs.dts_buf)
+	want_app := "export declare const workerApp: { readonly fetch: (p0: string, p1: Env) => " +
+		"Promise<string>; readonly scheduled: ((p0: string, p1: Env) => Promise<void>) | undefined };"
+	testing.expect(t, strings.contains(dts, want_app))
+	testing.expect(t, strings.contains(dts, "export declare const unboundList: readonly unknown[];"))
+	want_cj := "export declare function callJson<T0, T1, T2>(payload: T0, " +
+		"reqCodec: { readonly encode: (p0: T0) => string }, " +
+		"resCodec: { readonly decode: (p0: string) => T1 }, " +
+		"errCodec: { readonly decode: (p0: string) => T2 }): " +
+		"Promise<ExpResult<{ readonly $tag: 0; readonly _0: T1 } | " +
+		"{ readonly $tag: 1; readonly _0: T2 }, unknown>>;"
+	testing.expect(t, strings.contains(dts, want_cj))
+}
+
+@(test)
+test_str_helpers_zero_alloc_runtime :: proc(t: ^testing.T) {
+	env: Test_Env
+	env_init(t, &env)
+	defer env_destroy(t, &env)
+	b: core_ir.Core_Builder
+	init_builder(t, &env, &b, "str_perf")
+	defer core_ir.builder_destroy(&b)
+	pt := init_prim_types(&b)
+	fn := must_id(core_ir.reserve_func(
+		&b, intern_req(&env, "sliceLen"), pt.int_ty, {}, .Pure, {.Is_Exported},
+	))
+	core_ir.begin_func_locals(&b, fn)
+	ls := add_param_req(&env, &b, fn, "s", pt.str_ty)
+	gs := must_id(core_ir.emit_local_get(&b, ls, pt.str_ty))
+	c0 := must_id(core_ir.emit_const_int(&b, pt.int_ty, 0))
+	c1 := must_id(core_ir.emit_const_int(&b, pt.int_ty, 1))
+	ex_sl, _ := core_ir.push_extra(&b, []u32{3, u32(gs), u32(c0), u32(c1)})
+	sl := must_id(core_ir.emit_node(
+		&b, .String_Op, pt.str_ty, {a = ex_sl, b = u32(core_ir.String_Prim_Kind.Slice)},
+	))
+	ex_ln, _ := core_ir.push_extra(&b, []u32{1, u32(sl)})
+	ln := must_id(core_ir.emit_node(
+		&b, .String_Op, pt.int_ty, {a = ex_ln, b = u32(core_ir.String_Prim_Kind.Len_Chars)},
+	))
+	core_ir.set_func_body(&b, fn, ln)
+	assert(core_ir.add_export(&b, {name = intern_req(&env, "sliceLen"), kind = .Func, func_id = fn}))
+	mod := core_ir.builder_finish(&b)
+	bufs: Emit_Out_Bufs
+	bufs_init(&env, &bufs)
+	defer bufs_destroy(&bufs)
+	res := verify_and_emit(t, &env, &mod, "", Emit_Options{}, &bufs)
+	testing.expect(t, res.ok)
+	js := base.get_builder_string(&bufs.js_buf)
+	testing.expect(t, strings.contains(js, "$scInit"))
+	testing.expect(t, !strings.contains(js, "Array.from(s)"))
+	testing.expect(t, !strings.contains(js, "[...s"))
+}

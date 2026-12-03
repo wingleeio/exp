@@ -1,0 +1,144 @@
+{
+  "timestamp": "2026-12-03T06:20:45.258Z",
+  "runtime": "Node.js v24.22.1",
+  "platform": "linux/x64",
+  "esbuildMinified": true,
+  "exposeGc": true,
+  "workloads": [
+    {
+      "id": "W1_schema",
+      "title": "Schema Decode + Validate + Encode (ProjectCreate & ProjectJson)",
+      "batchOps": 2000,
+      "checksum": 338000,
+      "compileMs": 110.37,
+      "exp": {
+        "opsPerSec": 105874,
+        "medianNsPerOp": 9445.2,
+        "minNsPerOp": 6768.1,
+        "heapDeltaBytes": 1024608,
+        "heapBytesPerOp": 512.3,
+        "rawBytes": 82318,
+        "minBytes": 26766,
+        "gzBytes": 9045
+      },
+      "jsBaseline": {
+        "opsPerSec": 1281587,
+        "medianNsPerOp": 780.3,
+        "minNsPerOp": 759.8,
+        "heapDeltaBytes": 1568592,
+        "heapBytesPerOp": 784.3,
+        "minBytes": 1938,
+        "gzBytes": 709
+      },
+      "ratioVsJsFloor": 12.1
+    },
+    {
+      "id": "W2_http_router",
+      "title": "HTTP Router Dispatch (GET /projects/{id} + POST /projects + AuthGuard)",
+      "batchOps": 10000,
+      "checksum": 4840000,
+      "compileMs": 7.11,
+      "exp": {
+        "opsPerSec": 1129315,
+        "medianNsPerOp": 885.5,
+        "minNsPerOp": 809.6,
+        "heapDeltaBytes": 91896,
+        "heapBytesPerOp": 9.2,
+        "rawBytes": 25962,
+        "minBytes": 11121,
+        "gzBytes": 4393
+      },
+      "jsBaseline": {
+        "opsPerSec": 2235013,
+        "medianNsPerOp": 447.4,
+        "minNsPerOp": 387.7,
+        "heapDeltaBytes": 1269000,
+        "heapBytesPerOp": 126.9,
+        "minBytes": 1585,
+        "gzBytes": 814
+      },
+      "ratioVsJsFloor": 1.98
+    },
+    {
+      "id": "W3_durable",
+      "title": "Durable Object RPC Envelope Wrap/Unwrap + IdempotencyStore Hit",
+      "batchOps": 5000,
+      "checksum": 670000,
+      "compileMs": 8.08,
+      "exp": {
+        "opsPerSec": 378309,
+        "medianNsPerOp": 2643.3,
+        "minNsPerOp": 2274.4,
+        "heapDeltaBytes": 800824,
+        "heapBytesPerOp": 160.2,
+        "rawBytes": 41661,
+        "minBytes": 14284,
+        "gzBytes": 5571
+      },
+      "jsBaseline": {
+        "opsPerSec": 1088547,
+        "medianNsPerOp": 918.7,
+        "minNsPerOp": 898.5,
+        "heapDeltaBytes": 1919984,
+        "heapBytesPerOp": 384,
+        "minBytes": 489,
+        "gzBytes": 366
+      },
+      "ratioVsJsFloor": 2.88
+    },
+    {
+      "id": "W4_ui_kit",
+      "title": "UI Kit Dialog + Select Update Cycle — Steady-State O(1) Host (10,000 transitions)",
+      "batchOps": 10000,
+      "checksum": 40000,
+      "compileMs": 94.35,
+      "exp": {
+        "opsPerSec": 816015,
+        "medianNsPerOp": 1225.5,
+        "minNsPerOp": 877.3,
+        "heapDeltaBytes": 1919144,
+        "heapBytesPerOp": 191.9,
+        "rawBytes": 85962,
+        "minBytes": 30021,
+        "gzBytes": 10521
+      },
+      "jsBaseline": {
+        "opsPerSec": 87179398,
+        "medianNsPerOp": 11.5,
+        "minNsPerOp": 9.9,
+        "heapDeltaBytes": 480504,
+        "heapBytesPerOp": 48.1,
+        "minBytes": 833,
+        "gzBytes": 391
+      },
+      "ratioVsJsFloor": 106.84
+    },
+    {
+      "id": "W4b_ui_kit_headless_env",
+      "title": "UI Kit Dialog + Select Update Cycle — HeadlessBehaviorEnv (exposes focusHistory O(N^2))",
+      "batchOps": 10000,
+      "checksum": 40000,
+      "compileMs": 89.79,
+      "exp": {
+        "opsPerSec": 770855,
+        "medianNsPerOp": 1297.3,
+        "minNsPerOp": 1207.4,
+        "heapDeltaBytes": 1043848,
+        "heapBytesPerOp": 104.4,
+        "rawBytes": 85962,
+        "minBytes": 29448,
+        "gzBytes": 10334
+      },
+      "jsBaseline": {
+        "opsPerSec": 214606091,
+        "medianNsPerOp": 4.7,
+        "minNsPerOp": 4.6,
+        "heapDeltaBytes": 480312,
+        "heapBytesPerOp": 48,
+        "minBytes": 833,
+        "gzBytes": 391
+      },
+      "ratioVsJsFloor": 278.4
+    }
+  ]
+}

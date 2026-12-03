@@ -1,0 +1,297 @@
+-- exp/ui/kit/field: 100% portable Field primitive with lexical FieldScope.
+-- Auto-wires deterministic IDs across field.Root, field.Label, field.Description,
+-- and field.Error, and automatically connects to enclosing FormScope when `name:` is given.
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import kit = "./common"
+import form = "./form"
+
+export struct FieldContext
+    id: String
+    name: String
+    controlId: String
+    labelId: String
+    descId: String
+    errorId: String
+    invalid: ui.Signal<Bool>
+    disabled: ui.Signal<Bool>
+    required: ui.Signal<Bool>
+    errorText: ui.Signal<Option<String>>
+    mut hasLabel: Bool
+    mut hasDescription: Bool
+    mut labelText: String
+    form: Option<form.FormController>
+end
+
+export fn FieldContext.currentError(self) -> Option<String>
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                match f.getFieldError(self.name) with
+                    Some(msg) then return Some(msg)
+                    None then ()
+                end
+            end
+        None then ()
+    end
+    self.errorText.get()
+end
+
+export fn FieldContext.peekError(self) -> Option<String>
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                match f.errors.peek().get(self.name) with
+                    Some(msg) then return Some(msg)
+                    None then ()
+                end
+            end
+        None then ()
+    end
+    self.errorText.peek()
+end
+
+export fn FieldContext.isInvalid(self) -> Bool
+    self.invalid.get() or self.currentError().isSome()
+end
+
+export fn FieldContext.setError(self, msg: Option<String>)
+    self.errorText.set(msg)
+    self.invalid.set(msg.isSome())
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                match msg with
+                    Some(m) then f.setFieldError(self.name, m)
+                    None then f.clearFieldError(self.name)
+                end
+            end
+        None then ()
+    end
+end
+
+export fn FieldContext.describedBy(self) -> String
+    parts: List<String> = []
+    if self.hasDescription then
+        parts = parts.push(self.descId)
+    end
+    if self.isInvalid() then
+        parts = parts.push(self.errorId)
+    end
+    parts.join(" ")
+end
+
+export effect FieldScope
+    field() -> FieldContext
+end
+
+handler FieldScopeHandler(ctx: FieldContext): FieldScope
+    fn field() => ctx
+end
+
+struct FieldStackState
+    mut stack: List<FieldContext>
+end
+
+fieldStack = FieldStackState { stack: [] }
+
+export fn currentField() -> Option<FieldContext>
+    n = fieldStack.stack.len()
+    if n == 0 then None else fieldStack.stack.get(n - 1) end
+end
+
+fn pushField(ctx: FieldContext)
+    fieldStack.stack = fieldStack.stack.push(ctx)
+end
+
+fn popField()
+    n = fieldStack.stack.len()
+    if n > 0 then
+        fieldStack.stack = fieldStack.stack.slice(0, n - 1)
+    end
+end
+
+export fn fieldScope(ctx: FieldContext) -> Handler<FieldScope>
+    FieldScopeHandler(ctx)
+end
+
+export type FieldProps<c> = {
+    id: String = ""
+    controlId: String = ""
+    name: String = ""
+    invalid: Bool = false
+    disabled: Bool = false
+    required: Bool = false
+    error: Option<String> = None
+    class: String = ""
+    testId: String = ""
+    children: (Handler<FieldScope>) -> c ! e
+}
+
+export fn Root<c>(props: FieldProps<c>) -> c ! {Ui | e}
+    baseId = if props.id.len() > 0 then props.id else kit.nextKitId("field") end
+    ctrlId = if props.controlId.len() > 0 then props.controlId else "{baseId}-control" end
+    linkedForm = if props.name.len() > 0 then form.currentForm() else None end
+    initErr = match props.error with
+        Some(e) then Some(e)
+        None then
+            match linkedForm with
+                Some(f) then f.errors.peek().get(props.name)
+                None then None
+            end
+    end
+    ctx = FieldContext {
+        id: baseId,
+        name: props.name,
+        controlId: ctrlId,
+        labelId: "{baseId}-label",
+        descId: "{baseId}-desc",
+        errorId: "{baseId}-error",
+        invalid: ui.signal(props.invalid or initErr.isSome()),
+        disabled: ui.signal(props.disabled),
+        required: ui.signal(props.required),
+        errorText: ui.signal(initErr),
+        hasLabel: false,
+        hasDescription: false,
+        labelText: "",
+        form: linkedForm,
+    }
+
+    buildAttrs = do
+        inv = ctx.isInvalid()
+        extra: List<(String, String)> = []
+        if inv then
+            extra = extra.push(("data-invalid", ""))
+        end
+        if ctx.required.get() then
+            extra = extra.push(("data-required", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "field-root",
+            id: ctx.id,
+            className: props.class,
+            disabled: ctx.disabled.get(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+
+    pushField(ctx)
+    defer do
+        popField()
+    end
+    scopeH = FieldScopeHandler(ctx)
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+end
+
+fn captureFieldLabelText(captured: Ref<String>, txt: String) ! {Ui}
+    cur = captured.get()
+    captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+    Ui.emitText(txt)
+end
+
+export type FieldLabelProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Label<c>(props: FieldLabelProps<c>) -> c ! {Ui, FieldScope | e}
+    ctx = FieldScope.field()
+    ctx.hasLabel = true
+    attrs = kit.PartAttrs {
+        tag: "label",
+        slot: "field-label",
+        id: ctx.labelId,
+        className: props.class,
+        testId: props.testId,
+        extraAttrs: [("for", ctx.controlId)],
+    }
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitPart(attrs, props.children) end,
+    )
+    if captured.get().len() > 0 then
+        ctx.labelText = captured.get().trim()
+    end
+    res
+end
+
+export type FieldDescriptionProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Description<c>(props: FieldDescriptionProps<c>) -> c ! {Ui, FieldScope | e}
+    ctx = FieldScope.field()
+    ctx.hasDescription = true
+    attrs = kit.PartAttrs {
+        tag: "p",
+        slot: "field-description",
+        id: ctx.descId,
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type FieldErrorProps = {
+    class: String = ""
+    testId: String = ""
+    fallback: String = ""
+}
+
+export fn Error(props: FieldErrorProps) ! {Ui, FieldScope}
+    ctx = FieldScope.field()
+    msgOpt = ctx.currentError()
+    msg = match msgOpt with
+        Some(m) then m
+        None then if ctx.invalid.get() then props.fallback else "" end
+    end
+    buildAttrs = do
+        curErr = ctx.currentError()
+        vis = curErr.isSome() or (ctx.invalid.get() and props.fallback.len() > 0)
+        kit.PartAttrs {
+            tag: "p",
+            slot: "field-error",
+            id: ctx.errorId,
+            className: props.class,
+            role: "alert",
+            hidden: not vis,
+            testId: props.testId,
+            extraAttrs: [("aria-live", "polite")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    if msg.len() > 0 then
+        kit.emitInteractivePart(buildAttrs(), cbs, do
+            Ui.emitText(msg)
+        end)
+    else
+        kit.emitInteractiveVoid(buildAttrs(), cbs)
+    end
+end

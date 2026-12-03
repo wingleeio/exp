@@ -1,0 +1,837 @@
+-- exp/ui/kit/trigger_menu: 100% portable caret-anchored TriggerMenu primitive
+-- triggered by prefixes ("@", "/", "#", etc.)!
+-- Provides TriggerRule, TriggerMatch, detectTriggerAtCaret(text, caretPos, triggers),
+-- textMatch filtering, ArrowUp/Down/Enter/Tab insertion returning { nextText, nextCaret },
+-- Escape dismissal, and AgentBridge actions ("selectSuggestion", "close").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bs = "../behaviors/selection"
+import kit = "./common"
+
+export struct TriggerRule
+    trigger: String
+    startOfLineOnly: Bool
+    allowSpaces: Bool
+    insertSuffix: String
+end
+
+export fn triggerRule(
+    trigger: String,
+    startOfLineOnly: Bool,
+    allowSpaces: Bool,
+    insertSuffix: String,
+) -> TriggerRule
+    TriggerRule {
+        trigger: trigger,
+        startOfLineOnly: startOfLineOnly,
+        allowSpaces: allowSpaces,
+        insertSuffix: insertSuffix,
+    }
+end
+
+export fn defaultMentionRule() -> TriggerRule
+    triggerRule("@", false, false, " ")
+end
+
+export fn defaultSlashRule() -> TriggerRule
+    triggerRule("/", true, false, " ")
+end
+
+export fn defaultTagRule() -> TriggerRule
+    triggerRule("#", false, false, " ")
+end
+
+export struct TriggerMatch
+    trigger: String
+    query: String
+    startIndex: Int
+    endIndex: Int
+end
+
+export struct TriggerInsertion
+    nextText: String
+    nextCaret: Int
+    trigger: String
+    value: String
+    insertedText: String
+end
+
+export struct TriggerOption
+    trigger: String
+    value: String
+    label: String
+    insertText: String
+    disabled: Bool
+end
+
+export fn triggerOption(
+    trigger: String,
+    value: String,
+    label: String,
+    insertText: String,
+    disabled: Bool,
+) -> TriggerOption
+    TriggerOption {
+        trigger: trigger,
+        value: value,
+        label: label,
+        insertText: if insertText.len() > 0 then insertText else value end,
+        disabled: disabled,
+    }
+end
+
+fn isTriggerBoundaryChar(ch: String) -> Bool
+    ch == " " or ch == "\t" or ch == "\n" or ch == "\r" or ch == "(" or ch == "["
+end
+
+fn isWhitespaceChar(ch: String) -> Bool
+    ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+end
+
+-- Pure caret-anchored trigger detection!
+-- Finds the closest valid trigger rule immediately preceding `caretPos`.
+-- Rejects mid-word triggers (e.g. "user@domain"), leading space after trigger ("@ "),
+-- and honors `startOfLineOnly` (so " /cmd" escapes a line-start slash command).
+export fn detectTriggerAtCaret(
+    text: String,
+    caretPos: Int,
+    triggers: List<TriggerRule>,
+) -> Option<TriggerMatch>
+    n = text.lenChars()
+    caret = if caretPos < 0 then 0 else if caretPos > n then n else caretPos end
+    if caret == 0 or triggers.len() == 0 then
+        return None
+    end
+
+    best: Option<TriggerMatch> = None
+    bestStart = -1
+
+    for rule in triggers do
+        tLen = rule.trigger.lenChars()
+        if tLen == 0 or tLen > caret then
+            continue
+        end
+        -- Walk backward from caret - tLen down to 0
+        pos = caret - tLen
+        while pos >= 0 do
+            -- Check boundary stop for characters between pos + tLen and caret
+            if pos + tLen < caret then
+                afterCh = text.slice(pos + tLen, pos + tLen + 1)
+                if afterCh == "\n" or afterCh == "\r" then
+                    break
+                end
+                if not rule.allowSpaces and isWhitespaceChar(afterCh) then
+                    break
+                end
+            end
+            if text.slice(pos, pos + tLen) == rule.trigger then
+                validBefore = if rule.startOfLineOnly then
+                    pos == 0 or text.slice(pos - 1, pos) == "\n"
+                else
+                    pos == 0 or isTriggerBoundaryChar(text.slice(pos - 1, pos))
+                end
+                query = text.slice(pos + tLen, caret)
+                -- A trigger immediately followed by whitespace (e.g. "@ ") does not open
+                startsWithSpace = query.lenChars() > 0 and isWhitespaceChar(query.slice(0, 1))
+                if validBefore and not startsWithSpace then
+                    if pos > bestStart then
+                        bestStart = pos
+                        best = Some(TriggerMatch {
+                            trigger: rule.trigger,
+                            query: query,
+                            startIndex: pos,
+                            endIndex: caret,
+                        })
+                    end
+                end
+                break
+            end
+            pos = pos - 1
+        end
+    end
+    best
+end
+
+fn findRuleForTrigger(rules: List<TriggerRule>, trig: String) -> Option<TriggerRule>
+    for r in rules do
+        if r.trigger == trig then
+            return Some(r)
+        end
+    end
+    None
+end
+
+export fn applyTriggerInsertion(
+    text: String,
+    m: TriggerMatch,
+    insertText: String,
+    suffix: String,
+    value: String,
+) -> TriggerInsertion
+    n = text.lenChars()
+    startI = if m.startIndex < 0 then 0 else if m.startIndex > n then n else m.startIndex end
+    endI = if m.endIndex < startI then startI else if m.endIndex > n then n else m.endIndex end
+    before = text.slice(0, startI)
+    after = text.slice(endI, n)
+    fullInsert = insertText ++ suffix
+    nextText = before ++ fullInsert ++ after
+    nextCaret = startI + fullInsert.lenChars()
+    TriggerInsertion {
+        nextText: nextText,
+        nextCaret: nextCaret,
+        trigger: m.trigger,
+        value: value,
+        insertedText: fullInsert,
+    }
+end
+
+struct ScoredTriggerOption
+    opt: TriggerOption
+    score: Int
+end
+
+fn sortScoredTriggerOptions(xs: List<ScoredTriggerOption>) -> List<TriggerOption>
+    -- Deterministic descending insertion sort by score
+    arr: List<ScoredTriggerOption> = []
+    for item in xs do
+        inserted = false
+        next: List<ScoredTriggerOption> = []
+        for ex in arr do
+            if not inserted and item.score > ex.score then
+                next = next.push(item)
+                inserted = true
+            end
+            next = next.push(ex)
+        end
+        if not inserted then
+            next = next.push(item)
+        end
+        arr = next
+    end
+    out: List<TriggerOption> = []
+    for s in arr do
+        out = out.push(s.opt)
+    end
+    out
+end
+
+fn filterTriggerOptions(
+    allOpts: List<TriggerOption>,
+    m: TriggerMatch,
+) -> List<TriggerOption>
+    scored: List<ScoredTriggerOption> = []
+    for o in allOpts do
+        if o.trigger.len() > 0 and o.trigger != m.trigger then
+            continue
+        end
+        match bs.textMatch(m.query, o.label) with
+            Some(mr) then
+                scored = scored.push(ScoredTriggerOption { opt: o, score: mr.score })
+            None then
+                match bs.textMatch(m.query, o.value) with
+                    Some(vr) then
+                        scored = scored.push(ScoredTriggerOption { opt: o, score: vr.score - 10 })
+                    None then ()
+                end
+        end
+    end
+    sortScoredTriggerOptions(scored)
+end
+
+fn toTriggerSelectionItems(opts: List<TriggerOption>) -> List<bs.SelectionItem>
+    out: List<bs.SelectionItem> = []
+    for o in opts do
+        out = out.push(bs.selectionItem(o.value, o.label, o.disabled))
+    end
+    out
+end
+
+fn findTriggerOption(opts: List<TriggerOption>, val: String) -> Option<TriggerOption>
+    for o in opts do
+        if o.value == val then
+            return Some(o)
+        end
+    end
+    None
+end
+
+export type TriggerMenuConfig = {
+    id: String = ""
+    triggers: List<TriggerRule> = [defaultMentionRule(), defaultSlashRule(), defaultTagRule()]
+    options: List<TriggerOption> = []
+    defaultText: String = ""
+    text: Option<ui.Signal<String>> = None
+    controlledText: Option<() -> String> = None
+    onTextChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onInsert: Option<(TriggerInsertion) -> Unit> = None
+    disabled: Bool = false
+    loop: Bool = true
+    label: String = ""
+}
+
+export struct TriggerMenuController
+    id: String
+    inputId: String
+    contentId: String
+    triggers: List<TriggerRule>
+    options: ui.Signal<List<TriggerOption>>
+    filtered: ui.Signal<List<TriggerOption>>
+    textState: kit.ControlledString
+    caretPos: ui.Signal<Int>
+    activeMatch: ui.Signal<Option<TriggerMatch>>
+    openSig: ui.Signal<Bool>
+    disabled: ui.Signal<Bool>
+    selection: bs.SelectionModel
+    lastInsertion: ui.Signal<Option<TriggerInsertion>>
+    onInsert: Option<(TriggerInsertion) -> Unit>
+    mut dismissedStartIndex: Option<Int>
+    mut label: String
+end
+
+export fn triggerMenuController(cfg: TriggerMenuConfig) -> TriggerMenuController
+    tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("trigger-menu") end
+    txtSt = kit.controlledString(
+        cfg.defaultText,
+        cfg.text,
+        cfg.controlledText,
+        cfg.onTextChange,
+    )
+    sel = bs.createSelectionModel(bs.SelectionMode.Single, [], [], cfg.loop)
+    TriggerMenuController {
+        id: tid,
+        inputId: "{tid}-input",
+        contentId: "{tid}-content",
+        triggers: cfg.triggers,
+        options: ui.signal(cfg.options),
+        filtered: ui.signal([]),
+        textState: txtSt,
+        caretPos: ui.signal(cfg.defaultText.lenChars()),
+        activeMatch: ui.signal(None),
+        openSig: ui.signal(false),
+        disabled: ui.signal(cfg.disabled),
+        selection: sel,
+        lastInsertion: ui.signal(None),
+        onInsert: cfg.onInsert,
+        dismissedStartIndex: None,
+        label: cfg.label,
+    }
+end
+
+export fn TriggerMenuController.isOpen(self) -> Bool
+    self.openSig.get()
+end
+
+export fn TriggerMenuController.getText(self) -> String
+    self.textState.get()
+end
+
+export fn TriggerMenuController.getCaret(self) -> Int
+    self.caretPos.get()
+end
+
+export fn TriggerMenuController.filteredOptions(self) -> List<TriggerOption>
+    self.filtered.get()
+end
+
+export fn TriggerMenuController.highlightedValue(self) -> Option<String>
+    self.selection.highlighted.get()
+end
+
+export fn TriggerMenuController.isHighlighted(self, val: String) -> Bool
+    self.selection.isHighlighted(val)
+end
+
+export fn TriggerMenuController.setOptions(self, opts: List<TriggerOption>)
+    self.options.setForce(opts)
+    match self.activeMatch.peek() with
+        Some(m) then
+            fl = filterTriggerOptions(opts, m)
+            self.filtered.setForce(fl)
+            self.selection.setItems(toTriggerSelectionItems(fl))
+            _ = self.selection.moveFirst()
+        None then ()
+    end
+end
+
+export fn TriggerMenuController.registerOption(self, opt: TriggerOption)
+    cur = self.options.peek()
+    next: List<TriggerOption> = []
+    found = false
+    for ex in cur do
+        if ex.value == opt.value and ex.trigger == opt.trigger then
+            next = next.push(opt)
+            found = true
+        else
+            next = next.push(ex)
+        end
+    end
+    if not found then
+        next = next.push(opt)
+    end
+    self.options.setForce(next)
+end
+
+fn syncTriggerMatch(self: TriggerMenuController, text: String, caret: Int) -> Option<TriggerMatch>
+    detected = detectTriggerAtCaret(text, caret, self.triggers)
+    match detected with
+        None then
+            self.dismissedStartIndex = None
+            self.activeMatch.setForce(None)
+            self.filtered.setForce([])
+            self.selection.setItems([])
+            self.openSig.set(false)
+            None
+        Some(m) then
+            -- If user explicitly dismissed this match range via Escape, keep closed
+            isDismissed = match self.dismissedStartIndex with
+                Some(ds) then ds == m.startIndex
+                None then false
+            end
+            if isDismissed then
+                self.activeMatch.setForce(Some(m))
+                self.openSig.set(false)
+                return None
+            end
+            self.activeMatch.setForce(Some(m))
+            fl = filterTriggerOptions(self.options.peek(), m)
+            self.filtered.setForce(fl)
+            self.selection.setItems(toTriggerSelectionItems(fl))
+            _ = self.selection.moveFirst()
+            self.openSig.set(true)
+            Some(m)
+    end
+end
+
+export fn TriggerMenuController.updateInput(
+    self,
+    nextText: String,
+    caret: Int,
+    source: bt.InputSource,
+) -> Option<TriggerMatch>
+    if self.disabled.peek() then
+        return None
+    end
+    if not self.textState.request(nextText, "input", source) then
+        return None
+    end
+    curText = self.textState.peek()
+    clamped = if caret < 0 then 0 else if caret > curText.lenChars() then curText.lenChars() else caret end
+    self.caretPos.set(clamped)
+    syncTriggerMatch(self, curText, clamped)
+end
+
+export fn TriggerMenuController.dismiss(
+    self,
+    reason: bt.DismissReason,
+    _source: bt.InputSource,
+) -> Bool
+    if not self.openSig.peek() then
+        return false
+    end
+    match self.activeMatch.peek() with
+        Some(m) then self.dismissedStartIndex = Some(m.startIndex)
+        None then ()
+    end
+    self.openSig.set(false)
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+-- Module-level close helper (instance method `.close` is reserved for affine resources in EXP)
+export fn close(
+    ctrl: TriggerMenuController,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    ctrl.dismiss(reason, source)
+end
+
+export fn TriggerMenuController.selectSuggestion(
+    self,
+    val: String,
+    source: bt.InputSource,
+) -> Option<TriggerInsertion>
+    if self.disabled.peek() then
+        return None
+    end
+    m = match self.activeMatch.peek() with
+        Some(am) then am
+        None then return None
+    end
+    opt = match findTriggerOption(self.filtered.peek(), val) with
+        Some(o) then o
+        None then
+            match findTriggerOption(self.options.peek(), val) with
+                Some(o) then o
+                None then return None
+            end
+    end
+    if opt.disabled then
+        return None
+    end
+    suffix = match findRuleForTrigger(self.triggers, m.trigger) with
+        Some(r) then r.insertSuffix
+        None then " "
+    end
+    ins = applyTriggerInsertion(self.textState.peek(), m, opt.insertText, suffix, opt.value)
+    if not self.textState.request(ins.nextText, "insert-suggestion", source) then
+        return None
+    end
+    self.caretPos.set(ins.nextCaret)
+    self.lastInsertion.setForce(Some(ins))
+    self.activeMatch.setForce(None)
+    self.dismissedStartIndex = None
+    self.filtered.setForce([])
+    self.selection.setItems([])
+    self.openSig.set(false)
+    match self.onInsert with
+        Some(cb) then cb(ins)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "selectSuggestion", opt.value)
+    Some(ins)
+end
+
+export fn TriggerMenuController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    -- Ctrl+Space reopens a dismissed trigger match at the current caret
+    if ev.ctrl and ev.key == " " and not self.openSig.peek() then
+        self.dismissedStartIndex = None
+        reopened = syncTriggerMatch(self, self.textState.peek(), self.caretPos.peek()).isSome()
+        if reopened then
+            ev.preventDefault()
+        end
+        return reopened
+    end
+    if not self.openSig.peek() then
+        return false
+    end
+    if ev.key == "Escape" then
+        ev.preventDefault()
+        return self.dismiss(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard)
+    end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        return self.selection.moveNext().isSome()
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        return self.selection.movePrev().isSome()
+    end
+    if ev.key == "Enter" or ev.key == "Tab" then
+        match self.selection.highlighted.peek() with
+            Some(hl) then
+                ev.preventDefault()
+                return self.selectSuggestion(hl, bt.InputSource.Keyboard).isSome()
+            None then return false
+        end
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical TriggerMenuScope & AgentBridge
+-- ============================================================================
+
+export effect TriggerMenuScope
+    controller() -> TriggerMenuController
+end
+
+handler TriggerMenuScopeHandler(ctrl: TriggerMenuController): TriggerMenuScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: TriggerMenuController) -> Handler<TriggerMenuScope>
+    TriggerMenuScopeHandler(ctrl)
+end
+
+fn performTriggerMenuAction(
+    ctrl: TriggerMenuController,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("trigger_menu is disabled")
+    end
+    if req.action == "selectSuggestion" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("selectSuggestion requires suggestion value")
+        end
+        match ctrl.selectSuggestion(target, req.source) with
+            Some(ins) then return kit.agentOk(ins.nextText)
+            None then return kit.agentError("suggestion unavailable or menu closed: {target}")
+        end
+    end
+    if req.action == "close" then
+        if not ctrl.openSig.peek() then
+            return kit.agentOk("closed")
+        end
+        _ = ctrl.dismiss(bt.DismissReason.Agent, req.source)
+        return kit.agentOk("closed")
+    end
+    kit.agentError("unknown trigger_menu action: {req.action}")
+end
+
+fn registerTriggerMenuAgent(ctrl: TriggerMenuController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "trigger_menu",
+        label: ctrl.label,
+        role: "combobox",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            trigStr = match ctrl.activeMatch.peek() with
+                Some(m) then m.trigger
+                None then ""
+            end
+            qStr = match ctrl.activeMatch.peek() with
+                Some(m) then m.query
+                None then ""
+            end
+            [
+                "open": if ctrl.openSig.peek() then "true" else "false" end,
+                "text": ctrl.textState.peek(),
+                "caret": "{ctrl.caretPos.peek()}",
+                "trigger": trigStr,
+                "query": qStr,
+                "matchCount": "{ctrl.filtered.peek().len()}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "selectSuggestion", description: "Insert a matching suggestion at caret", paramNames: ["value"] },
+            kit.ActionSpec { name: "close", description: "Dismiss the suggestion menu", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performTriggerMenuAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- TriggerMenu Parts: Root, Input, Content, Item, Empty
+-- ============================================================================
+
+export type TriggerMenuRootProps<c> = {
+    id: String = ""
+    controller: Option<TriggerMenuController> = None
+    triggers: List<TriggerRule> = [defaultMentionRule(), defaultSlashRule(), defaultTagRule()]
+    options: List<TriggerOption> = []
+    defaultText: String = ""
+    text: Option<ui.Signal<String>> = None
+    controlledText: Option<() -> String> = None
+    onTextChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onInsert: Option<(TriggerInsertion) -> Unit> = None
+    disabled: Bool = false
+    loop: Bool = true
+    label: String = ""
+    children: (Handler<TriggerMenuScope>) -> c ! e
+}
+
+export fn Root<c>(props: TriggerMenuRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.options.len() > 0 then
+                existing.setOptions(props.options)
+            end
+            if props.label.len() > 0 then
+                existing.label = props.label
+            end
+            existing
+        None then
+            triggerMenuController {
+                id: props.id,
+                triggers: props.triggers,
+                options: props.options,
+                defaultText: props.defaultText,
+                text: props.text,
+                controlledText: props.controlledText,
+                onTextChange: props.onTextChange,
+                onInsert: props.onInsert,
+                disabled: props.disabled,
+                loop: props.loop,
+                label: props.label,
+            }
+    end
+    scopeH = TriggerMenuScopeHandler(ctrl)
+    res = props.children(scopeH)
+    registerTriggerMenuAgent(ctrl)
+    res
+end
+
+export type TriggerMenuInputProps = {
+    placeholder: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Input(props: TriggerMenuInputProps) ! {Ui, TriggerMenuScope}
+    ctrl = TriggerMenuScope.controller()
+    if props.ariaLabel.len() > 0 then
+        ctrl.label = props.ariaLabel
+    end
+    buildAttrs = do
+        isOpen = ctrl.isOpen()
+        isDis = ctrl.disabled.get()
+        extra: List<(String, String)> = [("aria-autocomplete", "list")]
+        if props.placeholder.len() > 0 then
+            extra = extra.push(("placeholder", props.placeholder))
+        end
+        if isOpen then
+            match ctrl.highlightedValue() with
+                Some(hl) then
+                    extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
+                None then ()
+            end
+        end
+        kit.PartAttrs {
+            tag: "input",
+            slot: "trigger-menu-input",
+            id: ctrl.inputId,
+            className: props.class,
+            role: "combobox",
+            ariaLabel: props.ariaLabel,
+            ariaControls: if isOpen then ctrl.contentId else "" end,
+            ariaExpanded: Some(isOpen),
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            open: isOpen,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: Some(do |nextText: String|
+            _ = ctrl.updateInput(nextText, nextText.lenChars(), bt.InputSource.Keyboard)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type TriggerMenuContentProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: TriggerMenuContentProps<c>) ! {Ui, TriggerMenuScope | e}
+    ctrl = TriggerMenuScope.controller()
+    if not ctrl.isOpen() then
+        return ()
+    end
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "trigger-menu-content",
+            id: ctrl.contentId,
+            className: props.class,
+            role: "listbox",
+            open: ctrl.isOpen(),
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type TriggerMenuItemProps<c> = {
+    value: String
+    trigger: String = ""
+    label: String = ""
+    insertText: String = ""
+    disabled: Bool = false
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Item<c>(props: TriggerMenuItemProps<c>) -> c ! {Ui, TriggerMenuScope | e}
+    ctrl = TriggerMenuScope.controller()
+    effLabel = if props.label.len() > 0 then props.label else props.value end
+    effIns = if props.insertText.len() > 0 then props.insertText else props.value end
+    ctrl.registerOption(TriggerOption {
+        trigger: props.trigger,
+        value: props.value,
+        label: effLabel,
+        insertText: effIns,
+        disabled: props.disabled,
+    })
+    itemId = "{ctrl.id}-opt-{props.value}"
+    buildAttrs = do
+        hl = ctrl.isHighlighted(props.value)
+        kit.PartAttrs {
+            tag: "div",
+            slot: "trigger-menu-item",
+            id: itemId,
+            className: props.class,
+            role: "option",
+            ariaSelected: Some(hl),
+            ariaDisabled: props.disabled,
+            highlighted: hl,
+            disabled: props.disabled,
+            tabIndex: Some(-1),
+            testId: props.testId,
+            extraAttrs: [("data-value", props.value)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = ctrl.selectSuggestion(props.value, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type TriggerMenuEmptyProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Empty<c>(props: TriggerMenuEmptyProps<c>) ! {Ui, TriggerMenuScope | e}
+    ctrl = TriggerMenuScope.controller()
+    if not ctrl.isOpen() or ctrl.filtered.get().len() > 0 then
+        return ()
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "trigger-menu-empty",
+        id: "{ctrl.id}-empty",
+        className: props.class,
+        role: "status",
+        testId: props.testId,
+    }
+    _ = kit.emitPart(attrs, props.children)
+end

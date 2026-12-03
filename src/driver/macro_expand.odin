@@ -134,7 +134,7 @@ ensure_session_macro_host :: proc(
 	opts: Compile_Options,
 	counters: ^base.Work_Counters,
 ) -> macro_host.Target_Config {
-	ws_alloc := sess.lifetimes.workspace
+	persist_alloc := sess.lifetimes.persistent
 	comp := sess.lifetimes.compilation
 	root := locate_project_root_with_toml(m.abs_path, comp)
 	pol := macro_host.default_project_policy(root)
@@ -151,9 +151,9 @@ ensure_session_macro_host :: proc(
 	}
 	if !sess.has_macro_host {
 		macro_host.macro_host_init(
-			&sess.macro_engine, pol, counters, ws_alloc, sess.lifetimes.pass_scratch,
+			&sess.macro_engine, pol, counters, persist_alloc, sess.lifetimes.pass_scratch,
 		)
-		macro_host.macro_cache_init(&sess.macro_cache, ws_alloc)
+		macro_host.macro_cache_init(&sess.macro_cache, persist_alloc)
 		sess.has_macro_host = true
 	} else {
 		sess.macro_engine.policy = pol
@@ -180,6 +180,85 @@ resolve_macro_wasm_path :: proc(
 		return cand
 	}
 	return strings.concatenate({decl_dir, "/", pkg_path, ".wasm"}, alloc)
+}
+
+@(private = "file")
+catalog_has_validate_macro :: proc(
+	st: ^Macro_Run_State,
+	wasm_abs: string,
+	entry: base.Str_Id,
+) -> bool {
+	for ce in st.catalog {
+		if ce.def.kind == .Validate_Module && ce.wasm_abs == wasm_abs &&
+			ce.def.entry_name == entry {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+Transitive_Queue_Item :: struct {
+	idx:      u32,
+	raw_path: string,
+}
+
+@(private = "file")
+append_transitive_validate_macros :: proc(st: ^Macro_Run_State) {
+	n := len(st.mods)
+	if n == 0 {
+		return
+	}
+	scratch := st.sess.lifetimes.pass_scratch
+	comp := st.sess.lifetimes.compilation
+	visited := make([]bool, n, scratch)
+	queue := make([dynamic]Transitive_Queue_Item, 0, n, scratch)
+	for e in st.m.imports {
+		if e.target_idx != INVALID_MOD_IDX && int(e.target_idx) < n && !visited[e.target_idx] {
+			visited[e.target_idx] = true
+			append(&queue, Transitive_Queue_Item{idx = e.target_idx, raw_path = e.raw_path})
+		}
+	}
+	head := 0
+	for head < len(queue) {
+		item := queue[head]
+		head += 1
+		dep := &st.mods[item.idx]
+		if dep.has_sema && dep.sema_ctx.macro_defs.count > 1 {
+			decl_dir := os.dir(dep.abs_path)
+			alias := base.get_interned_string(&st.sess.interner, dep.module_name)
+			for i := u32(1); i < dep.sema_ctx.macro_defs.count; i += 1 {
+				md := dep.sema_ctx.macro_defs.items[i]
+				if !md.is_exported || md.is_imported || md.kind != .Validate_Module {
+					continue
+				}
+				pkg := base.get_interned_string(&st.sess.interner, md.package_path)
+				wasm_abs := resolve_macro_wasm_path(decl_dir, pkg, comp)
+				if catalog_has_validate_macro(st, wasm_abs, md.entry_name) {
+					continue
+				}
+				mname := base.get_interned_string(&st.sess.interner, md.name)
+				qual := strings.concatenate({alias, ".", mname}, comp)
+				append(&st.catalog, Macro_Catalog_Entry{
+					alias        = alias,
+					name         = mname,
+					qual_name    = qual,
+					def          = md,
+					decl_mod_dir = decl_dir,
+					decl_mod_rel = item.raw_path,
+					wasm_abs     = wasm_abs,
+					wasm_rel     = pkg,
+				})
+			}
+		}
+		for ie in dep.imports {
+			if ie.target_idx != INVALID_MOD_IDX && int(ie.target_idx) < n &&
+				!visited[ie.target_idx] {
+				visited[ie.target_idx] = true
+				append(&queue, Transitive_Queue_Item{idx = ie.target_idx, raw_path = ie.raw_path})
+			}
+		}
+	}
 }
 
 @(private = "file")
@@ -221,6 +300,7 @@ build_macro_catalog :: proc(
 			})
 		}
 	}
+	append_transitive_validate_macros(st)
 	return len(st.catalog) > 0
 }
 
@@ -410,9 +490,9 @@ build_macro_request :: proc(
 		alloc    = scratch,
 	}
 	tidx := macro_host.snapshot_ast_subtree(&sb, target_node)
-	iidx := macro_host.snapshot_ast_subtree(&sb, invoke_node)
+	iidx := tidx if invoke_node == target_node else macro_host.snapshot_ast_subtree(&sb, invoke_node)
 	tsrc := slice_node_source(st.m, target_node)
-	isrc := slice_node_source(st.m, invoke_node)
+	isrc := "" if invoke_node == target_node else slice_node_source(st.m, invoke_node)
 	entry_str := base.get_interned_string(&st.sess.interner, ce.def.entry_name)
 	ast_h := macro_host.hash_wire_ast_span_insensitive(
 		sb.nodes[:], sb.children[:], sb.mattrs[:], isrc,
@@ -1009,6 +1089,43 @@ module_has_imported_macros :: proc(mods: []Loaded_Module, m: ^Loaded_Module) -> 
 			return true
 		}
 	}
+	n := len(mods)
+	if n == 0 || len(m.imports) == 0 {
+		return false
+	}
+	visited: [256]bool
+	queue: [256]u32
+	tail := 0
+	for e in m.imports {
+		if e.target_idx != INVALID_MOD_IDX && int(e.target_idx) < n &&
+			int(e.target_idx) < len(visited) && !visited[e.target_idx] && tail < len(queue) {
+			visited[e.target_idx] = true
+			queue[tail] = e.target_idx
+			tail += 1
+		}
+	}
+	head := 0
+	for head < tail {
+		idx := queue[head]
+		head += 1
+		dep := &mods[idx]
+		if dep.has_sema && dep.sema_ctx.macro_defs.count > 1 {
+			for i := u32(1); i < dep.sema_ctx.macro_defs.count; i += 1 {
+				md := dep.sema_ctx.macro_defs.items[i]
+				if md.is_exported && !md.is_imported && md.kind == .Validate_Module {
+					return true
+				}
+			}
+		}
+		for ie in dep.imports {
+			if ie.target_idx != INVALID_MOD_IDX && int(ie.target_idx) < n &&
+				int(ie.target_idx) < len(visited) && !visited[ie.target_idx] && tail < len(queue) {
+				visited[ie.target_idx] = true
+				queue[tail] = ie.target_idx
+				tail += 1
+			}
+		}
+	}
 	return false
 }
 
@@ -1071,6 +1188,23 @@ run_module_macro_pipeline :: proc(
 }
 
 @(private = "file")
+run_validate_module_macros :: proc(st: ^Macro_Run_State) {
+	root := st.m.ast_mod.root
+	if root == base.INVALID_NODE {
+		return
+	}
+	root_span := ast.ast_get_span(&st.m.ast_mod, root)
+	for &ce in st.catalog {
+		if ce.def.kind != .Validate_Module || !(.Semantic_Validate in ce.def.phases) {
+			continue
+		}
+		_, _ = invoke_catalog_macro(
+			st, &ce, .Semantic_Validate, root, root, root_span, true,
+		)
+	}
+}
+
+@(private = "file")
 run_phase2_and_phase3 :: proc(
 	st: ^Macro_Run_State,
 	imps: []sema.Imported_Module,
@@ -1121,6 +1255,7 @@ run_phase2_and_phase3 :: proc(
 	_ = run_decl_phase_macros(
 		st, .Semantic_Validate, .Semantic_Validate, true, &val_edits, &val_appends,
 	)
+	run_validate_module_macros(st)
 	if base.has_errors(&st.m.diags) {
 		return false
 	}

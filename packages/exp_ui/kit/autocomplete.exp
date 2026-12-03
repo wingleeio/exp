@@ -1,0 +1,796 @@
+-- exp/ui/kit/autocomplete: 100% portable Autocomplete primitive with lexical AutocompleteScope,
+-- free-text input with non-restrictive suggestions (allows values NOT in the list!),
+-- inline/list completion ("both" vs "list"), Escape restores inline completion or closes popup
+-- preserving typed text, and AgentBridge actions ("setValue", "selectSuggestion").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bo = "../behaviors/overlay"
+import bs = "../behaviors/selection"
+import kit = "./common"
+import field = "./field"
+
+export struct AutocompleteSuggestion
+    value: String
+    label: String
+    keywords: List<String>
+    disabled: Bool
+end
+
+export fn suggestion(value: String, label: String, disabled: Bool) -> AutocompleteSuggestion
+    AutocompleteSuggestion { value: value, label: label, keywords: [], disabled: disabled }
+end
+
+export type AutocompleteConfig = {
+    id: String = ""
+    suggestions: List<AutocompleteSuggestion> = []
+    defaultValue: String = ""
+    value: Option<ui.Signal<String>> = None
+    controlledValue: Option<() -> String> = None
+    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onSubmit: Option<(String) -> Unit> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    inlineComplete: Bool = false
+    disabled: Bool = false
+    loop: Bool = true
+    placeholder: String = ""
+    label: String = ""
+}
+
+export struct AutocompleteController
+    id: String
+    inputId: String
+    contentId: String
+    inlineComplete: Bool
+    suggestions: ui.Signal<List<AutocompleteSuggestion>>
+    filtered: ui.Signal<List<AutocompleteSuggestion>>
+    valueState: kit.ControlledString
+    openState: kit.ControlledBool
+    inlineCompletion: ui.Signal<Option<String>>
+    disabled: ui.Signal<Bool>
+    selection: bs.SelectionModel
+    presence: bo.PresenceMachine
+    onSubmit: Option<(String) -> Unit>
+    placeholder: String
+    mut preInlineValue: String
+    mut label: String
+end
+
+fn toAcSelItems(xs: List<AutocompleteSuggestion>) -> List<bs.SelectionItem>
+    out: List<bs.SelectionItem> = []
+    for s in xs do
+        out = out.push(bs.selectionItem(s.value, s.label, s.disabled))
+    end
+    out
+end
+
+fn findAcSuggestion(xs: List<AutocompleteSuggestion>, needle: String) -> Option<AutocompleteSuggestion>
+    for s in xs do
+        if s.value == needle or s.label == needle then
+            return Some(s)
+        end
+    end
+    None
+end
+
+struct ScoredAcSugg
+    item: AutocompleteSuggestion
+    score: Int
+end
+
+fn sortScoredAc(xs: List<ScoredAcSugg>) -> List<AutocompleteSuggestion>
+    arr: List<ScoredAcSugg> = []
+    for it in xs do
+        inserted = false
+        next: List<ScoredAcSugg> = []
+        for ex in arr do
+            if not inserted and it.score > ex.score then
+                next = next.push(it)
+                inserted = true
+            end
+            next = next.push(ex)
+        end
+        if not inserted then
+            next = next.push(it)
+        end
+        arr = next
+    end
+    out: List<AutocompleteSuggestion> = []
+    for s in arr do
+        out = out.push(s.item)
+    end
+    out
+end
+
+fn filterAcSuggestions(
+    all: List<AutocompleteSuggestion>,
+    query: String,
+) -> List<AutocompleteSuggestion>
+    if query.trim().len() == 0 then
+        return all
+    end
+    scored: List<ScoredAcSugg> = []
+    for s in all do
+        best: Option<Int> = None
+        match bs.textMatch(query, s.label) with
+            Some(m) then best = Some(m.score)
+            None then ()
+        end
+        match bs.textMatch(query, s.value) with
+            Some(m) then
+                sc = m.score - 10
+                best = match best with
+                    Some(b) then if sc > b then Some(sc) else Some(b) end
+                    None then Some(sc)
+                end
+            None then ()
+        end
+        for kw in s.keywords do
+            match bs.textMatch(query, kw) with
+                Some(m) then
+                    sc = m.score - 20
+                    best = match best with
+                        Some(b) then if sc > b then Some(sc) else Some(b) end
+                        None then Some(sc)
+                    end
+                None then ()
+            end
+        end
+        match best with
+            Some(sc) then scored = scored.push(ScoredAcSugg { item: s, score: sc })
+            None then ()
+        end
+    end
+    sortScoredAc(scored)
+end
+
+fn computeInlineCompletion(
+    typed: String,
+    filtered: List<AutocompleteSuggestion>,
+) -> Option<String>
+    if typed.len() == 0 then
+        return None
+    end
+    low = typed.toLower()
+    for s in filtered do
+        if not s.disabled and s.label.toLower().startsWith(low) and s.label.lenChars() > typed.lenChars() then
+            return Some(s.label)
+        end
+    end
+    None
+end
+
+export fn autocompleteController(cfg: AutocompleteConfig) -> AutocompleteController
+    aid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("autocomplete") end
+    valSt = kit.controlledString(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    openSt = kit.controlledBool(cfg.defaultOpen, cfg.open, None, cfg.onOpenChange)
+    fl = filterAcSuggestions(cfg.suggestions, cfg.defaultValue)
+    sel = bs.createSelectionModel(bs.SelectionMode.Single, toAcSelItems(fl), [], cfg.loop)
+    sel.highlight(None)
+    pres = bo.createPresence("{aid}-content", cfg.defaultOpen, false)
+    AutocompleteController {
+        id: aid,
+        inputId: "{aid}-input",
+        contentId: "{aid}-content",
+        inlineComplete: cfg.inlineComplete,
+        suggestions: ui.signal(cfg.suggestions),
+        filtered: ui.signal(fl),
+        valueState: valSt,
+        openState: openSt,
+        inlineCompletion: ui.signal(None),
+        disabled: ui.signal(cfg.disabled),
+        selection: sel,
+        presence: pres,
+        onSubmit: cfg.onSubmit,
+        placeholder: cfg.placeholder,
+        preInlineValue: cfg.defaultValue,
+        label: cfg.label,
+    }
+end
+
+export fn AutocompleteController.getValue(self) -> String
+    self.valueState.get()
+end
+
+export fn AutocompleteController.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn AutocompleteController.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn AutocompleteController.filteredSuggestions(self) -> List<AutocompleteSuggestion>
+    self.filtered.get()
+end
+
+export fn AutocompleteController.highlightedValue(self) -> Option<String>
+    self.selection.highlighted.get()
+end
+
+export fn AutocompleteController.isHighlighted(self, val: String) -> Bool
+    self.selection.isHighlighted(val)
+end
+
+export fn AutocompleteController.setSuggestions(self, xs: List<AutocompleteSuggestion>)
+    self.suggestions.setForce(xs)
+    fl = filterAcSuggestions(xs, self.valueState.peek())
+    self.filtered.setForce(fl)
+    self.selection.setItems(toAcSelItems(fl))
+end
+
+export fn AutocompleteController.registerSuggestion(self, s: AutocompleteSuggestion)
+    cur = self.suggestions.peek()
+    next: List<AutocompleteSuggestion> = []
+    found = false
+    for ex in cur do
+        if ex.value == s.value then
+            next = next.push(s)
+            found = true
+        else
+            next = next.push(ex)
+        end
+    end
+    if not found then
+        next = next.push(s)
+    end
+    self.suggestions.setForce(next)
+    fl = filterAcSuggestions(next, self.valueState.peek())
+    self.filtered.setForce(fl)
+    self.selection.setItems(toAcSelItems(fl))
+end
+
+export fn AutocompleteController.open(
+    self,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    if self.openState.peek() then
+        return true
+    end
+    if not self.openState.request(true, "open", source) then
+        return false
+    end
+    OverlayHost.presentTopLayer(self.contentId, false)
+    self.presence.setOpen(true)
+    true
+end
+
+export fn AutocompleteController.dismiss(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if not self.openState.peek() then
+        return false
+    end
+    if not self.openState.requestDismiss(false, reason, source) then
+        return false
+    end
+    self.inlineCompletion.setForce(None)
+    self.selection.highlight(None)
+    self.presence.setOpen(false)
+    OverlayHost.dismissTopLayer(self.contentId)
+    if reason != bt.DismissReason.FocusOut then
+        _ = FocusHost.focusById(self.inputId)
+    end
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+-- Module-level close helper (instance method `.close` is reserved for affine resources in EXP)
+export fn close(
+    ctrl: AutocompleteController,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    ctrl.dismiss(reason, source)
+end
+
+-- Free-text setter: accepts ANY string value (even if not in suggestions!)
+export fn AutocompleteController.setValue(
+    self,
+    nextVal: String,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    if not self.valueState.request(nextVal, "input", source) then
+        return false
+    end
+    self.preInlineValue = nextVal
+    fl = filterAcSuggestions(self.suggestions.peek(), nextVal)
+    self.filtered.setForce(fl)
+    self.selection.setItems(toAcSelItems(fl))
+    self.selection.highlight(None)
+    if self.inlineComplete then
+        self.inlineCompletion.setForce(computeInlineCompletion(nextVal, fl))
+    else
+        self.inlineCompletion.setForce(None)
+    end
+    if source != bt.InputSource.Agent and nextVal.len() > 0 then
+        _ = self.open(source)
+    end
+    kit.notifyAgentEvent(self.id, "valueChange", nextVal)
+    true
+end
+
+export fn AutocompleteController.selectSuggestion(
+    self,
+    val: String,
+    source: bt.InputSource,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    s = match findAcSuggestion(self.filtered.peek(), val) with
+        Some(found) then found
+        None then
+            match findAcSuggestion(self.suggestions.peek(), val) with
+                Some(found) then found
+                None then return false
+            end
+    end
+    if s.disabled then
+        return false
+    end
+    if not self.valueState.request(s.label, "suggestion-select", source) then
+        return false
+    end
+    self.preInlineValue = s.label
+    self.inlineCompletion.setForce(None)
+    if self.openState.peek() then
+        _ = self.dismiss(bt.DismissReason.ItemSelect, source)
+    end
+    _ = FocusHost.focusById(self.inputId)
+    kit.notifyAgentEvent(self.id, "selectSuggestion", s.value)
+    true
+end
+
+export fn AutocompleteController.acceptInlineCompletion(
+    self,
+    source: bt.InputSource,
+) -> Bool
+    match self.inlineCompletion.peek() with
+        Some(full) then
+            if self.valueState.request(full, "inline-accept", source) then
+                self.preInlineValue = full
+                self.inlineCompletion.setForce(None)
+                return true
+            end
+            false
+        None then false
+    end
+end
+
+export fn AutocompleteController.handleKeyDown(
+    self,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        if not self.openState.peek() then
+            _ = self.open(bt.InputSource.Keyboard)
+        end
+        moved = self.selection.moveNext()
+        if self.inlineComplete then
+            match moved with
+                Some(v) then
+                    match findAcSuggestion(self.filtered.peek(), v) with
+                        Some(s) then self.inlineCompletion.setForce(Some(s.label))
+                        None then ()
+                    end
+                None then ()
+            end
+        end
+        return moved.isSome()
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        if not self.openState.peek() then
+            _ = self.open(bt.InputSource.Keyboard)
+        end
+        moved = self.selection.movePrev()
+        if self.inlineComplete then
+            match moved with
+                Some(v) then
+                    match findAcSuggestion(self.filtered.peek(), v) with
+                        Some(s) then self.inlineCompletion.setForce(Some(s.label))
+                        None then ()
+                    end
+                None then ()
+            end
+        end
+        return moved.isSome()
+    end
+    if ev.key == "ArrowRight" and self.inlineCompletion.peek().isSome() then
+        ev.preventDefault()
+        return self.acceptInlineCompletion(bt.InputSource.Keyboard)
+    end
+    if ev.key == "Escape" then
+        if self.inlineCompletion.peek().isSome() then
+            ev.preventDefault()
+            self.inlineCompletion.setForce(None)
+            _ = self.valueState.request(self.preInlineValue, "escape-inline", bt.InputSource.Keyboard)
+            return true
+        end
+        if self.openState.peek() then
+            ev.preventDefault()
+            return self.dismiss(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard)
+        end
+        return false
+    end
+    if ev.key == "Enter" then
+        if self.openState.peek() then
+            match self.selection.highlighted.peek() with
+                Some(hl) then
+                    ev.preventDefault()
+                    return self.selectSuggestion(hl, bt.InputSource.Keyboard)
+                None then ()
+            end
+        end
+        match self.onSubmit with
+            Some(cb) then
+                cb(self.valueState.peek())
+                return true
+            None then ()
+        end
+        return false
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical AutocompleteScope & AgentBridge
+-- ============================================================================
+
+export effect AutocompleteScope
+    controller() -> AutocompleteController
+end
+
+handler AutocompleteScopeHandler(ctrl: AutocompleteController): AutocompleteScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: AutocompleteController) -> Handler<AutocompleteScope>
+    AutocompleteScopeHandler(ctrl)
+end
+
+fn setAcValueWithHosts(ctrl: AutocompleteController, nextVal: String, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.setValue(nextVal, source)
+end
+
+fn selectAcSuggWithHosts(ctrl: AutocompleteController, val: String, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.selectSuggestion(val, source)
+end
+
+fn handleAcKeyWithHosts(ctrl: AutocompleteController, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.handleKeyDown(ev)
+end
+
+fn performAutocompleteAction(
+    ctrl: AutocompleteController,
+    req: kit.AgentActionReq,
+) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("autocomplete is disabled")
+    end
+    if req.action == "setValue" then
+        v = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if not setAcValueWithHosts(ctrl, v, req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(ctrl.valueState.peek())
+    end
+    if req.action == "selectSuggestion" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("selectSuggestion requires suggestion value")
+        end
+        if not selectAcSuggWithHosts(ctrl, target, req.source) then
+            return kit.agentError("suggestion unavailable or disabled: {target}")
+        end
+        return kit.agentOk(ctrl.valueState.peek())
+    end
+    kit.agentError("unknown autocomplete action: {req.action}")
+end
+
+fn registerAutocompleteAgent(ctrl: AutocompleteController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "autocomplete",
+        label: ctrl.label,
+        role: "combobox",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            inl = match ctrl.inlineCompletion.peek() with
+                Some(s) then s
+                None then ""
+            end
+            [
+                "value": ctrl.valueState.peek(),
+                "open": if ctrl.openState.peek() then "true" else "false" end,
+                "inlineCompletion": inl,
+                "matchCount": "{ctrl.filtered.peek().len()}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setValue", description: "Set free-text autocomplete value", paramNames: ["value"] },
+            kit.ActionSpec { name: "selectSuggestion", description: "Fill value from a suggestion", paramNames: ["value"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performAutocompleteAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Autocomplete Parts: Root, Input, Content, Item, Empty
+-- ============================================================================
+
+export type AutocompleteRootProps<c> = {
+    id: String = ""
+    controller: Option<AutocompleteController> = None
+    suggestions: List<AutocompleteSuggestion> = []
+    defaultValue: String = ""
+    value: Option<ui.Signal<String>> = None
+    controlledValue: Option<() -> String> = None
+    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onSubmit: Option<(String) -> Unit> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    inlineComplete: Bool = false
+    disabled: Bool = false
+    loop: Bool = true
+    placeholder: String = ""
+    label: String = ""
+    children: (Handler<AutocompleteScope>) -> c ! e
+}
+
+export fn Root<c>(props: AutocompleteRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.suggestions.len() > 0 then
+                existing.setSuggestions(props.suggestions)
+            end
+            if props.label.len() > 0 then
+                existing.label = props.label
+            end
+            existing
+        None then
+            autocompleteController {
+                id: props.id,
+                suggestions: props.suggestions,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                onSubmit: props.onSubmit,
+                defaultOpen: props.defaultOpen,
+                open: props.open,
+                onOpenChange: props.onOpenChange,
+                inlineComplete: props.inlineComplete,
+                disabled: props.disabled,
+                loop: props.loop,
+                placeholder: props.placeholder,
+                label: props.label,
+            }
+    end
+    scopeH = AutocompleteScopeHandler(ctrl)
+    res = props.children(scopeH)
+    registerAutocompleteAgent(ctrl)
+    res
+end
+
+export type AutocompleteInputProps = {
+    placeholder: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Input(props: AutocompleteInputProps) ! {Ui, AutocompleteScope}
+    ctrl = AutocompleteScope.controller()
+    fieldOpt = field.currentField()
+    if props.ariaLabel.len() > 0 then
+        ctrl.label = props.ariaLabel
+    end
+    effId = match fieldOpt with
+        Some(fc) then fc.controlId
+        None then ctrl.inputId
+    end
+    buildAttrs = do
+        isOpen = ctrl.isOpen()
+        isDis = ctrl.disabled.get()
+        acMode = if ctrl.inlineComplete then "both" else "list" end
+        extra: List<(String, String)> = [("aria-autocomplete", acMode)]
+        ph = if props.placeholder.len() > 0 then props.placeholder else ctrl.placeholder end
+        if ph.len() > 0 then
+            extra = extra.push(("placeholder", ph))
+        end
+        if isOpen then
+            match ctrl.highlightedValue() with
+                Some(hl) then
+                    extra = extra.push(("aria-activedescendant", "{ctrl.id}-opt-{hl}"))
+                None then ()
+            end
+        end
+        kit.PartAttrs {
+            tag: "input",
+            slot: "autocomplete-input",
+            id: effId,
+            className: props.class,
+            role: "combobox",
+            ariaLabel: props.ariaLabel,
+            ariaControls: if isOpen then ctrl.contentId else "" end,
+            ariaExpanded: Some(isOpen),
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            open: isOpen,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleAcKeyWithHosts(ctrl, ev)
+        end),
+        onInput: Some(do |nextText: String|
+            _ = setAcValueWithHosts(ctrl, nextText, bt.InputSource.Keyboard)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type AutocompleteContentProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: AutocompleteContentProps<c>) ! {Ui, AutocompleteScope | e}
+    ctrl = AutocompleteScope.controller()
+    if not ctrl.isMounted() then
+        return ()
+    end
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "autocomplete-content",
+            id: ctrl.contentId,
+            className: props.class,
+            role: "listbox",
+            open: ctrl.isOpen(),
+            startingStyle: ctrl.presence.isStartingStyle(),
+            endingStyle: ctrl.presence.isEndingStyle(),
+            hidden: ctrl.presence.isHidden(),
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleAcKeyWithHosts(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type AutocompleteItemProps<c> = {
+    value: String
+    label: String = ""
+    keywords: List<String> = []
+    disabled: Bool = false
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Item<c>(props: AutocompleteItemProps<c>) -> c ! {Ui, AutocompleteScope | e}
+    ctrl = AutocompleteScope.controller()
+    effLabel = if props.label.len() > 0 then props.label else props.value end
+    ctrl.registerSuggestion(AutocompleteSuggestion {
+        value: props.value,
+        label: effLabel,
+        keywords: props.keywords,
+        disabled: props.disabled,
+    })
+    itemId = "{ctrl.id}-opt-{props.value}"
+    buildAttrs = do
+        hl = ctrl.isHighlighted(props.value)
+        kit.PartAttrs {
+            tag: "div",
+            slot: "autocomplete-item",
+            id: itemId,
+            className: props.class,
+            role: "option",
+            ariaSelected: Some(hl),
+            ariaDisabled: props.disabled,
+            highlighted: hl,
+            disabled: props.disabled,
+            tabIndex: Some(-1),
+            testId: props.testId,
+            extraAttrs: [("data-value", props.value)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                _ = selectAcSuggWithHosts(ctrl, props.value, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleAcKeyWithHosts(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type AutocompleteEmptyProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Empty<c>(props: AutocompleteEmptyProps<c>) ! {Ui, AutocompleteScope | e}
+    ctrl = AutocompleteScope.controller()
+    if not ctrl.isOpen() or ctrl.filtered.get().len() > 0 then
+        return ()
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "autocomplete-empty",
+        id: "{ctrl.id}-empty",
+        className: props.class,
+        role: "status",
+        testId: props.testId,
+    }
+    _ = kit.emitPart(attrs, props.children)
+end

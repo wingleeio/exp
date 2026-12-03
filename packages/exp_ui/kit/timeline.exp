@@ -1,0 +1,442 @@
+-- exp/ui/kit/timeline: 100% portable Timeline primitive for ordered activity, changelog,
+-- and order-status events with lexical TimelineScope, RovingFocus Arrow/Home/End
+-- navigation, Complete/Current/Upcoming status semantics (aria-current="step"), active
+-- item inspection, and AgentBridge action ("focusItem"). Zero browser/DOM/CSS imports.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import kit = "./common"
+
+export enum TimelineStatus
+    Complete
+    Current
+    Upcoming
+end
+
+export fn timelineStatusName(st: TimelineStatus) -> String
+    match st with
+        TimelineStatus.Complete then "complete"
+        TimelineStatus.Current then "current"
+        TimelineStatus.Upcoming then "upcoming"
+    end
+end
+
+export struct TimelineItemSpec
+    id: String
+    title: String
+    timestamp: String
+    status: TimelineStatus
+    detail: String
+end
+
+export fn timelineItem(
+    id: String,
+    title: String,
+    timestamp: String,
+    status: TimelineStatus,
+    detail: String,
+) -> TimelineItemSpec
+    TimelineItemSpec {
+        id: id,
+        title: title,
+        timestamp: timestamp,
+        status: status,
+        detail: detail,
+    }
+end
+
+export type TimelineConfig = {
+    id: String = ""
+    items: List<TimelineItemSpec> = []
+    orientation: bt.Orientation = bt.Orientation.Vertical
+    dir: bt.Direction = bt.Direction.Ltr
+    loop: Bool = false
+    onActiveChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    label: String = ""
+}
+
+export struct TimelineController
+    id: String
+    items: ui.Signal<List<TimelineItemSpec>>
+    orientation: bt.Orientation
+    roving: bf.RovingFocus
+    activeId: ui.Signal<Option<String>>
+    mut onActiveChange: Option<(String, bt.ChangeDetails<String>) -> Unit>
+    mut label: String
+end
+
+fn toRovingTimelineItems(ctrlId: String, xs: List<TimelineItemSpec>) -> List<bf.RovingItem>
+    out: List<bf.RovingItem> = []
+    for it in xs do
+        out = out.push(bf.rovingItem("{ctrlId}-item-{it.id}", false))
+    end
+    out
+end
+
+fn initialTimelineActiveId(xs: List<TimelineItemSpec>) -> Option<String>
+    for it in xs do
+        if it.status == TimelineStatus.Current then
+            return Some(it.id)
+        end
+    end
+    match xs.get(0) with
+        Some(first) then Some(first.id)
+        None then None
+    end
+end
+
+export fn timelineController(cfg: TimelineConfig) -> TimelineController
+    tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("timeline") end
+    rf = bf.createRovingFocus(
+        cfg.orientation,
+        cfg.dir,
+        cfg.loop,
+        toRovingTimelineItems(tid, cfg.items),
+    )
+    initAct = initialTimelineActiveId(cfg.items)
+    match initAct with
+        Some(aid) then _ = rf.setActive("{tid}-item-{aid}")
+        None then ()
+    end
+    TimelineController {
+        id: tid,
+        items: ui.signal(cfg.items),
+        orientation: cfg.orientation,
+        roving: rf,
+        activeId: ui.signal(initAct),
+        onActiveChange: cfg.onActiveChange,
+        label: cfg.label,
+    }
+end
+
+export fn TimelineController.itemDomId(self, itemId: String) -> String
+    "{self.id}-item-{itemId}"
+end
+
+export fn TimelineController.itemList(self) -> List<TimelineItemSpec>
+    self.items.get()
+end
+
+export fn TimelineController.setItems(self, nextItems: List<TimelineItemSpec>)
+    self.items.setForce(nextItems)
+    self.roving.setItems(toRovingTimelineItems(self.id, nextItems))
+end
+
+export fn TimelineController.activeItem(self) -> Option<TimelineItemSpec>
+    match self.activeId.get() with
+        None then None
+        Some(aid) then
+            for it in self.items.get() do
+                if it.id == aid then
+                    return Some(it)
+                end
+            end
+            None
+    end
+end
+
+export fn TimelineController.isActive(self, itemId: String) -> Bool
+    match self.activeId.get() with
+        Some(cur) then cur == itemId
+        None then false
+    end
+end
+
+fn itemIdFromDomId(ctrlId: String, domId: String) -> String
+    prefix = "{ctrlId}-item-"
+    if domId.startsWith(prefix) then
+        domId.slice(prefix.lenChars(), domId.lenChars())
+    else
+        domId
+    end
+end
+
+export fn TimelineController.focusItem(
+    self,
+    itemId: String,
+    source: bt.InputSource,
+) -> Bool
+    found = false
+    for it in self.items.peek() do
+        if it.id == itemId then
+            found = true
+            break
+        end
+    end
+    if not found then
+        return false
+    end
+    details = bt.changeDetails("focus-item", source)
+    match self.onActiveChange with
+        Some(cb) then cb(itemId, details)
+        None then ()
+    end
+    if details.isCancelled() then
+        return false
+    end
+    self.activeId.set(Some(itemId))
+    _ = self.roving.setActive(self.itemDomId(itemId))
+    kit.notifyAgentEvent(self.id, "focusItem", itemId)
+    true
+end
+
+export fn TimelineController.handleKeyDown(
+    self,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost}
+    match self.roving.handleKeyAndFocus(ev) with
+        Some(domId) then
+            iid = itemIdFromDomId(self.id, domId)
+            self.activeId.set(Some(iid))
+            match self.onActiveChange with
+                Some(cb) then cb(iid, bt.changeDetails("keyboard-nav", bt.InputSource.Keyboard))
+                None then ()
+            end
+            true
+        None then false
+    end
+end
+
+-- ============================================================================
+-- Lexical TimelineScope Effect
+-- ============================================================================
+
+export effect TimelineScope
+    controller() -> TimelineController
+end
+
+handler TimelineScopeHandler(ctrl: TimelineController): TimelineScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: TimelineController) -> Handler<TimelineScope>
+    TimelineScopeHandler(ctrl)
+end
+
+fn handleTimelineKeyWithActiveHost(ctrl: TimelineController, ev: bt.KeyEvent) -> Bool
+    use handle kit.activeFocusHost()
+    ctrl.handleKeyDown(ev)
+end
+
+fn focusTimelineItemWithActiveHost(ctrl: TimelineController, itemId: String)
+    use handle kit.activeFocusHost()
+    _ = FocusHost.focusById(ctrl.itemDomId(itemId))
+end
+
+fn performTimelineAction(ctrl: TimelineController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if req.action == "focusItem" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("focusItem requires item id")
+        end
+        if not ctrl.focusItem(target, req.source) then
+            return kit.agentError("timeline item not found or cancelled: {target}")
+        end
+        focusTimelineItemWithActiveHost(ctrl, target)
+        return kit.agentOk(target)
+    end
+    kit.agentError("unknown timeline action: {req.action}")
+end
+
+fn registerTimelineAgent(ctrl: TimelineController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "timeline",
+        label: ctrl.label,
+        role: "list",
+        sensitive: false,
+        disabled: false,
+        readState: do
+            act = match ctrl.activeId.peek() with
+                Some(id) then id
+                None then ""
+            end
+            [
+                "activeItem": act,
+                "count": "{ctrl.items.peek().len()}",
+                "orientation": bt.orientationName(ctrl.orientation),
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "focusItem", description: "Focus a timeline event by id", paramNames: ["id"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performTimelineAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Item, Dot, Connector, Content
+-- ============================================================================
+
+export type TimelineRootProps<c> = {
+    id: String = ""
+    controller: Option<TimelineController> = None
+    items: List<TimelineItemSpec> = []
+    orientation: bt.Orientation = bt.Orientation.Vertical
+    dir: bt.Direction = bt.Direction.Ltr
+    loop: Bool = false
+    onActiveChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<TimelineScope>) -> c ! e
+}
+
+export fn Root<c>(props: TimelineRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.items.len() > 0 then existing.setItems(props.items) end
+            if props.ariaLabel.len() > 0 and existing.label.len() == 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            timelineController {
+                id: props.id,
+                items: props.items,
+                orientation: props.orientation,
+                dir: props.dir,
+                loop: props.loop,
+                onActiveChange: props.onActiveChange,
+                label: props.ariaLabel,
+            }
+    end
+    attrs = kit.PartAttrs {
+        tag: "ol",
+        slot: "timeline",
+        id: ctrl.id,
+        className: props.class,
+        role: "list",
+        ariaLabel: props.ariaLabel,
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+    }
+    scopeH = TimelineScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerTimelineAgent(ctrl)
+    res
+end
+
+export type TimelineItemProps<c> = {
+    item: TimelineItemSpec
+    index: Int = 0
+    total: Int = 1
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Item<c>(props: TimelineItemProps<c>) -> c ! {Ui, TimelineScope | e}
+    ctrl = TimelineScope.controller()
+    it = props.item
+    domId = ctrl.itemDomId(it.id)
+    stName = timelineStatusName(it.status)
+    buildAttrs = do
+        isAct = ctrl.isActive(it.id)
+        extra: List<(String, String)> = [
+            ("data-item-id", it.id),
+            ("data-status", stName),
+            ("data-{stName}", ""),
+        ]
+        if it.status == TimelineStatus.Current then
+            extra = extra.push(("aria-current", "step"))
+        end
+        if props.index == 0 then
+            extra = extra.push(("data-first", ""))
+        end
+        if props.index + 1 >= props.total then
+            extra = extra.push(("data-last", ""))
+        end
+        kit.PartAttrs {
+            tag: "li",
+            slot: "timeline-item",
+            id: domId,
+            className: props.class,
+            role: "listitem",
+            tabIndex: Some(ctrl.roving.tabIndexFor(domId)),
+            selected: isAct,
+            orientation: bt.orientationName(ctrl.orientation),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.focusItem(it.id, bt.InputSource.Mouse)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            _ = ctrl.roving.setActive(domId)
+            handleTimelineKeyWithActiveHost(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type TimelineDotProps = {
+    status: TimelineStatus = TimelineStatus.Complete
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Dot(props: TimelineDotProps) ! {Ui, TimelineScope}
+    ctrl = TimelineScope.controller()
+    stName = timelineStatusName(props.status)
+    attrs = kit.PartAttrs {
+        tag: "span",
+        slot: "timeline-dot",
+        className: props.class,
+        ariaHidden: true,
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+        extraAttrs: [("data-status", stName), ("data-{stName}", "")],
+    }
+    kit.emitPartVoid(attrs)
+end
+
+export type TimelineConnectorProps = {
+    isLast: Bool = false
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Connector(props: TimelineConnectorProps) ! {Ui, TimelineScope}
+    ctrl = TimelineScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "span",
+        slot: "timeline-connector",
+        className: props.class,
+        ariaHidden: true,
+        hidden: props.isLast,
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+    }
+    kit.emitPartVoid(attrs)
+end
+
+export type TimelineContentProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: TimelineContentProps<c>) -> c ! {Ui, TimelineScope | e}
+    ctrl = TimelineScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "timeline-content",
+        className: props.class,
+        orientation: bt.orientationName(ctrl.orientation),
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end

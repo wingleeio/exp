@@ -1,0 +1,887 @@
+-- exp/ui/kit/slider: 100% portable Slider primitive with lexical SliderScope.
+-- Supports single AND multi-thumb range values (List<Float>), min/max/step,
+-- Arrow/PageUp/PageDown/Home/End keyboard steps (Horizontal/Vertical + RTL),
+-- DragState pointer dragging, aria-valuemin/aria-valuemax/aria-valuenow,
+-- FieldScope ARIA wiring, details.cancel(), and AgentBridge action ("setValue").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import bi = "../behaviors/interaction"
+import kit = "./common"
+import field = "./field"
+
+export enum SliderReason
+    Keyboard
+    Drag
+    TrackPress
+    Programmatic
+    Agent
+end
+
+export fn sliderReasonName(reason: SliderReason) -> String
+    match reason with
+        SliderReason.Keyboard then "keyboard"
+        SliderReason.Drag then "drag"
+        SliderReason.TrackPress then "track-press"
+        SliderReason.Programmatic then "programmatic"
+        SliderReason.Agent then "agent"
+    end
+end
+
+fn floorNonNeg(x: Float) -> Int
+    if x <= 0.0 then
+        return 0
+    end
+    step = 1
+    stepF = 1.0
+    while stepF * 2.0 <= x and step < 536870912 do
+        step = step * 2
+        stepF = step.toFloat()
+    end
+    acc = 0
+    accF = 0.0
+    while step >= 1 do
+        if accF + stepF <= x then
+            acc = acc + step
+            accF = accF + stepF
+        end
+        step = step / 2
+        stepF = step.toFloat()
+    end
+    acc
+end
+
+fn roundToInt(x: Float) -> Int
+    if x >= 0.0 then
+        floorNonNeg(x + 0.5)
+    else
+        -floorNonNeg((-x) + 0.5)
+    end
+end
+
+fn clampF(v: Float, lo: Float, hi: Float) -> Float
+    if hi < lo then
+        lo
+    else if v < lo then
+        lo
+    else if v > hi then
+        hi
+    else
+        v
+    end
+end
+
+export fn formatSliderNumber(v: Float) -> String
+    r = roundToInt(v)
+    if (v - r.toFloat()).abs() < 0.0001 then
+        "{r}"
+    else
+        "{v}"
+    end
+end
+
+fn formatSliderValues(vals: List<Float>) -> String
+    parts: List<String> = []
+    for v in vals do
+        parts = parts.push(formatSliderNumber(v))
+    end
+    parts.join(",")
+end
+
+fn snapAndClamp(val: Float, minV: Float, maxV: Float, stepV: Float) -> Float
+    clamped = clampF(val, minV, maxV)
+    if stepV <= 0.0 then
+        return clamped
+    end
+    steps = roundToInt((clamped - minV) / stepV)
+    snapped = minV + steps.toFloat() * stepV
+    clampF(snapped, minV, maxV)
+end
+
+fn normalizeValues(raw: List<Float>, minV: Float, maxV: Float, stepV: Float) -> List<Float>
+    if raw.len() == 0 then
+        return [minV]
+    end
+    out: List<Float> = []
+    prev = minV
+    first = true
+    for v in raw do
+        sv = snapAndClamp(v, minV, maxV, stepV)
+        ordered = if not first and sv < prev then prev else sv end
+        out = out.push(ordered)
+        prev = ordered
+        first = false
+    end
+    out
+end
+
+export type SliderConfig = {
+    id: String = ""
+    name: String = ""
+    min: Float = 0.0
+    max: Float = 100.0
+    step: Float = 1.0
+    largeStep: Float = 10.0
+    minStepsBetweenThumbs: Int = 0
+    defaultValue: List<Float> = [0.0]
+    value: Option<ui.Signal<List<Float>>> = None
+    controlledValue: Option<() -> List<Float>> = None
+    onValueChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    onValueCommit: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    disabled: Bool = false
+    readOnly: Bool = false
+    label: String = ""
+}
+
+export struct SliderController
+    id: String
+    name: String
+    min: Float
+    max: Float
+    step: Float
+    largeStep: Float
+    minStepsBetweenThumbs: Int
+    orientation: bt.Orientation
+    dir: bt.Direction
+    state: kit.ControlledList<Float>
+    onValueCommit: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit>
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    dragging: ui.Signal<Bool>
+    activeThumb: ui.Signal<Option<Int>>
+    drag: bi.DragState
+    mut label: String
+end
+
+export fn sliderController(cfg: SliderConfig) -> SliderController
+    sid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("slider") end
+    effMin = cfg.min
+    effMax = if cfg.max > cfg.min then cfg.max else cfg.min + 100.0 end
+    effStep = if cfg.step > 0.0 then cfg.step else 1.0 end
+    effLarge = if cfg.largeStep > 0.0 then cfg.largeStep else effStep * 10.0 end
+    initVals = normalizeValues(cfg.defaultValue, effMin, effMax, effStep)
+    st = kit.controlledList(
+        initVals,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    dragAxis = match cfg.orientation with
+        bt.Orientation.Horizontal then bi.DragAxis.AxisX
+        bt.Orientation.Vertical then bi.DragAxis.AxisY
+    end
+    SliderController {
+        id: sid,
+        name: cfg.name,
+        min: effMin,
+        max: effMax,
+        step: effStep,
+        largeStep: effLarge,
+        minStepsBetweenThumbs: if cfg.minStepsBetweenThumbs > 0 then cfg.minStepsBetweenThumbs else 0 end,
+        orientation: cfg.orientation,
+        dir: cfg.dir,
+        state: st,
+        onValueCommit: cfg.onValueCommit,
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        dragging: ui.signal(false),
+        activeThumb: ui.signal(None),
+        drag: bi.createDragState(dragAxis),
+        label: cfg.label,
+    }
+end
+
+export fn SliderController.values(self) -> List<Float>
+    self.state.get()
+end
+
+export fn SliderController.peekValues(self) -> List<Float>
+    self.state.peek()
+end
+
+export fn SliderController.valueAt(self, index: Int) -> Float
+    match self.state.get().get(index) with
+        Some(v) then v
+        None then self.min
+    end
+end
+
+export fn SliderController.peekValueAt(self, index: Int) -> Float
+    match self.state.peek().get(index) with
+        Some(v) then v
+        None then self.min
+    end
+end
+
+export fn SliderController.percentOf(self, value: Float) -> Float
+    span = self.max - self.min
+    if span <= 0.0 then
+        return 0.0
+    end
+    clampF(((value - self.min) / span) * 100.0, 0.0, 100.0)
+end
+
+export fn SliderController.rangePercents(self) -> (Float, Float)
+    vals = self.state.get()
+    n = vals.len()
+    if n == 0 then
+        return (0.0, 0.0)
+    end
+    if n == 1 then
+        v0 = match vals.get(0) with
+            Some(v) then v
+            None then self.min
+        end
+        return (0.0, self.percentOf(v0))
+    end
+    first = match vals.get(0) with
+        Some(v) then v
+        None then self.min
+    end
+    last = match vals.get(n - 1) with
+        Some(v) then v
+        None then self.min
+    end
+    (self.percentOf(first), self.percentOf(last))
+end
+
+export fn SliderController.setValues(
+    self,
+    raw: List<Float>,
+    reason: SliderReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    next = normalizeValues(raw, self.min, self.max, self.step)
+    ok = self.state.request(next, sliderReasonName(reason), source)
+    if ok then
+        kit.notifyAgentEvent(self.id, "valueChange", formatSliderValues(self.state.peek()))
+    end
+    ok
+end
+
+export fn SliderController.setThumbValue(
+    self,
+    index: Int,
+    rawVal: Float,
+    reason: SliderReason,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    cur = self.state.peek()
+    n = cur.len()
+    if index < 0 or index >= n then
+        return false
+    end
+    minGap = self.minStepsBetweenThumbs.toFloat() * self.step
+    lo = if index > 0 then
+        match cur.get(index - 1) with
+            Some(pv) then pv + minGap
+            None then self.min
+        end
+    else
+        self.min
+    end
+    hi = if index + 1 < n then
+        match cur.get(index + 1) with
+            Some(nv) then nv - minGap
+            None then self.max
+        end
+    else
+        self.max
+    end
+    snapped = snapAndClamp(rawVal, self.min, self.max, self.step)
+    clamped = clampF(snapped, lo, hi)
+    next: List<Float> = []
+    for i in 0..n do
+        if i == index then
+            next = next.push(clamped)
+        else
+            v = match cur.get(i) with
+                Some(x) then x
+                None then self.min
+            end
+            next = next.push(v)
+        end
+    end
+    ok = self.state.request(next, sliderReasonName(reason), source)
+    if ok then
+        kit.notifyAgentEvent(self.id, "valueChange", formatSliderValues(self.state.peek()))
+    end
+    ok
+end
+
+export fn SliderController.stepThumb(
+    self,
+    index: Int,
+    delta: Float,
+    reason: SliderReason,
+    source: bt.InputSource,
+) -> Bool
+    curVal = self.peekValueAt(index)
+    self.setThumbValue(index, curVal + delta, reason, source)
+end
+
+export fn SliderController.valueFromPoint(
+    self,
+    clientX: Float,
+    clientY: Float,
+    trackRect: bt.Rect,
+) -> Float
+    ratio = match self.orientation with
+        bt.Orientation.Horizontal then
+            if trackRect.width <= 0.0 then
+                0.0
+            else
+                raw = (clientX - trackRect.left) / trackRect.width
+                r = if self.dir == bt.Direction.Rtl then 1.0 - raw else raw end
+                clampF(r, 0.0, 1.0)
+            end
+        bt.Orientation.Vertical then
+            if trackRect.height <= 0.0 then
+                0.0
+            else
+                -- Bottom of vertical track is min, top is max
+                raw = 1.0 - (clientY - trackRect.top) / trackRect.height
+                clampF(raw, 0.0, 1.0)
+            end
+    end
+    rawVal = self.min + ratio * (self.max - self.min)
+    snapAndClamp(rawVal, self.min, self.max, self.step)
+end
+
+export fn SliderController.nearestThumbIndex(self, targetVal: Float) -> Int
+    cur = self.state.peek()
+    n = cur.len()
+    if n <= 1 then
+        return 0
+    end
+    bestIdx = 0
+    bestDist = match cur.get(0) with
+        Some(v) then (v - targetVal).abs()
+        None then 1000000000.0
+    end
+    for i in 1..n do
+        match cur.get(i) with
+            Some(v) then
+                d = (v - targetVal).abs()
+                if d < bestDist then
+                    bestDist = d
+                    bestIdx = i
+                end
+            None then ()
+        end
+    end
+    bestIdx
+end
+
+export fn SliderController.beginDrag(
+    self,
+    thumbIndex: Int,
+    clientX: Float,
+    clientY: Float,
+    trackRect: bt.Rect,
+    timeMs: Float,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if thumbIndex < 0 or thumbIndex >= self.state.peek().len() then
+        return false
+    end
+    self.drag.begin(clientX, clientY, timeMs)
+    self.dragging.set(true)
+    self.activeThumb.set(Some(thumbIndex))
+    val = self.valueFromPoint(clientX, clientY, trackRect)
+    self.setThumbValue(thumbIndex, val, SliderReason.Drag, bt.InputSource.Mouse)
+end
+
+export fn SliderController.pointerDownOnTrack(
+    self,
+    clientX: Float,
+    clientY: Float,
+    trackRect: bt.Rect,
+    timeMs: Float,
+) -> Int
+    if self.disabled.peek() or self.readOnly.peek() then
+        return -1
+    end
+    val = self.valueFromPoint(clientX, clientY, trackRect)
+    idx = self.nearestThumbIndex(val)
+    self.drag.begin(clientX, clientY, timeMs)
+    self.dragging.set(true)
+    self.activeThumb.set(Some(idx))
+    _ = self.setThumbValue(idx, val, SliderReason.TrackPress, bt.InputSource.Mouse)
+    idx
+end
+
+export fn SliderController.updateDrag(
+    self,
+    clientX: Float,
+    clientY: Float,
+    trackRect: bt.Rect,
+    timeMs: Float,
+) -> Bool
+    if not self.drag.active then
+        return false
+    end
+    idx = match self.activeThumb.peek() with
+        Some(i) then i
+        None then return false
+    end
+    self.drag.update(clientX, clientY, timeMs)
+    val = self.valueFromPoint(clientX, clientY, trackRect)
+    self.setThumbValue(idx, val, SliderReason.Drag, bt.InputSource.Mouse)
+end
+
+export fn SliderController.endDrag(
+    self,
+    clientX: Float,
+    clientY: Float,
+    trackRect: bt.Rect,
+    timeMs: Float,
+) -> Bool
+    if not self.drag.active then
+        return false
+    end
+    idx = match self.activeThumb.peek() with
+        Some(i) then i
+        None then 0
+    end
+    self.drag.finish(clientX, clientY, timeMs)
+    val = self.valueFromPoint(clientX, clientY, trackRect)
+    ok = self.setThumbValue(idx, val, SliderReason.Drag, bt.InputSource.Mouse)
+    self.dragging.set(false)
+    self.activeThumb.set(None)
+    match self.onValueCommit with
+        Some(cb) then
+            cb(self.state.peek(), bt.changeDetails("drag", bt.InputSource.Mouse))
+        None then ()
+    end
+    ok
+end
+
+export fn SliderController.cancelDrag(self)
+    self.drag.cancel()
+    self.dragging.set(false)
+    self.activeThumb.set(None)
+end
+
+export fn SliderController.handleThumbKeyDown(
+    self,
+    thumbIndex: Int,
+    ev: bt.KeyEvent,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() or ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    isRtl = self.orientation == bt.Orientation.Horizontal and self.dir == bt.Direction.Rtl
+    if ev.key == "Home" then
+        ev.preventDefault()
+        return self.setThumbValue(thumbIndex, self.min, SliderReason.Keyboard, bt.InputSource.Keyboard)
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        return self.setThumbValue(thumbIndex, self.max, SliderReason.Keyboard, bt.InputSource.Keyboard)
+    end
+    if ev.key == "PageUp" then
+        ev.preventDefault()
+        return self.stepThumb(thumbIndex, self.largeStep, SliderReason.Keyboard, bt.InputSource.Keyboard)
+    end
+    if ev.key == "PageDown" then
+        ev.preventDefault()
+        return self.stepThumb(thumbIndex, -self.largeStep, SliderReason.Keyboard, bt.InputSource.Keyboard)
+    end
+    stepMult = if ev.shift then self.largeStep else self.step end
+    delta = if ev.key == "ArrowUp" then
+        stepMult
+    else if ev.key == "ArrowDown" then
+        -stepMult
+    else if ev.key == "ArrowRight" then
+        if isRtl then -stepMult else stepMult end
+    else if ev.key == "ArrowLeft" then
+        if isRtl then stepMult else -stepMult end
+    else
+        0.0
+    end
+    if delta == 0.0 then
+        return false
+    end
+    ev.preventDefault()
+    self.stepThumb(thumbIndex, delta, SliderReason.Keyboard, bt.InputSource.Keyboard)
+end
+
+export effect SliderScope
+    controller() -> SliderController
+end
+
+handler SliderScopeHandler(ctrl: SliderController): SliderScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: SliderController) -> Handler<SliderScope>
+    SliderScopeHandler(ctrl)
+end
+
+fn parseFloatArgs(args: List<String>) -> Option<List<Float>>
+    out: List<Float> = []
+    for raw in args do
+        parts = raw.split(",")
+        for part in parts do
+            tr = part.trim()
+            if tr.len() > 0 then
+                match tr.toFloat() with
+                    Some(f) then out = out.push(f)
+                    None then return None
+                end
+            end
+        end
+    end
+    if out.len() == 0 then None else Some(out) end
+end
+
+fn performSliderAction(ctrl: SliderController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("slider is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("slider is readOnly")
+    end
+    if req.action == "setValue" then
+        parsed = match parseFloatArgs(req.args) with
+            Some(vs) then vs
+            None then return kit.agentError("setValue requires numeric value(s)")
+        end
+        curLen = ctrl.peekValues().len()
+        ok = if parsed.len() == 1 and curLen > 1 then
+            v0 = match parsed.get(0) with
+                Some(v) then v
+                None then ctrl.min
+            end
+            ctrl.setThumbValue(0, v0, SliderReason.Agent, req.source)
+        else
+            ctrl.setValues(parsed, SliderReason.Agent, req.source)
+        end
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(formatSliderValues(ctrl.peekValues()))
+    end
+    kit.agentError("unknown slider action: {req.action}")
+end
+
+fn registerSliderAgent(ctrl: SliderController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "slider",
+        label: ctrl.label,
+        role: "slider",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            [
+                "value": formatSliderValues(ctrl.peekValues()),
+                "min": formatSliderNumber(ctrl.min),
+                "max": formatSliderNumber(ctrl.max),
+                "step": formatSliderNumber(ctrl.step),
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setValue", description: "Set slider value or range values", paramNames: ["value"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performSliderAction(ctrl, req)
+        end,
+    })
+end
+
+export type SliderRootProps<c> = {
+    id: String = ""
+    name: String = ""
+    min: Float = 0.0
+    max: Float = 100.0
+    step: Float = 1.0
+    largeStep: Float = 10.0
+    minStepsBetweenThumbs: Int = 0
+    defaultValue: List<Float> = [0.0]
+    value: Option<ui.Signal<List<Float>>> = None
+    controlledValue: Option<() -> List<Float>> = None
+    onValueChange: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    onValueCommit: Option<(List<Float>, bt.ChangeDetails<String>) -> Unit> = None
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    disabled: Bool = false
+    readOnly: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    ariaLabelledBy: String = ""
+    testId: String = ""
+    controller: Option<SliderController> = None
+    children: (Handler<SliderScope>) -> c ! e
+}
+
+export fn Root<c>(props: SliderRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then fc.labelText
+            None then ""
+        end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then
+                existing.disabled.set(true)
+            end
+            if existing.label.len() == 0 and effLabel.len() > 0 then
+                existing.label = effLabel
+            end
+            existing
+        None then
+            sliderController {
+                id: props.id,
+                name: props.name,
+                min: props.min,
+                max: props.max,
+                step: props.step,
+                largeStep: props.largeStep,
+                minStepsBetweenThumbs: props.minStepsBetweenThumbs,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                onValueCommit: props.onValueCommit,
+                orientation: props.orientation,
+                dir: props.dir,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                label: effLabel,
+            }
+    end
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or match fieldOpt with
+            Some(fc) then fc.disabled.get()
+            None then false
+        end
+        lblBy = if props.ariaLabelledBy.len() > 0 then
+            props.ariaLabelledBy
+        else
+            match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end
+        end
+        descBy = match fieldOpt with
+            Some(fc) then fc.describedBy()
+            None then ""
+        end
+        extra: List<(String, String)> = [("dir", bt.directionName(ctrl.dir))]
+        if ctrl.dragging.get() then
+            extra = extra.push(("data-dragging", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "slider",
+            id: ctrl.id,
+            className: props.class,
+            role: "group",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaDisabled: isDis,
+            disabled: isDis,
+            orientation: bt.orientationName(ctrl.orientation),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    scopeH = SliderScopeHandler(ctrl)
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerSliderAgent(ctrl)
+    res
+end
+
+export type SliderTrackProps<c> = {
+    id: String = ""
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Track<c>(props: SliderTrackProps<c>) -> c ! {Ui, SliderScope | e}
+    ctrl = SliderScope.controller()
+    tid = if props.id.len() > 0 then props.id else "{ctrl.id}-track" end
+    buildAttrs = do
+        kit.PartAttrs {
+            tag: "div",
+            slot: "slider-track",
+            id: tid,
+            className: props.class,
+            disabled: ctrl.disabled.get(),
+            orientation: bt.orientationName(ctrl.orientation),
+            testId: props.testId,
+            extraAttrs: [
+                ("data-min", formatSliderNumber(ctrl.min)),
+                ("data-max", formatSliderNumber(ctrl.max)),
+            ],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type SliderRangeProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Range(props: SliderRangeProps) ! {Ui, SliderScope}
+    ctrl = SliderScope.controller()
+    buildAttrs = do
+        (startPct, endPct) = ctrl.rangePercents()
+        kit.PartAttrs {
+            tag: "div",
+            slot: "slider-range",
+            className: props.class,
+            disabled: ctrl.disabled.get(),
+            orientation: bt.orientationName(ctrl.orientation),
+            testId: props.testId,
+            extraAttrs: [
+                ("data-start-percent", formatSliderNumber(startPct)),
+                ("data-end-percent", formatSliderNumber(endPct)),
+            ],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end
+
+export type SliderThumbProps = {
+    id: String = ""
+    index: Int = 0
+    class: String = ""
+    ariaLabel: String = ""
+    ariaValueText: String = ""
+    testId: String = ""
+}
+
+export fn Thumb(props: SliderThumbProps) ! {Ui, SliderScope}
+    ctrl = SliderScope.controller()
+    fieldOpt = field.currentField()
+    idx = if props.index >= 0 then props.index else 0 end
+    thumbId = if props.id.len() > 0 then
+        props.id
+    else if idx == 0 and ctrl.peekValues().len() == 1 then
+        match fieldOpt with
+            Some(fc) then fc.controlId
+            None then "{ctrl.id}-thumb-{idx}"
+        end
+    else
+        "{ctrl.id}-thumb-{idx}"
+    end
+    buildAttrs = do
+        val = ctrl.valueAt(idx)
+        pct = ctrl.percentOf(val)
+        isDis = ctrl.disabled.get() or match fieldOpt with
+            Some(fc) then fc.disabled.get()
+            None then false
+        end
+        isDrag = ctrl.dragging.get() and ctrl.activeThumb.get() == Some(idx)
+        oriStr = bt.orientationName(ctrl.orientation)
+        lblBy = if props.ariaLabel.len() == 0 and ctrl.values().len() == 1 then
+            match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end
+        else
+            ""
+        end
+        descBy = match fieldOpt with
+            Some(fc) then fc.describedBy()
+            None then ""
+        end
+        extra: List<(String, String)> = [
+            ("aria-valuemin", formatSliderNumber(ctrl.min)),
+            ("aria-valuemax", formatSliderNumber(ctrl.max)),
+            ("aria-valuenow", formatSliderNumber(val)),
+            ("aria-orientation", oriStr),
+            ("data-index", "{idx}"),
+            ("data-percent", formatSliderNumber(pct)),
+        ]
+        if props.ariaValueText.len() > 0 then
+            extra = extra.push(("aria-valuetext", props.ariaValueText))
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("aria-readonly", "true"))
+        end
+        if isDrag then
+            extra = extra.push(("data-dragging", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "slider-thumb",
+            id: thumbId,
+            className: props.class,
+            role: "slider",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            orientation: oriStr,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleThumbKeyDown(idx, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

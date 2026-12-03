@@ -920,3 +920,123 @@ end
 `
 	expect_error_code(t, bad_scoped_cap, .E0047_Escaped_Scoped_Capability, "rec_esc_scoped_cap")
 }
+
+@(test)
+test_transitive_effect_import_order_independence :: proc(t: ^testing.T) {
+	io_alloc := runtime.default_allocator()
+	intr: base.String_Interner
+	base.interner_init(&intr, io_alloc)
+	defer base.interner_destroy(&intr)
+
+	plat_src := "export effect Clock\n    now() -> Int\nend\n"
+	cf_src := "import p = \"./platform\"\n" +
+		"export handler WorkerdClock: Clock\n" +
+		"    fn now()\n        42\n    end\n" +
+		"end\n" +
+		"export fn workerdClock() -> Handler<Clock>\n" +
+		"    WorkerdClock\n" +
+		"end\n"
+	app_cf_first := "import cf = \"./workerd\"\n" +
+		"import p = \"./platform\"\n" +
+		"export fn run() -> Int\n" +
+		"    use handle cf.workerdClock()\n" +
+		"    Clock.now()\n" +
+		"end\n"
+	app_plat_first := "import p = \"./platform\"\n" +
+		"import cf = \"./workerd\"\n" +
+		"export fn run() -> Int\n" +
+		"    use handle cf.workerdClock()\n" +
+		"    Clock.now()\n" +
+		"end\n"
+
+	e_plat, e_cf, e_a, e_b: Sema_Test_Env
+	testing.expect(t, env_init(&e_plat, plat_src, &intr))
+	defer env_destroy(t, &e_plat, true, false)
+	p0, c0, _, v0 := run_check_and_lower(
+		&e_plat, plat_src, base.Module_Id(2), "platform", nil, &intr, true,
+	)
+	testing.expect(t, p0 && c0 && v0.ok)
+
+	imp_p := [?]Imported_Module{
+		{path = "./platform", module_id = base.Module_Id(2), sema_ctx = &e_plat.sema_ctx},
+	}
+	testing.expect(t, env_init(&e_cf, cf_src, &intr))
+	defer env_destroy(t, &e_cf, true, false)
+	p1, c1, _, v1 := run_check_and_lower(
+		&e_cf, cf_src, base.Module_Id(3), "workerd", imp_p[:], &intr, true,
+	)
+	testing.expect(t, p1 && c1 && v1.ok)
+
+	imp_both := [?]Imported_Module{
+		{path = "./workerd", module_id = base.Module_Id(3), sema_ctx = &e_cf.sema_ctx},
+		{path = "./platform", module_id = base.Module_Id(2), sema_ctx = &e_plat.sema_ctx},
+	}
+	testing.expect(t, env_init(&e_a, app_cf_first, &intr))
+	defer env_destroy(t, &e_a, true, false)
+	pa, ca, _, va := run_check_and_lower(
+		&e_a, app_cf_first, base.Module_Id(4), "app_a", imp_both[:], &intr, true,
+	)
+	testing.expect(t, pa && ca && va.ok)
+
+	testing.expect(t, env_init(&e_b, app_plat_first, &intr))
+	defer env_destroy(t, &e_b, true, false)
+	pb, cb, _, vb := run_check_and_lower(
+		&e_b, app_plat_first, base.Module_Id(5), "app_b", imp_both[:], &intr, true,
+	)
+	testing.expect(t, pb && cb && vb.ok)
+}
+
+@(test)
+test_qualified_lookup_deduplicated_opaque_extern :: proc(t: ^testing.T) {
+	io_alloc := runtime.default_allocator()
+	intr: base.String_Interner
+	base.interner_init(&intr, io_alloc)
+	defer base.interner_destroy(&intr)
+
+	mod_a_src := "#extern(js, type: \"DurableObjectStub\")\n" +
+		"export type SharedOpaque\n" +
+		"#extern(js, method: \"ping\", raw: true)\n" +
+		"export fn SharedOpaque.ping(self) -> String\nend\n"
+	mod_b_src := "#extern(js, type: \"DurableObjectStub\")\n" +
+		"export type SharedOpaque\n" +
+		"export fn idB(x: SharedOpaque) -> SharedOpaque\n    x\nend\n"
+	app_src := "import a = \"./mod_a\"\n" +
+		"import b = \"./mod_b\"\n" +
+		"export fn bridge(x: a.SharedOpaque) -> b.SharedOpaque\n" +
+		"    _ = x.ping()\n" +
+		"    b.idB(x)\n" +
+		"end\n" +
+		"export fn back(y: b.SharedOpaque) -> a.SharedOpaque\n" +
+		"    y\n" +
+		"end\n"
+
+	ea, eb, eapp: Sema_Test_Env
+	testing.expect(t, env_init(&ea, mod_a_src, &intr))
+	defer env_destroy(t, &ea, true, false)
+	pa, ca, _, va := run_check_and_lower(
+		&ea, mod_a_src, base.Module_Id(2), "mod_a", nil, &intr, true,
+	)
+	testing.expect(t, pa && ca && va.ok)
+
+	testing.expect(t, env_init(&eb, mod_b_src, &intr))
+	defer env_destroy(t, &eb, true, false)
+	pb, cb, _, vb := run_check_and_lower(
+		&eb, mod_b_src, base.Module_Id(3), "mod_b", nil, &intr, true,
+	)
+	testing.expect(t, pb && cb && vb.ok)
+
+	imps := [?]Imported_Module{
+		{path = "./mod_a", module_id = base.Module_Id(2), sema_ctx = &ea.sema_ctx},
+		{path = "./mod_b", module_id = base.Module_Id(3), sema_ctx = &eb.sema_ctx},
+	}
+	testing.expect(t, env_init(&eapp, app_src, &intr))
+	defer env_destroy(t, &eapp, true, false)
+	papp, capp, _, vapp := run_check_and_lower(
+		&eapp, app_src, base.Module_Id(4), "app", imps[:], &intr, true,
+	)
+	testing.expect(t, papp && capp && vapp.ok)
+	sym, _ := base.intern_string(&intr, "SharedOpaque")
+	td_a, ok_a := find_imported_type(&eapp.sema_ctx, base.Module_Id(2), sym)
+	td_b, ok_b := find_imported_type(&eapp.sema_ctx, base.Module_Id(3), sym)
+	testing.expect(t, ok_a && ok_b && td_a == td_b)
+}

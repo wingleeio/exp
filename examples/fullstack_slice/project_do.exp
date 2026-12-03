@@ -1,0 +1,719 @@
+-- project_do.exp: Cloudflare Durable Object (`ProjectStoreDO`) + portable algebraic-effect
+-- Durable Object actor (`projectActorSpec`) with explicit ephemeral cache vs durable
+-- DoStorage/DoSql, MigrationRunner (v1), IdempotencyStore, Versioned<Project> CAS,
+-- TransactionalOutbox flushing from alarm(), and wire-safe RPC error envelopes.
+
+import http = "exp/http"
+import durable = "exp/durable"
+import schema = "exp/schema"
+import shared = "./shared"
+import apiContract = "./api"
+
+-- ============================================================================
+-- 1. Wire-Safe RPC Commands & Envelopes (Fail<ProjectError> != Fail<TransportError>)
+-- ============================================================================
+
+#derive(schema.Codec)
+export struct DoCreateCmd
+    input: shared.ProjectCreate
+    idempotencyKey: Option<String> = None
+    projectId: String
+    createdAt: String
+    nowMs: Int = 0
+end
+
+#derive(schema.Codec)
+export struct DoPatchCmd
+    id: String
+    patch: shared.ProjectPatch
+    expectedVersion: Option<Int> = None
+end
+
+#derive(schema.Codec)
+export struct ProjectVersionedReply
+    project: shared.ProjectPublic
+    version: Int
+    replayed: Bool = false
+    ephemeralHits: Int = 0
+    schemaVersion: Int = 1
+    outboxPending: Int = 0
+end
+
+export fn doCreateCmdWireCodec() -> http.JsonCodec<DoCreateCmd>
+    apiContract.schemaJsonCodec(
+        (c: DoCreateCmd) => c.encodeWireJson(),
+        (raw: String) => DoCreateCmd.decodeJson(raw),
+    )
+end
+
+export fn doPatchCmdWireCodec() -> http.JsonCodec<DoPatchCmd>
+    apiContract.schemaJsonCodec(
+        (c: DoPatchCmd) => c.encodeWireJson(),
+        (raw: String) => DoPatchCmd.decodeJson(raw),
+    )
+end
+
+export fn projectDbCodec() -> http.JsonCodec<shared.Project>
+    -- Policy 4 (Database): persists webhookSecret intact (never "[REDACTED]")
+    apiContract.schemaJsonCodec(
+        (p: shared.Project) => p.encodeDbJson(),
+        (raw: String) => shared.Project.decodeJson(raw),
+    )
+end
+
+-- Unwrap a wire-safe RPC envelope preserving Fail<ProjectError> strictly separately from Fail<TransportError>.
+export fn unwrapProjectRpc<v>(
+    rawEnvelope: String,
+    decodeVal: (String) -> v ! {Fail<http.WireDecodeError>},
+) -> v ! {Fail<shared.ProjectError>, Fail<http.TransportError>}
+    env = durable.unwrapRpcEnvelope(
+        rawEnvelope,
+        decodeVal,
+        apiContract.projectErrorCodec().decodeJson,
+    )
+    match env with
+        durable.RpcEnvelope.Ok(val) then val
+        durable.RpcEnvelope.Err(perr) then fail(perr)
+    end
+end
+
+-- ============================================================================
+-- 2. Portable Durable Object Actor (for durable.TestNamespace & T0 Verification)
+--    Demonstrates explicit ephemeral cache vs durable DoStorage/DoSql,
+--    MigrationRunner v1, IdempotencyStore, Versioned<Project> CAS,
+--    and TransactionalOutbox flushing from alarm().
+-- ============================================================================
+
+export struct ProjectDoEphemeral
+    -- Strictly ephemeral: wiped on DO eviction / cold restart!
+    slugCache: Ref<Map<String, String>>
+    cacheHits: Ref<Int>
+    migrationsAppliedOnWake: Int
+end
+
+export enum ProjectActorReq
+    List
+    GetById(id: String)
+    Create(
+        input: shared.ProjectCreate,
+        projectId: shared.ProjectId,
+        createdAt: String,
+        key: Option<http.IdempotencyKey>,
+    )
+    Patch(
+        id: String,
+        patch: shared.ProjectPatch,
+        expectedVersion: Option<Int>,
+    )
+    InspectStats
+end
+
+export struct ProjectActorStats
+    schemaVersion: Int
+    auditRows: Int
+    ephemeralCacheSize: Int
+    ephemeralHits: Int
+    outboxPending: Int
+    outboxDelivered: Int
+    outboxDeadLetters: Int
+end
+
+export enum ProjectActorReply
+    ListOk(shared.ProjectList)
+    ProjectOk(ProjectVersionedReply)
+    StatsOk(ProjectActorStats)
+end
+
+fn splitCsvIds(raw: String) -> List<String>
+    if raw.trim().len() == 0 then
+        return []
+    end
+    out: List<String> = []
+    for part in raw.split(",") do
+        t = part.trim()
+        if t.len() > 0 then
+            out = out.push(t)
+        end
+    end
+    out
+end
+
+fn readProjectIds() -> List<String> ! {DoStorage}
+    match DoStorage.get("proj:index") with
+        None then []
+        Some(raw) then splitCsvIds(raw)
+    end
+end
+
+fn saveProjectIds(ids: List<String>) -> Unit ! {DoStorage}
+    DoStorage.put("proj:index", ids.join(","))
+end
+
+fn loadStoredProject(id: String) -> Option<durable.Versioned<shared.Project>> ! {DoStorage}
+    handle
+        durable.loadVersioned("proj:item:" ++ id, projectDbCodec().decodeJson)
+    with
+        fail(http.WireDecodeError.InvalidJson(_)) => None
+        fail(http.WireDecodeError.MissingField(_)) => None
+        fail(http.WireDecodeError.InvalidFormat(_)) => None
+        fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+    end
+end
+
+fn decodeReplyJson(raw: String) -> ProjectVersionedReply ! {Fail<http.WireDecodeError>}
+    match schema.tryDecode(=> ProjectVersionedReply.decodeJson(raw)) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(err) then
+            fail(http.WireDecodeError.InvalidFormat(err.format()))
+    end
+end
+
+export fn projectMigrations() -> List<durable.Migration>
+    [
+        durable.migration(
+            1,
+            "create_project_audit_table",
+            do |env|
+                use handle durable.sqlHandler(env)
+                _ = DoSql.exec(
+                    "CREATE TABLE IF NOT EXISTS project_audit (event_kind TEXT, project_id TEXT, slug TEXT)",
+                    [],
+                )
+            end,
+        ),
+    ]
+end
+
+export fn projectActorSpec(
+    maxQuota: Int,
+    outboxDelivered: Ref<List<String>>,
+) -> durable.ActorSpec<ProjectDoEphemeral, ProjectActorReq, ProjectActorReply, shared.ProjectError>
+    idemStore = durable.IdempotencyStore.withPrefix("__proj_idem:")
+    outbox = durable.TransactionalOutbox.withConfig("__proj_outbox:", 3, 250)
+    migs = projectMigrations()
+
+    durable.actorSpec(
+        do |env|
+            use handle durable.storageHandler(env)
+            rep = durable.runMigrations(env, migs)
+            ProjectDoEphemeral {
+                slugCache: Ref.new([:]),
+                cacheHits: Ref.new(0),
+                migrationsAppliedOnWake: rep.appliedCount,
+            }
+        end,
+        do |env, eph, req|
+            use handle
+                durable.storageHandler(env)
+                durable.sqlHandler(env)
+                durable.alarmsHandler(env)
+                durable.clockHandler(env)
+            end
+            match req with
+                ProjectActorReq.List then
+                    ids = readProjectIds()
+                    items: List<shared.ProjectPublic> = []
+                    for pid in ids do
+                        match loadStoredProject(pid) with
+                            Some(verProj) then
+                                items = items.push(verProj.value.toPublic())
+                            None then ()
+                        end
+                    end
+                    durable.ActorOutcome.Ok(ProjectActorReply.ListOk(shared.ProjectList { items: items }))
+
+                ProjectActorReq.GetById(pid) then
+                    match loadStoredProject(pid) with
+                        None then durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound(pid))
+                        Some(verProj) then
+                            slugStr = verProj.value.slug.value()
+                            if eph.slugCache.get().contains(slugStr) then
+                                eph.cacheHits.set(eph.cacheHits.get() + 1)
+                            else
+                                eph.slugCache.set(eph.slugCache.get().set(slugStr, pid))
+                            end
+                            durable.ActorOutcome.Ok(
+                                ProjectActorReply.ProjectOk(
+                                    ProjectVersionedReply {
+                                        project: verProj.value.toPublic(),
+                                        version: verProj.version,
+                                        replayed: false,
+                                        ephemeralHits: eph.cacheHits.get(),
+                                        schemaVersion: durable.currentSchemaVersion(),
+                                        outboxPending: outbox.pendingCount(),
+                                    },
+                                ),
+                            )
+                    end
+
+                ProjectActorReq.Create(input, projectId, createdAt, keyOpt) then
+                    now = DoClock.nowMs()
+                    effKey = match keyOpt with
+                        Some(k) then k
+                        None then http.IdempotencyKey("auto:" ++ projectId.value())
+                    end
+                    handle
+                        (reply, wasReplayed) = durable.runIdempotent(
+                            idemStore,
+                            effKey,
+                            300000,
+                            now,
+                            (r: ProjectVersionedReply) => r.encodePublicJson(),
+                            decodeReplyJson,
+                            do
+                                ids = readProjectIds()
+                                if ids.len() >= maxQuota then
+                                    fail(shared.ProjectError.QuotaExceeded(maxQuota))
+                                end
+                                slugStr = input.slug.value()
+                                slugKey = "proj:slug:" ++ slugStr
+                                if DoStorage.get(slugKey).isSome() then
+                                    fail(shared.ProjectError.SlugTaken(slugStr))
+                                end
+                                proj = shared.Project {
+                                    id: projectId,
+                                    name: input.name,
+                                    slug: input.slug,
+                                    region: input.region,
+                                    autoDeploy: input.autoDeploy,
+                                    webhookSecret: input.webhookSecret,
+                                    createdAt: createdAt,
+                                }
+                                verProj = handle
+                                    durable.initVersioned(
+                                        "proj:item:" ++ projectId.value(),
+                                        proj,
+                                        (p: shared.Project) => p.encodeDbJson(),
+                                    )
+                                with
+                                    fail(_) =>
+                                        fail(shared.ProjectError.SlugTaken(slugStr))
+                                end
+                                DoStorage.put(slugKey, projectId.value())
+                                saveProjectIds(ids.push(projectId.value()))
+                                _ = DoSql.exec(
+                                    "INSERT INTO project_audit VALUES (?, ?, ?)",
+                                    ["project.created", projectId.value(), slugStr],
+                                )
+                                outbox.enqueue(
+                                    "evt-create-" ++ projectId.value(),
+                                    "project.created",
+                                    proj.toPublic().encodePublicJson(),
+                                    now,
+                                )
+                                eph.slugCache.set(eph.slugCache.get().set(slugStr, projectId.value()))
+                                ProjectVersionedReply {
+                                    project: proj.toPublic(),
+                                    version: verProj.version,
+                                    replayed: false,
+                                    ephemeralHits: eph.cacheHits.get(),
+                                    schemaVersion: durable.currentSchemaVersion(),
+                                    outboxPending: outbox.pendingCount(),
+                                }
+                            end,
+                        )
+                        durable.ActorOutcome.Ok(
+                            ProjectActorReply.ProjectOk({ ...reply, replayed: wasReplayed }),
+                        )
+                    with
+                        fail(shared.ProjectError.NotFound(id)) =>
+                            durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound(id))
+                        fail(shared.ProjectError.SlugTaken(s)) =>
+                            durable.ActorOutcome.DomainErr(shared.ProjectError.SlugTaken(s))
+                        fail(shared.ProjectError.QuotaExceeded(lim)) =>
+                            durable.ActorOutcome.DomainErr(shared.ProjectError.QuotaExceeded(lim))
+                        fail(http.WireDecodeError.InvalidJson(_)) =>
+                            durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound(projectId.value()))
+                        fail(http.WireDecodeError.MissingField(_)) =>
+                            durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound(projectId.value()))
+                        fail(http.WireDecodeError.InvalidFormat(_)) =>
+                            durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound(projectId.value()))
+                        fail(http.WireDecodeError.UnexpectedStatus(_, _)) =>
+                            durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound(projectId.value()))
+                    end
+
+                ProjectActorReq.Patch(pid, patch, expectedVerOpt) then
+                    match loadStoredProject(pid) with
+                        None then durable.ActorOutcome.DomainErr(shared.ProjectError.NotFound(pid))
+                        Some(curVer) then
+                            wantVer = match expectedVerOpt with
+                                Some(ev) then ev
+                                None then curVer.version
+                            end
+                            curProj = curVer.value
+                            nextName = match patch.name with
+                                Some(n) then n
+                                None then curProj.name
+                            end
+                            nextSlug = match patch.slug with
+                                Some(s) then s
+                                None then curProj.slug
+                            end
+                            nextRegion = match patch.region with
+                                Some(r) then r
+                                None then curProj.region
+                            end
+                            nextAuto = match patch.autoDeploy with
+                                Some(a) then a
+                                None then curProj.autoDeploy
+                            end
+                            nextSecret = match patch.webhookSecret with
+                                Some(sec) then sec
+                                None then curProj.webhookSecret
+                            end
+                            oldSlugStr = curProj.slug.value()
+                            newSlugStr = nextSlug.value()
+                            slugConflict = if newSlugStr != oldSlugStr then
+                                match DoStorage.get("proj:slug:" ++ newSlugStr) with
+                                    Some(ownerId) then ownerId != pid
+                                    None then false
+                                end
+                            else
+                                false
+                            end
+                            if slugConflict then
+                                durable.ActorOutcome.DomainErr(
+                                    shared.ProjectError.SlugTaken(newSlugStr),
+                                )
+                            else
+                                updatedProj = {
+                                    ...curProj,
+                                    name: nextName,
+                                    slug: nextSlug,
+                                    region: nextRegion,
+                                    autoDeploy: nextAuto,
+                                    webhookSecret: nextSecret,
+                                }
+                                handle
+                                    saved = durable.casPut(
+                                        "proj:item:" ++ pid,
+                                        wantVer,
+                                        updatedProj,
+                                        (p: shared.Project) => p.encodeDbJson(),
+                                    )
+                                    if newSlugStr != oldSlugStr then
+                                        _ = DoStorage.delete("proj:slug:" ++ oldSlugStr)
+                                        DoStorage.put("proj:slug:" ++ newSlugStr, pid)
+                                        eph.slugCache.set(eph.slugCache.get().set(newSlugStr, pid))
+                                    end
+                                    durable.ActorOutcome.Ok(
+                                        ProjectActorReply.ProjectOk(
+                                            ProjectVersionedReply {
+                                                project: updatedProj.toPublic(),
+                                                version: saved.version,
+                                                replayed: false,
+                                                ephemeralHits: eph.cacheHits.get(),
+                                                schemaVersion: durable.currentSchemaVersion(),
+                                                outboxPending: outbox.pendingCount(),
+                                            },
+                                        ),
+                                    )
+                                with
+                                    fail(_) =>
+                                        durable.ActorOutcome.DomainErr(shared.ProjectError.SlugTaken(newSlugStr))
+                                end
+                            end
+                    end
+
+                ProjectActorReq.InspectStats then
+                    rows = DoSql.query("SELECT * FROM project_audit", [])
+                    durable.ActorOutcome.Ok(
+                        ProjectActorReply.StatsOk(
+                            ProjectActorStats {
+                                schemaVersion: durable.currentSchemaVersion(),
+                                auditRows: rows.len(),
+                                ephemeralCacheSize: eph.slugCache.get().len(),
+                                ephemeralHits: eph.cacheHits.get(),
+                                outboxPending: outbox.pendingCount(),
+                                outboxDelivered: outbox.deliveredCount(),
+                                outboxDeadLetters: outbox.deadLetterCount(),
+                            },
+                        ),
+                    )
+            end
+        end,
+        do |env, _|
+            use handle durable.storageHandler(env), durable.alarmsHandler(env)
+            _ = outbox.flush(
+                do |entry|
+                    outboxDelivered.set(
+                        outboxDelivered.get().push(entry.topic ++ ":" ++ entry.eventId),
+                    )
+                    None
+                end,
+            )
+        end,
+    )
+end
+
+-- ============================================================================
+-- 3. Real Cloudflare Workers Durable Object (`#durable.export_class`)
+--    Emits `export class ProjectStoreDO extends DurableObject` + `ProjectStoreDOStub`.
+-- ============================================================================
+
+export struct CfProjectDoState
+    ctx: durable.CfDurableObjectState
+    env: durable.CfEnv
+    -- Ephemeral in-memory hot cache (rebuilt lazily from durable storage after eviction)
+    ephemeralCache: Ref<Map<String, shared.ProjectPublic>>
+    ephemeralHits: Ref<Int>
+    schemaMigrated: Ref<Bool>
+end
+
+fn cfProjectInit(ctx: durable.CfDurableObjectState, env: durable.CfEnv) -> CfProjectDoState
+    CfProjectDoState {
+        ctx: ctx,
+        env: env,
+        ephemeralCache: Ref.new([:]),
+        ephemeralHits: Ref.new(0),
+        schemaMigrated: Ref.new(false),
+    }
+end
+
+fn cfEnsureMigrationV1(state: CfProjectDoState) -> Unit ! {Async}
+    if state.schemaMigrated.get() then
+        return ()
+    end
+    storage = state.ctx.storage
+    match storage.getStr("__exp_do_schema_version") with
+        Some(v) then
+            if v == "1" then
+                state.schemaMigrated.set(true)
+                return ()
+            end
+        None then ()
+    end
+    storage.putStr("__exp_do_schema_version", "1")
+    state.schemaMigrated.set(true)
+end
+
+fn cfReadIndex(storage: durable.CfDurableObjectStorage) -> List<String> ! {Async}
+    match storage.getStr("proj:index") with
+        None then []
+        Some(raw) then splitCsvIds(raw)
+    end
+end
+
+fn cfReadVersionedProject(
+    storage: durable.CfDurableObjectStorage,
+    id: String,
+) -> Option<(Int, shared.Project)> ! {Async}
+    match storage.getStr("proj:item:" ++ id) with
+        None then None
+        Some(raw) then
+            handle
+                ver = http.jsonRequireIntField(raw, "v")
+                dataRaw = http.jsonRequireField(raw, "d")
+                match schema.tryDecode(=> shared.Project.decodeJson(dataRaw)) with
+                    schema.DecodeStep.OkVal(p) then Some((ver, p))
+                    schema.DecodeStep.ErrVal(_) then None
+                end
+            with
+                fail(http.WireDecodeError.InvalidJson(_)) => None
+                fail(http.WireDecodeError.MissingField(_)) => None
+                fail(http.WireDecodeError.InvalidFormat(_)) => None
+                fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+            end
+    end
+end
+
+fn cfWriteVersionedProject(
+    storage: durable.CfDurableObjectStorage,
+    id: String,
+    ver: Int,
+    proj: shared.Project,
+) -> Unit ! {Async}
+    -- Policy 4 (Database): persists webhookSecret intact (never "[REDACTED]")
+    envelope = "\{\"v\":" ++ show(ver) ++ ",\"d\":" ++ proj.encodeDbJson() ++ "\}"
+    storage.putStr("proj:item:" ++ id, envelope)
+end
+
+fn cfInvokeJson(state: CfProjectDoState, method: String, payloadJson: String) -> String ! {Async}
+    cfEnsureMigrationV1(state)
+    storage = state.ctx.storage
+
+    if method == "list" then
+        ids = cfReadIndex(storage)
+        items: List<shared.ProjectPublic> = []
+        for pid in ids do
+            match cfReadVersionedProject(storage, pid) with
+                Some((_, p)) then items = items.push(p.toPublic())
+                None then ()
+            end
+        end
+        return durable.wrapRpcOk(shared.ProjectList { items: items }.encodePublicJson())
+    end
+
+    if method == "getById" then
+        pid = handle
+            http.jsonDecodeString(payloadJson)
+        with
+            fail(http.WireDecodeError.InvalidJson(_)) => payloadJson
+            fail(http.WireDecodeError.MissingField(_)) => payloadJson
+            fail(http.WireDecodeError.InvalidFormat(_)) => payloadJson
+            fail(http.WireDecodeError.UnexpectedStatus(_, _)) => payloadJson
+        end
+        match state.ephemeralCache.get().get(pid) with
+            Some(cachedPub) then
+                state.ephemeralHits.set(state.ephemeralHits.get() + 1)
+                return durable.wrapRpcOk(cachedPub.encodePublicJson())
+            None then ()
+        end
+        match cfReadVersionedProject(storage, pid) with
+            None then
+                return durable.wrapRpcErr(shared.ProjectError.NotFound(pid).encodeJson())
+            Some((_, p)) then
+                pub = p.toPublic()
+                state.ephemeralCache.set(state.ephemeralCache.get().set(pid, pub))
+                return durable.wrapRpcOk(pub.encodePublicJson())
+        end
+    end
+
+    if method == "create" then
+        cmd = match schema.tryDecode(=> DoCreateCmd.decodeJson(payloadJson)) with
+            schema.DecodeStep.OkVal(c) then c
+            schema.DecodeStep.ErrVal(_) then
+                return durable.wrapRpcErr(shared.ProjectError.NotFound("invalid_create_payload").encodeJson())
+        end
+        -- Idempotency deduplication persisted in durable storage
+        match cmd.idempotencyKey with
+            Some(ikey) then
+                match storage.getStr("__proj_idem:" ++ ikey) with
+                    Some(cachedPubJson) then
+                        return durable.wrapRpcOk(cachedPubJson)
+                    None then ()
+                end
+            None then ()
+        end
+        ids = cfReadIndex(storage)
+        if ids.len() >= 100 then
+            return durable.wrapRpcErr(shared.ProjectError.QuotaExceeded(100).encodeJson())
+        end
+        slugStr = cmd.input.slug.value()
+        if storage.getStr("proj:slug:" ++ slugStr).isSome() then
+            return durable.wrapRpcErr(shared.ProjectError.SlugTaken(slugStr).encodeJson())
+        end
+        proj = shared.Project {
+            id: shared.ProjectId(cmd.projectId),
+            name: cmd.input.name,
+            slug: cmd.input.slug,
+            region: cmd.input.region,
+            autoDeploy: cmd.input.autoDeploy,
+            webhookSecret: cmd.input.webhookSecret,
+            createdAt: cmd.createdAt,
+        }
+        cfWriteVersionedProject(storage, cmd.projectId, 1, proj)
+        storage.putStr("proj:slug:" ++ slugStr, cmd.projectId)
+        storage.putStr("proj:index", ids.push(cmd.projectId).join(","))
+        pub = proj.toPublic()
+        pubJson = pub.encodePublicJson()
+        match cmd.idempotencyKey with
+            Some(ikey) then storage.putStr("__proj_idem:" ++ ikey, pubJson)
+            None then ()
+        end
+        -- Enqueue transactional outbox event & schedule alarm() flush
+        existingOutbox = match storage.getStr("outbox:pending") with
+            Some(raw) then raw
+            None then ""
+        end
+        evRecord = "project.created:" ++ cmd.projectId
+        nextOutbox = if existingOutbox.len() > 0 then existingOutbox ++ "\n" ++ evRecord else evRecord end
+        storage.putStr("outbox:pending", nextOutbox)
+        storage.setAlarm(cmd.nowMs + 10)
+        state.ephemeralCache.set(state.ephemeralCache.get().set(cmd.projectId, pub))
+        return durable.wrapRpcOk(pubJson)
+    end
+
+    if method == "patch" then
+        cmd = match schema.tryDecode(=> DoPatchCmd.decodeJson(payloadJson)) with
+            schema.DecodeStep.OkVal(c) then c
+            schema.DecodeStep.ErrVal(_) then
+                return durable.wrapRpcErr(shared.ProjectError.NotFound("invalid_patch_payload").encodeJson())
+        end
+        match cfReadVersionedProject(storage, cmd.id) with
+            None then
+                return durable.wrapRpcErr(shared.ProjectError.NotFound(cmd.id).encodeJson())
+            Some((curVer, curProj)) then
+                match cmd.expectedVersion with
+                    Some(ev) then
+                        if ev != curVer then
+                            return durable.wrapRpcErr(shared.ProjectError.SlugTaken(curProj.slug.value()).encodeJson())
+                        end
+                    None then ()
+                end
+                nextName = match cmd.patch.name with
+                    Some(n) then n
+                    None then curProj.name
+                end
+                nextSlug = match cmd.patch.slug with
+                    Some(s) then s
+                    None then curProj.slug
+                end
+                nextRegion = match cmd.patch.region with
+                    Some(r) then r
+                    None then curProj.region
+                end
+                nextAuto = match cmd.patch.autoDeploy with
+                    Some(a) then a
+                    None then curProj.autoDeploy
+                end
+                nextSecret = match cmd.patch.webhookSecret with
+                    Some(sec) then sec
+                    None then curProj.webhookSecret
+                end
+                oldSlug = curProj.slug.value()
+                newSlug = nextSlug.value()
+                if newSlug != oldSlug then
+                    match storage.getStr("proj:slug:" ++ newSlug) with
+                        Some(ownerId) then
+                            if ownerId != cmd.id then
+                                return durable.wrapRpcErr(shared.ProjectError.SlugTaken(newSlug).encodeJson())
+                            end
+                        None then ()
+                    end
+                    _ = storage.deleteKey("proj:slug:" ++ oldSlug)
+                    storage.putStr("proj:slug:" ++ newSlug, cmd.id)
+                end
+                updated = {
+                    ...curProj,
+                    name: nextName,
+                    slug: nextSlug,
+                    region: nextRegion,
+                    autoDeploy: nextAuto,
+                    webhookSecret: nextSecret,
+                }
+                cfWriteVersionedProject(storage, cmd.id, curVer + 1, updated)
+                pub = updated.toPublic()
+                state.ephemeralCache.set(state.ephemeralCache.get().set(cmd.id, pub))
+                return durable.wrapRpcOk(pub.encodePublicJson())
+        end
+    end
+
+    durable.wrapRpcErr(shared.ProjectError.NotFound("unknown_method:" ++ method).encodeJson())
+end
+
+fn cfAlarm(state: CfProjectDoState) -> Unit ! {Async}
+    storage = state.ctx.storage
+    match storage.getStr("outbox:pending") with
+        None then ()
+        Some(pending) then
+            if pending.trim().len() > 0 then
+                prevDelivered = match storage.getStr("outbox:delivered") with
+                    Some(d) then d
+                    None then ""
+                end
+                merged = if prevDelivered.len() > 0 then prevDelivered ++ "\n" ++ pending else pending end
+                storage.putStr("outbox:delivered", merged)
+                storage.putStr("outbox:pending", "")
+            end
+    end
+end
+
+#durable.export_class(name: "ProjectStoreDO")
+export fn projectStoreDoClass()
+    {
+        __init: cfProjectInit,
+        invokeJson: cfInvokeJson,
+        alarm: cfAlarm,
+    }
+end

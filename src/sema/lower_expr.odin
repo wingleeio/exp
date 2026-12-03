@@ -961,6 +961,71 @@ lower_custom_binop :: proc(
 }
 
 @(private = "file")
+extract_str_len_recv :: proc(s: ^Sema, n: base.Node_Id) -> (base.Node_Id, bool) {
+	if ast.ast_get_kind(s.ast_mod, n) != .Call {
+		return base.INVALID_NODE, false
+	}
+	r := s.node_res[u32(n)]
+	if r.kind != .Prelude_Method {
+		return base.INVALID_NODE, false
+	}
+	pmk := Prelude_Method_Kind(r.id)
+	if pmk != .Str_Len && pmk != .Str_Len_Chars && pmk != .Str_Len_Bytes {
+		return base.INVALID_NODE, false
+	}
+	cd := ast.ast_get_data(s.ast_mod, n)
+	items := ast.ast_get_extra_slice(s.ast_mod, cd.a, cd.b)
+	if len(items) != 1 {
+		return base.INVALID_NODE, false
+	}
+	callee := base.Node_Id(items[0])
+	if ast.ast_get_kind(s.ast_mod, callee) != .Field_Access {
+		return base.INVALID_NODE, false
+	}
+	return base.Node_Id(ast.ast_get_data(s.ast_mod, callee).a), true
+}
+
+@(private = "file")
+try_lower_str_len_zero_cmp :: proc(
+	lc: ^Lower_Ctx,
+	op: ast.Op_Kind,
+	ln, rn: base.Node_Id,
+	sp: base.Byte_Span,
+) -> (base.Core_Id, bool) {
+	s := lc.s
+	recv := base.INVALID_NODE
+	want_empty := false
+	matched := false
+	if ast.ast_get_kind(s.ast_mod, rn) == .Lit_Int && get_ast_int_val(s, rn) == 0 {
+		if r, ok := extract_str_len_recv(s, ln); ok {
+			if op == .Eq || op == .Lte {
+				recv, want_empty, matched = r, true, true
+			} else if op == .Neq || op == .Gt {
+				recv, want_empty, matched = r, false, true
+			}
+		}
+	} else if ast.ast_get_kind(s.ast_mod, ln) == .Lit_Int && get_ast_int_val(s, ln) == 0 {
+		if r, ok := extract_str_len_recv(s, rn); ok {
+			if op == .Eq || op == .Gte {
+				recv, want_empty, matched = r, true, true
+			} else if op == .Neq || op == .Lt {
+				recv, want_empty, matched = r, false, true
+			}
+		}
+	}
+	if !matched {
+		return base.INVALID_CORE, false
+	}
+	args := [1]base.Core_Id{lower_expr(lc, recv)}
+	is_e := emit_string_op(lc, .Is_Empty, args[:], lc.cty_bool, sp)
+	if want_empty {
+		return is_e, true
+	}
+	neg, _ := core_ir.emit_unary(lc.b, .Not_Bool, is_e, lc.cty_bool, sp)
+	return neg, true
+}
+
+@(private = "file")
 lower_binary_op :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 	s := lc.s
 	d := ast.ast_get_data(s.ast_mod, node)
@@ -968,10 +1033,15 @@ lower_binary_op :: proc(lc: ^Lower_Ctx, node: base.Node_Id) -> base.Core_Id {
 	op := ast.Op_Kind(d.a)
 	pair := ast.ast_get_extra_slice(s.ast_mod, d.b, d.b + 2)
 	ln, rn := base.Node_Id(pair[0]), base.Node_Id(pair[1])
+	res := s.node_res[u32(node)]
+	if (res.flags & NODE_FLAG_CUSTOM_OP) == 0 {
+		if cid, ok := try_lower_str_len_zero_cmp(lc, op, ln, rn, sp); ok {
+			return cid
+		}
+	}
 	lv := lower_expr(lc, ln)
 	rv := lower_expr(lc, rn)
 	res_ty := lower_type(lc, s.node_types[u32(node)])
-	res := s.node_res[u32(node)]
 	if (res.flags & NODE_FLAG_CUSTOM_OP) != 0 && (res.kind == .Fn || res.kind == .Method_Fn) {
 		return lower_custom_binop(lc, Fn_Def_Id(res.id), op, lv, rv, res_ty, sp)
 	}

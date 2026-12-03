@@ -1,0 +1,370 @@
+-- exp/ui/kit/input: 100% portable Input primitive with automatic FieldScope ARIA wiring,
+-- FormScope syncing, sensitive/password privacy redaction ("[REDACTED]"), and AgentBridge
+-- actions ("setValue", "clear", blocked when disabled or readOnly, honoring details.cancel()).
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import kit = "./common"
+import form = "./form"
+import field = "./field"
+
+export type InputConfig = {
+    id: String = ""
+    name: String = ""
+    type: String = "text"
+    defaultValue: String = ""
+    value: Option<ui.Signal<String>> = None
+    controlledValue: Option<() -> String> = None
+    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    placeholder: String = ""
+    disabled: Bool = false
+    readOnly: Bool = false
+    clearable: Bool = false
+    sensitive: Bool = false
+    label: String = ""
+}
+
+export struct InputController
+    id: String
+    name: String
+    inputType: String
+    state: kit.ControlledString
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    clearable: Bool
+    sensitive: Bool
+    placeholder: String
+    mut label: String
+    mut form: Option<form.FormController>
+end
+
+export fn inputController(cfg: InputConfig) -> InputController
+    iid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("input") end
+    isSens = cfg.sensitive or cfg.type.trim().toLower() == "password"
+    st = kit.controlledString(
+        cfg.defaultValue,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    InputController {
+        id: iid,
+        name: cfg.name,
+        inputType: if cfg.type.len() > 0 then cfg.type else "text" end,
+        state: st,
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        clearable: cfg.clearable,
+        sensitive: isSens,
+        placeholder: cfg.placeholder,
+        label: cfg.label,
+        form: None,
+    }
+end
+
+export fn InputController.getValue(self) -> String
+    if not self.state.isControlled() and self.state.externalSig.isNone() then
+        match self.form with
+            Some(f) then
+                if self.name.len() > 0 then
+                    match f.values.get().get(self.name) with
+                        Some(v) then return v
+                        None then ()
+                    end
+                end
+            None then ()
+        end
+    end
+    self.state.get()
+end
+
+export fn InputController.peekValue(self) -> String
+    if not self.state.isControlled() and self.state.externalSig.isNone() then
+        match self.form with
+            Some(f) then
+                if self.name.len() > 0 then
+                    match f.values.peek().get(self.name) with
+                        Some(v) then return v
+                        None then ()
+                    end
+                end
+            None then ()
+        end
+    end
+    self.state.peek()
+end
+
+export fn InputController.setValue(
+    self,
+    next: String,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    ok = self.state.request(next, reason, source)
+    if not ok then
+        return false
+    end
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                f.setField(self.name, next)
+            end
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "valueChange", kit.redactValue(self.sensitive, next))
+    true
+end
+
+export fn InputController.clear(self, source: bt.InputSource) -> Bool
+    self.setValue("", "clear", source)
+end
+
+export fn InputController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.clearable and ev.key == "Escape" and self.peekValue().len() > 0 then
+        if self.clear(bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+    end
+    false
+end
+
+fn performInputAction(ctrl: InputController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("input is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("input is readOnly")
+    end
+    if req.action == "setValue" then
+        nextVal = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if not ctrl.setValue(nextVal, "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(kit.redactValue(ctrl.sensitive, ctrl.peekValue()))
+    end
+    if req.action == "clear" then
+        if not ctrl.clear(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("")
+    end
+    kit.agentError("unknown input action: {req.action}")
+end
+
+fn registerInputAgent(ctrl: InputController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "input",
+        label: ctrl.label,
+        role: "textbox",
+        sensitive: ctrl.sensitive,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            rawVal = ctrl.peekValue()
+            [
+                "value": kit.redactValue(ctrl.sensitive, rawVal),
+                "type": ctrl.inputType,
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+                "readOnly": if ctrl.readOnly.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setValue", description: "Set input value", paramNames: ["value"] },
+            kit.ActionSpec { name: "clear", description: "Clear input value", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performInputAction(ctrl, req)
+        end,
+    })
+end
+
+export type InputProps = {
+    id: String = ""
+    name: String = ""
+    type: String = "text"
+    defaultValue: String = ""
+    value: Option<ui.Signal<String>> = None
+    controlledValue: Option<() -> String> = None
+    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    placeholder: String = ""
+    disabled: Bool = false
+    readOnly: Bool = false
+    clearable: Bool = false
+    sensitive: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    controller: Option<InputController> = None
+}
+
+export fn Root(props: InputProps) ! {Ui}
+    fieldOpt = field.currentField()
+    effId = if props.id.len() > 0 then
+        props.id
+    else
+        match fieldOpt with
+            Some(fc) then fc.controlId
+            None then kit.nextKitId("input")
+        end
+    end
+    effName = if props.name.len() > 0 then
+        props.name
+    else
+        match fieldOpt with
+            Some(fc) then fc.name
+            None then ""
+        end
+    end
+    linkedForm = match fieldOpt with
+        Some(fc) then
+            match fc.form with
+                Some(f) then Some(f)
+                None then if effName.len() > 0 then form.currentForm() else None end
+            end
+        None then if effName.len() > 0 then form.currentForm() else None end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    initVal = if props.defaultValue.len() > 0 then
+        props.defaultValue
+    else
+        match linkedForm with
+            Some(f) then if effName.len() > 0 then f.peekField(effName) else "" end
+            None then ""
+        end
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then if fc.labelText.len() > 0 then fc.labelText else effName end
+            None then effName
+        end
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then
+                existing.disabled.set(true)
+            end
+            if props.readOnly then
+                existing.readOnly.set(true)
+            end
+            if existing.label.len() == 0 and effLabel.len() > 0 then
+                existing.label = effLabel
+            end
+            if linkedForm.isSome() then
+                existing.form = linkedForm
+            end
+            existing
+        None then
+            c = inputController {
+                id: effId,
+                name: effName,
+                type: props.type,
+                defaultValue: initVal,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                placeholder: props.placeholder,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                clearable: props.clearable,
+                sensitive: props.sensitive,
+                label: effLabel,
+            }
+            c.form = linkedForm
+            c
+    end
+
+    if ctrl.sensitive and ctrl.name.len() > 0 then
+        match linkedForm with
+            Some(f) then f.markSensitiveField(ctrl.name)
+            None then ()
+        end
+    end
+
+    buildAttrs = do
+        isDis = ctrl.disabled.get() or match fieldOpt with
+            Some(fc) then fc.disabled.get()
+            None then false
+        end
+        isInv = match fieldOpt with
+            Some(fc) then fc.isInvalid()
+            None then false
+        end
+        isReq = match fieldOpt with
+            Some(fc) then fc.required.get()
+            None then false
+        end
+        lblBy = match fieldOpt with
+            Some(fc) then if fc.hasLabel then fc.labelId else "" end
+            None then ""
+        end
+        descBy = match fieldOpt with
+            Some(fc) then fc.describedBy()
+            None then ""
+        end
+        extra: List<(String, String)> = [("type", ctrl.inputType)]
+        if ctrl.name.len() > 0 then
+            extra = extra.push(("name", ctrl.name))
+        end
+        if ctrl.placeholder.len() > 0 then
+            extra = extra.push(("placeholder", ctrl.placeholder))
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("readonly", ""))
+        end
+        if isInv then
+            extra = extra.push(("aria-invalid", "true"))
+            extra = extra.push(("data-invalid", ""))
+        end
+        if isReq then
+            extra = extra.push(("aria-required", "true"))
+        end
+        if ctrl.sensitive then
+            extra = extra.push(("data-sensitive", ""))
+        end
+        kit.PartAttrs {
+            tag: "input",
+            slot: "input",
+            id: ctrl.id,
+            className: props.class,
+            role: "textbox",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: lblBy,
+            ariaDescribedBy: descBy,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.handleKeyDown(ev)
+        end),
+        onInput: Some(do |nextVal: String|
+            _ = ctrl.setValue(nextVal, "input", bt.InputSource.Keyboard)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: not effDis,
+        scopeId: "",
+    }
+
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+    registerInputAgent(ctrl)
+end

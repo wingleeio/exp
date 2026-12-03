@@ -1,0 +1,879 @@
+-- exp/ui/kit/tooltip: 100% portable Tooltip & TooltipGroup primitives with
+-- lexical TooltipGroupScope & TooltipScope, sibling warmup/cooldown delay
+-- via TimerHost (moving from button A to B opens B instantly with data-instant!),
+-- role="tooltip", aria-describedby wiring, hover & keyboard focus open,
+-- Escape immediate close, NEVER stealing focus, PositionSolver, PresenceMachine,
+-- and AgentBridge actions ("open", "close").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bo = "../behaviors/overlay"
+import kit = "./common"
+
+-- ============================================================================
+-- TooltipGroupController: sibling warmup/cooldown coordination via TimerHost
+-- ============================================================================
+
+export type TooltipGroupConfig = {
+    id: String = ""
+    openDelayMs: Int = 400
+    closeDelayMs: Int = 0
+    cooldownMs: Int = 300
+}
+
+export struct TooltipGroupController
+    id: String
+    openDelayMs: Int
+    closeDelayMs: Int
+    cooldownMs: Int
+    warm: ui.Signal<Bool>
+    mut activeId: Option<String>
+    mut activeCloseFn: Option<() -> Unit>
+    mut cancelCooldownTimer: Option<() -> Unit>
+end
+
+export fn tooltipGroupController(cfg: TooltipGroupConfig) -> TooltipGroupController
+    gid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("tooltip-group") end
+    TooltipGroupController {
+        id: gid,
+        openDelayMs: if cfg.openDelayMs >= 0 then cfg.openDelayMs else 400 end,
+        closeDelayMs: if cfg.closeDelayMs >= 0 then cfg.closeDelayMs else 0 end,
+        cooldownMs: if cfg.cooldownMs >= 0 then cfg.cooldownMs else 300 end,
+        warm: ui.signal(false),
+        activeId: None,
+        activeCloseFn: None,
+        cancelCooldownTimer: None,
+    }
+end
+
+fn cancelGroupCooldown(grp: TooltipGroupController)
+    match grp.cancelCooldownTimer with
+        Some(cancel) then
+            grp.cancelCooldownTimer = None
+            cancel()
+        None then ()
+    end
+end
+
+export fn TooltipGroupController.isWarm(self) -> Bool
+    self.warm.get()
+end
+
+export fn TooltipGroupController.peekWarm(self) -> Bool
+    self.warm.peek()
+end
+
+export fn TooltipGroupController.notifyOpen(
+    self,
+    tooltipId: String,
+    closeSelf: () -> Unit,
+)
+    cancelGroupCooldown(self)
+    match self.activeId with
+        Some(prevId) then
+            if prevId != tooltipId then
+                match self.activeCloseFn with
+                    Some(closePrev) then
+                        self.activeId = None
+                        self.activeCloseFn = None
+                        closePrev()
+                    None then ()
+                end
+            end
+        None then ()
+    end
+    self.activeId = Some(tooltipId)
+    self.activeCloseFn = Some(closeSelf)
+    self.warm.set(true)
+end
+
+export fn TooltipGroupController.notifyClose(self, tooltipId: String) ! {TimerHost}
+    match self.activeId with
+        Some(curId) then
+            if curId == tooltipId then
+                self.activeId = None
+                self.activeCloseFn = None
+                cancelGroupCooldown(self)
+                if self.cooldownMs <= 0 then
+                    self.warm.set(false)
+                else
+                    cancel = TimerHost.scheduleMs(self.cooldownMs, do
+                        self.cancelCooldownTimer = None
+                        if self.activeId.isNone() then
+                            self.warm.set(false)
+                        end
+                    end)
+                    self.cancelCooldownTimer = Some(cancel)
+                end
+            end
+        None then ()
+    end
+end
+
+export effect TooltipGroupScope
+    group() -> TooltipGroupController
+end
+
+handler TooltipGroupScopeHandler(grp: TooltipGroupController): TooltipGroupScope
+    fn group() => grp
+end
+
+export fn groupScope(grp: TooltipGroupController) -> Handler<TooltipGroupScope>
+    TooltipGroupScopeHandler(grp)
+end
+
+struct TooltipGroupStackState
+    mut stack: List<TooltipGroupController>
+end
+
+ttGroupStack = TooltipGroupStackState { stack: [] }
+
+fn currentTooltipGroup() -> Option<TooltipGroupController>
+    n = ttGroupStack.stack.len()
+    if n == 0 then None else ttGroupStack.stack.get(n - 1) end
+end
+
+fn pushTooltipGroup(grp: TooltipGroupController)
+    ttGroupStack.stack = ttGroupStack.stack.push(grp)
+end
+
+fn popTooltipGroup()
+    n = ttGroupStack.stack.len()
+    if n > 0 then
+        ttGroupStack.stack = ttGroupStack.stack.slice(0, n - 1)
+    end
+end
+
+-- ============================================================================
+-- TooltipController: role="tooltip", aria-describedby, hover/focus, Escape
+-- ============================================================================
+
+export type TooltipConfig = {
+    id: String = ""
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    openDelayMs: Option<Int> = None
+    closeDelayMs: Option<Int> = None
+    closeOnPress: Bool = true
+    disabled: Bool = false
+    keepMounted: Bool = false
+    side: bt.Side = bt.Side.Top
+    align: bt.Align = bt.Align.Center
+    sideOffset: Float = 4.0
+    alignOffset: Float = 0.0
+    collisionPadding: Float = 8.0
+    arrowPadding: Float = 4.0
+    dir: bt.Direction = bt.Direction.Ltr
+    flip: Bool = true
+    shift: Bool = true
+    group: Option<TooltipGroupController> = None
+    label: String = ""
+}
+
+export struct TooltipController
+    id: String
+    mut triggerId: String
+    contentId: String
+    openDelayMs: Int
+    closeDelayMs: Int
+    closeOnPress: Bool
+    disabled: ui.Signal<Bool>
+    openState: kit.ControlledBool
+    instant: ui.Signal<Bool>
+    presence: bo.PresenceMachine
+    mut placementCfg: bt.PlacementConfig
+    lastPlacement: ui.Signal<Option<bt.PlacementResult>>
+    mut group: Option<TooltipGroupController>
+    mut pointerInTrigger: Bool
+    mut triggerFocused: Bool
+    mut cancelOpenTimer: Option<() -> Unit>
+    mut cancelCloseTimer: Option<() -> Unit>
+    mut label: String
+    mut contentText: String
+end
+
+export fn tooltipController(cfg: TooltipConfig) -> TooltipController
+    tid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("tooltip") end
+    trigId = "{tid}-trigger"
+    cid = "{tid}-content"
+    effOpenDelay = match cfg.openDelayMs with
+        Some(ms) then if ms >= 0 then ms else 0 end
+        None then
+            match cfg.group with
+                Some(g) then g.openDelayMs
+                None then 400
+            end
+    end
+    effCloseDelay = match cfg.closeDelayMs with
+        Some(ms) then if ms >= 0 then ms else 0 end
+        None then
+            match cfg.group with
+                Some(g) then g.closeDelayMs
+                None then 0
+            end
+    end
+    openSt = kit.controlledBool(
+        cfg.defaultOpen,
+        cfg.open,
+        cfg.controlledOpen,
+        cfg.onOpenChange,
+    )
+    pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
+    pCfg = bt.PlacementConfig {
+        side: cfg.side,
+        align: cfg.align,
+        sideOffset: cfg.sideOffset,
+        alignOffset: cfg.alignOffset,
+        collisionPadding: cfg.collisionPadding,
+        arrowPadding: cfg.arrowPadding,
+        dir: cfg.dir,
+        flip: cfg.flip,
+        shift: cfg.shift,
+    }
+    TooltipController {
+        id: tid,
+        triggerId: trigId,
+        contentId: cid,
+        openDelayMs: effOpenDelay,
+        closeDelayMs: effCloseDelay,
+        closeOnPress: cfg.closeOnPress,
+        disabled: ui.signal(cfg.disabled),
+        openState: openSt,
+        instant: ui.signal(false),
+        presence: pres,
+        placementCfg: pCfg,
+        lastPlacement: ui.signal(None),
+        group: cfg.group,
+        pointerInTrigger: false,
+        triggerFocused: false,
+        cancelOpenTimer: None,
+        cancelCloseTimer: None,
+        label: cfg.label,
+        contentText: "",
+    }
+end
+
+fn cancelTooltipOpenTimer(ctrl: TooltipController)
+    match ctrl.cancelOpenTimer with
+        Some(cancel) then
+            ctrl.cancelOpenTimer = None
+            cancel()
+        None then ()
+    end
+end
+
+fn cancelTooltipCloseTimer(ctrl: TooltipController)
+    match ctrl.cancelCloseTimer with
+        Some(cancel) then
+            ctrl.cancelCloseTimer = None
+            cancel()
+        None then ()
+    end
+end
+
+export fn TooltipController.cancelTimers(self)
+    cancelTooltipOpenTimer(self)
+    cancelTooltipCloseTimer(self)
+end
+
+export fn TooltipController.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn TooltipController.peekOpen(self) -> Bool
+    self.openState.peek()
+end
+
+export fn TooltipController.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn TooltipController.isInstant(self) -> Bool
+    self.instant.get()
+end
+
+export fn TooltipController.recomputePosition(self) -> bt.PlacementResult ! {OverlayHost}
+    vp = OverlayHost.viewportSize()
+    anchorRect = match OverlayHost.measureRect(self.triggerId) with
+        Some(r) then r
+        None then bt.Rect { left: 0.0, top: 0.0, width: 80.0, height: 32.0 }
+    end
+    contentSz = match OverlayHost.measureRect(self.contentId) with
+        Some(r) then bt.Size { width: r.width, height: r.height }
+        None then bt.Size { width: 140.0, height: 28.0 }
+    end
+    placed = bo.solvePosition(anchorRect, contentSz, vp, self.placementCfg)
+    self.lastPlacement.setForce(Some(placed))
+    placed
+end
+
+fn closeTooltipWithActiveHosts(
+    ctrl: TooltipController,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.dismiss(reason, source)
+end
+
+fn openTooltipWithActiveHosts(
+    ctrl: TooltipController,
+    reason: String,
+    source: bt.InputSource,
+    instant: Bool,
+) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.openWithMode(reason, source, instant)
+end
+
+-- Tooltip NEVER steals focus!
+export fn TooltipController.openWithMode(
+    self,
+    reason: String,
+    source: bt.InputSource,
+    instant: Bool,
+) -> Bool ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    self.cancelTimers()
+    self.instant.set(instant)
+    if not self.openState.peek() then
+        if not self.openState.request(true, reason, source) then
+            return false
+        end
+    end
+    _ = self.recomputePosition()
+    OverlayHost.presentTopLayer(self.contentId, false)
+    self.presence.setOpen(true)
+    match self.group with
+        Some(g) then
+            g.notifyOpen(self.id, do
+                _ = closeTooltipWithActiveHosts(self, bt.DismissReason.Programmatic, bt.InputSource.Programmatic)
+            end)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "open", reason)
+    true
+end
+
+export fn TooltipController.open(
+    self,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    self.openWithMode("programmatic", source, false)
+end
+
+export fn TooltipController.dismiss(
+    self,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    self.cancelTimers()
+    if not self.openState.peek() then
+        return false
+    end
+    if not self.openState.requestDismiss(false, reason, source) then
+        return false
+    end
+    self.presence.setOpen(false)
+    OverlayHost.dismissTopLayer(self.contentId)
+    match self.group with
+        Some(g) then g.notifyClose(self.id)
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+-- Module-level close helper (instance method `.close` is reserved for affine resources in EXP)
+export fn close(
+    ctrl: TooltipController,
+    reason: bt.DismissReason,
+) -> Bool ! {OverlayHost, TimerHost}
+    ctrl.dismiss(reason, bt.InputSource.Programmatic)
+end
+
+export fn TooltipController.pointerEnterTrigger(self) ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return ()
+    end
+    self.pointerInTrigger = true
+    cancelTooltipCloseTimer(self)
+    if self.openState.peek() then
+        return ()
+    end
+    cancelTooltipOpenTimer(self)
+
+    -- If sibling group is already warm (another tooltip is open or within cooldownMs), open INSTANTLY!
+    groupWarm = match self.group with
+        Some(g) then g.peekWarm()
+        None then false
+    end
+    if groupWarm or self.openDelayMs <= 0 then
+        _ = self.openWithMode("trigger-hover", bt.InputSource.Mouse, groupWarm)
+        return ()
+    end
+    cancel = TimerHost.scheduleMs(self.openDelayMs, do
+        self.cancelOpenTimer = None
+        if self.pointerInTrigger then
+            _ = openTooltipWithActiveHosts(self, "trigger-hover", bt.InputSource.Mouse, false)
+        end
+    end)
+    self.cancelOpenTimer = Some(cancel)
+end
+
+export fn TooltipController.pointerLeaveTrigger(self) ! {OverlayHost, TimerHost}
+    self.pointerInTrigger = false
+    cancelTooltipOpenTimer(self)
+    if not self.openState.peek() or self.triggerFocused then
+        return ()
+    end
+    cancelTooltipCloseTimer(self)
+    if self.closeDelayMs <= 0 then
+        _ = self.dismiss(bt.DismissReason.OutsidePress, bt.InputSource.Mouse)
+        return ()
+    end
+    cancel = TimerHost.scheduleMs(self.closeDelayMs, do
+        self.cancelCloseTimer = None
+        if not self.pointerInTrigger and not self.triggerFocused then
+            _ = closeTooltipWithActiveHosts(self, bt.DismissReason.OutsidePress, bt.InputSource.Mouse)
+        end
+    end)
+    self.cancelCloseTimer = Some(cancel)
+end
+
+-- Keyboard focus opens tooltip immediately (never steals focus!)
+export fn TooltipController.focusTrigger(self) ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return ()
+    end
+    self.triggerFocused = true
+    cancelTooltipCloseTimer(self)
+    _ = self.openWithMode("trigger-focus", bt.InputSource.Keyboard, true)
+end
+
+export fn TooltipController.blurTrigger(self) ! {OverlayHost, TimerHost}
+    self.triggerFocused = false
+    cancelTooltipOpenTimer(self)
+    if not self.pointerInTrigger and self.openState.peek() then
+        _ = self.dismiss(bt.DismissReason.FocusOut, bt.InputSource.Keyboard)
+    end
+end
+
+export fn TooltipController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool ! {OverlayHost, TimerHost}
+    if ev.key == "Escape" and self.openState.peek() then
+        if ev.isDefaultPrevented() then
+            return false
+        end
+        if self.dismiss(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical TooltipScope Effect & AgentBridge Integration
+-- ============================================================================
+
+export effect TooltipScope
+    controller() -> TooltipController
+end
+
+handler TooltipScopeHandler(ctrl: TooltipController): TooltipScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: TooltipController) -> Handler<TooltipScope>
+    TooltipScopeHandler(ctrl)
+end
+
+fn handleTooltipKeyWithActiveHosts(ctrl: TooltipController, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.handleKeyDown(ev)
+end
+
+fn performTooltipAction(ctrl: TooltipController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("tooltip is disabled")
+    end
+    if req.action == "open" then
+        ok = openTooltipWithActiveHosts(ctrl, "agent", req.source, false)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("open")
+    end
+    if req.action == "close" then
+        if not ctrl.peekOpen() then
+            return kit.agentOk("closed")
+        end
+        ok = closeTooltipWithActiveHosts(ctrl, bt.DismissReason.Agent, req.source)
+        if not ok then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("closed")
+    end
+    kit.agentError("unknown tooltip action: {req.action}")
+end
+
+fn registerTooltipAgent(ctrl: TooltipController)
+    lbl = if ctrl.label.len() > 0 then ctrl.label else ctrl.contentText end
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "tooltip",
+        label: lbl,
+        role: "tooltip",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            sideStr = match ctrl.lastPlacement.peek() with
+                Some(p) then bt.sideName(p.side)
+                None then bt.sideName(ctrl.placementCfg.side)
+            end
+            alignStr = match ctrl.lastPlacement.peek() with
+                Some(p) then bt.alignName(p.align)
+                None then bt.alignName(ctrl.placementCfg.align)
+            end
+            [
+                "open": if ctrl.peekOpen() then "true" else "false" end,
+                "instant": if ctrl.instant.peek() then "true" else "false" end,
+                "phase": bt.presencePhaseName(ctrl.presence.phase.peek()),
+                "side": sideStr,
+                "align": alignStr,
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "open", description: "Show tooltip", paramNames: [] },
+            kit.ActionSpec { name: "close", description: "Hide tooltip", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performTooltipAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Tooltip Parts: Group, Root, Trigger, Content, Arrow
+-- ============================================================================
+
+export type TooltipGroupProps<c> = {
+    id: String = ""
+    openDelayMs: Int = 400
+    closeDelayMs: Int = 0
+    cooldownMs: Int = 300
+    controller: Option<TooltipGroupController> = None
+    children: (Handler<TooltipGroupScope>) -> c ! e
+}
+
+export fn Group<c>(props: TooltipGroupProps<c>) -> c ! {Ui | e}
+    grp = match props.controller with
+        Some(existing) then existing
+        None then
+            tooltipGroupController {
+                id: props.id,
+                openDelayMs: props.openDelayMs,
+                closeDelayMs: props.closeDelayMs,
+                cooldownMs: props.cooldownMs,
+            }
+    end
+    pushTooltipGroup(grp)
+    defer do
+        popTooltipGroup()
+    end
+    scopeH = TooltipGroupScopeHandler(grp)
+    props.children(scopeH)
+end
+
+export type TooltipRootProps<c> = {
+    id: String = ""
+    controller: Option<TooltipController> = None
+    defaultOpen: Bool = false
+    open: Option<ui.Signal<Bool>> = None
+    controlledOpen: Option<() -> Bool> = None
+    onOpenChange: Option<(Bool, bt.ChangeDetails<String>) -> Unit> = None
+    openDelayMs: Option<Int> = None
+    closeDelayMs: Option<Int> = None
+    closeOnPress: Bool = true
+    disabled: Bool = false
+    keepMounted: Bool = false
+    side: bt.Side = bt.Side.Top
+    align: bt.Align = bt.Align.Center
+    sideOffset: Float = 4.0
+    alignOffset: Float = 0.0
+    collisionPadding: Float = 8.0
+    arrowPadding: Float = 4.0
+    dir: bt.Direction = bt.Direction.Ltr
+    flip: Bool = true
+    shift: Bool = true
+    label: String = ""
+    children: (Handler<TooltipScope>) -> c ! e
+}
+
+export fn Root<c>(props: TooltipRootProps<c>) -> c ! {Ui | e}
+    groupOpt = currentTooltipGroup()
+    ctrl = match props.controller with
+        Some(existing) then
+            if existing.group.isNone() and groupOpt.isSome() then
+                existing.group = groupOpt
+            end
+            existing
+        None then
+            tooltipController {
+                id: props.id,
+                defaultOpen: props.defaultOpen,
+                open: props.open,
+                controlledOpen: props.controlledOpen,
+                onOpenChange: props.onOpenChange,
+                openDelayMs: props.openDelayMs,
+                closeDelayMs: props.closeDelayMs,
+                closeOnPress: props.closeOnPress,
+                disabled: props.disabled,
+                keepMounted: props.keepMounted,
+                side: props.side,
+                align: props.align,
+                sideOffset: props.sideOffset,
+                alignOffset: props.alignOffset,
+                collisionPadding: props.collisionPadding,
+                arrowPadding: props.arrowPadding,
+                dir: props.dir,
+                flip: props.flip,
+                shift: props.shift,
+                group: groupOpt,
+                label: props.label,
+            }
+    end
+    scopeH = TooltipScopeHandler(ctrl)
+    res = props.children(scopeH)
+    registerTooltipAgent(ctrl)
+    res
+end
+
+export type TriggerProps<c> = {
+    id: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    onClick: Option<() -> Unit> = None
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: TriggerProps<c>) -> c ! {Ui, TooltipScope | e}
+    ctrl = TooltipScope.controller()
+    trigId = if props.id.len() > 0 then props.id else ctrl.triggerId end
+    ctrl.triggerId = trigId
+
+    buildAttrs = do
+        descBy = if ctrl.disabled.get() then "" else ctrl.contentId end
+        kit.PartAttrs {
+            tag: "button",
+            slot: "tooltip-trigger",
+            id: trigId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDescribedBy: descBy,
+            ariaDisabled: props.disabled,
+            tabIndex: if props.disabled then None else Some(0) end,
+            disabled: props.disabled,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not props.disabled then
+                if ctrl.closeOnPress and ctrl.peekOpen() then
+                    _ = closeTooltipWithActiveHosts(ctrl, bt.DismissReason.TriggerPress, bt.InputSource.Mouse)
+                end
+                match props.onClick with
+                    Some(cb) then cb()
+                    None then ()
+                end
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleTooltipKeyWithActiveHosts(ctrl, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not props.disabled,
+        scopeId: "",
+    }
+    captured = Ref.new("")
+    res = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
+    )
+    if ctrl.label.len() == 0 then
+        if props.ariaLabel.len() > 0 then
+            ctrl.label = props.ariaLabel
+        else if captured.get().len() > 0 then
+            ctrl.label = captured.get().trim()
+        else
+            ()
+        end
+    end
+    res
+end
+
+export type ContentProps<c> = {
+    class: String = ""
+    side: Option<bt.Side> = None
+    align: Option<bt.Align> = None
+    sideOffset: Option<Float> = None
+    alignOffset: Option<Float> = None
+    collisionPadding: Option<Float> = None
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: ContentProps<c>) ! {Ui, TooltipScope | e}
+    ctrl = TooltipScope.controller()
+    effSide = match props.side with
+        Some(s) then s
+        None then ctrl.placementCfg.side
+    end
+    effAlign = match props.align with
+        Some(a) then a
+        None then ctrl.placementCfg.align
+    end
+    effSideOff = match props.sideOffset with
+        Some(v) then v
+        None then ctrl.placementCfg.sideOffset
+    end
+    effAlignOff = match props.alignOffset with
+        Some(v) then v
+        None then ctrl.placementCfg.alignOffset
+    end
+    effColPad = match props.collisionPadding with
+        Some(v) then v
+        None then ctrl.placementCfg.collisionPadding
+    end
+    ctrl.placementCfg = bt.PlacementConfig {
+        side: effSide,
+        align: effAlign,
+        sideOffset: effSideOff,
+        alignOffset: effAlignOff,
+        collisionPadding: effColPad,
+        arrowPadding: ctrl.placementCfg.arrowPadding,
+        dir: ctrl.placementCfg.dir,
+        flip: ctrl.placementCfg.flip,
+        shift: ctrl.placementCfg.shift,
+    }
+
+    if not ctrl.isMounted() then
+        return ()
+    end
+
+    buildAttrs = do
+        isOpen = ctrl.isOpen()
+        sideStr = match ctrl.lastPlacement.get() with
+            Some(p) then bt.sideName(p.side)
+            None then bt.sideName(ctrl.placementCfg.side)
+        end
+        alignStr = match ctrl.lastPlacement.get() with
+            Some(p) then bt.alignName(p.align)
+            None then bt.alignName(ctrl.placementCfg.align)
+        end
+        extra: List<(String, String)> = []
+        if ctrl.isInstant() then
+            extra = extra.push(("data-instant", ""))
+        end
+        if not isOpen then
+            extra = extra.push(("data-closed", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "tooltip-content",
+            id: ctrl.contentId,
+            className: props.class,
+            role: "tooltip",
+            open: isOpen,
+            startingStyle: ctrl.presence.isStartingStyle(),
+            endingStyle: ctrl.presence.isEndingStyle(),
+            hidden: ctrl.presence.isHidden(),
+            side: sideStr,
+            align: alignStr,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    captured = Ref.new("")
+    _ = kit.withTextCapture(
+        do |txt: String|
+            cur = captured.get()
+            captured.set(if cur.len() > 0 then "{cur} {txt}" else txt end)
+        end,
+        do kit.emitInteractivePart(buildAttrs(), cbs, props.children) end,
+    )
+    if captured.get().len() > 0 then
+        ctrl.contentText = captured.get().trim()
+    end
+end
+
+export type ArrowProps = {
+    class: String = ""
+    testId: String = ""
+}
+
+export fn Arrow(props: ArrowProps) ! {Ui, TooltipScope}
+    ctrl = TooltipScope.controller()
+    buildAttrs = do
+        sideStr = match ctrl.lastPlacement.get() with
+            Some(p) then bt.sideName(p.side)
+            None then bt.sideName(ctrl.placementCfg.side)
+        end
+        alignStr = match ctrl.lastPlacement.get() with
+            Some(p) then bt.alignName(p.align)
+            None then bt.alignName(ctrl.placementCfg.align)
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "tooltip-arrow",
+            className: props.class,
+            ariaHidden: true,
+            open: ctrl.isOpen(),
+            side: sideStr,
+            align: alignStr,
+            testId: props.testId,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractiveVoid(buildAttrs(), cbs)
+end

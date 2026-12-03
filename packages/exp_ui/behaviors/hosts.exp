@@ -1,0 +1,40 @@
+-- exp/ui/behaviors/hosts: Portable target-agnostic host effect contracts.
+-- Implemented as ordinary EXP handlers in packages/exp_ui/targets/{web,headless,ssr,aether}.exp.
+-- Zero browser, DOM, or platform assumptions.
+
+import t = "./types"
+
+export effect FocusHost
+    focusById(id: String) -> Bool
+    blurActive() -> Unit
+    activeId() -> Option<String>
+    focusFirstIn(scopeId: String) -> Bool
+    focusLastIn(scopeId: String) -> Bool
+    setInertOutside(scopeId: String, inert: Bool) -> Unit
+end
+
+export effect OverlayHost
+    presentTopLayer(surfaceId: String, modal: Bool) -> Unit
+    dismissTopLayer(surfaceId: String) -> Unit
+    measureRect(id: String) -> Option<t.Rect>
+    viewportSize() -> t.Size
+    visualViewportHeight() -> Float
+    waitExitTransition(surfaceId: String, onDone: () -> Unit) -> Unit
+end
+
+export effect AnnouncerHost
+    announce(message: String, politeness: t.AnnouncePoliteness) -> Unit
+end
+
+export effect MediaHost
+    prefersReducedMotion() -> Bool
+    isCoarsePointer() -> Bool
+    isMacPlatform() -> Bool
+    colorScheme() -> String
+    highContrast() -> Bool
+end
+
+export effect TimerHost
+    scheduleMs(ms: Int, cb: () -> Unit) -> () -> Unit
+    nextFrame(cb: () -> Unit) -> () -> Unit
+end

@@ -1,0 +1,1166 @@
+-- exp/runtime/bun: Full Native Bun SDK with zero-overhead #extern(js) bindings,
+-- affine resource cleanup for SqliteDb / BunSubprocess / BunSqlClient / RedisClient,
+-- and lightweight handlers implementing universal exp/platform effects.
+
+import "exp/platform"
+import col = "web/collections"
+import bin = "web/binary"
+import net = "web/network"
+
+-- ============================================================================
+-- Internal JS / Bun Primitives
+-- ============================================================================
+
+#extern(js, global: "Reflect.construct", raw: true)
+fn reflectConstruct<t>(ctor: col.JsObject, args: List<col.JsAny>) -> t
+end
+
+#extern(js, global: "BigInt.asIntN", raw: true)
+fn rawAsIntN(bits: Int, val: col.JsAny) -> Int
+end
+
+#extern(js, global: "Date.now", raw: true)
+fn rawDateNowFloat() -> Float
+end
+
+#extern(js, global: "Math.trunc", raw: true)
+fn rawMathTrunc(x: Float) -> Int
+end
+
+#extern(js, new: "Promise", raw: true)
+fn rawNewPromise<a>(exec: ((a) -> Unit, (col.JsAny) -> Unit) -> Unit) -> col.Promise<a>
+end
+
+#extern(js, identity: true, raw: true, async: true)
+fn rawAwaitPromise<a>(prom: col.Promise<a>) -> a ! {Async}
+end
+
+#extern(js, method: "addEventListener", raw: true)
+fn rawAbortSignalListen(sig: AbortSignal, ev: String, cb: () -> Unit)
+end
+
+#extern(js, get: "aborted", raw: true)
+fn rawAbortSignalAborted(sig: AbortSignal) -> Bool
+end
+
+#extern(js, global: "Error", raw: true)
+fn rawMakeJsError(msg: String) -> col.JsError
+end
+
+-- ============================================================================
+-- Bun HTTP & WebSocket Server (`Bun.serve`, `Server`, `ServerWebSocket`)
+-- ============================================================================
+
+#extern(js, type: "Bun.Server", extends: col.JsObject)
+export type BunServer
+
+#extern(js, type: "Bun.ServerWebSocket", extends: col.JsObject)
+export type ServerWebSocket<data>
+
+export type AnyServerWebSocket = ServerWebSocket<col.JsAny>
+
+#extern(js, global: "Bun.serve", raw: true)
+export fn serve(opts: col.JsObject) -> BunServer
+end
+
+export fn serveSync(port: Int, fetchFn: (net.Request) -> net.Response) -> BunServer
+    opts = col.newJsObject()
+    opts.setProp("port", port)
+    opts.setProp("fetch", fetchFn)
+    serve(opts)
+end
+
+export fn serveSyncWithServer(
+    port: Int,
+    hostname: String,
+    fetchFn: (net.Request, BunServer) -> net.Response,
+) -> BunServer
+    opts = col.newJsObject()
+    opts.setProp("port", port)
+    opts.setProp("hostname", hostname)
+    opts.setProp("fetch", fetchFn)
+    serve(opts)
+end
+
+struct BunPendingReq
+    req: net.Request
+    srv: BunServer
+    resolve: (net.Response) -> Unit
+    reject: (col.JsAny) -> Unit
+end
+
+struct BunReqQueue
+    mut items: List<BunPendingReq>
+    mut waiter: Option<(Option<BunPendingReq>) -> Unit>
+    mut closed: Bool
+end
+
+fn newBunReqQueue() -> BunReqQueue
+    BunReqQueue { items: [], waiter: None, closed: false }
+end
+
+fn BunReqQueue.enqueue(self, item: BunPendingReq)
+    if self.closed then
+        rej = item.reject
+        rej(col.asJsAny(rawMakeJsError("server closed")))
+        return
+    end
+    match self.waiter with
+        Some(w) then
+            self.waiter = None
+            w(Some(item))
+        None then
+            self.items = self.items.push(item)
+    end
+end
+
+fn BunReqQueue.closeQueue(self)
+    self.closed = true
+    match self.waiter with
+        Some(w) then
+            self.waiter = None
+            w(None)
+        None then ()
+    end
+end
+
+fn BunReqQueue.dequeue(self) -> Option<BunPendingReq> ! {Async}
+    if not self.items.isEmpty() then
+        head = self.items[0]
+        self.items = self.items.slice(1, self.items.len())
+        return Some(head)
+    end
+    if self.closed then
+        return None
+    end
+    prom = rawNewPromise(do |resolve: (Option<BunPendingReq>) -> Unit, _: (col.JsAny) -> Unit|
+        self.waiter = Some(resolve)
+    end)
+    unsub = Async.onCancel(do
+        self.closeQueue()
+    end)
+    defer unsub()
+    rawAwaitPromise(prom)
+end
+
+fn awaitSignalAbort(sig: AbortSignal) ! {Async}
+    if rawAbortSignalAborted(sig) then
+        return
+    end
+    wakeRef: Ref<Option<() -> Unit>> = Ref.new(None)
+    prom = rawNewPromise(do |resolve: (Unit) -> Unit, _: (col.JsAny) -> Unit|
+        wakeRef.set(Some(do
+            resolve(())
+        end))
+        rawAbortSignalListen(sig, "abort", do
+            resolve(())
+        end)
+    end)
+    unsub = Async.onCancel(do
+        match wakeRef.get() with
+            Some(f) then f()
+            None then ()
+        end
+    end)
+    defer unsub()
+    rawAwaitPromise(prom)
+end
+
+--- Starts a Bun.serve HTTP server executing an EXP Async handler inside structured
+--- concurrency (`Async.scope`), cancelling the per-request fiber when `req.signal` aborts.
+export fn serveAsync(
+    port: Int,
+    hostname: String,
+    onListening: (BunServer) -> Unit,
+    fetchFn: (net.Request, BunServer) -> net.Response ! {Async},
+) ! {Async}
+    queue = newBunReqQueue()
+    opts = col.newJsObject()
+    opts.setProp("port", port)
+    opts.setProp("hostname", hostname)
+    opts.setProp("fetch", do |req: net.Request, srv: BunServer|
+        rawNewPromise(do |resolve: (net.Response) -> Unit, reject: (col.JsAny) -> Unit|
+            queue.enqueue(BunPendingReq {
+                req: req,
+                srv: srv,
+                resolve: resolve,
+                reject: reject,
+            })
+        end)
+    end)
+    server = serve(opts)
+    defer do
+        queue.closeQueue()
+        server.stop()
+    end
+    _ = Async.onCancel(do
+        queue.closeQueue()
+        server.stop()
+    end)
+    onListening(server)
+    Async.scope do
+        loop do
+            nextItem = queue.dequeue()
+            match nextItem with
+                None then break
+                Some(item) then
+                    _ = Async.spawn do
+                        sig = item.req.signal
+                        Async.race([
+                            do
+                                res = fetchFn(item.req, item.srv)
+                                rfn = item.resolve
+                                rfn(res)
+                            end,
+                            do
+                                awaitSignalAbort(sig)
+                                rej = item.reject
+                                rej(col.asJsAny(rawMakeJsError("Request aborted")))
+                            end,
+                        ])
+                    end
+            end
+        end
+    end
+end
+
+#extern(js, method: "stop", raw: true)
+export fn BunServer.stop(self)
+end
+
+#extern(js, method: "stop", raw: true)
+export fn BunServer.stopForce(self, closeActiveConnections: Bool)
+end
+
+#extern(js, method: "reload", raw: true)
+export fn BunServer.reload(self, opts: col.JsObject)
+end
+
+#extern(js, get: "port", raw: true, range: "u32")
+export fn BunServer.port(self) -> Int
+end
+
+#extern(js, get: "hostname", raw: true)
+export fn BunServer.hostname(self) -> String
+end
+
+#extern(js, get: "url", raw: true)
+export fn BunServer.url(self) -> net.URL
+end
+
+#extern(js, get: "pendingRequests", raw: true, range: "u32")
+export fn BunServer.pendingRequests(self) -> Int
+end
+
+#extern(js, get: "pendingWebSockets", raw: true, range: "u32")
+export fn BunServer.pendingWebSockets(self) -> Int
+end
+
+#extern(js, method: "upgrade", raw: true)
+export fn BunServer.upgrade(self, req: net.Request) -> Bool
+end
+
+#extern(js, method: "upgrade", raw: true)
+fn rawServerUpgradeOpts(srv: BunServer, req: net.Request, opts: col.JsObject) -> Bool
+end
+
+export fn BunServer.upgradeWithData<a>(self, req: net.Request, data: a) -> Bool
+    opts = col.newJsObject()
+    opts.setProp("data", data)
+    rawServerUpgradeOpts(self, req, opts)
+end
+
+#extern(js, method: "publish", raw: true, range: "i32")
+export fn BunServer.publish(self, topic: String, data: String) -> Int
+end
+
+#extern(js, method: "publish", raw: true, range: "i32")
+export fn BunServer.publishBytes(self, topic: String, data: Bytes) -> Int
+end
+
+#extern(js, method: "subscriberCount", raw: true, range: "u32")
+export fn BunServer.subscriberCount(self, topic: String) -> Int
+end
+
+#extern(js, method: "timeout", raw: true)
+export fn BunServer.timeout(self, req: net.Request, seconds: Int)
+end
+
+-- ServerWebSocket methods
+#extern(js, method: "send", raw: true, range: "i32")
+export fn ServerWebSocket.send<data>(self, message: String) -> Int
+end
+
+#extern(js, method: "send", raw: true, range: "i32")
+export fn ServerWebSocket.sendBytes<data>(self, message: Bytes) -> Int
+end
+
+#extern(js, method: "close", raw: true)
+export fn ServerWebSocket.close<data>(self)
+end
+
+#extern(js, method: "close", raw: true)
+export fn ServerWebSocket.closeWith<data>(self, code: Int, reason: String)
+end
+
+#extern(js, method: "subscribe", raw: true)
+export fn ServerWebSocket.subscribe<data>(self, topic: String)
+end
+
+#extern(js, method: "unsubscribe", raw: true)
+export fn ServerWebSocket.unsubscribe<data>(self, topic: String)
+end
+
+#extern(js, method: "isSubscribed", raw: true)
+export fn ServerWebSocket.isSubscribed<data>(self, topic: String) -> Bool
+end
+
+#extern(js, method: "publish", raw: true, range: "i32")
+export fn ServerWebSocket.publish<data>(self, topic: String, message: String) -> Int
+end
+
+#extern(js, method: "ping", raw: true, omit_undefined: true)
+export fn ServerWebSocket.ping<data>(self, payload: Option<String>)
+end
+
+#extern(js, method: "pong", raw: true, omit_undefined: true)
+export fn ServerWebSocket.pong<data>(self, payload: Option<String>)
+end
+
+#extern(js, get: "data", raw: true)
+export fn ServerWebSocket.data<data>(self) -> data
+end
+
+#extern(js, set: "data", raw: true)
+export fn ServerWebSocket.setData<data>(self, value: data)
+end
+
+#extern(js, get: "remoteAddress", raw: true)
+export fn ServerWebSocket.remoteAddress<data>(self) -> String
+end
+
+#extern(js, get: "readyState", raw: true, range: "u32")
+export fn ServerWebSocket.readyState<data>(self) -> Int
+end
+
+-- ============================================================================
+-- Native Bun SQLite (`bun:sqlite`) — Affine Resource `SqliteDb`
+-- ============================================================================
+
+#extern(js, type: "Bun.SqliteDatabase", extends: col.JsObject)
+export type RawSqliteDb
+
+#extern(js, type: "Bun.SqliteStatement", extends: col.JsObject)
+export type SqliteStmt
+
+export struct SqliteDb
+    raw: RawSqliteDb
+end
+
+#extern(js, module: "bun:sqlite", name: "Database", val: true, raw: true)
+fn rawBunSqliteCtor() -> col.JsObject
+end
+
+#extern(js, method: "close", raw: true)
+fn rawSqliteClose(db: RawSqliteDb)
+end
+
+#extern(js, method: "exec", raw: true)
+fn rawSqliteExec(db: RawSqliteDb, sql: String)
+end
+
+#extern(js, method: "run", raw: true)
+fn rawSqliteRun(db: RawSqliteDb, sql: String) -> col.JsObject
+end
+
+#extern(js, method: "run", raw: true, variadic: true)
+fn rawSqliteRunParams(db: RawSqliteDb, sql: String, params: List<col.JsAny>) -> col.JsObject
+end
+
+#extern(js, method: "prepare", raw: true)
+fn rawSqlitePrepare(db: RawSqliteDb, sql: String) -> SqliteStmt
+end
+
+#extern(js, method: "query", raw: true)
+fn rawSqliteQuery(db: RawSqliteDb, sql: String) -> SqliteStmt
+end
+
+#extern(js, get: "filename", raw: true)
+fn rawSqliteFilename(db: RawSqliteDb) -> String
+end
+
+#extern(js, get: "inTransaction", raw: true)
+fn rawSqliteInTx(db: RawSqliteDb) -> Bool
+end
+
+--- Affine destructor: automatically closes SqliteDb on scope exit, Fail, cancel, or defect.
+export fn SqliteDb.close(self)
+    rawSqliteClose(self.raw)
+end
+
+export fn openSqlite(path: String) -> SqliteDb
+    raw: RawSqliteDb = reflectConstruct(rawBunSqliteCtor(), [col.asJsAny(path)])
+    SqliteDb { raw: raw }
+end
+
+export fn openSqliteMemory() -> SqliteDb
+    raw: RawSqliteDb = reflectConstruct(rawBunSqliteCtor(), [col.asJsAny(":memory:")])
+    SqliteDb { raw: raw }
+end
+
+export fn openSqliteReadonly(path: String) -> SqliteDb
+    opts = col.newJsObject()
+    opts.setProp("readonly", true)
+    raw: RawSqliteDb = reflectConstruct(rawBunSqliteCtor(), [col.asJsAny(path), col.asJsAny(opts)])
+    SqliteDb { raw: raw }
+end
+
+export fn openSqliteWithOpts(path: String, opts: col.JsObject) -> SqliteDb
+    raw: RawSqliteDb = reflectConstruct(rawBunSqliteCtor(), [col.asJsAny(path), col.asJsAny(opts)])
+    SqliteDb { raw: raw }
+end
+
+export fn open(path: String) -> SqliteDb
+    openSqlite(path)
+end
+
+export fn openMemory() -> SqliteDb
+    openSqliteMemory()
+end
+
+export fn SqliteDb.exec(self, sql: String)
+    rawSqliteExec(self.raw, sql)
+end
+
+export fn SqliteDb.run(self, sql: String) -> col.JsObject
+    rawSqliteRun(self.raw, sql)
+end
+
+export fn SqliteDb.runParams(self, sql: String, params: List<col.JsAny>) -> col.JsObject
+    rawSqliteRunParams(self.raw, sql, params)
+end
+
+export fn SqliteDb.prepare(self, sql: String) -> SqliteStmt
+    rawSqlitePrepare(self.raw, sql)
+end
+
+export fn SqliteDb.query(self, sql: String) -> SqliteStmt
+    rawSqliteQuery(self.raw, sql)
+end
+
+export fn SqliteDb.filename(self) -> String
+    rawSqliteFilename(self.raw)
+end
+
+export fn SqliteDb.inTransaction(self) -> Bool
+    rawSqliteInTx(self.raw)
+end
+
+#extern(js, method: "all", raw: true)
+export fn SqliteStmt.all(self) -> col.MutArray<col.JsObject>
+end
+
+#extern(js, method: "all", raw: true, variadic: true)
+export fn SqliteStmt.allParams(self, params: List<col.JsAny>) -> col.MutArray<col.JsObject>
+end
+
+#extern(js, method: "get", raw: true, null_none: true)
+export fn SqliteStmt.get(self) -> Option<col.JsObject>
+end
+
+#extern(js, method: "get", raw: true, variadic: true, null_none: true)
+export fn SqliteStmt.getParams(self, params: List<col.JsAny>) -> Option<col.JsObject>
+end
+
+#extern(js, method: "run", raw: true)
+export fn SqliteStmt.run(self) -> col.JsObject
+end
+
+#extern(js, method: "run", raw: true, variadic: true)
+export fn SqliteStmt.runParams(self, params: List<col.JsAny>) -> col.JsObject
+end
+
+#extern(js, method: "values", raw: true)
+export fn SqliteStmt.values(self) -> col.MutArray<col.MutArray<col.JsAny>>
+end
+
+#extern(js, method: "values", raw: true, variadic: true)
+export fn SqliteStmt.valuesParams(self, params: List<col.JsAny>) -> col.MutArray<col.MutArray<col.JsAny>>
+end
+
+#extern(js, method: "finalize", raw: true)
+export fn SqliteStmt.finalize(self)
+end
+
+#extern(js, get: "columnNames", raw: true)
+export fn SqliteStmt.columnNames(self) -> col.MutArray<String>
+end
+
+#extern(js, get: "paramsCount", raw: true, range: "u32")
+export fn SqliteStmt.paramsCount(self) -> Int
+end
+
+-- ============================================================================
+-- Native Bun File I/O (`Bun.file`, `Bun.write`)
+-- ============================================================================
+
+#extern(js, type: "BunFile", extends: col.JsObject)
+export type BunFile
+
+#extern(js, global: "Bun.file", raw: true)
+export fn file(path: String) -> BunFile
+end
+
+#extern(js, global: "Bun.file", raw: true)
+fn rawBunFileOpts(path: String, opts: col.JsObject) -> BunFile
+end
+
+export fn fileWithType(path: String, mimeType: String) -> BunFile
+    opts = col.newJsObject()
+    opts.setProp("type", mimeType)
+    rawBunFileOpts(path, opts)
+end
+
+#extern(js, method: "text", raw: true, async: true)
+export fn BunFile.text(self) -> String ! {Async}
+end
+
+#extern(js, method: "bytes", raw: true, async: true)
+export fn BunFile.bytes(self) -> Bytes ! {Async}
+end
+
+#extern(js, method: "arrayBuffer", raw: true, async: true)
+export fn BunFile.arrayBuffer(self) -> bin.ArrayBuffer ! {Async}
+end
+
+#extern(js, method: "json", raw: true, async: true)
+export fn BunFile.json(self) -> col.JsAny ! {Async}
+end
+
+#extern(js, method: "exists", raw: true, async: true)
+export fn BunFile.exists(self) -> Bool ! {Async}
+end
+
+#extern(js, get: "size", raw: true, range: "u32")
+export fn BunFile.size(self) -> Int
+end
+
+#extern(js, get: "name", raw: true, null_none: true)
+export fn BunFile.name(self) -> Option<String>
+end
+
+#extern(js, get: "type", raw: true)
+export fn BunFile.mimeType(self) -> String
+end
+
+#extern(js, get: "lastModified", raw: true)
+export fn BunFile.lastModified(self) -> Int
+end
+
+#extern(js, method: "stream", raw: true)
+export fn BunFile.stream(self) -> bin.ReadableStream
+end
+
+#extern(js, method: "unlink", raw: true, async: true)
+export fn BunFile.unlink(self) -> Unit ! {Async}
+end
+
+#extern(js, global: "Bun.write", raw: true, async: true)
+export fn writeFile(path: String, data: String) -> Int ! {Async}
+end
+
+#extern(js, global: "Bun.write", raw: true, async: true)
+export fn writeBytes(path: String, data: Bytes) -> Int ! {Async}
+end
+
+#extern(js, global: "Bun.write", raw: true, async: true)
+export fn writeToFile(dst: BunFile, data: String) -> Int ! {Async}
+end
+
+-- ============================================================================
+-- Native Bun Subprocess (`Bun.spawn`, `Bun.spawnSync`) — Affine Resource
+-- ============================================================================
+
+#extern(js, type: "Bun.Subprocess", extends: col.JsObject)
+export type RawBunSubprocess
+
+#extern(js, type: "Bun.SyncSubprocess", extends: col.JsObject)
+export type BunSyncSubprocess
+
+export struct BunSubprocess
+    raw: RawBunSubprocess
+end
+
+#extern(js, global: "Bun.spawn", raw: true, omit_undefined: true)
+fn rawBunSpawn(cmd: List<String>, opts: Option<col.JsObject>) -> RawBunSubprocess
+end
+
+export fn spawn(cmd: List<String>, opts: Option<col.JsObject>) -> BunSubprocess
+    BunSubprocess { raw: rawBunSpawn(cmd, opts) }
+end
+
+#extern(js, global: "Bun.spawnSync", raw: true, omit_undefined: true)
+export fn spawnSync(cmd: List<String>, opts: Option<col.JsObject>) -> BunSyncSubprocess
+end
+
+#extern(js, get: "exited", raw: true)
+fn rawProcExitedPromise(proc: RawBunSubprocess) -> col.Promise<Int>
+end
+
+#extern(js, method: "kill", raw: true)
+fn rawProcKill(proc: RawBunSubprocess)
+end
+
+#extern(js, method: "kill", raw: true)
+fn rawProcKillSignal(proc: RawBunSubprocess, signal: Int)
+end
+
+#extern(js, method: "kill", raw: true)
+fn rawProcKillByName(proc: RawBunSubprocess, signal: String)
+end
+
+#extern(js, get: "pid", raw: true, range: "i32")
+fn rawProcPid(proc: RawBunSubprocess) -> Int
+end
+
+#extern(js, get: "exitCode", raw: true, null_none: true)
+fn rawProcExitCode(proc: RawBunSubprocess) -> Option<Int>
+end
+
+#extern(js, get: "killed", raw: true)
+fn rawProcKilled(proc: RawBunSubprocess) -> Bool
+end
+
+#extern(js, get: "stdout", raw: true, null_none: true)
+fn rawProcStdout(proc: RawBunSubprocess) -> Option<bin.ReadableStream>
+end
+
+#extern(js, get: "stderr", raw: true, null_none: true)
+fn rawProcStderr(proc: RawBunSubprocess) -> Option<bin.ReadableStream>
+end
+
+#extern(js, method: "ref", raw: true)
+fn rawProcRef(proc: RawBunSubprocess)
+end
+
+#extern(js, method: "unref", raw: true)
+fn rawProcUnref(proc: RawBunSubprocess)
+end
+
+export fn BunSubprocess.exited(self) -> Int ! {Async}
+    rawAwaitPromise(rawProcExitedPromise(self.raw))
+end
+
+export fn BunSubprocess.kill(self)
+    rawProcKill(self.raw)
+end
+
+export fn BunSubprocess.killSignal(self, signal: Int)
+    rawProcKillSignal(self.raw, signal)
+end
+
+export fn BunSubprocess.killByName(self, signal: String)
+    rawProcKillByName(self.raw, signal)
+end
+
+export fn BunSubprocess.pid(self) -> Int
+    rawProcPid(self.raw)
+end
+
+export fn BunSubprocess.exitCode(self) -> Option<Int>
+    rawProcExitCode(self.raw)
+end
+
+export fn BunSubprocess.killed(self) -> Bool
+    rawProcKilled(self.raw)
+end
+
+export fn BunSubprocess.stdout(self) -> Option<bin.ReadableStream>
+    rawProcStdout(self.raw)
+end
+
+export fn BunSubprocess.stderr(self) -> Option<bin.ReadableStream>
+    rawProcStderr(self.raw)
+end
+
+export fn BunSubprocess.ref(self)
+    rawProcRef(self.raw)
+end
+
+export fn BunSubprocess.unref(self)
+    rawProcUnref(self.raw)
+end
+
+--- Affine destructor: kills and reaps a live BunSubprocess on scope exit, Fail, cancel, or defect.
+export fn BunSubprocess.close(self)
+    if not rawProcKilled(self.raw) and rawProcExitCode(self.raw).isNone() then
+        rawProcKill(self.raw)
+    end
+end
+
+#extern(js, get: "exitCode", raw: true, range: "i32")
+export fn BunSyncSubprocess.exitCode(self) -> Int
+end
+
+#extern(js, get: "success", raw: true)
+export fn BunSyncSubprocess.success(self) -> Bool
+end
+
+#extern(js, get: "stdout", raw: true)
+export fn BunSyncSubprocess.stdout(self) -> Bytes
+end
+
+#extern(js, get: "stderr", raw: true)
+export fn BunSyncSubprocess.stderr(self) -> Bytes
+end
+
+-- ============================================================================
+-- Native Bun Password Hashing (`Bun.password`)
+-- ============================================================================
+
+#extern(js, global: "Bun.password.hash", raw: true, async: true)
+export fn hashPassword(password: String) -> String ! {Async}
+end
+
+#extern(js, global: "Bun.password.hash", raw: true, async: true)
+export fn hashPasswordOpts(password: String, opts: col.JsObject) -> String ! {Async}
+end
+
+export fn hashPasswordArgon2(password: String, memoryCost: Int, timeCost: Int) -> String ! {Async}
+    opts = col.newJsObject()
+    opts.setProp("algorithm", "argon2id")
+    opts.setProp("memoryCost", memoryCost)
+    opts.setProp("timeCost", timeCost)
+    hashPasswordOpts(password, opts)
+end
+
+export fn hashPasswordBcrypt(password: String, cost: Int) -> String ! {Async}
+    opts = col.newJsObject()
+    opts.setProp("algorithm", "bcrypt")
+    opts.setProp("cost", cost)
+    hashPasswordOpts(password, opts)
+end
+
+#extern(js, global: "Bun.password.verify", raw: true, async: true)
+export fn verifyPassword(password: String, hash: String) -> Bool ! {Async}
+end
+
+-- ============================================================================
+-- Native Bun Environment & Process Info (`Bun.env`, `Bun.argv`, `Bun.nanoseconds`)
+-- ============================================================================
+
+export enum BunEnvError
+    MissingEnv(String)
+end
+
+#extern(js, val: "Bun.env", raw: true)
+fn rawBunEnvObj() -> col.JsObject
+end
+
+#extern(js, index_get: true, raw: true, null_none: true)
+fn rawBunEnvGet(envObj: col.JsObject, key: String) -> Option<String>
+end
+
+#extern(js, index_set: true, raw: true)
+fn rawBunEnvSet(envObj: col.JsObject, key: String, val: String)
+end
+
+export fn envGet(key: String) -> Option<String>
+    rawBunEnvGet(rawBunEnvObj(), key)
+end
+
+export fn envRequire(key: String) -> String ! {Fail<BunEnvError>}
+    match envGet(key) with
+        Some(v) then v
+        None then fail(BunEnvError.MissingEnv(key))
+    end
+end
+
+export fn envSet(key: String, value: String)
+    rawBunEnvSet(rawBunEnvObj(), key, value)
+end
+
+#extern(js, val: "Bun.argv", raw: true)
+export fn bunArgv() -> col.MutArray<String>
+end
+
+#extern(js, val: "Bun.version", raw: true)
+export fn bunVersion() -> String
+end
+
+#extern(js, val: "Bun.revision", raw: true)
+export fn bunRevision() -> String
+end
+
+#extern(js, val: "Bun.main", raw: true)
+export fn bunMain() -> String
+end
+
+#extern(js, global: "Bun.nanoseconds", raw: true)
+export fn bunNanoseconds() -> Int
+end
+
+#extern(js, global: "Bun.sleep", raw: true, async: true)
+export fn bunSleep(ms: Int) -> Unit ! {Async}
+end
+
+#extern(js, global: "Bun.which", raw: true, null_none: true)
+export fn bunWhich(cmd: String) -> Option<String>
+end
+
+-- ============================================================================
+-- Native Bun Fast Hashing (`Bun.hash`)
+-- ============================================================================
+
+#extern(js, global: "Bun.hash.wyhash", raw: true)
+fn rawHashWyhash(data: String) -> col.JsAny
+end
+
+#extern(js, global: "Bun.hash.wyhash", raw: true)
+fn rawHashWyhashBytes(data: Bytes) -> col.JsAny
+end
+
+#extern(js, global: "Bun.hash.xxhash64", raw: true)
+fn rawHashXxHash64(data: String) -> col.JsAny
+end
+
+export fn hashWyhash(data: String) -> Int
+    -- Normalize unsigned 64-bit BigInt to EXP signed 64-bit Int
+    rawAsIntN(64, rawHashWyhash(data)) ^ 0
+end
+
+export fn hashWyhashBytes(data: Bytes) -> Int
+    rawAsIntN(64, rawHashWyhashBytes(data)) ^ 0
+end
+
+#extern(js, global: "Bun.hash.crc32", raw: true, range: "u32")
+export fn hashCrc32(data: String) -> Int
+end
+
+#extern(js, global: "Bun.hash.adler32", raw: true, range: "u32")
+export fn hashAdler32(data: String) -> Int
+end
+
+#extern(js, global: "Bun.hash.cityHash32", raw: true, range: "u32")
+export fn hashCityHash32(data: String) -> Int
+end
+
+#extern(js, global: "Bun.hash.murmur32v3", raw: true, range: "u32")
+export fn hashMurmur32(data: String) -> Int
+end
+
+#extern(js, global: "Bun.hash.xxhash32", raw: true, range: "u32")
+export fn hashXxHash32(data: String) -> Int
+end
+
+export fn hashXxHash64(data: String) -> Int
+    rawAsIntN(64, rawHashXxHash64(data)) ^ 0
+end
+
+-- ============================================================================
+-- Native Bun S3 (`Bun.S3Client`, `Bun.s3`, `S3File`)
+-- ============================================================================
+
+#extern(js, type: "Bun.S3Client", extends: col.JsObject)
+export type S3Client
+
+#extern(js, type: "Bun.S3File", extends: col.JsObject)
+export type S3File
+
+#extern(js, new: "Bun.S3Client", raw: true, omit_undefined: true)
+export fn newS3Client(opts: Option<col.JsObject>) -> S3Client
+end
+
+#extern(js, val: "Bun.s3", raw: true)
+export fn defaultS3() -> S3Client
+end
+
+#extern(js, method: "file", raw: true)
+export fn S3Client.file(self, key: String) -> S3File
+end
+
+#extern(js, method: "write", raw: true, async: true)
+export fn S3Client.write(self, key: String, data: String) -> Int ! {Async}
+end
+
+#extern(js, method: "write", raw: true, async: true)
+export fn S3Client.writeBytes(self, key: String, data: Bytes) -> Int ! {Async}
+end
+
+#extern(js, method: "exists", raw: true, async: true)
+export fn S3Client.exists(self, key: String) -> Bool ! {Async}
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn S3Client.delete(self, key: String) -> Unit ! {Async}
+end
+
+#extern(js, method: "stat", raw: true, async: true)
+export fn S3Client.stat(self, key: String) -> col.JsObject ! {Async}
+end
+
+#extern(js, method: "presign", raw: true, omit_undefined: true)
+export fn S3Client.presign(self, key: String, opts: Option<col.JsObject>) -> String
+end
+
+#extern(js, method: "list", raw: true, async: true, omit_undefined: true)
+export fn S3Client.list(self, opts: Option<col.JsObject>) -> col.JsObject ! {Async}
+end
+
+#extern(js, method: "text", raw: true, async: true)
+export fn S3File.text(self) -> String ! {Async}
+end
+
+#extern(js, method: "bytes", raw: true, async: true)
+export fn S3File.bytes(self) -> Bytes ! {Async}
+end
+
+#extern(js, method: "exists", raw: true, async: true)
+export fn S3File.exists(self) -> Bool ! {Async}
+end
+
+#extern(js, method: "write", raw: true, async: true)
+export fn S3File.write(self, data: String) -> Int ! {Async}
+end
+
+#extern(js, method: "delete", raw: true, async: true)
+export fn S3File.delete(self) -> Unit ! {Async}
+end
+
+#extern(js, method: "presign", raw: true, omit_undefined: true)
+export fn S3File.presign(self, opts: Option<col.JsObject>) -> String
+end
+
+-- ============================================================================
+-- Native Bun SQL (`Bun.SQL`) — Affine Resource `BunSqlClient`
+-- ============================================================================
+
+#extern(js, type: "Bun.SQL", extends: col.JsObject)
+export type RawBunSqlClient
+
+export struct BunSqlClient
+    raw: RawBunSqlClient
+end
+
+#extern(js, new: "Bun.SQL", raw: true)
+fn rawNewSqlClient(url: String) -> RawBunSqlClient
+end
+
+#extern(js, new: "Bun.SQL", raw: true)
+fn rawNewSqlClientOpts(opts: col.JsObject) -> RawBunSqlClient
+end
+
+#extern(js, method: "unsafe", raw: true, async: true, omit_undefined: true)
+fn rawBunSqlUnsafe(
+    client: RawBunSqlClient,
+    query: String,
+    params: Option<List<col.JsAny>>,
+) -> col.MutArray<col.JsObject> ! {Async}
+end
+
+#extern(js, method: "close", raw: true)
+fn rawBunSqlClose(client: RawBunSqlClient)
+end
+
+#extern(js, method: "close", raw: true, async: true)
+fn rawBunSqlCloseAsync(client: RawBunSqlClient) -> Unit ! {Async}
+end
+
+export fn newSqlClient(url: String) -> BunSqlClient
+    BunSqlClient { raw: rawNewSqlClient(url) }
+end
+
+export fn newSqlClientOpts(opts: col.JsObject) -> BunSqlClient
+    BunSqlClient { raw: rawNewSqlClientOpts(opts) }
+end
+
+export fn BunSqlClient.unsafe(
+    self,
+    query: String,
+    params: Option<List<col.JsAny>>,
+) -> col.MutArray<col.JsObject> ! {Async}
+    rawBunSqlUnsafe(self.raw, query, params)
+end
+
+export fn BunSqlClient.closeAsync(self) -> Unit ! {Async}
+    rawBunSqlCloseAsync(self.raw)
+end
+
+export fn BunSqlClient.close(self)
+    rawBunSqlClose(self.raw)
+end
+
+-- ============================================================================
+-- Native Bun Redis (`Bun.RedisClient`) — Affine Resource `RedisClient`
+-- ============================================================================
+
+#extern(js, type: "Bun.RedisClient", extends: col.JsObject)
+export type RawRedisClient
+
+export struct RedisClient
+    raw: RawRedisClient
+end
+
+#extern(js, new: "Bun.RedisClient", raw: true, omit_undefined: true)
+fn rawNewRedisClient(url: Option<String>) -> RawRedisClient
+end
+
+#extern(js, method: "connect", raw: true, async: true)
+fn rawRedisConnect(c: RawRedisClient) -> Unit ! {Async}
+end
+
+#extern(js, method: "get", raw: true, async: true, null_none: true)
+fn rawRedisGet(c: RawRedisClient, key: String) -> Option<String> ! {Async}
+end
+
+#extern(js, method: "set", raw: true, async: true)
+fn rawRedisSet(c: RawRedisClient, key: String, value: String) -> String ! {Async}
+end
+
+#extern(js, method: "del", raw: true, async: true)
+fn rawRedisDel(c: RawRedisClient, key: String) -> Int ! {Async}
+end
+
+#extern(js, method: "exists", raw: true, async: true)
+fn rawRedisExists(c: RawRedisClient, key: String) -> Bool ! {Async}
+end
+
+#extern(js, method: "incr", raw: true, async: true)
+fn rawRedisIncr(c: RawRedisClient, key: String) -> Int ! {Async}
+end
+
+#extern(js, method: "decr", raw: true, async: true)
+fn rawRedisDecr(c: RawRedisClient, key: String) -> Int ! {Async}
+end
+
+#extern(js, method: "expire", raw: true, async: true)
+fn rawRedisExpire(c: RawRedisClient, key: String, seconds: Int) -> Int ! {Async}
+end
+
+#extern(js, method: "ttl", raw: true, async: true)
+fn rawRedisTtl(c: RawRedisClient, key: String) -> Int ! {Async}
+end
+
+#extern(js, method: "send", raw: true, async: true)
+fn rawRedisSend(c: RawRedisClient, command: String, args: List<String>) -> col.JsAny ! {Async}
+end
+
+#extern(js, method: "close", raw: true)
+fn rawRedisClose(c: RawRedisClient)
+end
+
+export fn newRedisClient(url: Option<String>) -> RedisClient
+    RedisClient { raw: rawNewRedisClient(url) }
+end
+
+export fn RedisClient.connect(self) -> Unit ! {Async}
+    rawRedisConnect(self.raw)
+end
+
+export fn RedisClient.get(self, key: String) -> Option<String> ! {Async}
+    rawRedisGet(self.raw, key)
+end
+
+export fn RedisClient.set(self, key: String, value: String) -> String ! {Async}
+    rawRedisSet(self.raw, key, value)
+end
+
+export fn RedisClient.del(self, key: String) -> Int ! {Async}
+    rawRedisDel(self.raw, key)
+end
+
+export fn RedisClient.exists(self, key: String) -> Bool ! {Async}
+    rawRedisExists(self.raw, key)
+end
+
+export fn RedisClient.incr(self, key: String) -> Int ! {Async}
+    rawRedisIncr(self.raw, key)
+end
+
+export fn RedisClient.decr(self, key: String) -> Int ! {Async}
+    rawRedisDecr(self.raw, key)
+end
+
+export fn RedisClient.expire(self, key: String, seconds: Int) -> Int ! {Async}
+    rawRedisExpire(self.raw, key, seconds)
+end
+
+export fn RedisClient.ttl(self, key: String) -> Int ! {Async}
+    rawRedisTtl(self.raw, key)
+end
+
+export fn RedisClient.send(self, command: String, args: List<String>) -> col.JsAny ! {Async}
+    rawRedisSend(self.raw, command, args)
+end
+
+export fn RedisClient.close(self)
+    rawRedisClose(self.raw)
+end
+
+-- ============================================================================
+-- Universal `exp/platform` Handlers for Bun + `runMain`
+-- ============================================================================
+
+export handler BunClock: Clock
+    fn nowMs() => rawMathTrunc(rawDateNowFloat())
+    fn monotonicNs() => bunNanoseconds()
+    fn sleepMs(ms)
+        if ms > 0 then
+            Async.sleep(ms)
+        end
+    end
+end
+
+export fn bunClock() -> Handler<Clock>
+    BunClock
+end
+
+export fn bunRandom() -> Handler<Random>
+    platform.webRandom()
+end
+
+export fn bunLogger() -> Handler<Logger>
+    platform.webConsoleLogger()
+end
+
+export fn bunTracer() -> Handler<Tracer>
+    platform.noopTracer()
+end
+
+export fn bunConsoleTracer() -> Handler<Tracer>
+    platform.webConsoleTracer()
+end
+
+export fn bunCrypto() -> Handler<Crypto>
+    platform.webCryptoHandler()
+end
+
+export fn bunHttpClient() -> Handler<HttpClient>
+    platform.webFetchHttpClient()
+end
+
+export type BunRuntime = {
+    clock: Handler<Clock>
+    random: Handler<Random>
+    logger: Handler<Logger>
+    tracer: Handler<Tracer>
+    crypto: Handler<Crypto>
+    http: Handler<HttpClient>
+}
+
+export fn bunRuntime() -> BunRuntime
+    {
+        clock: bunClock(),
+        random: bunRandom(),
+        logger: bunLogger(),
+        tracer: bunTracer(),
+        crypto: bunCrypto(),
+        http: bunHttpClient(),
+    }
+end
+
+export fn runMain<a>(
+    app: (BunRuntime) -> a ! {Async | e},
+) -> a ! {Async | e}
+    app(bunRuntime())
+end

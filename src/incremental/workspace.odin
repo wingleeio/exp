@@ -600,24 +600,198 @@ scan_source_imports :: proc(
 }
 
 @(private = "file")
+ws_has_prefix :: proc(s: string, p: string) -> bool {
+	return len(s) >= len(p) && s[:len(p)] == p
+}
+
+@(private = "file")
+ws_has_suffix :: proc(s: string, p: string) -> bool {
+	return len(s) >= len(p) && s[len(s) - len(p):] == p
+}
+
+@(private = "file")
+ws_contains_slash :: proc(s: string) -> bool {
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == '/' {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+ws_trim_slashes :: proc(s: string, left: bool, right: bool) -> string {
+	lo := 0
+	hi := len(s)
+	if left {
+		for lo < hi && s[lo] == '/' {
+			lo += 1
+		}
+	}
+	if right {
+		for hi > lo && s[hi - 1] == '/' {
+			hi -= 1
+		}
+	}
+	return s[lo:hi]
+}
+
+@(private = "file")
+ws_concat_into :: proc(buf: []u8, a: string, b: string, c: string = "") -> (string, bool) {
+	total := len(a) + len(b) + len(c)
+	if total > len(buf) {
+		return "", false
+	}
+	pos := 0
+	copy(buf[pos:pos + len(a)], a)
+	pos += len(a)
+	copy(buf[pos:pos + len(b)], b)
+	pos += len(b)
+	if len(c) > 0 {
+		copy(buf[pos:pos + len(c)], c)
+		pos += len(c)
+	}
+	return string(buf[:pos]), true
+}
+
+@(private = "file")
+lookup_ws_rel_in_ancestors :: proc(
+	ws: ^Workspace,
+	importer_path: string,
+	rel_cands: []string,
+) -> (u32, bool) {
+	buf: [512]u8
+	cur := extract_dir(importer_path)
+	for step := 0; step < 12; step += 1 {
+		for rel in rel_cands {
+			if len(cur) > 0 {
+				if joined, ok := ws_concat_into(buf[:], cur, "/", rel); ok {
+					if idx, fok := find_workspace_module(ws, joined); fok {
+						return idx, true
+					}
+				}
+			} else if idx, fok := find_workspace_module(ws, rel); fok {
+				return idx, true
+			}
+		}
+		if len(cur) == 0 {
+			break
+		}
+		parent := extract_dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	for rel in rel_cands {
+		if idx, fok := find_workspace_module(ws, rel); fok {
+			return idx, true
+		}
+	}
+	return INVALID_WORKSPACE_MOD, false
+}
+
+@(private = "file")
+build_ws_pair_cands :: proc(
+	prefix: string,
+	body: string,
+	first_sfx: string,
+	second_sfx: string,
+	b0: []u8,
+	b1: []u8,
+	cands: ^[2]string,
+) -> int {
+	n := 0
+	if s, ok := ws_concat_into(b0, prefix, body, first_sfx); ok {
+		cands[n] = s
+		n += 1
+	}
+	if s, ok := ws_concat_into(b1, prefix, body, second_sfx); ok {
+		cands[n] = s
+		n += 1
+	}
+	return n
+}
+
+@(private = "file")
+build_ws_pkg_cands :: proc(
+	raw_import: string,
+	b0: []u8,
+	b1: []u8,
+	cands: ^[2]string,
+) -> int {
+	if ws_has_prefix(raw_import, "web/") || ws_has_prefix(raw_import, "stdlib/") ||
+		ws_has_prefix(raw_import, "std/") {
+		rel := raw_import
+		if ws_has_prefix(raw_import, "stdlib/") {
+			rel = raw_import[len("stdlib/"):]
+		} else if ws_has_prefix(raw_import, "std/") {
+			rel = raw_import[len("std/"):]
+		}
+		rel = ws_trim_slashes(rel, false, true)
+		if len(rel) == 0 {
+			return 0
+		}
+		if ws_has_suffix(rel, ".exp") {
+			if s, ok := ws_concat_into(b0, "stdlib/", rel); ok {
+				cands[0] = s
+				return 1
+			}
+			return 0
+		}
+		return build_ws_pair_cands("stdlib/", rel, ".exp", "/mod.exp", b0, b1, cands)
+	}
+	if ws_has_prefix(raw_import, "exp/") {
+		pkg := ws_trim_slashes(raw_import[len("exp/"):], true, true)
+		if len(pkg) == 0 {
+			return 0
+		}
+		if ws_has_suffix(pkg, ".exp") {
+			if s, ok := ws_concat_into(b0, "packages/exp_", pkg); ok {
+				cands[0] = s
+				return 1
+			}
+			return 0
+		}
+		s1 := ".exp" if ws_contains_slash(pkg) else "/mod.exp"
+		s2 := "/mod.exp" if ws_contains_slash(pkg) else ".exp"
+		return build_ws_pair_cands("packages/exp_", pkg, s1, s2, b0, b1, cands)
+	}
+	if ws_has_prefix(raw_import, "packages/") {
+		pkg := ws_trim_slashes(raw_import, false, true)
+		after := pkg[len("packages/"):]
+		if len(after) == 0 {
+			return 0
+		}
+		if ws_has_suffix(pkg, ".exp") {
+			cands[0] = pkg
+			return 1
+		}
+		s1 := ".exp" if ws_contains_slash(after) else "/mod.exp"
+		s2 := "/mod.exp" if ws_contains_slash(after) else ".exp"
+		return build_ws_pair_cands("", pkg, s1, s2, b0, b1, cands)
+	}
+	return 0
+}
+
+@(private = "file")
 resolve_import_target :: proc(ws: ^Workspace, importer_path: string, raw_import: string) -> u32 {
 	buf1, buf2: [512]u8
-	has_ext := len(raw_import) >= 4 && raw_import[len(raw_import) - 4:] == ".exp"
+	has_ext := ws_has_suffix(raw_import, ".exp")
 	cand := raw_import
-	if !has_ext && len(raw_import) + 4 <= len(buf1) {
-		copy(buf1[:len(raw_import)], raw_import)
-		copy(buf1[len(raw_import):len(raw_import) + 4], ".exp")
-		cand = string(buf1[:len(raw_import) + 4])
+	if !has_ext {
+		if c, ok := ws_concat_into(buf1[:], raw_import, ".exp"); ok {
+			cand = c
+		}
 	}
-	is_rel := (len(cand) >= 2 && cand[:2] == "./") || (len(cand) >= 3 && cand[:3] == "../")
+	is_rel := ws_has_prefix(cand, "./") || ws_has_prefix(cand, "../")
 	if is_rel {
 		dir := extract_dir(importer_path)
-		if len(dir) > 0 && len(dir) + 1 + len(cand) <= len(buf2) {
-			copy(buf2[:len(dir)], dir)
-			buf2[len(dir)] = '/'
-			copy(buf2[len(dir) + 1:len(dir) + 1 + len(cand)], cand)
-			if idx, ok := find_workspace_module(ws, string(buf2[:len(dir) + 1 + len(cand)])); ok {
-				return idx
+		if len(dir) > 0 {
+			if joined, ok := ws_concat_into(buf2[:], dir, "/", cand); ok {
+				if idx, fok := find_workspace_module(ws, joined); fok {
+					return idx
+				}
 			}
 		}
 	}
@@ -626,11 +800,18 @@ resolve_import_target :: proc(ws: ^Workspace, importer_path: string, raw_import:
 	}
 	if !is_rel {
 		dir := extract_dir(importer_path)
-		if len(dir) > 0 && len(dir) + 1 + len(cand) <= len(buf2) {
-			copy(buf2[:len(dir)], dir)
-			buf2[len(dir)] = '/'
-			copy(buf2[len(dir) + 1:len(dir) + 1 + len(cand)], cand)
-			if idx, ok := find_workspace_module(ws, string(buf2[:len(dir) + 1 + len(cand)])); ok {
+		if len(dir) > 0 {
+			if joined, ok := ws_concat_into(buf2[:], dir, "/", cand); ok {
+				if idx, fok := find_workspace_module(ws, joined); fok {
+					return idx
+				}
+			}
+		}
+		b0, b1: [512]u8
+		cands: [2]string
+		ncands := build_ws_pkg_cands(raw_import, b0[:], b1[:], &cands)
+		if ncands > 0 {
+			if idx, ok := lookup_ws_rel_in_ancestors(ws, importer_path, cands[:ncands]); ok {
 				return idx
 			}
 		}
@@ -911,6 +1092,12 @@ clone_export_field_range :: proc(
 		nf := sf
 		nf.default_node = base.INVALID_NODE
 		nf.type_id = sema.clone_type_from_sema(dst, src, sf.type_id, type_map)
+		fa_start, fa_ok := sema.clone_attr_metas(dst, src, sf.attrs_start, sf.attrs_len)
+		if !fa_ok {
+			return 0, false
+		}
+		nf.attrs_start = fa_start
+		nf.attrs_len = sf.attrs_len
 		if _, ok := sema.buf_push(&dst.field_defs, dst.comp_alloc, nf); !ok {
 			return 0, false
 		}
@@ -952,6 +1139,12 @@ clone_export_sema_types :: proc(
 			dt.super_type = type_map[u32(st.super_type)]
 		}
 		dt.underlying_type = sema.clone_type_from_sema(dst, src, st.underlying_type, type_map)
+		ta_start, ta_ok := sema.clone_attr_metas(dst, src, st.attrs_start, st.attrs_len)
+		if !ta_ok {
+			return false
+		}
+		dt.attrs_start = ta_start
+		dt.attrs_len = st.attrs_len
 		fstart, fok := clone_export_field_range(dst, src, st.fields_start, st.fields_len, type_map)
 		if !fok {
 			return false
@@ -1140,6 +1333,7 @@ build_export_sema_in_slab :: proc(
 	}
 	sema.buf_init(&dst.type_defs)
 	sema.buf_init(&dst.field_defs)
+	sema.buf_init(&dst.attr_metas)
 	sema.buf_init(&dst.ctor_defs)
 	sema.buf_init(&dst.abil_defs)
 	sema.buf_init(&dst.abil_methods)

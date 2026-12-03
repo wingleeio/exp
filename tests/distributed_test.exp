@@ -1,0 +1,1243 @@
+-- Comprehensive distributed-systems test suite for exp/http, exp/http/api,
+-- exp/rpc, and exp/durable (including compile-time #api.group macro validation).
+
+import http = "exp/http"
+import api = "exp/http/api"
+import rpc = "exp/rpc"
+import durable = "exp/durable"
+
+-- ============================================================================
+-- Compile-Time Validated #api.group Contract (uses packages/exp_http/macros)
+-- ============================================================================
+
+export enum BillingError
+    #api.status(404)
+    AccountNotFound(String)
+    #api.status(422)
+    InsufficientFunds(Int)
+end
+
+#api.group(prefix: "/v1/billing")
+export effect BillingApi
+    #api.get("/accounts/\{accountId\}", status: 200)
+    getAccount(accountId: String) -> Int ! {Fail<BillingError>}
+
+    #api.post("/accounts/\{accountId\}/charge", status: 201)
+    #api.non_idempotent()
+    #api.auth("billing:write")
+    chargeAccount(accountId: String, body: Int) -> Int ! {Fail<BillingError>}
+end
+
+-- Helper codecs for tests
+fn billingErrCodec() -> http.JsonCodec<BillingError>
+    {
+        encodeJson: do |err|
+            match err with
+                BillingError.AccountNotFound(id) then
+                    "\{\"kind\":\"not_found\",\"id\":" ++ http.jsonQuote(id) ++ "\}"
+                BillingError.InsufficientFunds(bal) then
+                    "\{\"kind\":\"insufficient\",\"bal\":" ++ show(bal) ++ "\}"
+            end
+        end,
+        decodeJson: do |raw|
+            kind = http.jsonRequireStringField(raw, "kind")
+            if kind == "not_found" then
+                BillingError.AccountNotFound(http.jsonRequireStringField(raw, "id"))
+            else if kind == "insufficient" then
+                BillingError.InsufficientFunds(http.jsonRequireIntField(raw, "bal"))
+            else
+                fail(http.WireDecodeError.InvalidFormat("unknown BillingError kind: " ++ kind))
+            end
+        end,
+    }
+end
+
+fn billingErrToStatus(err: BillingError) -> Int
+    match err with
+        BillingError.AccountNotFound(_) then 404
+        BillingError.InsufficientFunds(_) then 422
+    end
+end
+
+-- ============================================================================
+-- Test 1: exp/http Core (Headers, QueryParams, RoutePattern, Router 404/405)
+-- ============================================================================
+
+test("http: case-insensitive Headers, QueryParams, RoutePattern, and Router 404/405 + Middleware") do
+    h = http.Headers.empty()
+        .set("Content-Type", "application/json")
+        .append("X-Trace", "a")
+        .append("x-trace", "b")
+    assertEq(h.get("content-type"), Some("application/json"))
+    assertEq(h.getAll("X-TRACE"), ["a", "b"])
+    h2 = h.set("x-trace", "only")
+    assertEq(h2.getAll("X-Trace"), ["only"])
+
+    qp = http.parseQuery("?page=2&tag=fast&tag=safe")
+    assertEq(qp.get("page"), Some("2"))
+    assertEq(qp.getAll("tag"), ["fast", "safe"])
+
+    pat = http.parseRoute("/users/\{userId\}/orders/\{orderId\}")
+    assertEq(pat.normalized, "/users/\{\}/orders/\{\}")
+    matched = http.matchRoute(pat, "/users/ada/orders/42")
+    assert(matched.isSome())
+    assertEq(matched.unwrap().get("userId"), Some("ada"))
+    assertEq(matched.unwrap().get("orderId"), Some("42"))
+    assert(http.matchRoute(pat, "/users/ada/only").isNone())
+
+    mwOrder = Ref.new("")
+    mw1: http.Middleware = do |next|
+        do |req|
+            mwOrder.set(mwOrder.get() ++ "1>")
+            resp = next(req)
+            mwOrder.set(mwOrder.get() ++ "<1")
+            resp.withHeader("X-MW1", "yes")
+        end
+    end
+    mw2: http.Middleware = do |next|
+        do |req|
+            mwOrder.set(mwOrder.get() ++ "2>")
+            resp = next(req)
+            mwOrder.set(mwOrder.get() ++ "<2")
+            resp
+        end
+    end
+
+    router = http.Router.new()
+        .useMiddleware(mw1)
+        .useMiddleware(mw2)
+        .get(
+            "/items/\{id\}",
+            do |req|
+                idRes = handle
+                    Some(http.extractParam(req, "id", http.intParamCodec()))
+                with
+                    fail(http.WireDecodeError.InvalidJson(_)) => None
+                    fail(http.WireDecodeError.MissingField(_)) => None
+                    fail(http.WireDecodeError.InvalidFormat(_)) => None
+                    fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+                end
+                match idRes with
+                    Some(n) then http.textResponse(200, "item:" ++ show(n))
+                    None then http.errorResponse(400, "bad_id", "id must be Int")
+                end
+            end,
+        )
+
+    okResp = router.handleRequest(http.makeRequest(http.Method.Get, "/items/99", ""))
+    assertEq(http.statusCode(okResp), 200)
+    assertEq(okResp.body, "item:99")
+    assertEq(okResp.header("x-mw1"), Some("yes"))
+    assertEq(mwOrder.get(), "1>2><2<1")
+
+    -- Path matches GET, so POST gets 405 with Allow: GET
+    m405 = router.handleRequest(http.makeRequest(http.Method.Post, "/items/99", ""))
+    assertEq(m405.status, 405)
+    assertEq(m405.header("Allow"), Some("GET"))
+
+    -- Unknown path gets 404
+    m404 = router.handleRequest(http.makeRequest(http.Method.Get, "/missing/path", ""))
+    assertEq(m404.status, 404)
+end
+
+-- ============================================================================
+-- Test 2: exp/http/api AuthGuard Enforcement, OpenAPI 3.1 & TestApiClient Faults
+-- ============================================================================
+
+test("http/api: AuthGuard rejects unauthenticated/under-scoped calls even with valid client types + TestApiClient Timeout & UnknownOutcome") do
+    -- Verify macro-generated #api.group GroupSpec & OpenAPI 3.1 output
+    openApi = api.generateOpenApi(
+        api.ApiSpec {
+            title: "Billing Service",
+            version: "1.0.0",
+            groups: [BillingApi_spec()],
+        },
+    )
+    assert(openApi.contains("\"openapi\":\"3.1.0\""))
+    assert(openApi.contains("\"/v1/billing/accounts/\{accountId\}\""))
+    assert(openApi.contains("\"/v1/billing/accounts/\{accountId\}/charge\""))
+    assert(openApi.contains("\"x-idempotent\":false"))
+    assert(openApi.contains("\"bearerAuth\":[\"billing:write\"]"))
+
+    -- Server-side AuthGuard verifying tokens independently of client types
+    guard = http.AuthGuard {
+        verifier: http.bearerVerifier(
+            do |tok|
+                if tok == "tok-writer" then
+                    http.Principal {
+                        subject: "user-ada",
+                        roles: ["member"],
+                        scopes: ["billing:read", "billing:write"],
+                    }
+                else if tok == "tok-readonly" then
+                    http.Principal {
+                        subject: "user-bob",
+                        roles: ["viewer"],
+                        scopes: ["billing:read"],
+                    }
+                else
+                    fail(http.AuthError.InvalidToken("unknown bearer token"))
+                end
+            end,
+        ),
+        realm: "billing",
+    }
+
+    balance = Ref.new(100)
+    handlerRuns = Ref.new(0)
+    lastCaller = Ref.new("")
+
+    getEp = api.typedEndpoint(
+        api.EndpointSpec {
+            name: "getBalance",
+            method: http.Method.Get,
+            path: "/balance",
+            successStatus: 200,
+            idempotency: http.RetrySafety.Idempotent,
+            requiresAuth: true,
+            requiredScopes: ["billing:read"],
+        },
+        http.unitJsonCodec(),
+        http.intJsonCodec(),
+        billingErrCodec(),
+        billingErrToStatus,
+    )
+
+    chargeEp = api.typedEndpoint(
+        api.EndpointSpec {
+            name: "charge",
+            method: http.Method.Post,
+            path: "/charge",
+            successStatus: 201,
+            idempotency: http.RetrySafety.NonIdempotent,
+            requiresAuth: true,
+            requiredScopes: ["billing:write"],
+        },
+        http.intJsonCodec(),
+        http.intJsonCodec(),
+        billingErrCodec(),
+        billingErrToStatus,
+    )
+
+    server = api.ApiServer.new()
+        .withPrefix("/v1/billing")
+        .withAuth(guard)
+        .registerAuthed(
+            getEp,
+            do |_, _, _, principal|
+                use handle http.withPrincipal(principal)
+                handlerRuns.set(handlerRuns.get() + 1)
+                lastCaller.set(CurrentUser.subject())
+                api.ApiOutcome.Ok(balance.get())
+            end,
+        )
+        .registerAuthed(
+            chargeEp,
+            do |amt, _, _, principal|
+                use handle http.withPrincipal(principal)
+                handlerRuns.set(handlerRuns.get() + 1)
+                lastCaller.set(CurrentUser.subject())
+                if amt > balance.get() then
+                    api.ApiOutcome.DomainErr(BillingError.InsufficientFunds(balance.get()))
+                else
+                    next = balance.get() - amt
+                    balance.set(next)
+                    api.ApiOutcome.Ok(next)
+                end
+            end,
+        )
+
+    -- 1. Unauthenticated client holding valid TypedEndpoint is REJECTED by server AuthGuard (401)!
+    anonClient = api.TestApiClient.new(server)
+    anonRes = handle
+        anonClient.call(chargeEp, 10, None)
+    with
+        fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "unreachable")
+        fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "timeout")
+        fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "reset")
+        fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "evicted")
+        fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "overloaded")
+        fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "unknown")
+        fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "decode")
+    end
+    match anonRes with
+        api.ApiOutcome.AuthRejected(st, _) then assertEq(st, 401)
+        _ then assert(false)
+    end
+    assertEq(handlerRuns.get(), 0)
+    assertEq(balance.get(), 100)
+
+    -- 2. Authenticated reader WITHOUT billing:write scope is REJECTED (403)!
+    readerClient = api.TestApiClient.new(server).withBearerToken("tok-readonly")
+    forbRes = handle
+        readerClient.call(chargeEp, 10, None)
+    with
+        fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "unreachable")
+        fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "timeout")
+        fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "reset")
+        fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "evicted")
+        fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "overloaded")
+        fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "unknown")
+        fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "decode")
+    end
+    match forbRes with
+        api.ApiOutcome.AuthRejected(st, _) then assertEq(st, 403)
+        _ then assert(false)
+    end
+    assertEq(handlerRuns.get(), 0)
+
+    -- 3. Authorized writer succeeds & CurrentUser capability sees verified principal
+    writer = api.TestApiClient.new(server)
+        .withBearerToken("tok-writer")
+        .withRetryPolicy(http.RetryPolicy { maxAttempts: 3, baseDelayMs: 0 })
+
+    -- Inject Timeout then Reset on idempotent GET -> callWithRetry recovers automatically!
+    writer.injectFault(api.HttpFault.Timeout(250))
+    writer.injectFault(api.HttpFault.Reset("tcp rst"))
+    balOutcome = handle
+        writer.callWithRetry(getEp, (), None)
+    with
+        fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.RetryRefusal.NonIdempotentWithoutKey(_)) => api.ApiOutcome.AuthRejected(0, "r")
+    end
+    assertEq(balOutcome, api.ApiOutcome.Ok(100))
+    assertEq(lastCaller.get(), "user-ada")
+
+    -- 4. Inject Timeout on single call -> surfaces Fail<TransportError.Timeout>
+    writer.injectFault(api.HttpFault.Timeout(500))
+    gotTimeout = handle
+        _ = writer.call(getEp, (), None)
+        0
+    with
+        fail(http.TransportError.Timeout(ms)) => ms
+        fail(http.TransportError.Unreachable(_)) => -1
+        fail(http.TransportError.Reset(_)) => -1
+        fail(http.TransportError.Evicted(_)) => -1
+        fail(http.TransportError.Overloaded(_)) => -1
+        fail(http.TransportError.UnknownOutcome(_)) => -1
+        fail(http.TransportError.DecodeError(_)) => -1
+    end
+    assertEq(gotTimeout, 500)
+
+    -- 5. Inject UnknownOutcome on POST charge: server ACTUALLY commits (100 -> 75),
+    --    response is lost, and caller gets Fail<TransportError.UnknownOutcome>!
+    writer.injectFault(api.HttpFault.UnknownOutcome("reply lost after commit"))
+    gotUnknown = handle
+        _ = writer.call(chargeEp, 25, Some(http.IdempotencyKey("k-http-1")))
+        ""
+    with
+        fail(http.TransportError.UnknownOutcome(msg)) => msg
+        fail(http.TransportError.Timeout(_)) => "timeout"
+        fail(http.TransportError.Unreachable(_)) => "unreach"
+        fail(http.TransportError.Reset(_)) => "reset"
+        fail(http.TransportError.Evicted(_)) => "evicted"
+        fail(http.TransportError.Overloaded(_)) => "overloaded"
+        fail(http.TransportError.DecodeError(_)) => "decode"
+    end
+    assertEq(gotUnknown, "reply lost after commit")
+    assertEq(balance.get(), 75)
+
+    -- 6. StripAuth fault proves server boundary rejects even when client thinks it's authenticated
+    writer.injectFault(api.HttpFault.StripAuth)
+    strippedRes = handle
+        writer.call(getEp, (), None)
+    with
+        fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "t")
+    end
+    match strippedRes with
+        api.ApiOutcome.AuthRejected(st, _) then assertEq(st, 401)
+        _ then assert(false)
+    end
+
+    -- 7. Domain error stays cleanly separated from TransportError
+    domErrOutcome = handle
+        writer.call(chargeEp, 999, Some(http.IdempotencyKey("k-http-over")))
+    with
+        fail(http.TransportError.Unreachable(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Timeout(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Reset(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Evicted(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.Overloaded(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.UnknownOutcome(_)) => api.ApiOutcome.AuthRejected(0, "t")
+        fail(http.TransportError.DecodeError(_)) => api.ApiOutcome.AuthRejected(0, "t")
+    end
+    assertEq(domErrOutcome, api.ApiOutcome.DomainErr(BillingError.InsufficientFunds(75)))
+
+    -- 8. CorruptBody triggers TransportError.DecodeError (never silently swallowed)
+    writer.injectFault(api.HttpFault.CorruptBody("\{not-valid-json"))
+    gotDecodeErr = handle
+        _ = writer.call(getEp, (), None)
+        false
+    with
+        fail(http.TransportError.DecodeError(_)) => true
+        fail(http.TransportError.Unreachable(_)) => false
+        fail(http.TransportError.Timeout(_)) => false
+        fail(http.TransportError.Reset(_)) => false
+        fail(http.TransportError.Evicted(_)) => false
+        fail(http.TransportError.Overloaded(_)) => false
+        fail(http.TransportError.UnknownOutcome(_)) => false
+    end
+    assert(gotDecodeErr)
+
+    -- 9. callWithRetry refuses to auto-retry NonIdempotent POST without IdempotencyKey
+    httpRefused = handle
+        _ = writer.callWithRetry(chargeEp, 5, None)
+        false
+    with
+        fail(http.RetryRefusal.NonIdempotentWithoutKey(_)) => true
+        fail(http.TransportError.Unreachable(_)) => false
+        fail(http.TransportError.Timeout(_)) => false
+        fail(http.TransportError.Reset(_)) => false
+        fail(http.TransportError.Evicted(_)) => false
+        fail(http.TransportError.Overloaded(_)) => false
+        fail(http.TransportError.UnknownOutcome(_)) => false
+        fail(http.TransportError.DecodeError(_)) => false
+    end
+    assert(httpRefused)
+end
+
+-- ============================================================================
+-- Test 3: exp/rpc Unary, Idempotency Retry Refusal vs Keyed Retry, Faults
+-- ============================================================================
+
+test("rpc: wire framing, unary calls, non-idempotent retry refusal without key vs safe retry with IdempotencyKey") do
+    -- NDJSON wire framing round-trip covering all frame kinds
+    sampleFrames = [
+        rpc.WireFrame.Request("c1", "ledger.charge", "40", Some("idem-1")),
+        rpc.WireFrame.Ok("c1", "60"),
+        rpc.WireFrame.DomainErr("c2", "\"insufficient\""),
+        rpc.WireFrame.Defect("c3", "nil deref"),
+        rpc.WireFrame.StreamItem("c4", 1, "10"),
+        rpc.WireFrame.StreamEnd("c4"),
+        rpc.WireFrame.Cancel("c5"),
+    ]
+    ndjson = rpc.encodeNdjson(sampleFrames)
+    decodedFrames = handle
+        rpc.decodeNdjson(ndjson)
+    with
+        fail(http.WireDecodeError.InvalidJson(_)) => []
+        fail(http.WireDecodeError.MissingField(_)) => []
+        fail(http.WireDecodeError.InvalidFormat(_)) => []
+        fail(http.WireDecodeError.UnexpectedStatus(_, _)) => []
+    end
+    assertEq(decodedFrames.len(), 7)
+    assertEq(decodedFrames[0], sampleFrames[0])
+    assertEq(decodedFrames[2], sampleFrames[2])
+    assertEq(decodedFrames[6], sampleFrames[6])
+
+    chargeProc = rpc.unaryCall(
+        "ledger.charge",
+        rpc.RpcIdempotency.NonIdempotent,
+        http.intJsonCodec(),
+        http.intJsonCodec(),
+        http.stringJsonCodec(),
+    )
+    readProc = rpc.unaryCall(
+        "ledger.balance",
+        rpc.RpcIdempotency.Idempotent,
+        http.unitJsonCodec(),
+        http.intJsonCodec(),
+        http.stringJsonCodec(),
+    )
+
+    bal = Ref.new(100)
+    appliedCharges = Ref.new(0)
+    idemCache: Ref<Map<String, Int>> = Ref.new([:])
+
+    srv = rpc.RpcServer.new()
+        .registerUnary(
+            readProc,
+            do |_, _| rpc.RpcOutcome.Ok(bal.get()) end,
+        )
+        .registerUnary(
+            chargeProc,
+            do |amt, meta|
+                cachedOpt = match meta.idempotencyKey with
+                    Some(k) then idemCache.get().get(k.value())
+                    None then None
+                end
+                match cachedOpt with
+                    Some(cachedBal) then rpc.RpcOutcome.Ok(cachedBal)
+                    None then
+                        if amt > bal.get() then
+                            rpc.RpcOutcome.DomainErr("insufficient_funds")
+                        else
+                            nextBal = bal.get() - amt
+                            bal.set(nextBal)
+                            appliedCharges.set(appliedCharges.get() + 1)
+                            match meta.idempotencyKey with
+                                Some(k) then idemCache.set(idemCache.get().set(k.value(), nextBal))
+                                None then ()
+                            end
+                            rpc.RpcOutcome.Ok(nextBal)
+                        end
+                end
+            end,
+        )
+
+    transport = rpc.InProcessRpcTransport.new(srv)
+    client = transport.client()
+    policy = http.RetryPolicy { maxAttempts: 3, baseDelayMs: 0 }
+
+    -- 1. NonIdempotent RPC WITHOUT IdempotencyKey MUST be REFUSED before hitting network!
+    refused = handle
+        _ = rpc.callWithRetry(client, chargeProc, 30, None, policy)
+        false
+    with
+        fail(rpc.RpcRetryError.NonIdempotentWithoutKey(msg)) =>
+            msg.contains("ledger.charge")
+        fail(http.TransportError.Unreachable(_)) => false
+        fail(http.TransportError.Timeout(_)) => false
+        fail(http.TransportError.Reset(_)) => false
+        fail(http.TransportError.Evicted(_)) => false
+        fail(http.TransportError.Overloaded(_)) => false
+        fail(http.TransportError.UnknownOutcome(_)) => false
+        fail(http.TransportError.DecodeError(_)) => false
+    end
+    assert(refused)
+    assertEq(transport.serverExecCount(), 0)
+    assertEq(bal.get(), 100)
+
+    -- 2. NonIdempotent RPC WITH IdempotencyKey safely retries across DropReplyAfterCommit
+    --    (UnknownOutcome) AND DuplicateDelivery without double-charging!
+    transport.injectFault(rpc.RpcFault.DropReplyAfterCommit("lost after commit"))
+    transport.injectFault(rpc.RpcFault.DuplicateDelivery)
+    chargeRes = handle
+        rpc.callWithRetry(
+            client,
+            chargeProc,
+            30,
+            Some(http.IdempotencyKey("rpc-pay-1")),
+            policy,
+        )
+    with
+        fail(rpc.RpcRetryError.NonIdempotentWithoutKey(_)) => rpc.RpcOutcome.DomainErr("refused")
+        fail(http.TransportError.Unreachable(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Timeout(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Reset(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Evicted(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Overloaded(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.UnknownOutcome(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.DecodeError(_)) => rpc.RpcOutcome.DomainErr("t")
+    end
+    assertEq(chargeRes, rpc.RpcOutcome.Ok(70))
+    -- Server received 3 deliveries (1 dropped after commit + 2 duplicate),
+    -- yet balance was deducted ONCE (100 -> 70)!
+    assertEq(transport.serverExecCount(), 3)
+    assertEq(appliedCharges.get(), 1)
+    assertEq(bal.get(), 70)
+
+    -- 3. Domain errors are returned as RpcOutcome.DomainErr, NOT retried as TransportError
+    domErrRes = handle
+        rpc.callWithRetry(
+            client,
+            chargeProc,
+            999,
+            Some(http.IdempotencyKey("rpc-pay-2")),
+            policy,
+        )
+    with
+        fail(rpc.RpcRetryError.NonIdempotentWithoutKey(_)) => rpc.RpcOutcome.DomainErr("refused")
+        fail(http.TransportError.Unreachable(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Timeout(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Reset(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Evicted(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.Overloaded(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.UnknownOutcome(_)) => rpc.RpcOutcome.DomainErr("t")
+        fail(http.TransportError.DecodeError(_)) => rpc.RpcOutcome.DomainErr("t")
+    end
+    assertEq(domErrRes, rpc.RpcOutcome.DomainErr("insufficient_funds"))
+    assertEq(transport.serverExecCount(), 4)
+end
+
+-- ============================================================================
+-- Test 4: exp/rpc Server-Streaming over Channel + Async.signal() Cancellation
+-- ============================================================================
+
+test("rpc: server-streaming RPC via Channel<StreamChunk> and cancellation via Async.signal()") do
+    streamSpec = rpc.streamCall(
+        "events.tail",
+        http.intJsonCodec(),
+        http.intJsonCodec(),
+        http.stringJsonCodec(),
+    )
+
+    emittedCount = Ref.new(0)
+    srv = rpc.RpcServer.new().registerStream(
+        streamSpec,
+        do |count, _, emit, cancelled|
+            i = 1
+            while i <= count do
+                if cancelled.get() then
+                    break
+                end
+                emittedCount.set(emittedCount.get() + 1)
+                emit(i * 10)
+                Async.sleep(10)
+                i = i + 1
+            end
+            None
+        end,
+    )
+
+    transport = rpc.InProcessRpcTransport.new(srv)
+    client = transport.client()
+
+    -- 1. Full stream consumption
+    received: Ref<List<Int>> = Ref.new([])
+    sawEnd = Ref.new(false)
+    Async.scope do
+        ch: Channel<rpc.StreamChunk<Int, String>> = Channel.bounded(8)
+        _prod = Async.spawn do
+            client.runStream(streamSpec, 4, ch)
+        end
+        for chunk in ch do
+            match chunk with
+                rpc.StreamChunk.Item(v) then received.set(received.get().push(v))
+                rpc.StreamChunk.End then sawEnd.set(true)
+                _ then ()
+            end
+        end
+    end
+    assertEq(received.get(), [10, 20, 30, 40])
+    assert(sawEnd.get())
+
+    -- 2. Mid-stream cancellation via fiber.cancel() triggers Async.signal() / Async.onCancel
+    --    and records WireFrame.Cancel(callId) without emitting remaining items!
+    emittedCount.set(0)
+    partial: Ref<List<Int>> = Ref.new([])
+    Async.scope do
+        ch2: Channel<rpc.StreamChunk<Int, String>> = Channel.bounded(4)
+        prodFiber = Async.spawn do
+            client.runStream(streamSpec, 50, ch2)
+        end
+        for chunk in ch2 do
+            match chunk with
+                rpc.StreamChunk.Item(v) then
+                    partial.set(partial.get().push(v))
+                    if partial.get().len() >= 2 then
+                        prodFiber.cancel()
+                        break
+                    end
+                _ then break
+            end
+        end
+    end
+    assertEq(partial.get(), [10, 20])
+    assert(emittedCount.get() < 50)
+    assertEq(transport.cancelledCallIds().len(), 1)
+end
+
+-- ============================================================================
+-- Test 5: exp/durable TestNamespace — Migrations, CAS, IdempotencyStore +
+--         UnknownOutcome + Eviction, Hibernated Sockets & TransactionalOutbox
+-- ============================================================================
+
+struct WalletEphemeral
+    -- Purely ephemeral in-memory fields: LOST on DO eviction / cold restart!
+    sessionClicks: Ref<Int>
+    migrationsAppliedOnWake: Int
+end
+
+enum WalletReq
+    GetState
+    Deposit(amount: Int, key: http.IdempotencyKey)
+    Charge(amount: Int, key: http.IdempotencyKey, failAfterWrite: Bool)
+    CasUpdateNote(expectedVer: Int, note: String)
+    ClickEphemeral
+    AcceptSocket(socketId: String, tag: String, attachment: String)
+    BroadcastTag(tag: String, msg: String)
+    QueryAuditRows
+    EnqueuePoisonOutbox(eventId: String)
+end
+
+enum WalletErr
+    InsufficientFunds(Int)
+    CasConflict(expected: Int, actual: Int)
+    SimulatedRollback
+end
+
+struct WalletReply
+    balance: Int
+    replayed: Bool
+    ephemeralClicks: Int
+    schemaVersion: Int
+    noteVersion: Int
+    noteText: String
+    auditRowCount: Int
+    broadcastCount: Int
+    outboxPending: Int
+    outboxDeadLetters: Int
+end
+
+fn encodeInt(n: Int) -> String
+    show(n)
+end
+
+fn decodeInt(s: String) -> Int ! {Fail<http.WireDecodeError>}
+    http.jsonDecodeInt(s)
+end
+
+fn readBalance() -> Int ! {DoStorage}
+    match DoStorage.get("balance") with
+        None then 0
+        Some(raw) then
+            match raw.toInt() with
+                Some(n) then n
+                None then 0
+            end
+    end
+end
+
+test("durable: MigrationRunner, atomic tx rollback, Versioned CAS conflict, UnknownOutcome + IdempotencyStore + evict(), hibernated sockets, and TransactionalOutbox + DuplicateAlarm") do
+    idemStore = durable.IdempotencyStore.new()
+    outbox = durable.TransactionalOutbox.withConfig("__exp_outbox:", 3, 500)
+
+    -- External downstream sink tracking delivered outbox events (with configurable transient/permanent faults)
+    downstreamDelivered: Ref<List<String>> = Ref.new([])
+    failNextDeliveries = Ref.new(0)
+    permanentPoisonTopic = "poison"
+
+    migrations = [
+        durable.migration(
+            2,
+            "seed_initial_balance",
+            do |env|
+                use handle durable.storageHandler(env), durable.sqlHandler(env)
+                if DoStorage.get("balance").isNone() then
+                    DoStorage.put("balance", "100")
+                end
+                _ = DoSql.exec("INSERT INTO audit_log VALUES (?)", ["mig-v2-seed"])
+            end,
+        ),
+        durable.migration(
+            1,
+            "create_audit_table",
+            do |env|
+                use handle durable.sqlHandler(env)
+                _ = DoSql.exec("CREATE TABLE IF NOT EXISTS audit_log (entry TEXT)", [])
+            end,
+        ),
+    ]
+
+    actorSpec = durable.actorSpec(
+        do |env|
+            use handle durable.storageHandler(env)
+            -- Runs on cold start and after every eviction!
+            report = durable.runMigrations(env, migrations)
+            WalletEphemeral {
+                sessionClicks: Ref.new(0),
+                migrationsAppliedOnWake: report.appliedCount,
+            }
+        end,
+        do |env, eph, req|
+            use handle
+                durable.storageHandler(env)
+                durable.sqlHandler(env)
+                durable.alarmsHandler(env)
+                durable.socketsHandler(env)
+                durable.clockHandler(env)
+            end
+            match req with
+                WalletReq.GetState then
+                    noteInfo = handle
+                        durable.loadVersioned("note", http.stringJsonCodec().decodeJson)
+                    with
+                        fail(http.WireDecodeError.InvalidJson(_)) => None
+                        fail(http.WireDecodeError.MissingField(_)) => None
+                        fail(http.WireDecodeError.InvalidFormat(_)) => None
+                        fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+                    end
+                    (nv, nt) = match noteInfo with
+                        Some(v) then (v.version, v.value)
+                        None then (0, "")
+                    end
+                    rows = DoSql.query("SELECT * FROM audit_log", [])
+                    durable.ActorOutcome.Ok(
+                        WalletReply {
+                            balance: readBalance(),
+                            replayed: false,
+                            ephemeralClicks: eph.sessionClicks.get(),
+                            schemaVersion: durable.currentSchemaVersion(),
+                            noteVersion: nv,
+                            noteText: nt,
+                            auditRowCount: rows.len(),
+                            broadcastCount: 0,
+                            outboxPending: outbox.pendingCount(),
+                            outboxDeadLetters: outbox.deadLetterCount(),
+                        },
+                    )
+                WalletReq.ClickEphemeral then
+                    eph.sessionClicks.set(eph.sessionClicks.get() + 1)
+                    durable.ActorOutcome.Ok(
+                        WalletReply {
+                            balance: readBalance(),
+                            replayed: false,
+                            ephemeralClicks: eph.sessionClicks.get(),
+                            schemaVersion: durable.currentSchemaVersion(),
+                            noteVersion: 0,
+                            noteText: "",
+                            auditRowCount: 0,
+                            broadcastCount: 0,
+                            outboxPending: outbox.pendingCount(),
+                            outboxDeadLetters: outbox.deadLetterCount(),
+                        },
+                    )
+                WalletReq.Deposit(amt, key) then
+                    now = DoClock.nowMs()
+                    (newBal, wasReplayed) = handle
+                        durable.runIdempotent(
+                            idemStore,
+                            key,
+                            60000,
+                            now,
+                            encodeInt,
+                            decodeInt,
+                            do
+                                cur = readBalance()
+                                nxt = cur + amt
+                                DoStorage.put("balance", show(nxt))
+                                outbox.enqueue(
+                                    "evt-" ++ key.value(),
+                                    "wallet.deposited",
+                                    show(amt),
+                                    now,
+                                )
+                                nxt
+                            end,
+                        )
+                    with
+                        fail(http.WireDecodeError.InvalidJson(_)) => (-1, false)
+                        fail(http.WireDecodeError.MissingField(_)) => (-1, false)
+                        fail(http.WireDecodeError.InvalidFormat(_)) => (-1, false)
+                        fail(http.WireDecodeError.UnexpectedStatus(_, _)) => (-1, false)
+                    end
+                    durable.ActorOutcome.Ok(
+                        WalletReply {
+                            balance: newBal,
+                            replayed: wasReplayed,
+                            ephemeralClicks: eph.sessionClicks.get(),
+                            schemaVersion: durable.currentSchemaVersion(),
+                            noteVersion: 0,
+                            noteText: "",
+                            auditRowCount: 0,
+                            broadcastCount: 0,
+                            outboxPending: outbox.pendingCount(),
+                            outboxDeadLetters: outbox.deadLetterCount(),
+                        },
+                    )
+                WalletReq.Charge(amt, key, failAfterWrite) then
+                    now = DoClock.nowMs()
+                    handle
+                        (newBal, wasReplayed) = durable.runIdempotent(
+                            idemStore,
+                            key,
+                            60000,
+                            now,
+                            encodeInt,
+                            decodeInt,
+                            do
+                                cur = readBalance()
+                                if amt > cur then
+                                    fail(WalletErr.InsufficientFunds(cur))
+                                end
+                                nxt = cur - amt
+                                DoStorage.put("balance", show(nxt))
+                                outbox.enqueue(
+                                    "evt-" ++ key.value(),
+                                    "wallet.charged",
+                                    show(amt),
+                                    now,
+                                )
+                                if failAfterWrite then
+                                    fail(WalletErr.SimulatedRollback)
+                                end
+                                nxt
+                            end,
+                        )
+                        durable.ActorOutcome.Ok(
+                            WalletReply {
+                                balance: newBal,
+                                replayed: wasReplayed,
+                                ephemeralClicks: eph.sessionClicks.get(),
+                                schemaVersion: durable.currentSchemaVersion(),
+                                noteVersion: 0,
+                                noteText: "",
+                                auditRowCount: 0,
+                                broadcastCount: 0,
+                                outboxPending: outbox.pendingCount(),
+                                outboxDeadLetters: outbox.deadLetterCount(),
+                            },
+                        )
+                    with
+                        fail(WalletErr.InsufficientFunds(b)) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.InsufficientFunds(b))
+                        fail(WalletErr.CasConflict(a, b)) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.CasConflict(a, b))
+                        fail(WalletErr.SimulatedRollback) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+                        fail(http.WireDecodeError.InvalidJson(_)) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+                        fail(http.WireDecodeError.MissingField(_)) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+                        fail(http.WireDecodeError.InvalidFormat(_)) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+                        fail(http.WireDecodeError.UnexpectedStatus(_, _)) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+                    end
+                WalletReq.CasUpdateNote(expectedVer, note) then
+                    handle
+                        v = durable.casPut(
+                            "note",
+                            expectedVer,
+                            note,
+                            http.stringJsonCodec().encodeJson,
+                        )
+                        durable.ActorOutcome.Ok(
+                            WalletReply {
+                                balance: readBalance(),
+                                replayed: false,
+                                ephemeralClicks: eph.sessionClicks.get(),
+                                schemaVersion: durable.currentSchemaVersion(),
+                                noteVersion: v.version,
+                                noteText: v.value,
+                                auditRowCount: 0,
+                                broadcastCount: 0,
+                                outboxPending: outbox.pendingCount(),
+                                outboxDeadLetters: outbox.deadLetterCount(),
+                            },
+                        )
+                    with
+                        fail(durable.ConflictError(_, exp, act)) =>
+                            durable.ActorOutcome.DomainErr(WalletErr.CasConflict(exp, act))
+                    end
+                WalletReq.AcceptSocket(sid, tag, att) then
+                    DoSockets.accept(sid, tag, att)
+                    durable.ActorOutcome.Ok(
+                        WalletReply {
+                            balance: readBalance(),
+                            replayed: false,
+                            ephemeralClicks: eph.sessionClicks.get(),
+                            schemaVersion: durable.currentSchemaVersion(),
+                            noteVersion: 0,
+                            noteText: "",
+                            auditRowCount: 0,
+                            broadcastCount: 0,
+                            outboxPending: outbox.pendingCount(),
+                            outboxDeadLetters: outbox.deadLetterCount(),
+                        },
+                    )
+                WalletReq.BroadcastTag(tag, msg) then
+                    sent = DoSockets.broadcast(Some(tag), msg)
+                    durable.ActorOutcome.Ok(
+                        WalletReply {
+                            balance: readBalance(),
+                            replayed: false,
+                            ephemeralClicks: eph.sessionClicks.get(),
+                            schemaVersion: durable.currentSchemaVersion(),
+                            noteVersion: 0,
+                            noteText: "",
+                            auditRowCount: 0,
+                            broadcastCount: sent,
+                            outboxPending: outbox.pendingCount(),
+                            outboxDeadLetters: outbox.deadLetterCount(),
+                        },
+                    )
+                WalletReq.QueryAuditRows then
+                    rows = DoSql.query("SELECT * FROM audit_log", [])
+                    durable.ActorOutcome.Ok(
+                        WalletReply {
+                            balance: readBalance(),
+                            replayed: false,
+                            ephemeralClicks: eph.sessionClicks.get(),
+                            schemaVersion: durable.currentSchemaVersion(),
+                            noteVersion: 0,
+                            noteText: "",
+                            auditRowCount: rows.len(),
+                            broadcastCount: 0,
+                            outboxPending: outbox.pendingCount(),
+                            outboxDeadLetters: outbox.deadLetterCount(),
+                        },
+                    )
+                WalletReq.EnqueuePoisonOutbox(eid) then
+                    durable.transaction do
+                        outbox.enqueue(eid, permanentPoisonTopic, "\"bad\"", DoClock.nowMs())
+                    end
+                    durable.ActorOutcome.Ok(
+                        WalletReply {
+                            balance: readBalance(),
+                            replayed: false,
+                            ephemeralClicks: eph.sessionClicks.get(),
+                            schemaVersion: durable.currentSchemaVersion(),
+                            noteVersion: 0,
+                            noteText: "",
+                            auditRowCount: 0,
+                            broadcastCount: 0,
+                            outboxPending: outbox.pendingCount(),
+                            outboxDeadLetters: outbox.deadLetterCount(),
+                        },
+                    )
+            end
+        end,
+        do |env, _|
+            use handle durable.storageHandler(env), durable.alarmsHandler(env)
+            _ = outbox.flush(
+                do |entry|
+                    if entry.topic == permanentPoisonTopic then
+                        Some("permanent_500")
+                    else if failNextDeliveries.get() > 0 then
+                        failNextDeliveries.set(failNextDeliveries.get() - 1)
+                        Some("transient_timeout")
+                    else
+                        downstreamDelivered.set(
+                            downstreamDelivered.get().push(entry.eventId ++ ":" ++ entry.payloadJson),
+                        )
+                        None
+                    end
+                end,
+            )
+        end,
+    )
+
+    ns = durable.TestNamespace.new(actorSpec)
+
+    -- Helper to unwrap non-faulting calls
+    callOk = do |req|
+        handle
+            ns.call("acct-1", req)
+        with
+            fail(http.TransportError.Unreachable(_)) => durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+            fail(http.TransportError.Timeout(_)) => durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+            fail(http.TransportError.Reset(_)) => durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+            fail(http.TransportError.Evicted(_)) => durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+            fail(http.TransportError.Overloaded(_)) => durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+            fail(http.TransportError.UnknownOutcome(_)) => durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+            fail(http.TransportError.DecodeError(_)) => durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback)
+        end
+    end
+
+    -- 1. Cold start runs sorted MigrationRunner (v1 then v2) and seeds balance=100 + SQL row!
+    match callOk(WalletReq.GetState) with
+        durable.ActorOutcome.Ok(r) then
+            assertEq(r.balance, 100)
+            assertEq(r.schemaVersion, 2)
+            assertEq(r.auditRowCount, 1)
+        _ then assert(false)
+    end
+    assertEq(ns.coldStarts("acct-1"), 1)
+    assert(ns.isResident("acct-1"))
+
+    -- 2. Atomic transaction rollback on Fail: write balance=60 + outbox, then Fail ->
+    --    BOTH balance write AND outbox enqueue roll back atomically!
+    match callOk(WalletReq.Charge(40, http.IdempotencyKey("pay-rollback"), true)) with
+        durable.ActorOutcome.DomainErr(WalletErr.SimulatedRollback) then ()
+        _ then assert(false)
+    end
+    match callOk(WalletReq.GetState) with
+        durable.ActorOutcome.Ok(r) then
+            assertEq(r.balance, 100)
+            assertEq(r.outboxPending, 0)
+        _ then assert(false)
+    end
+
+    -- 3. Versioned<t> optimistic CAS fencing: v0->v1 succeeds, stale v0 fails with ConflictError!
+    match callOk(WalletReq.CasUpdateNote(0, "initial")) with
+        durable.ActorOutcome.Ok(r) then
+            assertEq(r.noteVersion, 1)
+            assertEq(r.noteText, "initial")
+        _ then assert(false)
+    end
+    match callOk(WalletReq.CasUpdateNote(0, "stale-overwrite")) with
+        durable.ActorOutcome.DomainErr(WalletErr.CasConflict(exp, act)) then
+            assertEq(exp, 0)
+            assertEq(act, 1)
+        _ then assert(false)
+    end
+    match callOk(WalletReq.CasUpdateNote(1, "v2-updated")) with
+        durable.ActorOutcome.Ok(r) then
+            assertEq(r.noteVersion, 2)
+            assertEq(r.noteText, "v2-updated")
+        _ then assert(false)
+    end
+
+    -- 4. Ephemeral clicks + hibernated WebSocket attachments before eviction
+    _ = callOk(WalletReq.ClickEphemeral)
+    _ = callOk(WalletReq.ClickEphemeral)
+    _ = callOk(WalletReq.AcceptSocket("ws-1", "room:alpha", "user:ada"))
+    _ = callOk(WalletReq.AcceptSocket("ws-2", "room:beta", "user:grace"))
+    match callOk(WalletReq.GetState) with
+        durable.ActorOutcome.Ok(r) then assertEq(r.ephemeralClicks, 2)
+        _ then assert(false)
+    end
+
+    -- 5. Inject DropReplyAfterCommit -> UnknownOutcome during Charge($40, key="pay-001")!
+    --    Actor COMMITS balance (100 -> 60) + idempotency record + outbox event,
+    --    then drops reply before reaching client!
+    ns.injectNextFault("acct-1", durable.Fault.DropReplyAfterCommit("network split after commit"))
+    gotUnknown = handle
+        _ = ns.call("acct-1", WalletReq.Charge(40, http.IdempotencyKey("pay-001"), false))
+        false
+    with
+        fail(http.TransportError.UnknownOutcome(msg)) => msg.contains("network split")
+        fail(http.TransportError.Timeout(_)) => false
+        fail(http.TransportError.Reset(_)) => false
+        fail(http.TransportError.Evicted(_)) => false
+        fail(http.TransportError.Unreachable(_)) => false
+        fail(http.TransportError.Overloaded(_)) => false
+        fail(http.TransportError.DecodeError(_)) => false
+    end
+    assert(gotUnknown)
+
+    -- 6. Inject Fault.Timeout AND Fault.Evicted, then verify eviction + idempotent replay!
+    ns.injectNextFault("acct-1", durable.Fault.Timeout(750))
+    gotDoTimeout = handle
+        _ = ns.call("acct-1", WalletReq.GetState)
+        0
+    with
+        fail(http.TransportError.Timeout(ms)) => ms
+        fail(http.TransportError.UnknownOutcome(_)) => -1
+        fail(http.TransportError.Reset(_)) => -1
+        fail(http.TransportError.Evicted(_)) => -1
+        fail(http.TransportError.Unreachable(_)) => -1
+        fail(http.TransportError.Overloaded(_)) => -1
+        fail(http.TransportError.DecodeError(_)) => -1
+    end
+    assertEq(gotDoTimeout, 750)
+
+    -- Fault.Evicted destroys ephemeral memory (isResident -> false) and fails with Evicted!
+    ns.injectNextFault("acct-1", durable.Fault.Evicted("isolate evicted"))
+    gotEvicted = handle
+        _ = ns.call("acct-1", WalletReq.GetState)
+        false
+    with
+        fail(http.TransportError.Evicted(m)) => m == "isolate evicted"
+        fail(http.TransportError.Timeout(_)) => false
+        fail(http.TransportError.UnknownOutcome(_)) => false
+        fail(http.TransportError.Reset(_)) => false
+        fail(http.TransportError.Unreachable(_)) => false
+        fail(http.TransportError.Overloaded(_)) => false
+        fail(http.TransportError.DecodeError(_)) => false
+    end
+    assert(gotEvicted)
+    assert(not ns.isResident("acct-1"))
+
+    -- Also verify explicit ns.evict() is idempotent when already evicted
+    ns.evict("acct-1")
+    assert(not ns.isResident("acct-1"))
+
+    -- Client retries the SAME Charge($40, key="pay-001") after eviction:
+    -- Cold wakes (coldStarts == 2), replays cached result (replayed=true, balance=60) WITHOUT double-charging!
+    match callOk(WalletReq.Charge(40, http.IdempotencyKey("pay-001"), false)) with
+        durable.ActorOutcome.Ok(r) then
+            assert(r.replayed)
+            assertEq(r.balance, 60)
+            -- Ephemeral clicks were WIPED by eviction!
+            assertEq(r.ephemeralClicks, 0)
+            -- Schema version & durable SQL survived eviction!
+            assertEq(r.schemaVersion, 2)
+        _ then assert(false)
+    end
+    assertEq(ns.coldStarts("acct-1"), 2)
+    assert(ns.isResident("acct-1"))
+
+    -- Verify SQL rows, CAS note, AND hibernated WebSocket attachments survived eviction!
+    match callOk(WalletReq.GetState) with
+        durable.ActorOutcome.Ok(r) then
+            assertEq(r.auditRowCount, 1)
+            assertEq(r.noteVersion, 2)
+            assertEq(r.noteText, "v2-updated")
+            assertEq(r.outboxPending, 1)
+        _ then assert(false)
+    end
+    assertEq(ns.socketAttachment("acct-1", "ws-1"), Some("user:ada"))
+    assertEq(ns.socketCount("acct-1", Some("room:alpha")), 1)
+    match callOk(WalletReq.BroadcastTag("room:alpha", "wake-sync")) with
+        durable.ActorOutcome.Ok(r) then assertEq(r.broadcastCount, 1)
+        _ then assert(false)
+    end
+    assertEq(ns.socketMessages("acct-1", "ws-1"), ["wake-sync"])
+    assertEq(ns.socketMessages("acct-1", "ws-2"), [])
+
+    -- 7. TransactionalOutbox alarm flush with transient failure, retry backoff, AND DuplicateAlarm!
+    --    First delivery fails transiently -> reschedules alarm for +500ms
+    failNextDeliveries.set(1)
+    fired1 = ns.advanceTimeMs(10)
+    assertEq(fired1, 1)
+    assertEq(downstreamDelivered.get().len(), 0)
+
+    --    Arm DuplicateAlarm (simulating at-least-once alarm delivery!) and advance +500ms:
+    --    onAlarm executes TWICE, yet evt-pay-001 is delivered ONCE (idempotent outbox)!
+    ns.injectNextFault("acct-1", durable.Fault.DuplicateAlarm)
+    fired2 = ns.advanceTimeMs(500)
+    assertEq(fired2, 2)
+    assertEq(ns.alarmFires("acct-1"), 3)
+    assertEq(downstreamDelivered.get(), ["evt-pay-001:40"])
+    match callOk(WalletReq.GetState) with
+        durable.ActorOutcome.Ok(r) then assertEq(r.outboxPending, 0)
+        _ then assert(false)
+    end
+
+    -- 8. Dead-letter cap: permanently failing outbox entry moves to DeadLetter after maxAttempts=3
+    _ = callOk(WalletReq.EnqueuePoisonOutbox("evt-poison"))
+    _ = ns.advanceTimeMs(0)
+    _ = ns.advanceTimeMs(500)
+    _ = ns.advanceTimeMs(500)
+    match callOk(WalletReq.GetState) with
+        durable.ActorOutcome.Ok(r) then
+            assertEq(r.outboxPending, 0)
+            assertEq(r.outboxDeadLetters, 1)
+        _ then assert(false)
+    end
+    -- No further alarms scheduled after dead-lettering
+    assertEq(ns.advanceTimeMs(5000), 0)
+
+    -- 9. Wire-safe DO RPC envelopes & Cloudflare transport error classifier
+    okEnv = durable.wrapRpcOk("42")
+    errEnv = durable.wrapRpcErr("\"locked\"")
+    unwrappedOk = handle
+        durable.unwrapRpcEnvelope(okEnv, http.intJsonCodec().decodeJson, http.stringJsonCodec().decodeJson)
+    with
+        fail(http.TransportError.Unreachable(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Timeout(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Reset(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Evicted(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Overloaded(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.UnknownOutcome(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.DecodeError(_)) => durable.RpcEnvelope.Err("t")
+    end
+    assertEq(unwrappedOk, durable.RpcEnvelope.Ok(42))
+
+    unwrappedErr = handle
+        durable.unwrapRpcEnvelope(errEnv, http.intJsonCodec().decodeJson, http.stringJsonCodec().decodeJson)
+    with
+        fail(http.TransportError.Unreachable(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Timeout(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Reset(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Evicted(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.Overloaded(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.UnknownOutcome(_)) => durable.RpcEnvelope.Err("t")
+        fail(http.TransportError.DecodeError(_)) => durable.RpcEnvelope.Err("t")
+    end
+    assertEq(unwrappedErr, durable.RpcEnvelope.Err("locked"))
+
+    assertEq(
+        durable.classifyCfTransportError("Durable Object code was updated and restarted"),
+        http.TransportError.Evicted("Durable Object code was updated and restarted"),
+    )
+    assertEq(
+        durable.classifyCfTransportError("Network connection lost mid-RPC"),
+        http.TransportError.UnknownOutcome("Network connection lost mid-RPC"),
+    )
+end

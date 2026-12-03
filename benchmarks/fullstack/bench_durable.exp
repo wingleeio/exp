@@ -1,0 +1,52 @@
+-- bench_durable.exp: Workload 3 — Durable Object RPC Envelope Wrap/Unwrap + IdempotencyStore Hit
+import http = "exp/http"
+import durable = "exp/durable"
+
+export fn benchDurableWorkload(iters: Int) -> Int
+    env = durable.DoEnv {
+        actorId: "workspace-bench",
+        kv: Ref.new([:]),
+        txStack: Ref.new([]),
+        nextTxId: Ref.new(0),
+        sqlTables: Ref.new([:]),
+        alarmAtMs: Ref.new(None),
+        sockets: Ref.new([:]),
+        clockMs: Ref.new(1_700_000_000_000),
+    }
+    use handle durable.storageHandler(env)
+
+    store = durable.IdempotencyStore.new()
+    key = http.IdempotencyKey("idem-bench-001")
+    nowMs = 1_700_000_000_000
+    payloadJson = "\{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"slug\":\"edge-billing\"\}"
+    store.record(key, payloadJson, nowMs, 300000)
+
+    rawCodec = http.rawJsonCodec()
+    acc = 0
+    i = 0
+    while i < iters do
+        wrapped = durable.wrapRpcOk(payloadJson)
+        unwrapped = handle
+            durable.unwrapRpcEnvelope(wrapped, rawCodec.decodeJson, rawCodec.decodeJson)
+        with
+            fail(http.TransportError.Unreachable(_)) => durable.RpcEnvelope.Err("")
+            fail(http.TransportError.Timeout(_)) => durable.RpcEnvelope.Err("")
+            fail(http.TransportError.Reset(_)) => durable.RpcEnvelope.Err("")
+            fail(http.TransportError.Evicted(_)) => durable.RpcEnvelope.Err("")
+            fail(http.TransportError.Overloaded(_)) => durable.RpcEnvelope.Err("")
+            fail(http.TransportError.UnknownOutcome(_)) => durable.RpcEnvelope.Err("")
+            fail(http.TransportError.DecodeError(_)) => durable.RpcEnvelope.Err("")
+        end
+        valLen = match unwrapped with
+            durable.RpcEnvelope.Ok(v) then v.len()
+            durable.RpcEnvelope.Err(_) then 0
+        end
+        hitLen = match store.lookup(key, nowMs + 1000) with
+            Some(rec) then rec.responseJson.len()
+            None then 0
+        end
+        acc = acc + valLen + hitLen
+        i = i + 1
+    end
+    acc
+end

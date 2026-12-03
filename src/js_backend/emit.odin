@@ -2,6 +2,7 @@ package js_backend
 
 import "core:math"
 import "core:mem"
+import "core:strconv"
 import "exp:base"
 import "exp:core_ir"
 
@@ -785,6 +786,11 @@ build_exported_name_set :: proc(em: ^Js_Emitter) -> bool {
 			cnt += 1
 		}
 	}
+	for ex in em.mod.exports {
+		if ex.kind == .Func && ex.js_export.class_name != base.INVALID_STR {
+			cnt += 1
+		}
+	}
 	if cnt == 0 {
 		return true
 	}
@@ -806,6 +812,11 @@ build_exported_name_set :: proc(em: ^Js_Emitter) -> bool {
 	for i := 1; i < len(em.mod.globals); i += 1 {
 		if em.global_is_exported[i] && !em.global_needs_wrapper[i] {
 			insert_exported_name(set, em.global_export_name[i])
+		}
+	}
+	for ex in em.mod.exports {
+		if ex.kind == .Func && ex.js_export.class_name != base.INVALID_STR {
+			insert_exported_name(set, ex.js_export.class_name)
 		}
 	}
 	return true
@@ -2286,6 +2297,130 @@ mark_rebound_locals_mutated :: proc(em: ^Js_Emitter) {
 	}
 }
 
+@(private = "package")
+class_desc_fields :: proc(
+	mod: ^core_ir.Core_Module,
+	raw_ty: base.Type_Id,
+) -> ([]core_ir.Core_Type_Field, bool) {
+	real := unwrap_distinct_type(mod, raw_ty)
+	idx := u32(real)
+	if idx == 0 || int(idx) >= len(mod.types_table) {
+		return nil, false
+	}
+	td := mod.types_table[idx]
+	if td.kind == .Record {
+		end := td.fields_start + u32(td.fields_len)
+		if int(end) <= len(mod.fields_table) {
+			return mod.fields_table[td.fields_start:end], true
+		}
+		return nil, false
+	}
+	if td.kind == .Variant && td.ctors_len == 1 && int(td.ctors_start) < len(mod.ctors_table) {
+		c := mod.ctors_table[td.ctors_start]
+		end := c.fields_start + u32(c.fields_len)
+		if c.has_named_fields && int(end) <= len(mod.fields_table) {
+			return mod.fields_table[c.fields_start:end], true
+		}
+	}
+	return nil, false
+}
+
+@(private = "package")
+class_extends_import_alias :: proc(mod: ^core_ir.Core_Module, ex_idx: int) -> (u32, bool) {
+	ex := mod.exports[ex_idx]
+	if ex.kind != .Func || ex.js_export.class_name == base.INVALID_STR ||
+		ex.js_export.extends_module == base.INVALID_STR ||
+		ex.js_export.extends_name == base.INVALID_STR {
+		return 0, false
+	}
+	alias := u32(1)
+	for j := 0; j < ex_idx; j += 1 {
+		prev := mod.exports[j]
+		if prev.kind != .Func || prev.js_export.class_name == base.INVALID_STR ||
+			prev.js_export.extends_module == base.INVALID_STR ||
+			prev.js_export.extends_name == base.INVALID_STR {
+			continue
+		}
+		if prev.js_export.extends_module == ex.js_export.extends_module &&
+			prev.js_export.extends_name == ex.js_export.extends_name {
+			a, _ := class_extends_import_alias(mod, j)
+			return a, false
+		}
+		is_dup := false
+		for k := 0; k < j; k += 1 {
+			pk := mod.exports[k]
+			if pk.kind == .Func && pk.js_export.class_name != base.INVALID_STR &&
+				pk.js_export.extends_module == prev.js_export.extends_module &&
+				pk.js_export.extends_name == prev.js_export.extends_name {
+				is_dup = true
+				break
+			}
+		}
+		if !is_dup {
+			alias += 1
+		}
+	}
+	return alias, true
+}
+
+@(private = "file")
+scan_export_class_needs :: proc(em: ^Js_Emitter, fn: core_ir.Core_Func) {
+	mod := em.mod
+	fields, ok := class_desc_fields(mod, fn.ret_type)
+	if !ok {
+		return
+	}
+	for fld in fields {
+		ftd := mod.types_table[u32(unwrap_distinct_type(mod, fld.type_id))]
+		if ftd.kind != .Fn {
+			continue
+		}
+		fname := get_str_from_mod(mod, fld.name)
+		is_init := fname == "__init"
+		start_p := u32(0) if is_init else u32(1)
+		for pi := start_p; pi < u32(ftd.fn_params_len); pi += 1 {
+			if int(ftd.fn_params_start + pi) < len(mod.extra) {
+				seed_marshal_type(em, base.Type_Id(mod.extra[ftd.fn_params_start + pi]), MARSHAL_IN)
+			}
+		}
+		if is_init {
+			continue
+		}
+		seed_marshal_type(em, ftd.fn_ret, MARSHAL_OUT)
+		switch ftd.fn_abi_mode {
+		case .Pure:
+		case .Fail:
+			em.needs += {.Fail_Sync}
+			em.has_exported_fail_fn = true
+		case .Async:
+			em.needs += {.Async_Rt, .Defect}
+			if em.opts.virtual_clock {
+				em.needs += {.Vclock_Rt}
+			}
+		case .Async_Fail:
+			em.needs += {.Async_Rt, .Defect}
+			em.has_exported_fail_fn = true
+			if em.opts.virtual_clock {
+				em.needs += {.Vclock_Rt}
+			}
+		case .Cps:
+			em.needs += {.Cps_Rt}
+			if .Fail in ftd.fn_effects {
+				em.needs += {.Fail_Sync}
+				em.has_exported_fail_fn = true
+			}
+		case .Async_Cps:
+			em.needs += {.Async_Rt, .Async_Cps_Rt, .Defect}
+			if .Fail in ftd.fn_effects {
+				em.has_exported_fail_fn = true
+			}
+			if em.opts.virtual_clock {
+				em.needs += {.Vclock_Rt}
+			}
+		}
+	}
+}
+
 @(private = "file")
 scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 	mark_rebound_locals_mutated(em)
@@ -2296,6 +2431,13 @@ scan_exports_and_abi :: proc(em: ^Js_Emitter) {
 			idx := u32(ex.func_id)
 			if idx > 0 && int(idx) < len(mod.funcs) {
 				fn := mod.funcs[idx]
+				has_cls := ex.js_export.class_name != base.INVALID_STR
+				if has_cls {
+					scan_export_class_needs(em, fn)
+				}
+				if has_cls && ex.name == ex.js_export.class_name {
+					continue
+				}
 				em.fn_is_exported[idx] = true
 				em.fn_export_name[idx] = ex.name
 				wrap := func_needs_export_wrapper(em, fn)
@@ -2767,6 +2909,301 @@ emit_extern_imports :: proc(em: ^Js_Emitter) -> bool {
 			return false
 		}
 	}
+	for ex, ei in mod.exports {
+		alias, is_first := class_extends_import_alias(mod, ei)
+		if !is_first {
+			continue
+		}
+		ename := get_str_from_mod(mod, ex.js_export.extends_name)
+		emod := get_str_from_mod(mod, ex.js_export.extends_module)
+		if !js_str(em, "import { ") || !js_str(em, ename) || !js_str(em, " as $__ext_cls_") ||
+			!js_u64(em, u64(alias)) || !js_str(em, " } from ") || !js_quoted_str(em, emod) ||
+			!js_str(em, ";\n") {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+emit_class_args_slice :: proc(
+	em: ^Js_Emitter,
+	ftd: core_ir.Core_Type_Desc,
+	start_param: u32,
+	has_prev: bool,
+) -> bool {
+	mod := em.mod
+	if u32(ftd.fn_params_len) <= start_param {
+		return true
+	}
+	any_marshal := false
+	for pi := start_param; pi < u32(ftd.fn_params_len); pi += 1 {
+		if int(ftd.fn_params_start + pi) < len(mod.extra) &&
+			em_type_needs_marshal(em, base.Type_Id(mod.extra[ftd.fn_params_start + pi])) {
+			any_marshal = true
+			break
+		}
+	}
+	if !any_marshal {
+		return (!has_prev || js_str(em, ", ")) && js_str(em, "...args")
+	}
+	arg_buf: [32]u8
+	for pi := start_param; pi < u32(ftd.fn_params_len); pi += 1 {
+		if (has_prev || pi > start_param) && !js_str(em, ", ") {
+			return false
+		}
+		arg_idx := pi - start_param
+		num_s := strconv.write_uint(arg_buf[5:], u64(arg_idx), 10)
+		copy(arg_buf[:5], "args[")
+		arg_buf[5 + len(num_s)] = ']'
+		arg_expr := string(arg_buf[:5 + len(num_s) + 1])
+		bv := Bound_Val{kind = .Var_Name, var_name = arg_expr}
+		p_ty := base.Type_Id(mod.extra[ftd.fn_params_start + pi])
+		if em_type_needs_marshal(em, p_ty) {
+			if !emit_marshal_call_expr(em, p_ty, true, bv) {
+				return false
+			}
+		} else if !js_str(em, arg_expr) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+emit_class_method_return :: proc(em: ^Js_Emitter, ftd: core_ir.Core_Type_Desc) -> bool {
+	rbv := Bound_Val{kind = .Var_Name, var_name = "$r"}
+	if ftd.fn_abi_mode == .Fail || (ftd.fn_abi_mode == .Cps && .Fail in ftd.fn_effects) {
+		err_e := "$mErr($k, $e)" if em.has_fail_err_marshal else "$e"
+		return js_str(em, "    if ($r === $FAIL) { const $k = $err.k, $e = $err.v; ") &&
+			js_str(em, "$err.k = 0; $err.v = undefined; return { $ok: false, error: ") &&
+			js_str(em, err_e) && js_str(em, " }; }\n    return { $ok: true, value: ") &&
+			emit_marshal_call_expr(em, ftd.fn_ret, false, rbv) && js_str(em, " };\n  }\n")
+	}
+	if ftd.fn_abi_mode == .Async_Fail ||
+		(ftd.fn_abi_mode == .Async_Cps && .Fail in ftd.fn_effects) {
+		err_e := "$mErr($fiber.errK, $fiber.errV)" if em.has_fail_err_marshal else "$fiber.errV"
+		return js_str(em, "    if ($r === $FAIL) { if ($fiber.errK === $CANCEL) ") &&
+			js_str(em, "$defect(\"Panic\", \"cancelled\"); return { $ok: false, error: ") &&
+			js_str(em, err_e) && js_str(em, " }; }\n    return { $ok: true, value: ") &&
+			emit_marshal_call_expr(em, ftd.fn_ret, false, rbv) && js_str(em, " };\n  }\n")
+	}
+	if ftd.fn_abi_mode == .Async || ftd.fn_abi_mode == .Async_Cps {
+		if !js_str(em, "    if ($r === $FAIL) $defect(\"Panic\", \"cancelled\");\n") {
+			return false
+		}
+	}
+	ret_k := em.mod.types_table[u32(unwrap_distinct_type(em.mod, ftd.fn_ret))].kind
+	if ret_k == .Unit {
+		return js_str(em, "  }\n")
+	}
+	return js_str(em, "    return ") &&
+		emit_marshal_call_expr(em, ftd.fn_ret, false, rbv) && js_str(em, ";\n  }\n")
+}
+
+@(private = "file")
+emit_class_method :: proc(
+	em: ^Js_Emitter,
+	cls_name: string,
+	mname: string,
+	ftd: core_ir.Core_Type_Desc,
+) -> bool {
+	is_as := ftd.fn_abi_mode == .Async || ftd.fn_abi_mode == .Async_Fail ||
+		ftd.fn_abi_mode == .Async_Cps
+	is_cps := ftd.fn_abi_mode == .Cps || ftd.fn_abi_mode == .Async_Cps
+	if !js_str(em, "  ") || (is_as && !js_str(em, "async ")) || !js_str(em, mname) ||
+		!js_str(em, "(...args) {\n") {
+		return false
+	}
+	if is_as {
+		clk := "$makeVClock()" if em.opts.virtual_clock else "null"
+		if !js_str(em, "    const $fiber = $rootFiber(") || !js_str(em, clk) ||
+			!js_str(em, ");\n") {
+			return false
+		}
+	}
+	if !js_str(em, "    const $r = ") || (is_as && !js_str(em, "await ")) {
+		return false
+	}
+	if ftd.fn_abi_mode == .Cps && !js_str(em, "$run(() => ") {
+		return false
+	}
+	if ftd.fn_abi_mode == .Async_Cps && !js_str(em, "$runAsync($fiber, () => ") {
+		return false
+	}
+	if !js_str(em, "$__cls_desc_") || !js_str(em, cls_name) ||
+		!emit_extern_prop_access(em, mname) || !js_byte(em, '(') {
+		return false
+	}
+	has_prev := false
+	if is_as {
+		if !js_str(em, "$fiber") {
+			return false
+		}
+		has_prev = true
+	}
+	if ftd.fn_params_len >= 1 {
+		if has_prev && !js_str(em, ", ") {
+			return false
+		}
+		if !js_str(em, "this.__exp_state") {
+			return false
+		}
+		has_prev = true
+		if !emit_class_args_slice(em, ftd, 1, has_prev) {
+			return false
+		}
+	}
+	if is_cps {
+		if has_prev && !js_str(em, ", ") {
+			return false
+		}
+		if !js_str(em, "($v) => $v, null, 0)") {
+			return false
+		}
+	}
+	if !js_str(em, ");\n") {
+		return false
+	}
+	return emit_class_method_return(em, ftd)
+}
+
+@(private = "file")
+emit_class_header_and_ctor :: proc(
+	em: ^Js_Emitter,
+	ex_idx: int,
+	cls_name: string,
+	fn: core_ir.Core_Func,
+	fields: []core_ir.Core_Type_Field,
+) -> bool {
+	mod := em.mod
+	ex := mod.exports[ex_idx]
+	if !js_str(em, "const $__cls_desc_") || !js_str(em, cls_name) || !js_str(em, " = ") ||
+		!js_fn_name(em, fn.id) || !js_str(em, "();\nexport class ") || !js_str(em, cls_name) {
+		return false
+	}
+	has_ext := ex.js_export.extends_name != base.INVALID_STR
+	if has_ext {
+		if ex.js_export.extends_module != base.INVALID_STR {
+			alias, _ := class_extends_import_alias(mod, ex_idx)
+			if !js_str(em, " extends $__ext_cls_") || !js_u64(em, u64(alias)) {
+				return false
+			}
+		} else {
+			ename := get_str_from_mod(mod, ex.js_export.extends_name)
+			if !js_str(em, " extends ") || !js_str(em, ename) {
+				return false
+			}
+		}
+	}
+	if !js_str(em, " {\n  constructor(...args) {\n") {
+		return false
+	}
+	if has_ext && !js_str(em, "    super(...args);\n") {
+		return false
+	}
+	init_ftd := core_ir.Core_Type_Desc{}
+	has_init := false
+	for fld in fields {
+		if get_str_from_mod(mod, fld.name) == "__init" {
+			init_ftd = mod.types_table[u32(unwrap_distinct_type(mod, fld.type_id))]
+			has_init = init_ftd.kind == .Fn
+			break
+		}
+	}
+	if !js_str(em, "    this.__exp_state = $__cls_desc_") || !js_str(em, cls_name) ||
+		!js_str(em, ".__init ? $__cls_desc_") || !js_str(em, cls_name) || !js_str(em, ".__init(") {
+		return false
+	}
+	if has_init {
+		if !emit_class_args_slice(em, init_ftd, 0, false) {
+			return false
+		}
+	} else if !js_str(em, "...args") {
+		return false
+	}
+	return js_str(em, ") : args;\n  }\n")
+}
+
+@(private = "file")
+emit_single_exported_class :: proc(em: ^Js_Emitter, ex_idx: int) -> bool {
+	mod := em.mod
+	ex := mod.exports[ex_idx]
+	cls_name := get_str_from_mod(mod, ex.js_export.class_name)
+	fn := mod.funcs[u32(ex.func_id)]
+	fields, ok := class_desc_fields(mod, fn.ret_type)
+	if !ok {
+		return true
+	}
+	if !emit_class_header_and_ctor(em, ex_idx, cls_name, fn, fields) {
+		return false
+	}
+	for fld in fields {
+		mname := get_str_from_mod(mod, fld.name)
+		if mname == "__init" {
+			continue
+		}
+		ftd := mod.types_table[u32(unwrap_distinct_type(mod, fld.type_id))]
+		if ftd.kind != .Fn {
+			continue
+		}
+		if !emit_class_method(em, cls_name, mname, ftd) {
+			return false
+		}
+	}
+	return js_str(em, "}\n")
+}
+
+@(private = "file")
+emit_js_export_directives :: proc(em: ^Js_Emitter) -> bool {
+	mod := em.mod
+	for ex, ei in mod.exports {
+		if ex.kind == .Func && ex.js_export.class_name != base.INVALID_STR {
+			if !emit_single_exported_class(em, ei) {
+				return false
+			}
+		}
+	}
+	for ex in mod.exports {
+		if !ex.js_export.export_default {
+			continue
+		}
+		if !js_str(em, "export default ") {
+			return false
+		}
+		switch ex.kind {
+		case .Func:
+			idx := u32(ex.func_id)
+			if ex.js_export.class_name != base.INVALID_STR {
+				if !js_str(em, get_str_from_mod(mod, ex.js_export.class_name)) {
+					return false
+				}
+			} else if int(idx) < len(em.fn_needs_wrapper) &&
+				(em.fn_needs_wrapper[idx] || em.fn_direct_ident[idx]) {
+				if !js_str(em, get_str_from_mod(mod, ex.name)) {
+					return false
+				}
+			} else if !js_fn_name(em, ex.func_id) {
+				return false
+			}
+		case .Global:
+			idx := u32(ex.global_id)
+			if int(idx) < len(em.global_needs_wrapper) && em.global_needs_wrapper[idx] {
+				if !js_str(em, get_str_from_mod(mod, ex.name)) {
+					return false
+				}
+			} else if !js_global_name(em, ex.global_id) {
+				return false
+			}
+		case .Type:
+			if !js_str(em, get_str_from_mod(mod, ex.name)) {
+				return false
+			}
+		}
+		if !js_str(em, ";\n") {
+			return false
+		}
+	}
 	return true
 }
 
@@ -2830,7 +3267,7 @@ emit_js_module_ex :: proc(
 		return Emit_Result{ok = false, error = em.err}
 	}
 	if !emit_marshal_helpers(&em) || !emit_hoisted_module_consts(&em) || !emit_all_globals(&em) ||
-		!emit_all_funcs(&em) || !emit_tests_manifest(&em) {
+		!emit_all_funcs(&em) || !emit_js_export_directives(&em) || !emit_tests_manifest(&em) {
 		err := em.err if em.err != .None else .Output_Capacity_Exceeded
 		return Emit_Result{ok = false, error = err}
 	}

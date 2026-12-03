@@ -1,0 +1,679 @@
+-- exp/ui/kit/accordion: 100% portable Accordion primitive with lexical AccordionScope,
+-- Single & Multiple modes, collapsible flag, RovingFocus Up/Down/Home/End across headers,
+-- aria-expanded/aria-controls/aria-labelledby, per-item PresenceMachine lifecycle,
+-- keepMounted & hiddenUntilFound support, and AgentBridge actions ("toggle", "expand", "collapse").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import bo = "../behaviors/overlay"
+import kit = "./common"
+
+export enum AccordionMode
+    Single
+    Multiple
+end
+
+export struct AccordionItemEntry
+    value: String
+    triggerId: String
+    contentId: String
+    disabled: Bool
+end
+
+export type AccordionConfig = {
+    id: String = ""
+    mode: AccordionMode = AccordionMode.Single
+    collapsible: Bool = true
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    keepMounted: Bool = false
+    hiddenUntilFound: Bool = false
+    loop: Bool = true
+    disabled: Bool = false
+    label: String = ""
+}
+
+export struct AccordionController
+    id: String
+    mode: AccordionMode
+    collapsible: Bool
+    keepMounted: Bool
+    hiddenUntilFound: Bool
+    valueState: kit.ControlledList<String>
+    disabled: ui.Signal<Bool>
+    roving: bf.RovingFocus
+    mut entries: List<AccordionItemEntry>
+    mut presences: Map<String, bo.PresenceMachine>
+    mut label: String
+end
+
+fn hasAccVal(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then
+            return true
+        end
+    end
+    false
+end
+
+fn dropAccVal(xs: List<String>, needle: String) -> List<String>
+    out: List<String> = []
+    for x in xs do
+        if x != needle then
+            out = out.push(x)
+        end
+    end
+    out
+end
+
+fn findAccEntry(entries: List<AccordionItemEntry>, val: String) -> Option<AccordionItemEntry>
+    for e in entries do
+        if e.value == val then
+            return Some(e)
+        end
+    end
+    None
+end
+
+fn accToRoving(entries: List<AccordionItemEntry>) -> List<bf.RovingItem>
+    out: List<bf.RovingItem> = []
+    for e in entries do
+        out = out.push(bf.rovingItem(e.triggerId, e.disabled))
+    end
+    out
+end
+
+fn ensureItemPresence(ctrl: AccordionController, val: String) -> bo.PresenceMachine
+    match ctrl.presences.get(val) with
+        Some(p) then p
+        None then
+            isOpen = hasAccVal(ctrl.valueState.peek(), val)
+            stayMounted = ctrl.keepMounted or ctrl.hiddenUntilFound
+            p = bo.createPresence("{ctrl.id}-content-{val}", isOpen, stayMounted)
+            ctrl.presences = ctrl.presences.set(val, p)
+            p
+    end
+end
+
+export fn accordionController(cfg: AccordionConfig) -> AccordionController
+    aid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("accordion") end
+    initVals = match cfg.mode with
+        AccordionMode.Single then
+            match cfg.defaultValue.get(0) with
+                Some(v) then [v]
+                None then []
+            end
+        AccordionMode.Multiple then cfg.defaultValue
+    end
+    valSt = kit.controlledList(
+        initVals,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    rf = bf.createRovingFocus(bt.Orientation.Vertical, bt.Direction.Ltr, cfg.loop, [])
+    AccordionController {
+        id: aid,
+        mode: cfg.mode,
+        collapsible: cfg.collapsible,
+        keepMounted: cfg.keepMounted,
+        hiddenUntilFound: cfg.hiddenUntilFound,
+        valueState: valSt,
+        disabled: ui.signal(cfg.disabled),
+        roving: rf,
+        entries: [],
+        presences: [:],
+        label: cfg.label,
+    }
+end
+
+export fn AccordionController.values(self) -> List<String>
+    self.valueState.get()
+end
+
+export fn AccordionController.isExpanded(self, val: String) -> Bool
+    hasAccVal(self.valueState.get(), val)
+end
+
+export fn AccordionController.itemPresence(self, val: String) -> bo.PresenceMachine
+    ensureItemPresence(self, val)
+end
+
+export fn AccordionController.isItemMounted(self, val: String) -> Bool
+    p = ensureItemPresence(self, val)
+    p.isMounted() or self.isExpanded(val)
+end
+
+export fn AccordionController.registerItem(self, val: String, disabled: Bool)
+    effDis = disabled or self.disabled.peek()
+    entry = AccordionItemEntry {
+        value: val,
+        triggerId: "{self.id}-trigger-{val}",
+        contentId: "{self.id}-content-{val}",
+        disabled: effDis,
+    }
+    next: List<AccordionItemEntry> = []
+    found = false
+    for ex in self.entries do
+        if ex.value == val then
+            next = next.push(entry)
+            found = true
+        else
+            next = next.push(ex)
+        end
+    end
+    if not found then
+        next = next.push(entry)
+    end
+    self.entries = next
+    self.roving.setItems(accToRoving(next))
+    _ = ensureItemPresence(self, val)
+end
+
+fn syncAccPresences(
+    ctrl: AccordionController,
+    prevVals: List<String>,
+    nextVals: List<String>,
+) ! {OverlayHost, TimerHost}
+    for v in prevVals do
+        if not hasAccVal(nextVals, v) then
+            p = ensureItemPresence(ctrl, v)
+            p.setOpen(false)
+        end
+    end
+    for v in nextVals do
+        if not hasAccVal(prevVals, v) then
+            p = ensureItemPresence(ctrl, v)
+            p.setOpen(true)
+        end
+    end
+end
+
+export fn AccordionController.expand(
+    self,
+    val: String,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    match findAccEntry(self.entries, val) with
+        Some(e) then
+            if e.disabled then
+                return false
+            end
+        None then return false
+    end
+    cur = self.valueState.peek()
+    if hasAccVal(cur, val) then
+        return true
+    end
+    next = match self.mode with
+        AccordionMode.Single then [val]
+        AccordionMode.Multiple then cur.push(val)
+    end
+    if not self.valueState.request(next, "expand", source) then
+        return false
+    end
+    syncAccPresences(self, cur, self.valueState.peek())
+    kit.notifyAgentEvent(self.id, "expand", val)
+    true
+end
+
+export fn AccordionController.collapse(
+    self,
+    val: String,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    match findAccEntry(self.entries, val) with
+        Some(e) then
+            if e.disabled then
+                return false
+            end
+        None then return false
+    end
+    cur = self.valueState.peek()
+    if not hasAccVal(cur, val) then
+        return true
+    end
+    if self.mode == AccordionMode.Single and not self.collapsible then
+        return false
+    end
+    next = dropAccVal(cur, val)
+    if not self.valueState.request(next, "collapse", source) then
+        return false
+    end
+    syncAccPresences(self, cur, self.valueState.peek())
+    kit.notifyAgentEvent(self.id, "collapse", val)
+    true
+end
+
+export fn AccordionController.toggle(
+    self,
+    val: String,
+    source: bt.InputSource,
+) -> Bool ! {OverlayHost, TimerHost}
+    if hasAccVal(self.valueState.peek(), val) then
+        self.collapse(val, source)
+    else
+        self.expand(val, source)
+    end
+end
+
+export fn AccordionController.handleTriggerKeyDown(
+    self,
+    val: String,
+    ev: bt.KeyEvent,
+) -> Bool ! {FocusHost, OverlayHost, TimerHost}
+    if self.disabled.peek() then
+        return false
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == "Enter" or ev.key == " " then
+        toggled = self.toggle(val, bt.InputSource.Keyboard)
+        if toggled then
+            ev.preventDefault()
+        end
+        return toggled
+    end
+    self.roving.handleKeyAndFocus(ev).isSome()
+end
+
+-- ============================================================================
+-- Lexical AccordionScope, Item Context Stack & AgentBridge
+-- ============================================================================
+
+export effect AccordionScope
+    controller() -> AccordionController
+end
+
+handler AccordionScopeHandler(ctrl: AccordionController): AccordionScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: AccordionController) -> Handler<AccordionScope>
+    AccordionScopeHandler(ctrl)
+end
+
+struct AccordionItemCtx
+    value: String
+    disabled: Bool
+end
+
+struct AccordionItemStackState
+    mut stack: List<AccordionItemCtx>
+end
+
+accItemStack = AccordionItemStackState { stack: [] }
+
+fn currentAccItem() -> Option<AccordionItemCtx>
+    n = accItemStack.stack.len()
+    if n == 0 then None else accItemStack.stack.get(n - 1) end
+end
+
+fn pushAccItem(ctx: AccordionItemCtx)
+    accItemStack.stack = accItemStack.stack.push(ctx)
+end
+
+fn popAccItem()
+    n = accItemStack.stack.len()
+    if n > 0 then
+        accItemStack.stack = accItemStack.stack.slice(0, n - 1)
+    end
+end
+
+fn toggleAccWithHosts(ctrl: AccordionController, val: String, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.toggle(val, source)
+end
+
+fn expandAccWithHosts(ctrl: AccordionController, val: String, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.expand(val, source)
+end
+
+fn collapseAccWithHosts(ctrl: AccordionController, val: String, source: bt.InputSource) -> Bool
+    use handle
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.collapse(val, source)
+end
+
+fn handleAccKeyWithHosts(ctrl: AccordionController, val: String, ev: bt.KeyEvent) -> Bool
+    use handle
+        kit.activeFocusHost()
+        kit.activeOverlayHost()
+        kit.activeTimerHost()
+    end
+    ctrl.handleTriggerKeyDown(val, ev)
+end
+
+fn performAccordionAction(ctrl: AccordionController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("accordion is disabled")
+    end
+    target = match req.args.get(0) with
+        Some(s) then s
+        None then return kit.agentError("{req.action} requires item value")
+    end
+    if req.action == "toggle" then
+        if not toggleAccWithHosts(ctrl, target, req.source) then
+            return kit.agentError("unable to toggle item: {target}")
+        end
+        return kit.agentOk(ctrl.valueState.peek().join(","))
+    end
+    if req.action == "expand" then
+        if not expandAccWithHosts(ctrl, target, req.source) then
+            return kit.agentError("unable to expand item: {target}")
+        end
+        return kit.agentOk(ctrl.valueState.peek().join(","))
+    end
+    if req.action == "collapse" then
+        if not collapseAccWithHosts(ctrl, target, req.source) then
+            return kit.agentError("unable to collapse item: {target}")
+        end
+        return kit.agentOk(ctrl.valueState.peek().join(","))
+    end
+    kit.agentError("unknown accordion action: {req.action}")
+end
+
+fn registerAccordionAgent(ctrl: AccordionController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "accordion",
+        label: ctrl.label,
+        role: "region",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            modeStr = match ctrl.mode with
+                AccordionMode.Single then "single"
+                AccordionMode.Multiple then "multiple"
+            end
+            [
+                "value": ctrl.valueState.peek().join(","),
+                "mode": modeStr,
+                "collapsible": if ctrl.collapsible then "true" else "false" end,
+                "itemCount": "{ctrl.entries.len()}",
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "toggle", description: "Toggle an accordion item", paramNames: ["value"] },
+            kit.ActionSpec { name: "expand", description: "Expand an accordion item", paramNames: ["value"] },
+            kit.ActionSpec { name: "collapse", description: "Collapse an accordion item", paramNames: ["value"] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performAccordionAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Accordion Parts: Root, Item, Header, Trigger, Content
+-- ============================================================================
+
+export type AccordionRootProps<c> = {
+    id: String = ""
+    controller: Option<AccordionController> = None
+    mode: AccordionMode = AccordionMode.Single
+    collapsible: Bool = true
+    defaultValue: List<String> = []
+    value: Option<ui.Signal<List<String>>> = None
+    controlledValue: Option<() -> List<String>> = None
+    onValueChange: Option<(List<String>, bt.ChangeDetails<String>) -> Unit> = None
+    keepMounted: Bool = false
+    hiddenUntilFound: Bool = false
+    loop: Bool = true
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<AccordionScope>) -> c ! e
+}
+
+export fn Root<c>(props: AccordionRootProps<c>) -> c ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then
+            if props.ariaLabel.len() > 0 then
+                existing.label = props.ariaLabel
+            end
+            existing
+        None then
+            accordionController {
+                id: props.id,
+                mode: props.mode,
+                collapsible: props.collapsible,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                keepMounted: props.keepMounted,
+                hiddenUntilFound: props.hiddenUntilFound,
+                loop: props.loop,
+                disabled: props.disabled,
+                label: props.ariaLabel,
+            }
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "accordion-root",
+        id: ctrl.id,
+        className: props.class,
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        orientation: "vertical",
+        testId: props.testId,
+    }
+    scopeH = AccordionScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerAccordionAgent(ctrl)
+    res
+end
+
+export type AccordionItemProps<c> = {
+    value: String
+    disabled: Bool = false
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Item<c>(props: AccordionItemProps<c>) -> c ! {Ui, AccordionScope | e}
+    ctrl = AccordionScope.controller()
+    ctrl.registerItem(props.value, props.disabled)
+    pushAccItem(AccordionItemCtx { value: props.value, disabled: props.disabled })
+    defer do
+        popAccItem()
+    end
+    isExp = ctrl.isExpanded(props.value)
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "accordion-item",
+        id: "{ctrl.id}-item-{props.value}",
+        className: props.class,
+        open: isExp,
+        disabled: props.disabled or ctrl.disabled.get(),
+        testId: props.testId,
+        extraAttrs: [("data-value", props.value)],
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type AccordionHeaderProps<c> = {
+    level: Int = 3
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Header<c>(props: AccordionHeaderProps<c>) -> c ! {Ui, AccordionScope | e}
+    _ = AccordionScope.controller()
+    tagName = if props.level == 1 then
+        "h1"
+    else if props.level == 2 then
+        "h2"
+    else if props.level == 4 then
+        "h4"
+    else if props.level == 5 then
+        "h5"
+    else if props.level == 6 then
+        "h6"
+    else
+        "h3"
+    end
+    attrs = kit.PartAttrs {
+        tag: tagName,
+        slot: "accordion-header",
+        className: props.class,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type AccordionTriggerProps<c> = {
+    value: String = ""
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: AccordionTriggerProps<c>) -> c ! {Ui, AccordionScope | e}
+    ctrl = AccordionScope.controller()
+    itemCtx = currentAccItem()
+    val = if props.value.len() > 0 then
+        props.value
+    else
+        match itemCtx with
+            Some(c) then c.value
+            None then ""
+        end
+    end
+    itemDis = props.disabled or match itemCtx with
+        Some(c) then c.disabled
+        None then false
+    end
+    trigId = "{ctrl.id}-trigger-{val}"
+    cid = "{ctrl.id}-content-{val}"
+
+    buildAttrs = do
+        isExp = ctrl.isExpanded(val)
+        lockedOpen = isExp and ctrl.mode == AccordionMode.Single and not ctrl.collapsible
+        hardDis = itemDis or ctrl.disabled.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "accordion-trigger",
+            id: trigId,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaControls: cid,
+            ariaExpanded: Some(isExp),
+            ariaDisabled: hardDis or lockedOpen,
+            tabIndex: Some(0),
+            open: isExp,
+            disabled: hardDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button"), ("data-value", val)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not itemDis and not ctrl.disabled.peek() then
+                _ = ctrl.roving.setActive(trigId)
+                _ = toggleAccWithHosts(ctrl, val, bt.InputSource.Mouse)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if itemDis then
+                false
+            else
+                handleAccKeyWithHosts(ctrl, val, ev)
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: true,
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type AccordionContentProps<c> = {
+    value: String = ""
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Content<c>(props: AccordionContentProps<c>) ! {Ui, AccordionScope | e}
+    ctrl = AccordionScope.controller()
+    val = if props.value.len() > 0 then
+        props.value
+    else
+        match currentAccItem() with
+            Some(c) then c.value
+            None then ""
+        end
+    end
+    pres = ctrl.itemPresence(val)
+    if not ctrl.isItemMounted(val) then
+        return ()
+    end
+    trigId = "{ctrl.id}-trigger-{val}"
+    cid = "{ctrl.id}-content-{val}"
+
+    buildAttrs = do
+        isExp = ctrl.isExpanded(val)
+        extra: List<(String, String)> = [("data-value", val)]
+        useHidden = false
+        if not isExp and ctrl.hiddenUntilFound then
+            extra = extra.push(("hidden", "until-found"))
+        else if not isExp and ctrl.keepMounted then
+            useHidden = true
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "accordion-content",
+            id: cid,
+            className: props.class,
+            role: "region",
+            ariaLabelledBy: trigId,
+            open: isExp,
+            startingStyle: pres.isStartingStyle(),
+            endingStyle: pres.isEndingStyle(),
+            hidden: useHidden,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: ctrl.id,
+    }
+    _ = kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end

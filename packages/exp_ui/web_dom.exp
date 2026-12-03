@@ -1,8 +1,12 @@
 -- exp/ui/web_dom: Zero-reactive-overhead Web DOM runtime for macro-specialized EXP UI components.
 -- Deliberately imports ZERO reactive runtime so non-escaping components (e.g. Counter) emit 0 B of signals.
 
+import col = "web/collections"
+import cssom = "web/cssom"
 import dom = "web/dom"
+import ev = "web/events"
 import html = "web/html"
+import sched = "web/scheduling"
 
 #extern(js, identity: true, raw: true)
 export fn asEl(n: dom.Node) -> dom.Element
@@ -201,4 +205,458 @@ export fn mount(parent: dom.Element, body: () -> Unit ! e) -> MountHandle ! e
         None then noopDispose
     end
     MountHandle { root: ms.lastNode, disposeFn: d }
+end
+
+-- ============================================================================
+-- Native Web Platform Behavior Helpers (Popover API, Focus, Inert, Geometry,
+-- VisualViewport, Animations, MatchMedia, CSS vars, ARIA/data-*, Timers, rAF).
+-- 100% stateless & tree-shakable: 0 B cost when unused!
+-- ============================================================================
+
+#extern(js, get: "showPopover", raw: true, null_none: true)
+fn rawShowPopoverProp(el: dom.Element) -> Option<col.JsAny>
+end
+
+#extern(js, method: "showPopover", raw: true)
+fn rawShowPopover(el: dom.Element)
+end
+
+#extern(js, method: "hidePopover", raw: true)
+fn rawHidePopover(el: dom.Element)
+end
+
+#extern(js, method: "matches", raw: true)
+fn rawMatches(el: dom.Element, sel: String) -> Bool
+end
+
+export fn hasPopoverApi(el: dom.Element) -> Bool
+    rawShowPopoverProp(el).isSome()
+end
+
+export fn setPopoverAttr(el: dom.Element, mode: String)
+    setAttr(el, "popover", mode)
+end
+
+export fn showPopover(el: dom.Element) -> Bool
+    if not hasPopoverApi(el) then
+        return false
+    end
+    if not rawMatches(el, ":popover-open") then
+        rawShowPopover(el)
+    end
+    true
+end
+
+export fn hidePopover(el: dom.Element) -> Bool
+    if not hasPopoverApi(el) then
+        return false
+    end
+    if rawMatches(el, ":popover-open") then
+        rawHidePopover(el)
+    end
+    true
+end
+
+-- Focus, Inert, and Query helpers
+#extern(js, method: "getElementById", raw: true, null_none: true)
+fn rawGetById(doc: dom.Document, id: String) -> Option<dom.Element>
+end
+
+#extern(js, method: "querySelector", raw: true, null_none: true)
+fn rawQuerySelector(root: dom.Node, sel: String) -> Option<dom.Element>
+end
+
+#extern(js, method: "querySelectorAll", raw: true)
+fn rawQuerySelectorAll(root: dom.Node, sel: String) -> dom.NodeList
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+export fn nodeListLen(nl: dom.NodeList) -> Int
+end
+
+#extern(js, index_get: true, raw: true, null_none: true)
+export fn nodeListAt(nl: dom.NodeList, idx: Int) -> Option<dom.Element>
+end
+
+#extern(js, method: "focus", raw: true)
+export fn focusEl(el: dom.Element)
+end
+
+#extern(js, method: "blur", raw: true)
+export fn blurEl(el: dom.Element)
+end
+
+#extern(js, get: "activeElement", raw: true, null_none: true)
+fn rawActiveElement(doc: dom.Document) -> Option<dom.Element>
+end
+
+#extern(js, get: "id", raw: true)
+export fn elementId(el: dom.Element) -> String
+end
+
+#extern(js, set: "inert", raw: true)
+export fn setInert(el: dom.Element, v: Bool)
+end
+
+#extern(js, get: "inert", raw: true)
+export fn getInert(el: dom.Element) -> Bool
+end
+
+#extern(js, get: "hidden", raw: true)
+fn rawElHidden(el: dom.Element) -> Bool
+end
+
+#extern(js, get: "children", raw: true)
+fn rawChildren(el: dom.Element) -> dom.HTMLCollection
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+fn rawHtmlColLen(c: dom.HTMLCollection) -> Int
+end
+
+#extern(js, index_get: true, raw: true, null_none: true)
+fn rawHtmlColAt(c: dom.HTMLCollection, idx: Int) -> Option<dom.Element>
+end
+
+export fn getElementById(id: String) -> Option<dom.Element>
+    rawGetById(dom.document(), id)
+end
+
+export fn querySelector(root: dom.Node, sel: String) -> Option<dom.Element>
+    rawQuerySelector(root, sel)
+end
+
+export fn querySelectorAll(root: dom.Node, sel: String) -> dom.NodeList
+    rawQuerySelectorAll(root, sel)
+end
+
+export fn activeElement() -> Option<dom.Element>
+    rawActiveElement(dom.document())
+end
+
+export fn childElements(parent: dom.Element) -> List<dom.Element>
+    kids = rawChildren(parent)
+    n = rawHtmlColLen(kids)
+    out: List<dom.Element> = []
+    for i in 0..n do
+        match rawHtmlColAt(kids, i) with
+            Some(ch) then out = out.push(ch)
+            None then ()
+        end
+    end
+    out
+end
+
+export fn queryFocusable(scopeEl: dom.Element) -> List<dom.Element>
+    sel = "a[href],area[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"]),[contenteditable=\"true\"]"
+    nl = rawQuerySelectorAll(scopeEl, sel)
+    n = nodeListLen(nl)
+    out: List<dom.Element> = []
+    for i in 0..n do
+        match nodeListAt(nl, i) with
+            Some(el) then
+                if not rawElHidden(el) and not getInert(el) then
+                    out = out.push(el)
+                end
+            None then ()
+        end
+    end
+    out
+end
+
+export fn focusFirstFocusable(scopeEl: dom.Element) -> Bool
+    xs = queryFocusable(scopeEl)
+    match xs.get(0) with
+        Some(el) then
+            focusEl(el)
+            true
+        None then false
+    end
+end
+
+export fn focusLastFocusable(scopeEl: dom.Element) -> Bool
+    xs = queryFocusable(scopeEl)
+    n = xs.len()
+    if n == 0 then
+        return false
+    end
+    match xs.get(n - 1) with
+        Some(el) then
+            focusEl(el)
+            true
+        None then false
+    end
+end
+
+-- DOM Event Listeners with cleanup closures
+#extern(js, method: "addEventListener", raw: true)
+fn rawAddListener(target: ev.EventTarget, evName: String, cb: (ev.Event) -> Unit, capture: Bool)
+end
+
+#extern(js, method: "removeEventListener", raw: true)
+fn rawRemoveListener(target: ev.EventTarget, evName: String, cb: (ev.Event) -> Unit, capture: Bool)
+end
+
+export fn onTargetEvent(
+    target: ev.EventTarget,
+    evName: String,
+    capture: Bool,
+    cb: (ev.Event) -> Unit,
+) -> () -> Unit
+    rawAddListener(target, evName, cb, capture)
+    do
+        rawRemoveListener(target, evName, cb, capture)
+    end
+end
+
+export fn onWindowEvent(evName: String, cb: (ev.Event) -> Unit) -> () -> Unit
+    onTargetEvent(html.window(), evName, false, cb)
+end
+
+export fn onDocumentEvent(evName: String, cb: (ev.Event) -> Unit) -> () -> Unit
+    onTargetEvent(dom.document(), evName, false, cb)
+end
+
+export fn onDocumentEventCapture(evName: String, cb: (ev.Event) -> Unit) -> () -> Unit
+    onTargetEvent(dom.document(), evName, true, cb)
+end
+
+export fn onElementEvent(el: dom.Element, evName: String, cb: (ev.Event) -> Unit) -> () -> Unit
+    onTargetEvent(el, evName, false, cb)
+end
+
+export fn onElementEventCapture(el: dom.Element, evName: String, cb: (ev.Event) -> Unit) -> () -> Unit
+    onTargetEvent(el, evName, true, cb)
+end
+
+-- Geometry & VisualViewport
+#extern(js, method: "getBoundingClientRect", raw: true)
+export fn getBoundingClientRect(el: dom.Element) -> cssom.DOMRect
+end
+
+#extern(js, get: "left", raw: true)
+export fn rectLeft(r: cssom.DOMRect) -> Float
+end
+
+#extern(js, get: "top", raw: true)
+export fn rectTop(r: cssom.DOMRect) -> Float
+end
+
+#extern(js, get: "width", raw: true)
+export fn rectWidth(r: cssom.DOMRect) -> Float
+end
+
+#extern(js, get: "height", raw: true)
+export fn rectHeight(r: cssom.DOMRect) -> Float
+end
+
+#extern(js, get: "innerWidth", raw: true)
+fn rawWinInnerWidth(w: html.Window) -> Float
+end
+
+#extern(js, get: "innerHeight", raw: true)
+fn rawWinInnerHeight(w: html.Window) -> Float
+end
+
+#extern(js, get: "visualViewport", raw: true, null_none: true)
+fn rawVisualViewport(w: html.Window) -> Option<cssom.VisualViewport>
+end
+
+#extern(js, get: "height", raw: true)
+fn rawVvHeight(vv: cssom.VisualViewport) -> Float
+end
+
+export fn windowInnerWidth() -> Float
+    rawWinInnerWidth(html.window())
+end
+
+export fn windowInnerHeight() -> Float
+    rawWinInnerHeight(html.window())
+end
+
+export fn visualViewportHeight() -> Float
+    match rawVisualViewport(html.window()) with
+        Some(vv) then rawVvHeight(vv)
+        None then rawWinInnerHeight(html.window())
+    end
+end
+
+-- Web Animations API: getAnimations() exit transition synchronization
+#extern(js, get: "getAnimations", raw: true, null_none: true)
+fn rawGetAnimationsProp(el: dom.Element) -> Option<col.JsAny>
+end
+
+#extern(js, method: "getAnimations", raw: true)
+export fn getAnimations(el: dom.Element) -> col.MutArray<cssom.Animation>
+end
+
+export fn waitElementAnimations(el: dom.Element, onDone: () -> Unit)
+    if rawGetAnimationsProp(el).isNone() then
+        onDone()
+        return ()
+    end
+    anims = getAnimations(el)
+    n = anims.length
+    running: List<cssom.Animation> = []
+    for i in 0..n do
+        a = anims[i]
+        st = a.playState()
+        if st == "running" or st == "pending" then
+            running = running.push(a)
+        end
+    end
+    if running.len() == 0 then
+        onDone()
+        return ()
+    end
+    remaining = Ref.new(running.len())
+    finished = Ref.new(false)
+    for anim in running do
+        doneOne = Ref.new(false)
+        settle = do |_e: ev.Event|
+            if not doneOne.get() then
+                doneOne.set(true)
+                left = remaining.get() - 1
+                remaining.set(left)
+                if left <= 0 and not finished.get() then
+                    finished.set(true)
+                    onDone()
+                end
+            end
+        end
+        rawAddListener(anim, "finish", settle, false)
+        rawAddListener(anim, "cancel", settle, false)
+    end
+end
+
+-- Media Queries & Platform Detection
+#extern(js, get: "matchMedia", raw: true, null_none: true)
+fn rawMatchMediaProp(w: html.Window) -> Option<col.JsAny>
+end
+
+#extern(js, method: "matchMedia", raw: true)
+fn rawMatchMedia(w: html.Window, q: String) -> cssom.MediaQueryList
+end
+
+#extern(js, get: "matches", raw: true)
+fn rawMqlMatches(mql: cssom.MediaQueryList) -> Bool
+end
+
+#extern(js, val: "navigator.platform", raw: true, null_none: true)
+fn rawNavPlatform() -> Option<String>
+end
+
+#extern(js, val: "navigator.userAgent", raw: true, null_none: true)
+fn rawNavUserAgent() -> Option<String>
+end
+
+export fn matchMediaMatches(query: String) -> Bool
+    w = html.window()
+    if rawMatchMediaProp(w).isNone() then
+        return false
+    end
+    rawMqlMatches(rawMatchMedia(w, query))
+end
+
+export fn navigatorPlatform() -> String
+    match rawNavPlatform() with
+        Some(p) then p
+        None then ""
+    end
+end
+
+export fn isMacPlatform() -> Bool
+    p = navigatorPlatform().toLower()
+    if p.contains("mac") or p.contains("iphone") or p.contains("ipad") then
+        return true
+    end
+    ua = match rawNavUserAgent() with
+        Some(u) then u.toLower()
+        None then ""
+    end
+    ua.contains("mac os") or ua.contains("macintosh")
+end
+
+-- CSS Variables, data-* and aria-* attributes
+#extern(js, get: "style", raw: true)
+fn rawElStyle(el: dom.Element) -> cssom.CSSStyleDeclaration
+end
+
+export fn setCssVar(el: dom.Element, name: String, value: String)
+    rawElStyle(el).setProperty(name, value)
+end
+
+export fn removeCssVar(el: dom.Element, name: String)
+    _ = rawElStyle(el).removeProperty(name)
+end
+
+export fn setDataAttr(el: dom.Element, name: String, value: String)
+    setAttr(el, "data-" ++ name, value)
+end
+
+export fn removeDataAttr(el: dom.Element, name: String)
+    removeAttr(el, "data-" ++ name)
+end
+
+export fn setDataFlag(el: dom.Element, name: String, present: Bool)
+    if present then
+        setAttr(el, "data-" ++ name, "")
+    else
+        removeAttr(el, "data-" ++ name)
+    end
+end
+
+export fn setAriaAttr(el: dom.Element, name: String, value: String)
+    setAttr(el, "aria-" ++ name, value)
+end
+
+export fn removeAriaAttr(el: dom.Element, name: String)
+    removeAttr(el, "aria-" ++ name)
+end
+
+-- Timers & requestAnimationFrame with cancellation closures
+export fn scheduleTimeout(ms: Int, cb: () -> Unit) -> () -> Unit
+    tid = sched.setTimeout(cb, ms)
+    do
+        sched.clearTimeout(tid)
+    end
+end
+
+export fn scheduleAnimationFrame(cb: () -> Unit) -> () -> Unit
+    rid = sched.requestAnimationFrame(do |_ts: Float|
+        cb()
+    end)
+    do
+        sched.cancelAnimationFrame(rid)
+    end
+end
+
+-- Visually-hidden ARIA live region helper
+export fn announceLiveRegion(message: String, assertive: Bool)
+    regionId = if assertive then "exp-ui-live-assertive" else "exp-ui-live-polite" end
+    politeness = if assertive then "assertive" else "polite" end
+    doc = dom.document()
+    region = match rawGetById(doc, regionId) with
+        Some(el) then el
+        None then
+            el = doc.createElement("div")
+            setAttr(el, "id", regionId)
+            setAttr(el, "role", if assertive then "alert" else "status" end)
+            setAttr(el, "aria-live", politeness)
+            setAttr(el, "aria-atomic", "true")
+            setAttr(
+                el,
+                "style",
+                "position:fixed;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0",
+            )
+            match doc.body with
+                Some(b) then _ = appendRaw(b, el)
+                None then ()
+            end
+            el
+    end
+    setTextContent(region, "")
+    _ = scheduleAnimationFrame(do
+        setTextContent(region, message)
+    end)
 end

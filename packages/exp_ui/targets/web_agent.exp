@@ -1,0 +1,203 @@
+-- exp/ui/targets/web_agent: Browser-only WebMCP & window.__EXP_UI__ agent bridge adapter.
+-- Strictly isolated to packages/exp_ui/targets/ (ZERO web imports in kit/, agent/, testing/).
+-- Opt-in only: 0 bytes in production builds when not imported.
+
+import col = "web/collections"
+import dom = "web/dom"
+import ag = "../agent/mod"
+
+#extern(js, val: "globalThis", raw: true)
+fn jsGlobal() -> dom.Node
+end
+
+#extern(js, get: "__EXP_UI__", raw: true, null_none: true)
+fn getExistingExpUi(g: dom.Node) -> Option<col.JsAny>
+end
+
+#extern(js, set: "__EXP_UI__", raw: true)
+fn setExpUiObj(g: dom.Node, api: {
+    snapshot: () -> String,
+    act: (String, String, String, String, String) -> String,
+    trace: () -> String,
+    clearTrace: () -> Unit,
+})
+end
+
+#extern(js, set: "agentSnapshot", raw: true)
+fn attachAgentSnapshot(target: col.JsAny, f: () -> String)
+end
+
+#extern(js, set: "agentAct", raw: true)
+fn attachAgentAct(target: col.JsAny, f: (String, String, String, String, String) -> String)
+end
+
+#extern(js, set: "agentTrace", raw: true)
+fn attachAgentTrace(target: col.JsAny, f: () -> String)
+end
+
+#extern(js, val: "navigator.modelContext", raw: true, null_none: true)
+fn rawModelContext() -> Option<col.JsAny>
+end
+
+#extern(js, get: "registerTool", raw: true, null_none: true)
+fn rawRegisterToolProp(mc: col.JsAny) -> Option<col.JsAny>
+end
+
+#extern(js, method: "registerTool", raw: true)
+fn rawRegisterSnapshotTool(mc: col.JsAny, spec: {
+    name: String,
+    description: String,
+    execute: () -> String,
+})
+end
+
+#extern(js, method: "registerTool", raw: true)
+fn rawRegisterActTool(mc: col.JsAny, spec: {
+    name: String,
+    description: String,
+    execute: (col.JsAny) -> String,
+})
+end
+
+#extern(js, get: "ref", raw: true, null_none: true)
+fn argGetRef(obj: col.JsAny) -> Option<String>
+end
+
+#extern(js, get: "label", raw: true, null_none: true)
+fn argGetLabel(obj: col.JsAny) -> Option<String>
+end
+
+#extern(js, get: "action", raw: true, null_none: true)
+fn argGetAction(obj: col.JsAny) -> Option<String>
+end
+
+#extern(js, get: "value", raw: true, null_none: true)
+fn argGetValue(obj: col.JsAny) -> Option<String>
+end
+
+#extern(js, get: "name", raw: true, null_none: true)
+fn argGetName(obj: col.JsAny) -> Option<String>
+end
+
+export struct WebAgentHandle
+    bridge: ag.AgentBridge
+    webMcpRegistered: Bool
+end
+
+fn runSingleWebAct(
+    bridge: ag.AgentBridge,
+    refId: String,
+    label: String,
+    action: String,
+    arg0: String,
+    arg1: String,
+) -> String
+    args: List<String> = []
+    if arg0.len() > 0 then
+        args = args.push(arg0)
+        if arg1.len() > 0 then
+            args = args.push(arg1)
+        end
+    end
+    res = bridge.actOne {
+        ref: refId,
+        label: label,
+        action: action,
+        args: args,
+    }
+    ag.batchResultToJson(res)
+end
+
+fn runWebMcpAct(bridge: ag.AgentBridge, params: col.JsAny) -> String
+    refId = match argGetRef(params) with
+        Some(s) then s
+        None then ""
+    end
+    label = match argGetLabel(params) with
+        Some(s) then s
+        None then ""
+    end
+    action = match argGetAction(params) with
+        Some(s) then s
+        None then ""
+    end
+    val = match argGetValue(params) with
+        Some(s) then s
+        None then ""
+    end
+    name = match argGetName(params) with
+        Some(s) then s
+        None then ""
+    end
+    if name.len() > 0 then
+        runSingleWebAct(bridge, refId, label, action, name, val)
+    else
+        runSingleWebAct(bridge, refId, label, action, val, "")
+    end
+end
+
+export fn hasWebMcp() -> Bool
+    match rawModelContext() with
+        Some(mc) then rawRegisterToolProp(mc).isSome()
+        None then false
+    end
+end
+
+-- Installs the semantic AgentBridge on window.__EXP_UI__ and registers WebMCP
+-- `ui_snapshot` and `ui_act` tools when navigator.modelContext.registerTool exists.
+export fn installWebAgent(bridge: ag.AgentBridge) -> WebAgentHandle
+    bridge.attach()
+
+    snapFn = do bridge.snapshotJson() end
+    actFn = do |refId: String, label: String, action: String, arg0: String, arg1: String|
+        runSingleWebAct(bridge, refId, label, action, arg0, arg1)
+    end
+    traceFn = do bridge.traceJson() end
+    clearFn = do bridge.clearTrace() end
+
+    g = jsGlobal()
+    match getExistingExpUi(g) with
+        Some(existing) then
+            attachAgentSnapshot(existing, snapFn)
+            attachAgentAct(existing, actFn)
+            attachAgentTrace(existing, traceFn)
+        None then
+            setExpUiObj(g, {
+                snapshot: snapFn,
+                act: actFn,
+                trace: traceFn,
+                clearTrace: clearFn,
+            })
+    end
+
+    mcpOk = match rawModelContext() with
+        Some(mc) then
+            if rawRegisterToolProp(mc).isSome() then
+                rawRegisterSnapshotTool(mc, {
+                    name: "ui_snapshot",
+                    description: "Return compact semantic JSON snapshot of interactive EXP UI primitives (sensitive fields redacted).",
+                    execute: snapFn,
+                })
+                rawRegisterActTool(mc, {
+                    name: "ui_act",
+                    description: "Execute a semantic action on an EXP UI primitive by ref or label, honoring policy, validation, and cancellation.",
+                    execute: do |params: col.JsAny|
+                        runWebMcpAct(bridge, params)
+                    end,
+                })
+                true
+            else
+                false
+            end
+        None then false
+    end
+
+    WebAgentHandle {
+        bridge: bridge,
+        webMcpRegistered: mcpOk,
+    }
+end
+
+export fn WebAgentHandle.uninstall(self)
+    self.bridge.detach()
+end

@@ -1,0 +1,646 @@
+-- exp/ui/kit/otp_input: 100% portable N-digit OTP / verification code primitive with
+-- lexical OtpScope, auto-advance on digit entry, Backspace moves back, full-code paste
+-- distribution, onComplete callback, PRIVACY BY DEFAULT (sensitive: true by default!),
+-- FieldScope/FormScope wiring, and AgentBridge actions ("setCode", "clear").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import kit = "./common"
+import form = "./form"
+import field = "./field"
+
+fn isDigitChar(ch: String) -> Bool
+    ch.lenChars() == 1 and ch >= "0" and ch <= "9"
+end
+
+fn isAlnumChar(ch: String) -> Bool
+    ch.lenChars() == 1 and (
+        (ch >= "0" and ch <= "9") or
+        (ch >= "a" and ch <= "z") or
+        (ch >= "A" and ch <= "Z")
+    )
+end
+
+fn isAllowedOtpChar(ch: String, alphanumeric: Bool) -> Bool
+    if alphanumeric then isAlnumChar(ch) else isDigitChar(ch) end
+end
+
+fn sanitizeOtp(raw: String, length: Int, alphanumeric: Bool) -> String
+    out = ""
+    n = raw.lenChars()
+    for i in 0..n do
+        if out.lenChars() >= length then
+            break
+        end
+        ch = raw.slice(i, i + 1)
+        if isAllowedOtpChar(ch, alphanumeric) then
+            out = out ++ ch
+        end
+    end
+    out
+end
+
+export type OtpConfig = {
+    id: String = ""
+    name: String = ""
+    length: Int = 6
+    alphanumeric: Bool = false
+    defaultValue: String = ""
+    value: Option<ui.Signal<String>> = None
+    controlledValue: Option<() -> String> = None
+    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onComplete: Option<(String) -> Unit> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    sensitive: Bool = true
+    label: String = ""
+}
+
+export struct OtpController
+    id: String
+    name: String
+    length: Int
+    alphanumeric: Bool
+    state: kit.ControlledString
+    activeIndex: ui.Signal<Int>
+    disabled: ui.Signal<Bool>
+    readOnly: ui.Signal<Bool>
+    sensitive: Bool
+    mut onComplete: Option<(String) -> Unit>
+    mut label: String
+    mut form: Option<form.FormController>
+end
+
+export fn otpController(cfg: OtpConfig) -> OtpController
+    oid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("otp-input") end
+    n = if cfg.length > 0 then cfg.length else 6 end
+    initClean = sanitizeOtp(cfg.defaultValue, n, cfg.alphanumeric)
+    st = kit.controlledString(
+        initClean,
+        cfg.value,
+        cfg.controlledValue,
+        cfg.onValueChange,
+    )
+    initIdx = if initClean.lenChars() >= n then n - 1 else initClean.lenChars() end
+    OtpController {
+        id: oid,
+        name: cfg.name,
+        length: n,
+        alphanumeric: cfg.alphanumeric,
+        state: st,
+        activeIndex: ui.signal(initIdx),
+        disabled: ui.signal(cfg.disabled),
+        readOnly: ui.signal(cfg.readOnly),
+        sensitive: cfg.sensitive,
+        onComplete: cfg.onComplete,
+        label: cfg.label,
+        form: None,
+    }
+end
+
+export fn OtpController.slotId(self, index: Int) -> String
+    "{self.id}-slot-{index}"
+end
+
+export fn OtpController.getValue(self) -> String
+    self.state.get()
+end
+
+export fn OtpController.peekValue(self) -> String
+    self.state.peek()
+end
+
+export fn OtpController.slotChar(self, index: Int) -> String
+    val = self.state.get()
+    if index >= 0 and index < val.lenChars() then
+        val.slice(index, index + 1)
+    else
+        ""
+    end
+end
+
+export fn OtpController.isComplete(self) -> Bool
+    self.state.get().lenChars() == self.length
+end
+
+export fn OtpController.activeSlot(self) -> Int
+    self.activeIndex.get()
+end
+
+export fn OtpController.focusSlot(self, index: Int)
+    clamped = if index < 0 then 0 else if index >= self.length then self.length - 1 else index end
+    self.activeIndex.set(clamped)
+end
+
+fn commitOtpCode(
+    self: OtpController,
+    clean: String,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    prev = self.state.peek()
+    if not self.state.request(clean, reason, source) then
+        return false
+    end
+    nowVal = self.state.peek()
+    match self.form with
+        Some(f) then
+            if self.name.len() > 0 then
+                if self.sensitive then
+                    f.markSensitiveField(self.name)
+                end
+                f.setField(self.name, nowVal)
+            end
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "codeChange", kit.redactValue(self.sensitive, nowVal))
+    if nowVal.lenChars() == self.length and nowVal != prev then
+        match self.onComplete with
+            Some(cb) then cb(nowVal)
+            None then ()
+        end
+    end
+    true
+end
+
+export fn OtpController.setCode(
+    self,
+    code: String,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    clean = sanitizeOtp(code, self.length, self.alphanumeric)
+    if not commitOtpCode(self, clean, reason, source) then
+        return false
+    end
+    n = clean.lenChars()
+    nextIdx = if n >= self.length then self.length - 1 else n end
+    self.activeIndex.set(nextIdx)
+    true
+end
+
+export fn OtpController.paste(self, code: String, source: bt.InputSource) -> Bool
+    self.setCode(code, "paste", source)
+end
+
+export fn OtpController.clear(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if not commitOtpCode(self, "", "clear", source) then
+        return false
+    end
+    self.activeIndex.set(0)
+    true
+end
+
+export fn OtpController.inputChar(self, ch: String, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    if not isAllowedOtpChar(ch, self.alphanumeric) then
+        return false
+    end
+    cur = self.state.peek()
+    curLen = cur.lenChars()
+    idx = self.activeIndex.peek()
+    if idx < 0 then idx = 0 end
+    if idx >= self.length then idx = self.length - 1 end
+    next = if idx < curLen then
+        cur.slice(0, idx) ++ ch ++ cur.slice(idx + 1, curLen)
+    else
+        cur ++ ch
+    end
+    if next.lenChars() > self.length then
+        next = next.slice(0, self.length)
+    end
+    if not commitOtpCode(self, next, "input-change", source) then
+        return false
+    end
+    nextIdx = if idx + 1 < self.length then idx + 1 else self.length - 1 end
+    self.activeIndex.set(nextIdx)
+    true
+end
+
+export fn OtpController.backspace(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() or self.readOnly.peek() then
+        return false
+    end
+    cur = self.state.peek()
+    curLen = cur.lenChars()
+    idx = self.activeIndex.peek()
+    if curLen == 0 then
+        if idx > 0 then
+            self.activeIndex.set(idx - 1)
+        end
+        return false
+    end
+    if idx < curLen then
+        next = cur.slice(0, idx) ++ cur.slice(idx + 1, curLen)
+        if not commitOtpCode(self, next, "backspace", source) then
+            return false
+        end
+        if idx > 0 then
+            self.activeIndex.set(idx - 1)
+        end
+        return true
+    end
+    -- Current active slot is empty: move back and remove previous char
+    target = if idx > 0 then idx - 1 else 0 end
+    next = if target < curLen then
+        cur.slice(0, target) ++ cur.slice(target + 1, curLen)
+    else
+        cur.slice(0, curLen - 1)
+    end
+    if not commitOtpCode(self, next, "backspace", source) then
+        return false
+    end
+    self.activeIndex.set(target)
+    true
+end
+
+export fn OtpController.handleKeyDown(self, ev: bt.KeyEvent) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    if ev.ctrl or ev.meta or ev.alt then
+        return false
+    end
+    if ev.key == "ArrowLeft" then
+        ev.preventDefault()
+        self.focusSlot(self.activeIndex.peek() - 1)
+        return true
+    end
+    if ev.key == "ArrowRight" then
+        ev.preventDefault()
+        self.focusSlot(self.activeIndex.peek() + 1)
+        return true
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        self.focusSlot(0)
+        return true
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        self.focusSlot(self.length - 1)
+        return true
+    end
+    if ev.key == "Backspace" or ev.key == "Delete" then
+        ev.preventDefault()
+        return self.backspace(bt.InputSource.Keyboard)
+    end
+    if ev.key.lenChars() == 1 and isAllowedOtpChar(ev.key, self.alphanumeric) then
+        ev.preventDefault()
+        return self.inputChar(ev.key, bt.InputSource.Keyboard)
+    end
+    false
+end
+
+-- ============================================================================
+-- Lexical OtpScope Effect
+-- ============================================================================
+
+export effect OtpScope
+    controller() -> OtpController
+end
+
+handler OtpScopeHandler(ctrl: OtpController): OtpScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: OtpController) -> Handler<OtpScope>
+    OtpScopeHandler(ctrl)
+end
+
+fn focusSlotWithActiveHost(ctrl: OtpController)
+    use handle kit.activeFocusHost()
+    _ = FocusHost.focusById(ctrl.slotId(ctrl.activeIndex.peek()))
+end
+
+fn performOtpAction(ctrl: OtpController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("otp input is disabled")
+    end
+    if ctrl.readOnly.peek() then
+        return kit.agentError("otp input is readOnly")
+    end
+    if req.action == "setCode" then
+        raw = match req.args.get(0) with
+            Some(s) then s
+            None then ""
+        end
+        if not ctrl.setCode(raw, "agent", req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk(kit.redactValue(ctrl.sensitive, ctrl.peekValue()))
+    end
+    if req.action == "clear" then
+        if not ctrl.clear(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("")
+    end
+    kit.agentError("unknown otp action: {req.action}")
+end
+
+fn registerOtpAgent(ctrl: OtpController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "otp-input",
+        label: ctrl.label,
+        role: "group",
+        sensitive: ctrl.sensitive,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            raw = ctrl.peekValue()
+            [
+                "value": kit.redactValue(ctrl.sensitive, raw),
+                "complete": if raw.lenChars() == ctrl.length then "true" else "false" end,
+                "length": "{ctrl.length}",
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "setCode", description: "Set one-time verification code", paramNames: ["code"] },
+            kit.ActionSpec { name: "clear", description: "Clear one-time verification code", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performOtpAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Group, Slot, Separator
+-- ============================================================================
+
+export type OtpRootProps<c> = {
+    id: String = ""
+    name: String = ""
+    controller: Option<OtpController> = None
+    length: Int = 6
+    alphanumeric: Bool = false
+    defaultValue: String = ""
+    value: Option<ui.Signal<String>> = None
+    controlledValue: Option<() -> String> = None
+    onValueChange: Option<(String, bt.ChangeDetails<String>) -> Unit> = None
+    onComplete: Option<(String) -> Unit> = None
+    disabled: Bool = false
+    readOnly: Bool = false
+    sensitive: Bool = true
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<OtpScope>) -> c ! e
+}
+
+export fn Root<c>(props: OtpRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effName = if props.name.len() > 0 then
+        props.name
+    else
+        match fieldOpt with
+            Some(fc) then fc.name
+            None then ""
+        end
+    end
+    linkedForm = match fieldOpt with
+        Some(fc) then
+            match fc.form with
+                Some(f) then Some(f)
+                None then if effName.len() > 0 then form.currentForm() else None end
+            end
+        None then if effName.len() > 0 then form.currentForm() else None end
+    end
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then if fc.labelText.len() > 0 then fc.labelText else effName end
+            None then effName
+        end
+    end
+
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then existing.disabled.set(true) end
+            if props.readOnly then existing.readOnly.set(true) end
+            if props.onComplete.isSome() then existing.onComplete = props.onComplete end
+            if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
+            if linkedForm.isSome() then existing.form = linkedForm end
+            existing
+        None then
+            c = otpController {
+                id: props.id,
+                name: effName,
+                length: props.length,
+                alphanumeric: props.alphanumeric,
+                defaultValue: props.defaultValue,
+                value: props.value,
+                controlledValue: props.controlledValue,
+                onValueChange: props.onValueChange,
+                onComplete: props.onComplete,
+                disabled: effDis,
+                readOnly: props.readOnly,
+                sensitive: props.sensitive,
+                label: effLabel,
+            }
+            c.form = linkedForm
+            c
+    end
+
+    if ctrl.sensitive and ctrl.name.len() > 0 then
+        match linkedForm with
+            Some(f) then f.markSensitiveField(ctrl.name)
+            None then ()
+        end
+    end
+
+    buildAttrs = do
+        extra: List<(String, String)> = []
+        if ctrl.isComplete() then
+            extra = extra.push(("data-complete", ""))
+        end
+        if ctrl.sensitive then
+            extra = extra.push(("data-sensitive", ""))
+        end
+        if ctrl.readOnly.get() then
+            extra = extra.push(("data-readonly", ""))
+        end
+        match fieldOpt with
+            Some(fc) then
+                if fc.isInvalid() then
+                    extra = extra.push(("aria-invalid", "true"))
+                    extra = extra.push(("data-invalid", ""))
+                end
+                if fc.required.get() then
+                    extra = extra.push(("aria-required", "true"))
+                end
+            None then ()
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "otp-input",
+            id: ctrl.id,
+            className: props.class,
+            role: "group",
+            ariaLabel: props.ariaLabel,
+            ariaLabelledBy: match fieldOpt with
+                Some(fc) then if fc.hasLabel then fc.labelId else "" end
+                None then ""
+            end,
+            ariaDescribedBy: match fieldOpt with
+                Some(fc) then fc.describedBy()
+                None then ""
+            end,
+            disabled: ctrl.disabled.get(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    scopeH = OtpScopeHandler(ctrl)
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handled = ctrl.handleKeyDown(ev)
+            if handled then
+                focusSlotWithActiveHost(ctrl)
+            end
+            handled
+        end),
+        onInput: Some(do |raw: String|
+            _ = ctrl.paste(raw, bt.InputSource.Keyboard)
+            focusSlotWithActiveHost(ctrl)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    res = kit.emitInteractivePart(buildAttrs(), cbs, do
+        props.children(scopeH)
+    end)
+    registerOtpAgent(ctrl)
+    res
+end
+
+export type OtpGroupProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Group<c>(props: OtpGroupProps<c>) -> c ! {Ui, OtpScope | e}
+    _ctrl = OtpScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "otp-input-group",
+        className: props.class,
+        role: "group",
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type OtpSlotProps = {
+    index: Int
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+}
+
+export fn Slot(props: OtpSlotProps) ! {Ui, OtpScope}
+    ctrl = OtpScope.controller()
+    sid = ctrl.slotId(props.index)
+    buildAttrs = do
+        isDis = ctrl.disabled.get()
+        ch = ctrl.slotChar(props.index)
+        isAct = ctrl.activeSlot() == props.index
+        extra: List<(String, String)> = [("data-index", "{props.index}")]
+        if isAct then
+            extra = extra.push(("data-active", ""))
+        end
+        if ch.len() > 0 then
+            extra = extra.push(("data-filled", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "otp-input-slot",
+            id: sid,
+            className: props.class,
+            role: "textbox",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(if isAct then 0 else -1 end) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not ctrl.disabled.peek() then
+                ctrl.focusSlot(props.index)
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            ctrl.focusSlot(props.index)
+            handled = ctrl.handleKeyDown(ev)
+            if handled then
+                focusSlotWithActiveHost(ctrl)
+            end
+            handled
+        end),
+        onInput: Some(do |raw: String|
+            if raw.lenChars() > 1 then
+                _ = ctrl.paste(raw, bt.InputSource.Keyboard)
+            else if raw.lenChars() == 1 then
+                ctrl.focusSlot(props.index)
+                _ = ctrl.inputChar(raw, bt.InputSource.Keyboard)
+            end
+            focusSlotWithActiveHost(ctrl)
+        end),
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    displayCh = ctrl.slotChar(props.index)
+    kit.emitInteractivePart(buildAttrs(), cbs, do
+        if displayCh.len() > 0 then
+            Ui.emitText(if ctrl.sensitive then "*" else displayCh end)
+        end
+    end)
+end
+
+export type OtpSeparatorProps<c> = {
+    class: String = ""
+    testId: String = ""
+    children: Option<() -> c ! e> = None
+}
+
+export fn Separator<c>(props: OtpSeparatorProps<c>) ! {Ui, OtpScope | e}
+    _ctrl = OtpScope.controller()
+    attrs = kit.PartAttrs {
+        tag: "span",
+        slot: "otp-input-separator",
+        className: props.class,
+        role: "separator",
+        ariaHidden: true,
+        testId: props.testId,
+    }
+    match props.children with
+        Some(ch) then
+            _ = kit.emitPart(attrs, ch)
+        None then
+            kit.emitPartText(attrs, "-")
+    end
+end

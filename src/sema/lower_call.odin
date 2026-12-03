@@ -598,13 +598,14 @@ apply_row_cb_step :: proc(
 		}
 	}
 	cb_core := lower_expr(lc, cb_node)
+	cfl, cabi := fn_type_call_effects(lc, resolve_indirect_callee_type(s, cb_node))
 	if acc_core != base.INVALID_CORE {
 		ca := [2]base.Core_Id{acc_core, field_core}
-		id, _ := core_ir.emit_call_indirect(lc.b, cb_core, ca[:], nil, out_ty, {}, {}, .Pure, sp)
+		id, _ := core_ir.emit_call_indirect(lc.b, cb_core, ca[:], nil, out_ty, {}, cfl, cabi, sp)
 		return id
 	}
 	ca := [1]base.Core_Id{field_core}
-	id, _ := core_ir.emit_call_indirect(lc.b, cb_core, ca[:], nil, out_ty, {}, {}, .Pure, sp)
+	id, _ := core_ir.emit_call_indirect(lc.b, cb_core, ca[:], nil, out_ty, {}, cfl, cabi, sp)
 	return id
 }
 
@@ -1294,6 +1295,22 @@ fn_type_call_effects :: proc(
 }
 
 @(private = "file")
+resolve_indirect_callee_type :: proc(s: ^Sema, callee: base.Node_Id) -> base.Type_Id {
+	if ty := s.node_types[u32(callee)]; ty != base.INVALID_TYPE {
+		return ty
+	}
+	if ast.ast_get_kind(s.ast_mod, callee) == .Field_Access {
+		fd := ast.ast_get_data(s.ast_mod, callee)
+		obj_ty := resolve_type_root(&s.tp, s.node_types[fd.a])
+		m_sym := map_ast_str(s, base.Str_Id(fd.b))
+		if _, fty, fok := resolve_callable_field(s, obj_ty, m_sym); fok {
+			return fty
+		}
+	}
+	return base.INVALID_TYPE
+}
+
+@(private = "file")
 lower_indirect_call :: proc(
 	lc: ^Lower_Ctx,
 	callee: base.Node_Id,
@@ -1308,7 +1325,7 @@ lower_indirect_call :: proc(
 	for raw in args {
 		_, _ = buf_push(&cargs, lc.scratch, lower_expr(lc, base.Node_Id(raw)))
 	}
-	cfl, cabi := fn_type_call_effects(lc, lc.s.node_types[u32(callee)])
+	cfl, cabi := fn_type_call_effects(lc, resolve_indirect_callee_type(lc.s, callee))
 	id, _ := core_ir.emit_call_indirect(lc.b, cc, buf_slice(&cargs), nil, res_ty, {}, cfl, cabi, sp)
 	return id
 }
@@ -1660,7 +1677,7 @@ emit_use_rhs_call :: proc(
 		)
 	}
 	cc := lower_expr(lc, callee)
-	cfl, cabi := fn_type_call_effects(lc, s.node_types[u32(callee)])
+	cfl, cabi := fn_type_call_effects(lc, resolve_indirect_callee_type(s, callee))
 	id, _ := core_ir.emit_call_indirect(lc.b, cc, buf_slice(&cargs), nil, res_ty, {}, cfl, cabi, sp)
 	return id
 }

@@ -1,0 +1,671 @@
+-- exp/ui/kit/file_input: 100% portable FileInput primitive with lexical FileInputScope,
+-- FileEntry / FileRejectReason / FileRejected typed validation (maxFiles, maxSizeBytes,
+-- acceptTypes), dropzone & paste support, RovingFocus file list navigation,
+-- FieldScope wiring, and AgentBridge actions ("addFiles", "removeFile", "clear").
+-- Zero browser, DOM, or CSS assumptions.
+
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import kit = "./common"
+import field = "./field"
+
+export struct FileEntry
+    id: String
+    name: String
+    sizeBytes: Int
+    mimeType: String
+end
+
+export fn fileEntry(id: String, name: String, sizeBytes: Int, mimeType: String) -> FileEntry
+    fid = if id.len() > 0 then id else kit.nextKitId("file") end
+    FileEntry {
+        id: fid,
+        name: name,
+        sizeBytes: sizeBytes,
+        mimeType: mimeType,
+    }
+end
+
+export enum FileRejectReason
+    TooLarge
+    InvalidType
+    TooManyFiles
+end
+
+export fn rejectReasonName(r: FileRejectReason) -> String
+    match r with
+        FileRejectReason.TooLarge then "too-large"
+        FileRejectReason.InvalidType then "invalid-type"
+        FileRejectReason.TooManyFiles then "too-many-files"
+    end
+end
+
+export struct FileRejected
+    file: FileEntry
+    reasons: List<FileRejectReason>
+end
+
+export fn matchesAcceptTypes(file: FileEntry, acceptTypes: List<String>) -> Bool
+    if acceptTypes.len() == 0 then
+        return true
+    end
+    mime = file.mimeType.trim().toLower()
+    fname = file.name.trim().toLower()
+    for rawPat in acceptTypes do
+        pat = rawPat.trim().toLower()
+        if pat.len() == 0 or pat == "*" or pat == "*/*" then
+            return true
+        end
+        if pat.startsWith(".") and fname.endsWith(pat) then
+            return true
+        end
+        if pat.endsWith("/*") then
+            prefix = pat.slice(0, pat.lenChars() - 1)
+            if mime.startsWith(prefix) then
+                return true
+            end
+        end
+        if mime == pat then
+            return true
+        end
+    end
+    false
+end
+
+export type FileInputConfig = {
+    id: String = ""
+    defaultFiles: List<FileEntry> = []
+    files: Option<ui.Signal<List<FileEntry>>> = None
+    controlledFiles: Option<() -> List<FileEntry>> = None
+    onFilesChange: Option<(List<FileEntry>, bt.ChangeDetails<String>) -> Unit> = None
+    onReject: Option<(List<FileRejected>) -> Unit> = None
+    maxFiles: Int = 0
+    maxSizeBytes: Int = 0
+    acceptTypes: List<String> = []
+    multiple: Bool = true
+    disabled: Bool = false
+    label: String = ""
+}
+
+export struct FileInputController
+    id: String
+    filesState: kit.ControlledList<FileEntry>
+    rejected: ui.Signal<List<FileRejected>>
+    dragging: ui.Signal<Bool>
+    dragRejected: ui.Signal<Bool>
+    maxFiles: Int
+    maxSizeBytes: Int
+    acceptTypes: List<String>
+    multiple: Bool
+    disabled: ui.Signal<Bool>
+    roving: bf.RovingFocus
+    mut onReject: Option<(List<FileRejected>) -> Unit>
+    mut label: String
+end
+
+fn toRovingFiles(ctrlId: String, xs: List<FileEntry>, disabled: Bool) -> List<bf.RovingItem>
+    out: List<bf.RovingItem> = []
+    for f in xs do
+        out = out.push(bf.rovingItem("{ctrlId}-item-{f.id}", disabled))
+    end
+    out
+end
+
+export fn fileInputController(cfg: FileInputConfig) -> FileInputController
+    fid = if cfg.id.len() > 0 then cfg.id else kit.nextKitId("file-input") end
+    st = kit.controlledList(
+        cfg.defaultFiles,
+        cfg.files,
+        cfg.controlledFiles,
+        cfg.onFilesChange,
+    )
+    rf = bf.createRovingFocus(
+        bt.Orientation.Vertical,
+        bt.Direction.Ltr,
+        false,
+        toRovingFiles(fid, st.peek(), cfg.disabled),
+    )
+    FileInputController {
+        id: fid,
+        filesState: st,
+        rejected: ui.signal([]),
+        dragging: ui.signal(false),
+        dragRejected: ui.signal(false),
+        maxFiles: cfg.maxFiles,
+        maxSizeBytes: cfg.maxSizeBytes,
+        acceptTypes: cfg.acceptTypes,
+        multiple: cfg.multiple,
+        disabled: ui.signal(cfg.disabled),
+        roving: rf,
+        onReject: cfg.onReject,
+        label: cfg.label,
+    }
+end
+
+export fn FileInputController.files(self) -> List<FileEntry>
+    self.filesState.get()
+end
+
+export fn FileInputController.peekFiles(self) -> List<FileEntry>
+    self.filesState.peek()
+end
+
+export fn FileInputController.lastRejections(self) -> List<FileRejected>
+    self.rejected.get()
+end
+
+export fn FileInputController.setDragging(self, active: Bool, rejected: Bool)
+    self.dragging.set(active)
+    self.dragRejected.set(active and rejected)
+end
+
+export fn FileInputController.addFiles(
+    self,
+    incoming: List<FileEntry>,
+    reason: String,
+    source: bt.InputSource,
+) -> (List<FileEntry>, List<FileRejected>)
+    if self.disabled.peek() then
+        return ([], [])
+    end
+    cur = self.filesState.peek()
+    base = if self.multiple then cur else [] end
+    effMax = if not self.multiple then
+        1
+    else
+        self.maxFiles
+    end
+
+    accepted: List<FileEntry> = []
+    rejects: List<FileRejected> = []
+    count = base.len()
+
+    for entry in incoming do
+        reasons: List<FileRejectReason> = []
+        if self.maxSizeBytes > 0 and entry.sizeBytes > self.maxSizeBytes then
+            reasons = reasons.push(FileRejectReason.TooLarge)
+        end
+        if not matchesAcceptTypes(entry, self.acceptTypes) then
+            reasons = reasons.push(FileRejectReason.InvalidType)
+        end
+        if effMax > 0 and count >= effMax then
+            reasons = reasons.push(FileRejectReason.TooManyFiles)
+        end
+        if reasons.len() > 0 then
+            rejects = rejects.push(FileRejected { file: entry, reasons: reasons })
+        else
+            accepted = accepted.push(entry)
+            count = count + 1
+        end
+    end
+
+    if rejects.len() > 0 then
+        self.rejected.setForce(rejects)
+        match self.onReject with
+            Some(cb) then cb(rejects)
+            None then ()
+        end
+    end
+
+    if accepted.len() > 0 then
+        next = base ++ accepted
+        if self.filesState.request(next, reason, source) then
+            self.roving.setItems(toRovingFiles(self.id, self.filesState.peek(), self.disabled.peek()))
+            kit.notifyAgentEvent(self.id, "filesChange", "{self.filesState.peek().len()}")
+        else
+            return ([], rejects)
+        end
+    end
+    (accepted, rejects)
+end
+
+export fn FileInputController.dropFiles(self, entries: List<FileEntry>) -> (List<FileEntry>, List<FileRejected>)
+    self.setDragging(false, false)
+    self.addFiles(entries, "drop", bt.InputSource.Mouse)
+end
+
+export fn FileInputController.pasteFiles(self, entries: List<FileEntry>) -> (List<FileEntry>, List<FileRejected>)
+    self.addFiles(entries, "paste", bt.InputSource.Keyboard)
+end
+
+export fn FileInputController.removeFile(
+    self,
+    fileId: String,
+    source: bt.InputSource,
+) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    cur = self.filesState.peek()
+    next: List<FileEntry> = []
+    found = false
+    for f in cur do
+        if f.id == fileId or f.name == fileId then
+            found = true
+        else
+            next = next.push(f)
+        end
+    end
+    if not found then
+        return false
+    end
+    if not self.filesState.request(next, "remove", source) then
+        return false
+    end
+    self.roving.setItems(toRovingFiles(self.id, self.filesState.peek(), self.disabled.peek()))
+    kit.notifyAgentEvent(self.id, "fileRemoved", fileId)
+    true
+end
+
+export fn FileInputController.clear(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then
+        return false
+    end
+    if not self.filesState.request([], "clear", source) then
+        return false
+    end
+    self.rejected.setForce([])
+    self.roving.setItems([])
+    kit.notifyAgentEvent(self.id, "clear", "0")
+    true
+end
+
+-- ============================================================================
+-- Lexical FileInputScope Effect
+-- ============================================================================
+
+export effect FileInputScope
+    controller() -> FileInputController
+end
+
+handler FileInputScopeHandler(ctrl: FileInputController): FileInputScope
+    fn controller() => ctrl
+end
+
+export fn scope(ctrl: FileInputController) -> Handler<FileInputScope>
+    FileInputScopeHandler(ctrl)
+end
+
+fn parseAgentFileArg(raw: String) -> FileEntry
+    parts = raw.split("|")
+    name = match parts.get(0) with
+        Some(s) then s.trim()
+        None then raw.trim()
+    end
+    size = match parts.get(1) with
+        Some(s) then
+            match s.trim().toInt() with
+                Some(n) then n
+                None then 0
+            end
+        None then 0
+    end
+    mime = match parts.get(2) with
+        Some(s) then s.trim()
+        None then "application/octet-stream"
+    end
+    fileEntry("", name, size, mime)
+end
+
+fn performFileInputAction(ctrl: FileInputController, req: kit.AgentActionReq) -> kit.AgentActionRes
+    if ctrl.disabled.peek() then
+        return kit.agentError("file input is disabled")
+    end
+    if req.action == "addFiles" then
+        entries: List<FileEntry> = []
+        for a in req.args do
+            if a.trim().len() > 0 then
+                entries = entries.push(parseAgentFileArg(a))
+            end
+        end
+        if entries.len() == 0 then
+            return kit.agentError("addFiles requires at least one file descriptor")
+        end
+        (acc, rej) = ctrl.addFiles(entries, "agent", req.source)
+        if acc.len() == 0 and rej.len() > 0 then
+            return kit.agentError("all files rejected ({rej.len()})")
+        end
+        return kit.agentOk("{ctrl.peekFiles().len()}")
+    end
+    if req.action == "removeFile" then
+        target = match req.args.get(0) with
+            Some(s) then s
+            None then return kit.agentError("removeFile requires file id or name")
+        end
+        if not ctrl.removeFile(target, req.source) then
+            return kit.agentError("file not found or cancelled: {target}")
+        end
+        return kit.agentOk("{ctrl.peekFiles().len()}")
+    end
+    if req.action == "clear" then
+        if not ctrl.clear(req.source) then
+            return kit.agentCancelled()
+        end
+        return kit.agentOk("0")
+    end
+    kit.agentError("unknown file input action: {req.action}")
+end
+
+fn registerFileInputAgent(ctrl: FileInputController)
+    kit.registerPrimitiveNode(kit.PrimitiveNodeInfo {
+        id: ctrl.id,
+        component: "file-input",
+        label: ctrl.label,
+        role: "group",
+        sensitive: false,
+        disabled: ctrl.disabled.peek(),
+        readState: do
+            names: List<String> = []
+            for f in ctrl.peekFiles() do
+                names = names.push(f.name)
+            end
+            [
+                "count": "{names.len()}",
+                "files": names.join(","),
+                "rejectedCount": "{ctrl.rejected.peek().len()}",
+                "disabled": if ctrl.disabled.peek() then "true" else "false" end,
+            ]
+        end,
+        actions: [
+            kit.ActionSpec { name: "addFiles", description: "Add files (name|sizeBytes|mimeType)", paramNames: ["files"] },
+            kit.ActionSpec { name: "removeFile", description: "Remove a file by id or name", paramNames: ["fileId"] },
+            kit.ActionSpec { name: "clear", description: "Clear all files", paramNames: [] },
+        ],
+        perform: do |req: kit.AgentActionReq|
+            performFileInputAction(ctrl, req)
+        end,
+    })
+end
+
+-- ============================================================================
+-- Parts: Root, Dropzone, Trigger, List, Item, ItemRemove
+-- ============================================================================
+
+export type FileInputRootProps<c> = {
+    id: String = ""
+    controller: Option<FileInputController> = None
+    defaultFiles: List<FileEntry> = []
+    files: Option<ui.Signal<List<FileEntry>>> = None
+    controlledFiles: Option<() -> List<FileEntry>> = None
+    onFilesChange: Option<(List<FileEntry>, bt.ChangeDetails<String>) -> Unit> = None
+    onReject: Option<(List<FileRejected>) -> Unit> = None
+    maxFiles: Int = 0
+    maxSizeBytes: Int = 0
+    acceptTypes: List<String> = []
+    multiple: Bool = true
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: (Handler<FileInputScope>) -> c ! e
+}
+
+export fn Root<c>(props: FileInputRootProps<c>) -> c ! {Ui | e}
+    fieldOpt = field.currentField()
+    effDis = props.disabled or match fieldOpt with
+        Some(fc) then fc.disabled.peek()
+        None then false
+    end
+    effLabel = if props.ariaLabel.len() > 0 then
+        props.ariaLabel
+    else
+        match fieldOpt with
+            Some(fc) then fc.labelText
+            None then ""
+        end
+    end
+    ctrl = match props.controller with
+        Some(existing) then
+            if effDis then existing.disabled.set(true) end
+            if props.onReject.isSome() then existing.onReject = props.onReject end
+            if existing.label.len() == 0 and effLabel.len() > 0 then existing.label = effLabel end
+            existing
+        None then
+            fileInputController {
+                id: props.id,
+                defaultFiles: props.defaultFiles,
+                files: props.files,
+                controlledFiles: props.controlledFiles,
+                onFilesChange: props.onFilesChange,
+                onReject: props.onReject,
+                maxFiles: props.maxFiles,
+                maxSizeBytes: props.maxSizeBytes,
+                acceptTypes: props.acceptTypes,
+                multiple: props.multiple,
+                disabled: effDis,
+                label: effLabel,
+            }
+    end
+    attrs = kit.PartAttrs {
+        tag: "div",
+        slot: "file-input",
+        id: ctrl.id,
+        className: props.class,
+        ariaLabel: props.ariaLabel,
+        disabled: ctrl.disabled.get(),
+        testId: props.testId,
+    }
+    scopeH = FileInputScopeHandler(ctrl)
+    res = kit.emitPart(attrs, do
+        props.children(scopeH)
+    end)
+    registerFileInputAgent(ctrl)
+    res
+end
+
+export type DropzoneProps<c> = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn Dropzone<c>(props: DropzoneProps<c>) -> c ! {Ui, FileInputScope | e}
+    ctrl = FileInputScope.controller()
+    did = if props.id.len() > 0 then props.id else "{ctrl.id}-dropzone" end
+    buildAttrs = do
+        extra: List<(String, String)> = []
+        if ctrl.dragging.get() then
+            extra = extra.push(("data-dragging", ""))
+        end
+        if ctrl.dragRejected.get() then
+            extra = extra.push(("data-drag-reject", ""))
+        end
+        kit.PartAttrs {
+            tag: "div",
+            slot: "file-input-dropzone",
+            id: did,
+            className: props.class,
+            role: "region",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: ctrl.disabled.get(),
+            disabled: ctrl.disabled.get(),
+            testId: props.testId,
+            extraAttrs: extra,
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: None,
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type FileTriggerProps<c> = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    onTrigger: Option<() -> Unit> = None
+    children: () -> c ! e
+}
+
+export fn Trigger<c>(props: FileTriggerProps<c>) -> c ! {Ui, FileInputScope | e}
+    ctrl = FileInputScope.controller()
+    tid = if props.id.len() > 0 then props.id else "{ctrl.id}-trigger" end
+    buildAttrs = do
+        isDis = ctrl.disabled.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "file-input-trigger",
+            id: tid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(0) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            if not ctrl.disabled.peek() then
+                match props.onTrigger with
+                    Some(cb) then cb()
+                    None then ()
+                end
+            end
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            if not ctrl.disabled.peek() and (ev.key == "Enter" or ev.key == " ") then
+                ev.preventDefault()
+                match props.onTrigger with
+                    Some(cb) then cb()
+                    None then ()
+                end
+                true
+            else
+                false
+            end
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type FileListProps<c> = {
+    id: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn List<c>(props: FileListProps<c>) -> c ! {Ui, FileInputScope | e}
+    ctrl = FileInputScope.controller()
+    lid = if props.id.len() > 0 then props.id else "{ctrl.id}-list" end
+    attrs = kit.PartAttrs {
+        tag: "ul",
+        slot: "file-input-list",
+        id: lid,
+        className: props.class,
+        role: "list",
+        ariaLabel: props.ariaLabel,
+        testId: props.testId,
+    }
+    kit.emitPart(attrs, props.children)
+end
+
+export type FileItemProps<c> = {
+    file: FileEntry
+    class: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+fn handleFileItemKey(ctrl: FileInputController, fileId: String, ev: bt.KeyEvent) -> Bool
+    if ctrl.disabled.peek() then
+        return false
+    end
+    if ev.key == "Backspace" or ev.key == "Delete" then
+        ev.preventDefault()
+        return ctrl.removeFile(fileId, bt.InputSource.Keyboard)
+    end
+    use handle kit.activeFocusHost()
+    ctrl.roving.handleKeyAndFocus(ev).isSome()
+end
+
+export fn Item<c>(props: FileItemProps<c>) -> c ! {Ui, FileInputScope | e}
+    ctrl = FileInputScope.controller()
+    iid = "{ctrl.id}-item-{props.file.id}"
+    buildAttrs = do
+        isDis = ctrl.disabled.get()
+        kit.PartAttrs {
+            tag: "li",
+            slot: "file-input-item",
+            id: iid,
+            className: props.class,
+            role: "listitem",
+            ariaDisabled: isDis,
+            tabIndex: if isDis then None else Some(ctrl.roving.tabIndexFor(iid)) end,
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("data-file-id", props.file.id)],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.roving.setActive(iid)
+        end),
+        onKeyDown: Some(do |ev: bt.KeyEvent|
+            handleFileItemKey(ctrl, props.file.id, ev)
+        end),
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: not ctrl.disabled.peek(),
+        scopeId: ctrl.id,
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end
+
+export type FileItemRemoveProps<c> = {
+    fileId: String
+    class: String = ""
+    ariaLabel: String = ""
+    testId: String = ""
+    children: () -> c ! e
+}
+
+export fn ItemRemove<c>(props: FileItemRemoveProps<c>) -> c ! {Ui, FileInputScope | e}
+    ctrl = FileInputScope.controller()
+    rid = "{ctrl.id}-remove-{props.fileId}"
+    buildAttrs = do
+        isDis = ctrl.disabled.get()
+        kit.PartAttrs {
+            tag: "button",
+            slot: "file-input-item-remove",
+            id: rid,
+            className: props.class,
+            role: "button",
+            ariaLabel: props.ariaLabel,
+            ariaDisabled: isDis,
+            tabIndex: Some(-1),
+            disabled: isDis,
+            testId: props.testId,
+            extraAttrs: [("type", "button")],
+        }
+    end
+    cbs = kit.PartCallbacks {
+        onClick: Some(do
+            _ = ctrl.removeFile(props.fileId, bt.InputSource.Mouse)
+        end),
+        onKeyDown: None,
+        onInput: None,
+        readAttrs: Some(buildAttrs),
+        focusable: false,
+        scopeId: "",
+    }
+    kit.emitInteractivePart(buildAttrs(), cbs, props.children)
+end

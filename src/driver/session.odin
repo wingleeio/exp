@@ -27,21 +27,24 @@ Backend_Target :: enum u8 {
 }
 
 Compile_Options :: struct {
-	target:          Backend_Target,
-	emit_js:         bool,
-	emit_c:          bool,
-	emit_source_map: bool,
-	emit_dts:        bool,
-	emit_sig:        bool,
-	emit_expanded:   bool,
-	need_core_ir:    bool,
-	virtual_clock:   bool,
-	include_tests:   bool,
-	collect_edits:   bool,
-	safe_mode:       bool,
-	cfg_entries:     []macro_host.Config_KV,
-	js_file_name:    string,
-	c_file_name:     string,
+	target:              Backend_Target,
+	emit_js:             bool,
+	emit_c:              bool,
+	emit_source_map:     bool,
+	emit_dts:            bool,
+	emit_sig:            bool,
+	emit_expanded:       bool,
+	need_core_ir:        bool,
+	virtual_clock:       bool,
+	include_tests:       bool,
+	collect_edits:       bool,
+	safe_mode:           bool,
+	cfg_entries:         []macro_host.Config_KV,
+	js_file_name:        string,
+	c_file_name:         string,
+	override_abs_path:   string,
+	override_source:     string,
+	has_source_override: bool,
 }
 
 Build_Input_Hash :: struct {
@@ -220,7 +223,7 @@ find_root_func_by_name :: proc(res: ^Compile_Result, name: string) -> (base.Func
 	return base.INVALID_FUNC, false
 }
 
-@(private = "file")
+@(private = "package")
 alloc_zero_slice :: proc(
 	alloc: mem.Allocator,
 	$T: typeid,
@@ -240,7 +243,7 @@ alloc_zero_slice :: proc(
 	return ([^]T)(raw_data(raw))[:count], true
 }
 
-@(private = "file")
+@(private = "package")
 clone_str_in :: proc(alloc: mem.Allocator, s: string) -> (string, bool) {
 	if len(s) == 0 {
 		return "", true
@@ -276,30 +279,23 @@ resolve_abs_path :: proc(raw_path: string, alloc: mem.Allocator) -> (string, boo
 }
 
 @(private = "file")
-resolve_stdlib_import :: proc(
+locate_candidate_in_ancestors :: proc(
 	importer_abs: string,
-	with_ext: string,
+	cands: []string,
 	alloc: mem.Allocator,
 ) -> (string, bool) {
-	rel := ""
-	if strings.has_prefix(with_ext, "web/") {
-		rel = with_ext
-	} else if strings.has_prefix(with_ext, "stdlib/") {
-		rel = with_ext[len("stdlib/"):]
-	} else if strings.has_prefix(with_ext, "std/") {
-		rel = with_ext[len("std/"):]
-	} else {
-		return "", false
-	}
 	cur := os.dir(importer_abs)
 	if len(cur) == 0 {
 		cur = "."
 	}
 	for step := 0; step < 12; step += 1 {
-		parts := [3]string{cur, "stdlib", rel}
-		if cand, err := os.join_path(parts[:], alloc); err == nil {
-			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
-				return abs_c, true
+		for sub in cands {
+			parts := [2]string{cur, sub}
+			if cand, err := os.join_path(parts[:], alloc); err == nil {
+				if abs_c, ok := resolve_abs_path(cand, alloc);
+					ok && os.exists(abs_c) && !os.is_directory(abs_c) {
+					return abs_c, true
+				}
 			}
 		}
 		parent := os.dir(cur)
@@ -310,14 +306,50 @@ resolve_stdlib_import :: proc(
 	}
 	if exe_p, e_err := os.get_executable_path(alloc); e_err == nil {
 		exe_root := os.dir(os.dir(exe_p))
-		parts := [3]string{exe_root, "stdlib", rel}
-		if cand, err := os.join_path(parts[:], alloc); err == nil {
-			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
-				return abs_c, true
+		for sub in cands {
+			parts := [2]string{exe_root, sub}
+			if cand, err := os.join_path(parts[:], alloc); err == nil {
+				if abs_c, ok := resolve_abs_path(cand, alloc);
+					ok && os.exists(abs_c) && !os.is_directory(abs_c) {
+					return abs_c, true
+				}
 			}
 		}
 	}
 	return "", false
+}
+
+@(private = "file")
+resolve_stdlib_import :: proc(
+	importer_abs: string,
+	raw_import: string,
+	alloc: mem.Allocator,
+) -> (string, bool) {
+	rel := ""
+	if strings.has_prefix(raw_import, "web/") {
+		rel = raw_import
+	} else if strings.has_prefix(raw_import, "stdlib/") {
+		rel = raw_import[len("stdlib/"):]
+	} else if strings.has_prefix(raw_import, "std/") {
+		rel = raw_import[len("std/"):]
+	} else {
+		return "", false
+	}
+	rel = strings.trim_right(rel, "/")
+	if len(rel) == 0 {
+		return "", false
+	}
+	cands: [2]string
+	ncands := 0
+	if strings.has_suffix(rel, ".exp") {
+		cands[0] = strings.concatenate({"stdlib/", rel}, alloc)
+		ncands = 1
+	} else {
+		cands[0] = strings.concatenate({"stdlib/", rel, ".exp"}, alloc)
+		cands[1] = strings.concatenate({"stdlib/", rel, "/mod.exp"}, alloc)
+		ncands = 2
+	}
+	return locate_candidate_in_ancestors(importer_abs, cands[:ncands], alloc)
 }
 
 @(private = "file")
@@ -326,49 +358,47 @@ resolve_package_import :: proc(
 	raw_import: string,
 	alloc: mem.Allocator,
 ) -> (string, bool) {
-	sub := ""
+	cands: [2]string
+	ncands := 0
 	if strings.has_prefix(raw_import, "exp/") {
-		pkg := raw_import[len("exp/"):]
-		if !strings.contains(pkg, "/") {
-			sub = strings.concatenate({"packages/exp_", pkg, "/mod.exp"}, alloc)
-		} else if strings.has_suffix(pkg, ".exp") {
-			sub = strings.concatenate({"packages/exp_", pkg}, alloc)
+		pkg := strings.trim_right(strings.trim_left(raw_import[len("exp/"):], "/"), "/")
+		if len(pkg) == 0 {
+			return "", false
+		}
+		if strings.has_suffix(pkg, ".exp") {
+			cands[0] = strings.concatenate({"packages/exp_", pkg}, alloc)
+			ncands = 1
+		} else if !strings.contains(pkg, "/") {
+			cands[0] = strings.concatenate({"packages/exp_", pkg, "/mod.exp"}, alloc)
+			cands[1] = strings.concatenate({"packages/exp_", pkg, ".exp"}, alloc)
+			ncands = 2
 		} else {
-			sub = strings.concatenate({"packages/exp_", pkg, ".exp"}, alloc)
+			cands[0] = strings.concatenate({"packages/exp_", pkg, ".exp"}, alloc)
+			cands[1] = strings.concatenate({"packages/exp_", pkg, "/mod.exp"}, alloc)
+			ncands = 2
 		}
 	} else if strings.has_prefix(raw_import, "packages/") {
-		sub = raw_import if strings.has_suffix(raw_import, ".exp") else
-			strings.concatenate({raw_import, "/mod.exp"}, alloc)
+		pkg := strings.trim_right(raw_import, "/")
+		after := pkg[len("packages/"):]
+		if len(after) == 0 {
+			return "", false
+		}
+		if strings.has_suffix(pkg, ".exp") {
+			cands[0] = pkg
+			ncands = 1
+		} else if strings.contains(after, "/") {
+			cands[0] = strings.concatenate({pkg, ".exp"}, alloc)
+			cands[1] = strings.concatenate({pkg, "/mod.exp"}, alloc)
+			ncands = 2
+		} else {
+			cands[0] = strings.concatenate({pkg, "/mod.exp"}, alloc)
+			cands[1] = strings.concatenate({pkg, ".exp"}, alloc)
+			ncands = 2
+		}
 	} else {
 		return "", false
 	}
-	cur := os.dir(importer_abs)
-	if len(cur) == 0 {
-		cur = "."
-	}
-	for step := 0; step < 12; step += 1 {
-		parts := [2]string{cur, sub}
-		if cand, err := os.join_path(parts[:], alloc); err == nil {
-			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
-				return abs_c, true
-			}
-		}
-		parent := os.dir(cur)
-		if len(parent) == 0 || parent == cur {
-			break
-		}
-		cur = parent
-	}
-	if exe_p, e_err := os.get_executable_path(alloc); e_err == nil {
-		exe_root := os.dir(os.dir(exe_p))
-		parts := [2]string{exe_root, sub}
-		if cand, err := os.join_path(parts[:], alloc); err == nil {
-			if abs_c, ok := resolve_abs_path(cand, alloc); ok && os.exists(abs_c) {
-				return abs_c, true
-			}
-		}
-	}
-	return "", false
+	return locate_candidate_in_ancestors(importer_abs, cands[:ncands], alloc)
 }
 
 @(private = "file")
@@ -396,11 +426,11 @@ resolve_import_path :: proc(
 		joined = j
 	}
 	res, ok := resolve_abs_path(joined, alloc)
-	if ok && os.exists(res) {
+	if ok && os.exists(res) && !os.is_directory(res) {
 		return res, true
 	}
 	if !is_abs {
-		if std_res, std_ok := resolve_stdlib_import(importer_abs, with_ext, alloc); std_ok {
+		if std_res, std_ok := resolve_stdlib_import(importer_abs, raw_import, alloc); std_ok {
 			return std_res, true
 		}
 		if pkg_res, pkg_ok := resolve_package_import(importer_abs, raw_import, alloc); pkg_ok {
@@ -486,6 +516,7 @@ load_and_parse_module :: proc(
 	abs_path: string,
 	display_path: string,
 	mod_id: base.Module_Id,
+	opts: Compile_Options,
 	counters: ^base.Work_Counters,
 ) -> bool {
 	comp := sess.lifetimes.compilation
@@ -500,9 +531,19 @@ load_and_parse_module :: proc(
 		stem = "main"
 	}
 	m.module_name, _ = base.intern_string(&sess.interner, stem)
-	raw_bytes, r_err := os.read_entire_file(abs_path, comp)
-	if r_err != nil {
-		return false
+	raw_bytes: []u8
+	if opts.has_source_override && abs_path == opts.override_abs_path {
+		cloned, ok_c := clone_str_in(comp, opts.override_source)
+		if !ok_c {
+			return false
+		}
+		raw_bytes = transmute([]u8)cloned
+	} else {
+		rb, r_err := os.read_entire_file(abs_path, comp)
+		if r_err != nil {
+			return false
+		}
+		raw_bytes = rb
 	}
 	if len(raw_bytes) > int(base.MAX_SOURCE_BYTES) {
 		_ = base.push_diag(&m.diags, base.Diagnostic{
@@ -553,6 +594,7 @@ step_load_import_edge :: proc(
 	stack_len: ^u32,
 	cur_idx: u32,
 	edge: ^Import_Edge,
+	opts: Compile_Options,
 	counters: ^base.Work_Counters,
 ) {
 	comp := sess.lifetimes.compilation
@@ -582,25 +624,21 @@ step_load_import_edge :: proc(
 	}
 	if mod_count^ >= MAX_IMPORT_MODULES {
 		_ = base.push_diag(&cur.diags, base.Diagnostic{
-			code     = .E0028_Max_Capacity_Exceeded,
-			severity = .Error,
-			span     = edge.span,
-			message  = "maximum imported module count exceeded",
+			code = .E0028_Max_Capacity_Exceeded, severity = .Error, span = edge.span,
+			message = "maximum imported module count exceeded",
 		})
 		return
 	}
 	if stack_len^ >= MAX_IMPORT_DEPTH {
 		_ = base.push_diag(&cur.diags, base.Diagnostic{
-			code     = .E0026_Max_Nesting_Depth_Exceeded,
-			severity = .Error,
-			span     = edge.span,
-			message  = "maximum import nesting depth exceeded",
+			code = .E0026_Max_Nesting_Depth_Exceeded, severity = .Error, span = edge.span,
+			message = "maximum import nesting depth exceeded",
 		})
 		return
 	}
 	dep_idx := mod_count^
 	dep_id := base.Module_Id(dep_idx + 1)
-	if !load_and_parse_module(sess, &mods[dep_idx], dep_abs, dep_abs, dep_id, counters) {
+	if !load_and_parse_module(sess, &mods[dep_idx], dep_abs, dep_abs, dep_id, opts, counters) {
 		_ = base.push_diag(&cur.diags, base.Diagnostic{
 			code     = .E0020_Invalid_Import_Declaration,
 			severity = .Error,
@@ -628,6 +666,7 @@ Module_Graph :: struct {
 load_module_graph :: proc(
 	sess: ^Compile_Session,
 	entry_path: string,
+	opts: Compile_Options,
 	counters: ^base.Work_Counters,
 ) -> (Module_Graph, bool) {
 	comp := sess.lifetimes.compilation
@@ -639,7 +678,7 @@ load_module_graph :: proc(
 	abs_entry, _ := resolve_abs_path(entry_path, comp)
 	disp_entry, _ := clone_str_in(comp, entry_path)
 	if !load_and_parse_module(
-		sess, &first_mod[0], abs_entry, disp_entry, base.Module_Id(1), counters,
+		sess, &first_mod[0], abs_entry, disp_entry, base.Module_Id(1), opts, counters,
 	) {
 		_ = base.push_diag(&first_mod[0].diags, base.Diagnostic{
 			code     = .E0020_Invalid_Import_Declaration,
@@ -675,7 +714,7 @@ load_module_graph :: proc(
 			frame.next_edge += 1
 			step_load_import_edge(
 				sess, mods, &mod_count, stack, &stack_len,
-				frame.mod_idx, &cur.imports[e_idx], counters,
+				frame.mod_idx, &cur.imports[e_idx], opts, counters,
 			)
 			continue
 		}
@@ -813,7 +852,7 @@ load_macro_generated_imports :: proc(
 	for i := 0; i < len(cur.imports); i += 1 {
 		stack_len: u32 = 0
 		step_load_import_edge(
-			sess, g.mods, &g.mod_count, stack, &stack_len, cur_idx, &cur.imports[i], counters,
+			sess, g.mods, &g.mod_count, stack, &stack_len, cur_idx, &cur.imports[i], opts, counters,
 		)
 		for steps := u32(0); stack_len > 0 && steps < MAX_IMPORT_MODULES * 64; steps += 1 {
 			fr := &stack[stack_len - 1]
@@ -823,7 +862,7 @@ load_macro_generated_imports :: proc(
 				fr.next_edge += 1
 				step_load_import_edge(
 					sess, g.mods, &g.mod_count, stack, &stack_len,
-					fr.mod_idx, &fm.imports[ei], counters,
+					fr.mod_idx, &fm.imports[ei], opts, counters,
 				)
 				continue
 			}
@@ -1228,13 +1267,20 @@ canonical_type_matches :: proc(
 	case .Unit, .Never, .Bool, .Int, .Float, .String, .Bytes, .Error_Union, .Semaphore:
 		return true
 	case .Variant:
-		return cand.name == td.name && variant_ctors_match(dst, cand, src, td)
+		return cand.name == td.name &&
+			cand.generic_base == base.INVALID_TYPE && td.generic_base == base.INVALID_TYPE &&
+			cand.generic_args_len == td.generic_args_len &&
+			variant_ctors_match(dst, cand, src, td)
 	case .Record:
-		return cand.name == td.name && record_field_names_match(dst, cand, src, td)
+		return cand.name == td.name &&
+			cand.generic_base == base.INVALID_TYPE && td.generic_base == base.INVALID_TYPE &&
+			cand.generic_args_len == td.generic_args_len &&
+			record_field_names_match(dst, cand, src, td)
 	case .Opaque_Extern:
 		return cand.name == td.name && cand.is_host_handle == td.is_host_handle &&
 			cand.extern_ts_name == td.extern_ts_name &&
-			cand.generic_base == base.INVALID_TYPE && td.generic_base == base.INVALID_TYPE
+			cand.generic_base == base.INVALID_TYPE && td.generic_base == base.INVALID_TYPE &&
+			cand.generic_args_len == td.generic_args_len
 	case .Tuple, .Option, .List, .Vector, .Map, .Ref, .Fn, .Handler, .Fiber, .Channel, .Poly_Var:
 		return false
 	}
@@ -2839,7 +2885,7 @@ compile_file :: proc(
 ) -> Compile_Result {
 	assert(sess != nil && sess.initialized)
 	res := Compile_Result{root_path = entry_path}
-	g, load_ok := load_module_graph(sess, entry_path, &res.counters)
+	g, load_ok := load_module_graph(sess, entry_path, opts, &res.counters)
 	defer destroy_all_asts(g.mods[:g.mod_count])
 	comp := sess.lifetimes.compilation
 	if !load_ok || g.topo_count == 0 || has_any_errors(g.mods[:g.mod_count], g.topo[:g.topo_count]) {

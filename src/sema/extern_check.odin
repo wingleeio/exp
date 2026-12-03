@@ -864,3 +864,280 @@ is_extern_get_method :: proc(s: ^Sema, fn_id: Fn_Def_Id) -> bool {
 	jm, is_js := fd.ext_meta.(core_ir.Js_Extern_Meta)
 	return is_js && jm.binding_kind == .Get
 }
+
+@(private = "file")
+is_valid_js_export_ident :: proc(name: string) -> bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i += 1 {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' ||
+			(i > 0 && c >= '0' && c <= '9')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+parse_js_export_args :: proc(
+	s: ^Sema,
+	args: []u32,
+	is_fn: bool,
+	attr_sp: base.Byte_Span,
+) -> (core_ir.Js_Export_Meta, bool) {
+	ps := &s.prelude
+	meta: core_ir.Js_Export_Meta
+	has_def, has_cls, has_em, has_en: bool
+	for raw in args {
+		an := base.Node_Id(raw)
+		sp := ast.ast_get_span(s.ast_mod, an)
+		if ast.ast_get_kind(s.ast_mod, an) != .Named_Arg {
+			emit_sema_error(s, .E0055_Invalid_Extern_Declaration, sp, "expected named arg")
+			return {}, false
+		}
+		nd := ast.ast_get_data(s.ast_mod, an)
+		key := map_ast_str(s, base.Str_Id(nd.a))
+		val := base.Node_Id(nd.b)
+		if key == ps.s_export_default {
+			if !parse_extern_bool_arg(s, val, &has_def, &meta.export_default, sp) {
+				return {}, false
+			}
+		} else if key == ps.s_export_class {
+			if !is_fn {
+				emit_sema_error(
+					s, .E0055_Invalid_Extern_Declaration, sp,
+					"export_class: is only supported on top-level export fn",
+				)
+				return {}, false
+			}
+			if !parse_extern_str_arg(s, val, &has_cls, &meta.class_name, sp) {
+				return {}, false
+			}
+		} else if key == ps.s_extends_module {
+			if !parse_extern_str_arg(s, val, &has_em, &meta.extends_module, sp) {
+				return {}, false
+			}
+		} else if key == ps.s_extends_name {
+			if !parse_extern_str_arg(s, val, &has_en, &meta.extends_name, sp) {
+				return {}, false
+			}
+		} else {
+			emit_sema_error(
+				s, .E0055_Invalid_Extern_Declaration, sp, "unknown option on #extern(js, export_*)",
+			)
+			return {}, false
+		}
+	}
+	if has_cls && !is_valid_js_export_ident(get_sym_text(s, meta.class_name)) {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp, "export_class: must be a JS identifier",
+		)
+		return {}, false
+	}
+	if (has_em || has_en) && !has_cls {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp,
+			"extends_module:/extends_name: require export_class:",
+		)
+		return {}, false
+	}
+	if has_em && !has_en {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp, "extends_module: requires extends_name:",
+		)
+		return {}, false
+	}
+	return meta, true
+}
+
+@(private = "file")
+validate_js_export_class_field :: proc(
+	s: ^Sema,
+	fname: base.Str_Id,
+	raw_ty: base.Type_Id,
+	sp: base.Byte_Span,
+) -> bool {
+	ft := resolve_type_root(&s.tp, raw_ty)
+	if ft == base.INVALID_TYPE || s.tp.kinds.items[u32(ft)] != .Fn {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, sp,
+			"export_class: descriptor record fields must be functions",
+		)
+		return false
+	}
+	if fname == s.prelude.s_init_field {
+		fdesc := get_fn_desc(&s.tp, ft)
+		if row_has_effect_sym(s, fdesc.effect_row, s.prelude.s_async_eff) {
+			emit_sema_error(
+				s, .E0055_Invalid_Extern_Declaration, sp,
+				"export_class: __init cannot perform Async",
+			)
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+validate_js_export_class_fn :: proc(s: ^Sema, fd: ^Fn_Def, attr_sp: base.Byte_Span) -> bool {
+	if fd.params_len != 0 {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp,
+			"export_class: descriptor factory must take 0 parameters",
+		)
+		return false
+	}
+	if fd.abi_mode != .Pure {
+		emit_sema_error(
+			s, .E0055_Invalid_Extern_Declaration, attr_sp,
+			"export_class: descriptor factory must be pure",
+		)
+		return false
+	}
+	rfn := resolve_type_root(&s.tp, fd.fn_type)
+	if rfn == base.INVALID_TYPE || s.tp.kinds.items[u32(rfn)] != .Fn {
+		return false
+	}
+	ret_ty := resolve_type_root(&s.tp, get_fn_desc(&s.tp, rfn).ret_type)
+	for step := 0; step < 16 && ret_ty != base.INVALID_TYPE &&
+		s.tp.kinds.items[u32(ret_ty)] == .Distinct; step += 1 {
+		td_id := s.tp.a.items[u32(ret_ty)]
+		ret_ty = resolve_type_root(&s.tp, s.type_defs.items[td_id].underlying_type)
+	}
+	if ret_ty == base.INVALID_TYPE {
+		return false
+	}
+	rk := s.tp.kinds.items[u32(ret_ty)]
+	if rk == .Record {
+		row_id := resolve_row_root(&s.tp, base.Row_Id(s.tp.a.items[u32(ret_ty)]))
+		entries: Dyn_Buf(Row_Entry)
+		buf_init(&entries, 64)
+		defer buf_destroy(&entries, s.scratch_alloc)
+		_, _, _ = flatten_row(&s.uc, row_id, &entries)
+		for e in buf_slice(&entries) {
+			if !validate_js_export_class_field(s, e.label_sym, e.payload, attr_sp) {
+				return false
+			}
+		}
+		return true
+	}
+	if rk == .Variant {
+		td := s.type_defs.items[s.tp.a.items[u32(ret_ty)]]
+		if td.kind == .Struct && td.ctors_len == 1 {
+			cd := s.ctor_defs.items[td.ctors_start]
+			for fi := cd.fields_start; fi < cd.fields_start + u32(cd.fields_len); fi += 1 {
+				fld := s.field_defs.items[fi]
+				if !validate_js_export_class_field(s, fld.name, fld.type_id, attr_sp) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	emit_sema_error(
+		s, .E0055_Invalid_Extern_Declaration, attr_sp,
+		"export_class: function must return a record or struct of functions",
+	)
+	return false
+}
+
+@(private = "file")
+validate_js_export_attr_slice :: proc(
+	s: ^Sema,
+	attr_nodes: []u32,
+	is_fn: bool,
+	is_exported: bool,
+	decl_span: base.Byte_Span,
+	has_default: ^bool,
+) -> (core_ir.Js_Export_Meta, base.Byte_Span, bool) {
+	ps := &s.prelude
+	for raw_an in attr_nodes {
+		an := base.Node_Id(raw_an)
+		ad := ast.ast_get_data(s.ast_mod, an)
+		aitems := ast.ast_get_extra_slice(s.ast_mod, ad.a, ad.b)
+		if len(aitems) < 3 || map_ast_str(s, base.Str_Id(aitems[0])) != ps.s_extern {
+			continue
+		}
+		tnode := base.Node_Id(aitems[1])
+		if ast.ast_get_kind(s.ast_mod, tnode) != .Ident_Lower ||
+			map_ast_str(s, base.Str_Id(ast.ast_get_data(s.ast_mod, tnode).a)) != ps.s_js {
+			continue
+		}
+		sp := ast.ast_get_span(s.ast_mod, an)
+		if !is_exported {
+			emit_sema_error(
+				s, .E0055_Invalid_Extern_Declaration, decl_span,
+				"#extern(js, export_*) requires an 'export' declaration",
+			)
+			return {}, sp, false
+		}
+		meta, ok := parse_js_export_args(s, aitems[2:], is_fn, sp)
+		if !ok {
+			return {}, sp, false
+		}
+		if meta.export_default {
+			if has_default^ {
+				emit_sema_error(
+					s, .E0055_Invalid_Extern_Declaration, sp,
+					"duplicate #extern(js, export_default: true) in module",
+				)
+				return {}, sp, false
+			}
+			has_default^ = true
+		}
+		return meta, sp, true
+	}
+	return {}, decl_span, false
+}
+
+validate_js_export_decls :: proc(s: ^Sema) {
+	has_default := false
+	for i := u32(1); i < s.fn_defs.count; i += 1 {
+		fd := &s.fn_defs.items[i]
+		if fd.is_imported || !(.Js_Export in fd.attrs) || fd.ast_node == base.INVALID_NODE {
+			continue
+		}
+		if fd.is_method || (.Extern in fd.attrs) {
+			emit_sema_error(
+				s, .E0055_Invalid_Extern_Declaration, fd.span,
+				"#extern(js, export_*) is only valid on top-level non-extern functions",
+			)
+			continue
+		}
+		d := ast.ast_get_data(s.ast_mod, fd.ast_node)
+		ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(ex) < 9 || len(ex) < int(9 + ex[5]) {
+			continue
+		}
+		meta, sp, ok := validate_js_export_attr_slice(
+			s, ex[9 : 9 + ex[5]], true, fd.is_exported, fd.span, &has_default,
+		)
+		if !ok {
+			continue
+		}
+		if meta.class_name != base.INVALID_STR && !validate_js_export_class_fn(s, fd, sp) {
+			continue
+		}
+		fd.js_export = meta
+	}
+	for i := u32(1); i < s.bind_defs.count; i += 1 {
+		bd := &s.bind_defs.items[i]
+		if bd.is_imported || bd.ast_node == base.INVALID_NODE {
+			continue
+		}
+		d := ast.ast_get_data(s.ast_mod, bd.ast_node)
+		ex := ast.ast_get_extra_slice(s.ast_mod, d.a, d.b)
+		if len(ex) <= 3 {
+			continue
+		}
+		meta, _, ok := validate_js_export_attr_slice(
+			s, ex[3:], false, bd.is_exported, bd.span, &has_default,
+		)
+		if ok {
+			bd.js_export = meta
+		}
+	}
+}
