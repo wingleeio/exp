@@ -1,18 +1,36 @@
--- exp/http: Core HTTP types, routing, server-side AuthGuard, TransportError,
--- explicit idempotency & retry discipline, and lightweight structural wire codecs.
+-- exp/http: Idiomatic algebraic-effect HTTP runtime, declarative mixed-entry
+-- `http.serve`, lexical `HttpRoutes`, open-row `http.serveHandler`, crisp
+-- `RemoteError` + `RetryConfig` + `FaultInjector`, and `#http.api` AOT macro.
 --
 -- Distributed-systems guarantees:
---   1. TransportError is strictly separated from domain Fail<E[...]> errors.
+--   1. RemoteError is strictly separated from domain Fail<E[...]> errors.
 --   2. UnknownOutcome models ambiguous partial failures where the server may have
 --      committed before the response was lost.
 --   3. Non-idempotent operations are NEVER auto-retried without an explicit
---      IdempotencyKey backed by a server-side IdempotencyStore (at-least-once
+--      IdempotencyKey backed by server-side deduplication (at-least-once
 --      delivery + idempotent deduplication, never magical "exactly-once").
---   4. AuthGuard runs on the server boundary for every request, verifying
---      credentials independently of client-side types.
+--   4. Authentication is an ordinary application-defined effect (`effect Auth`),
+--      NOT baked into `exp/http`.
 
 -- ============================================================================
--- 1. Lightweight Structural Codec Interface (parallel-safe with exp/schema)
+-- 0. Compile-Time Macros (`#http.api` & Module Route/Contract Validator)
+-- ============================================================================
+
+#macro(package: "./macros", entry: "http_api", kind: "attribute", targets: ["effect"], phases: ["syntax"])
+export fn api(prefix: String)
+end
+
+#macro(package: "./macros", entry: "http_api_expand", kind: "attribute", targets: ["fn", "handler"], phases: ["semantic_transform"])
+export fn _apiExpand(spec: String)
+end
+
+#macro(package: "./macros", entry: "api_validate_module", kind: "validate_module", targets: ["module"], phases: ["validate"])
+export fn validateModule()
+end
+
+-- ============================================================================
+-- 1. Lightweight Structural Codec Interface [DEPRECATED compat shims]
+--    Prefer `#derive(schema.Codec)` + `#http.api` direct static codegen.
 -- ============================================================================
 
 export enum WireDecodeError
@@ -455,9 +473,57 @@ export fn boolParamCodec() -> StringCodec<Bool>
 end
 
 -- ============================================================================
--- 2. TransportError & Explicit Idempotency / Retry Discipline
+-- 2. RemoteError, RetryConfig & Explicit Idempotency / Retry Discipline
 -- ============================================================================
 
+export type Duration = Int
+
+export enum RemoteError
+    Network(String)
+    Timeout(Int)
+    Overloaded(Int)
+    InvalidResponse(String)
+    ProtocolIncompatible(String)
+    ValidationFailed(Int, String)
+    ServerError(Int, String)
+    UnknownOutcome(String)
+    NonIdempotentRetryRefused(String)
+    Cancelled
+end
+
+export type RetryConfig = {
+    attempts: Int = 1
+    backoff: Duration = 100.ms()
+    maxBackoff: Duration = 5.s()
+    retryOnOverloaded: Bool = true
+    retryOnUnknownOutcome: Bool = true
+}
+
+export fn defaultRetryConfig() -> RetryConfig
+    {
+        attempts: 1,
+        backoff: 100.ms(),
+        maxBackoff: 5.s(),
+        retryOnOverloaded: true,
+        retryOnUnknownOutcome: true,
+    }
+end
+
+export fn retryBackoffMs(cfg: RetryConfig, attempt: Int, overrideMs: Int) -> Int
+    if overrideMs > 0 then
+        if overrideMs > cfg.maxBackoff then cfg.maxBackoff else overrideMs end
+    else
+        delay = cfg.backoff
+        step = 1
+        while step < attempt and delay < cfg.maxBackoff do
+            delay = delay * 2
+            step = step + 1
+        end
+        if delay > cfg.maxBackoff then cfg.maxBackoff else delay end
+    end
+end
+
+-- [DEPRECATED compat shim] Prefer `RemoteError` in new `#http.api` code.
 export enum TransportError
     Unreachable(String)
     Timeout(Int)
@@ -466,6 +532,18 @@ export enum TransportError
     Overloaded(Int)
     UnknownOutcome(String)
     DecodeError(String)
+end
+
+export fn transportToRemoteError(err: TransportError) -> RemoteError
+    match err with
+        TransportError.Unreachable(d) then RemoteError.Network(d)
+        TransportError.Timeout(ms) then RemoteError.Timeout(ms)
+        TransportError.Reset(d) then RemoteError.Network(d)
+        TransportError.Evicted(d) then RemoteError.Network("evicted: " ++ d)
+        TransportError.Overloaded(ms) then RemoteError.Overloaded(ms)
+        TransportError.UnknownOutcome(d) then RemoteError.UnknownOutcome(d)
+        TransportError.DecodeError(d) then RemoteError.InvalidResponse(d)
+    end
 end
 
 export type IdempotencyKey = distinct String
@@ -677,6 +755,8 @@ export enum Method
     Head
     Options
 end
+
+export type HttpMethod = Method
 
 export fn Method.asString(self: Method) -> String
     match self with
@@ -908,6 +988,22 @@ export fn QueryParams.toQueryString(self: QueryParams) -> String
     parts.join("&")
 end
 
+export fn QueryParams.toMap(self: QueryParams) -> Map<String, String>
+    out: Map<String, String> = [:]
+    for (k, v) in self.entries do
+        out = out.set(k, v)
+    end
+    out
+end
+
+export fn QueryParams.fromMap(mp: Map<String, String>) -> QueryParams
+    pairs: List<(String, String)> = []
+    for (k, v) in mp.entries() do
+        pairs = pairs.push((k, v))
+    end
+    QueryParams { entries: pairs }
+end
+
 export struct HttpRequest
     method: Method
     path: String
@@ -942,6 +1038,18 @@ end
 
 export fn HttpRequest.param(self: HttpRequest, name: String) -> Option<String>
     self.params.get(name)
+end
+
+export fn HttpRequest.queryMap(self: HttpRequest) -> Map<String, String>
+    self.query.toMap()
+end
+
+export fn HttpRequest.withQuery(self: HttpRequest, q: QueryParams) -> HttpRequest
+    { ...self, query: q }
+end
+
+export fn HttpRequest.withQueryParam(self: HttpRequest, key: String, value: String) -> HttpRequest
+    { ...self, query: self.query.set(key, value) }
 end
 
 export fn HttpRequest.withIdempotencyKey(self: HttpRequest, key: IdempotencyKey) -> HttpRequest
@@ -989,14 +1097,26 @@ export fn jsonResponse(status: Int, bodyJson: String) -> HttpResponse
     }
 end
 
-export fn textResponse(status: Int, text: String) -> HttpResponse
+export fn json(jsonBody: String) -> HttpResponse
+    jsonResponse(200, jsonBody)
+end
+
+export fn jsonVal(status: Int, jsonBody: String) -> HttpResponse
+    jsonResponse(status, jsonBody)
+end
+
+export fn textResponse(status: Int, textBody: String) -> HttpResponse
     HttpResponse {
         status: status,
         headers: Headers {
             entries: [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }],
         },
-        body: text,
+        body: textBody,
     }
+end
+
+export fn text(body: String) -> HttpResponse
+    textResponse(200, body)
 end
 
 export fn noContent() -> HttpResponse
@@ -1086,6 +1206,16 @@ export fn parseRoute(template: String) -> RoutePattern
                 pnames = pnames.push(inner)
                 normParts = normParts.push("\{\}")
             end
+        else if plen >= 2 and part.startsWith(":") then
+            pname = part.slice(1, plen)
+            segs = segs.push(RouteSegment.Param(pname))
+            pnames = pnames.push(pname)
+            normParts = normParts.push("\{\}")
+        else if plen >= 2 and part.startsWith("*") then
+            wname = part.slice(1, plen)
+            segs = segs.push(RouteSegment.Wildcard(wname))
+            pnames = pnames.push(wname)
+            normParts = normParts.push("\{*\}")
         else
             segs = segs.push(RouteSegment.Literal(part))
             normParts = normParts.push(part)
@@ -1213,7 +1343,492 @@ export fn renderRoute(
 end
 
 -- ============================================================================
--- 5. Server-Side AuthGuard & CurrentUser Capability
+-- 4b. Declarative Mixed-Entry `http.serve`, Lexical `HttpRoutes` & Open-Row Handlers
+-- ============================================================================
+
+export type ServeOpts = {
+    port: Int = 3000
+    host: String = "127.0.0.1"
+}
+
+export type AsyncRouteHandler = (HttpRequest) -> HttpResponse ! {Async}
+
+export type MountedHandler = {
+    prefix: String
+    handle: (HttpRequest) -> HttpResponse ! {Async}
+}
+
+-- Lexical route registration capability. Request callbacks have CLOSED row `! {Async}`
+-- so ZERO unhandled application effects or errors can escape into a long-lived server,
+-- and `HttpRoutes` itself cannot be captured inside a route callback (`E0046`).
+export effect HttpRoutes
+    addRoute(method: Method, path: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit
+    addMount(prefix: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit
+end
+
+export fn get(path: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit ! {HttpRoutes}
+    HttpRoutes.addRoute(Method.Get, path, cb)
+end
+
+export fn post(path: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit ! {HttpRoutes}
+    HttpRoutes.addRoute(Method.Post, path, cb)
+end
+
+export fn put(path: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit ! {HttpRoutes}
+    HttpRoutes.addRoute(Method.Put, path, cb)
+end
+
+export fn patch(path: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit ! {HttpRoutes}
+    HttpRoutes.addRoute(Method.Patch, path, cb)
+end
+
+export fn delete(path: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit ! {HttpRoutes}
+    HttpRoutes.addRoute(Method.Delete, path, cb)
+end
+
+-- 1-argument mount for macro-generated `projects.httpHandler { ... }` (carries its prefix).
+export fn mount(mounted: MountedHandler) -> Unit ! {HttpRoutes}
+    HttpRoutes.addMount(mounted.prefix, mounted.handle)
+end
+
+-- Explicit prefix mount for custom raw async handlers.
+export fn mountAt(prefix: String, cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit ! {HttpRoutes}
+    HttpRoutes.addMount(prefix, cb)
+end
+
+-- Mount a catch-all async handler at "/".
+export fn mountHandler(cb: (HttpRequest) -> HttpResponse ! {Async}) -> Unit ! {HttpRoutes}
+    HttpRoutes.addMount("/", cb)
+end
+
+struct RegisteredAsyncRoute
+    method: Method
+    path: String
+    hasParams: Bool
+    pattern: RoutePattern
+    cb: AsyncRouteHandler
+end
+
+struct RegisteredAsyncMount
+    prefix: String
+    prefixSlash: String
+    cb: AsyncRouteHandler
+end
+
+fn normalizeMountPrefix(prefix: String) -> String
+    t = prefix.trim()
+    if t.isEmpty() or t == "/" then
+        "/"
+    else
+        p = if t.startsWith("/") then t else "/" ++ t end
+        if p.len() > 1 and p.endsWith("/") then
+            p.slice(0, p.len() - 1)
+        else
+            p
+        end
+    end
+end
+
+-- Build a standalone `(HttpRequest) -> HttpResponse ! {Async}` handler from declarative
+-- `HttpRoutes` registrations (ideal for Cloudflare Workers `fetch`, Bun/Node adapters,
+-- and in-process tests).
+export fn buildHandler(
+    setup: () -> Unit ! {HttpRoutes, Async | e},
+) -> AsyncRouteHandler ! {Async | e}
+    routes: List<RegisteredAsyncRoute> = []
+    mounts: List<RegisteredAsyncMount> = []
+    handle
+        setup()
+    with
+        HttpRoutes.addRoute(m, p, cb) =>
+            pat = parseRoute(p)
+            routes = routes.push(RegisteredAsyncRoute {
+                method: m,
+                path: p,
+                hasParams: not pat.paramNames.isEmpty(),
+                pattern: pat,
+                cb: cb,
+            })
+            ()
+        HttpRoutes.addMount(pref, cb) =>
+            norm = normalizeMountPrefix(pref)
+            pslash = if norm == "/" then "/" else norm ++ "/" end
+            mounts = mounts.push(RegisteredAsyncMount {
+                prefix: norm,
+                prefixSlash: pslash,
+                cb: cb,
+            })
+            ()
+    end
+    fnRes: AsyncRouteHandler = do |req: HttpRequest|
+        found: Option<HttpResponse> = None
+        for r in routes do
+            if found.isNone() and r.method == req.method then
+                if not r.hasParams then
+                    if req.path == r.path then
+                        found = Some((r.cb)(req))
+                    end
+                else
+                    match matchRoute(r.pattern, req.path) with
+                        Some(mp) then
+                            found = Some((r.cb)({ ...req, params: mp }))
+                        None then ()
+                    end
+                end
+            end
+        end
+        if found.isNone() then
+            for mt in mounts do
+                if found.isNone() then
+                    if mt.prefix == "/" or req.path == mt.prefix or req.path.startsWith(mt.prefixSlash) then
+                        found = Some((mt.cb)(req))
+                    end
+                end
+            end
+        end
+        match found with
+            Some(resp) then resp
+            None then
+                -- Check 405 Method Not Allowed on registered direct routes
+                allowed: List<String> = []
+                for r in routes do
+                    if r.method != req.method then
+                        pathHit = if not r.hasParams then
+                            req.path == r.path
+                        else
+                            matchRoute(r.pattern, req.path).isSome()
+                        end
+                        if pathHit then
+                            ms = r.method.asString()
+                            if not allowed.contains(ms) then
+                                allowed = allowed.push(ms)
+                            end
+                        end
+                    end
+                end
+                if not allowed.isEmpty() then
+                    errorResponse(405, "method_not_allowed", "Method " ++ req.method.asString() ++ " not allowed")
+                        .withHeader("Allow", allowed.join(", "))
+                else
+                    errorResponse(404, "not_found", "No route matched " ++ req.path)
+                end
+        end
+    end
+    fnRes
+end
+
+export struct Server
+    port: Int = 3000
+    host: String = "127.0.0.1"
+    handler: AsyncRouteHandler
+end
+
+export fn Server.dispatch(self: Server, req: HttpRequest) -> HttpResponse ! {Async}
+    (self.handler)(req)
+end
+
+export fn Server.asMounted(self: Server) -> MountedHandler
+    { prefix: "/", handle: self.handler }
+end
+
+export fn Server.transport(self: Server) -> AsyncTransport
+    h = self.handler
+    do |req|
+        h(req)
+    end
+end
+
+export fn mountedTransport(mounted: MountedHandler) -> AsyncTransport
+    h = mounted.handle
+    do |req|
+        h(req)
+    end
+end
+
+-- Declarative mixed-entry server:
+--   http.serve {
+--       port: 3000,
+--       http.get("/health") do |_req| http.json("{\"healthy\":true}") end,
+--       http.mount(projects.httpHandler { default: ..., member: ... }),
+--   }
+export fn serve(
+    opts: ServeOpts,
+    setup: () -> Unit ! {HttpRoutes, Async | e},
+) -> Server ! {Async | e}
+    h = buildHandler(setup)
+    Server { port: opts.port, host: opts.host, handler: h }
+end
+
+-- Open-row single-handler composition: preserves caller's ambient effect handlers (`| e`)
+-- soundly while rejecting any unhandled error or effect with `E0046`.
+export fn serveHandler(opts: {
+    port: Int,
+    handler: (HttpRequest) -> HttpResponse ! {Async | e},
+}) -> { port: Int, handle: (HttpRequest) -> HttpResponse ! {Async | e} }
+    { port: opts.port, handle: opts.handler }
+end
+
+export fn runWithHandler(
+    opts: {
+        port: Int,
+        handler: (HttpRequest) -> HttpResponse ! {Async | e},
+    },
+    requests: List<HttpRequest>,
+) -> List<HttpResponse> ! {Async | e}
+    _ = opts.port
+    out: List<HttpResponse> = []
+    for req in requests do
+        out = out.push((opts.handler)(req))
+    end
+    out
+end
+
+-- ============================================================================
+-- 4c. Idiomatic Client Config, Fault Injection & Safe Retry Engine
+-- ============================================================================
+
+export fn identityRequest(req: HttpRequest) -> HttpRequest
+    req
+end
+
+export enum FaultAction
+    PassThrough
+    TransientTimeout
+    NetworkFailure(String)
+    Overloaded(Int)
+    ServerError(Int, String)
+    -- Executes & commits on server, THEN drops the reply -> RemoteError.UnknownOutcome!
+    DropReplyAfterCommit
+    CorruptBody(String)
+    Cancelled
+end
+
+export struct FaultInjector
+    actions: Ref<List<FaultAction>>
+    attemptsSeen: Ref<Int>
+    recorded: Ref<List<HttpRequest>>
+end
+
+export fn FaultInjector.new(actions: List<FaultAction>) -> FaultInjector
+    FaultInjector {
+        actions: Ref.new(actions),
+        attemptsSeen: Ref.new(0),
+        recorded: Ref.new([]),
+    }
+end
+
+export fn FaultInjector.nextAction(self: FaultInjector) -> FaultAction
+    self.attemptsSeen.set(self.attemptsSeen.get() + 1)
+    cur = self.actions.get()
+    if cur.isEmpty() then
+        FaultAction.PassThrough
+    else
+        head = cur[0]
+        self.actions.set(cur.slice(1, cur.len()))
+        head
+    end
+end
+
+export fn FaultInjector.pushAction(self: FaultInjector, action: FaultAction)
+    self.actions.set(self.actions.get().push(action))
+end
+
+export fn FaultInjector.attempts(self: FaultInjector) -> Int
+    self.attemptsSeen.get()
+end
+
+export fn FaultInjector.recordedRequests(self: FaultInjector) -> List<HttpRequest>
+    self.recorded.get()
+end
+
+export type AsyncTransport = (HttpRequest) -> HttpResponse ! {Async, Fail<RemoteError>}
+
+export type HttpClientConfig = {
+    baseUrl: String = ""
+    prepare: (HttpRequest) -> HttpRequest = identityRequest
+    retry: RetryConfig = {
+        attempts: 1,
+        backoff: 100.ms(),
+        maxBackoff: 5.s(),
+        retryOnOverloaded: true,
+        retryOnUnknownOutcome: true,
+    }
+    send: Option<AsyncTransport> = None
+    faults: Option<FaultInjector> = None
+}
+
+export fn defaultAsyncTransport(_req: HttpRequest) -> HttpResponse ! {Async, Fail<RemoteError>}
+    fail(RemoteError.Network("no HTTP transport configured in HttpClientConfig.send"))
+end
+
+fn applyBaseUrl(baseUrl: String, path: String) -> String
+    trimmed = baseUrl.trim()
+    if trimmed.isEmpty() then
+        path
+    else if trimmed.startsWith("http://") or trimmed.startsWith("https://") then
+        path
+    else
+        joinPaths(trimmed, path)
+    end
+end
+
+-- Execute an async HTTP request with deterministic fault injection and idempotency-safe retry.
+-- Refuses to auto-retry NonIdempotent requests without an explicit IdempotencyKey!
+export fn sendWithRetry(
+    cfg: HttpClientConfig,
+    req: HttpRequest,
+    safety: RetrySafety,
+    idempotencyKey: Option<IdempotencyKey>,
+) -> HttpResponse ! {Async, Fail<RemoteError>}
+    canRetry = match safety with
+        RetrySafety.Idempotent then true
+        RetrySafety.NonIdempotent then idempotencyKey.isSome()
+    end
+
+    if not canRetry and cfg.retry.attempts > 1 then
+        fail(RemoteError.NonIdempotentRetryRefused(
+            "refusing to auto-retry non-idempotent request without IdempotencyKey",
+        ))
+    end
+
+    sendFn = match cfg.send with
+        Some(f) then f
+        None then defaultAsyncTransport
+    end
+
+    req0 = { ...req, path: applyBaseUrl(cfg.baseUrl, req.path) }
+    req1 = match idempotencyKey with
+        Some(k) then req0.withIdempotencyKey(k)
+        None then req0
+    end
+    wireReq = (cfg.prepare)(req1)
+
+    maxAttempts = if cfg.retry.attempts < 1 then 1 else cfg.retry.attempts end
+    attempt = 0
+    done = false
+    finalResp: Option<HttpResponse> = None
+
+    while attempt < maxAttempts and not done do
+        attempt = attempt + 1
+        action = match cfg.faults with
+            Some(fi) then
+                fi.recorded.set(fi.recorded.get().push(wireReq))
+                fi.nextAction()
+            None then FaultAction.PassThrough
+        end
+
+        match action with
+            FaultAction.PassThrough then
+                step = handle
+                    (Some(sendFn(wireReq)), 0)
+                with
+                    fail(RemoteError.Network(d)) =>
+                        if canRetry and attempt < maxAttempts then
+                            (None, retryBackoffMs(cfg.retry, attempt, 0))
+                        else
+                            fail(RemoteError.Network(d))
+                        end
+                    fail(RemoteError.Timeout(ms)) =>
+                        if canRetry and attempt < maxAttempts then
+                            (None, retryBackoffMs(cfg.retry, attempt, 0))
+                        else
+                            fail(RemoteError.Timeout(ms))
+                        end
+                    fail(RemoteError.Overloaded(ms)) =>
+                        if canRetry and cfg.retry.retryOnOverloaded and attempt < maxAttempts then
+                            (None, retryBackoffMs(cfg.retry, attempt, ms))
+                        else
+                            fail(RemoteError.Overloaded(ms))
+                        end
+                    fail(RemoteError.ServerError(st, body)) =>
+                        if canRetry and st >= 500 and attempt < maxAttempts then
+                            (None, retryBackoffMs(cfg.retry, attempt, 0))
+                        else
+                            fail(RemoteError.ServerError(st, body))
+                        end
+                    fail(RemoteError.UnknownOutcome(d)) =>
+                        if canRetry and idempotencyKey.isSome() and cfg.retry.retryOnUnknownOutcome and attempt < maxAttempts then
+                            (None, retryBackoffMs(cfg.retry, attempt, 0))
+                        else
+                            fail(RemoteError.UnknownOutcome(d))
+                        end
+                    fail(RemoteError.InvalidResponse(d)) =>
+                        fail(RemoteError.InvalidResponse(d))
+                    fail(RemoteError.ProtocolIncompatible(d)) =>
+                        fail(RemoteError.ProtocolIncompatible(d))
+                    fail(RemoteError.ValidationFailed(st, d)) =>
+                        fail(RemoteError.ValidationFailed(st, d))
+                    fail(RemoteError.NonIdempotentRetryRefused(d)) =>
+                        fail(RemoteError.NonIdempotentRetryRefused(d))
+                    fail(RemoteError.Cancelled) =>
+                        fail(RemoteError.Cancelled)
+                end
+                match step.0 with
+                    Some(resp) then
+                        finalResp = Some(resp)
+                        done = true
+                    None then
+                        if step.1 > 0 then
+                            Async.sleep(step.1)
+                        end
+                end
+            FaultAction.TransientTimeout then
+                if canRetry and attempt < maxAttempts then
+                    d = retryBackoffMs(cfg.retry, attempt, 0)
+                    if d > 0 then Async.sleep(d) end
+                else
+                    fail(RemoteError.Timeout(100))
+                end
+            FaultAction.NetworkFailure(msg) then
+                if canRetry and attempt < maxAttempts then
+                    d = retryBackoffMs(cfg.retry, attempt, 0)
+                    if d > 0 then Async.sleep(d) end
+                else
+                    fail(RemoteError.Network(msg))
+                end
+            FaultAction.Overloaded(retryAfterMs) then
+                if canRetry and cfg.retry.retryOnOverloaded and attempt < maxAttempts then
+                    d = retryBackoffMs(cfg.retry, attempt, retryAfterMs)
+                    if d > 0 then Async.sleep(d) end
+                else
+                    fail(RemoteError.Overloaded(retryAfterMs))
+                end
+            FaultAction.ServerError(st, body) then
+                if canRetry and attempt < maxAttempts then
+                    d = retryBackoffMs(cfg.retry, attempt, 0)
+                    if d > 0 then Async.sleep(d) end
+                else
+                    fail(RemoteError.ServerError(st, body))
+                end
+            FaultAction.DropReplyAfterCommit then
+                -- Server ACTUALLY executes & commits, then network drops the reply!
+                _ = sendFn(wireReq)
+                if canRetry and idempotencyKey.isSome() and cfg.retry.retryOnUnknownOutcome and attempt < maxAttempts then
+                    d = retryBackoffMs(cfg.retry, attempt, 0)
+                    if d > 0 then Async.sleep(d) end
+                else
+                    fail(RemoteError.UnknownOutcome(
+                        "reply dropped after server commit; outcome unknown without idempotent replay",
+                    ))
+                end
+            FaultAction.CorruptBody(raw) then
+                resp = sendFn(wireReq)
+                finalResp = Some({ ...resp, body: raw })
+                done = true
+            FaultAction.Cancelled then
+                fail(RemoteError.Cancelled)
+        end
+    end
+
+    match finalResp with
+        Some(resp) then resp
+        None then fail(RemoteError.Network("exhausted retry attempts"))
+    end
+end
+
+-- ============================================================================
+-- 5. Server-Side AuthGuard & CurrentUser Capability [DEPRECATED compat shims]
+--    Prefer application-defined `effect Auth` + `#http.api` groups.
 -- ============================================================================
 
 export struct Principal

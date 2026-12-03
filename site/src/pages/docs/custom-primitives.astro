@@ -1,0 +1,619 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+import Callout from "../../components/Callout.astro";
+
+const headings = [
+  { id: "mental-model", text: "The EXP-idiomatic authoring model", depth: 2 as const },
+  { id: "state", text: "1. Controlled, uncontrolled & bound state", depth: 2 as const },
+  { id: "parts", text: "2. Declarative parts, ARIA & element substitution", depth: 2 as const },
+  { id: "behaviors", text: "3. Composable portable behaviors", depth: 2 as const },
+  { id: "agent", text: "4. Lazy agent integration & [REDACTED] privacy", depth: 2 as const },
+  { id: "stepper-example", text: "Complete example: Compound Stepper", depth: 2 as const },
+  { id: "secret-reveal-example", text: "Complete example: Privacy-enforcing SecretReveal", depth: 2 as const },
+  { id: "testing-and-safety", text: "Compile-time E0046 safety & headless testing", depth: 2 as const },
+  { id: "api-reference", text: "API reference", depth: 2 as const },
+];
+
+const scopePatternSnippet = String.raw`import ui = "exp/ui"
+import prim = "exp/ui/primitive"
+
+-- 1. Export the lexical scope effect; keep the handler private to your module
+export effect StepperScope
+    controller() -> StepperController
+end
+
+handler StepperScopeHandler(ctrl: StepperController): StepperScope
+    fn controller() => ctrl
+end
+
+-- 2. Root discharges StepperScope for its children (zero dynamic context lookup!)
+export fn StepperRoot(
+    props: StepperRootProps,
+    children: () -> Unit ! {Ui, StepperScope | e},
+) ! {Ui | e}
+    ctrl = makeStepperController(props)
+    prim.part {
+        name: "stepper",
+        slot: "root",
+        id: ctrl.ids.root,
+        class: props.class,
+        use handle StepperScopeHandler(ctrl)
+        children()
+    }
+end`;
+
+const stateSnippet = String.raw`-- Supports all 3 state modes + details.cancel() automatically:
+--   Uncontrolled: defaultValue: "account"
+--   Two-way bind: bind: Some(stepSignal)
+--   Controlled:   value: Some(=> stepSignal.get()), onValueChange: |next, details| ...
+valState = prim.strState {
+    defaultValue: props.defaultValue,
+    value: props.value,
+    bind: props.bind,
+    onValueChange: props.onValueChange,
+}
+
+-- Requesting a change runs onValueChange(next, details) first;
+-- if the caller calls details.cancel(), state is NOT mutated and request returns false.
+ok = valState.request("shipping", "step-select", prim.sourceKeyboard())`;
+
+const partSnippet = String.raw`prim.part {
+    name: "stepper",
+    slot: "trigger",
+    tag: "button",
+    asTag: props.asTag,              -- optional element substitution (e.g. "a" omits type="button")
+    id: ctrl.ids.item("step", step),
+    class: prim.cx(["step-btn", prim.cxIf(active, "step-active"), props.class]),
+    role: "tab",                     -- auto-emits aria-selected & data-state="active"|"inactive"
+    selected: active,
+    disabled: effDis,                -- auto-emits aria-disabled="true" & data-disabled=""
+    controls: ctrl.ids.item("panel", step),
+    tabIndex: Some(ctrl.roving.tabIndexFor(step)),
+    onClick: do _ = ctrl.trySelect(step, prim.sourceMouse()) end,
+    onKeyDown: ev => ctrl.onKey(step, ev),
+    children()
+}`;
+
+const behaviorsSnippet = String.raw`-- Deterministic, SSR-safe, IDREF-sanitized part IDs
+ids = prim.idsWith(props.id, "wizard")
+trigId = ids.item("step", "billing info")  -- "wizard-1-step-billing_info"
+
+-- Disclosure: open/closed + PresenceMachine + capture-safe Escape + Async.onCancel openAsync()
+disc = prim.disclosure {
+    id: props.id,
+    prefix: "disclosure-card",
+    defaultOpen: props.defaultOpen,
+    bind: props.bind,
+    dismissible: true,
+}
+
+-- Roving list: single tab stop, Arrow/Home/End, RTL mirroring, disabled skip & typeahead
+roving = prim.rovingList { orientation: prim.horizontal(), dir: prim.ltr(), loop: true }
+
+-- Multi/range selection with details.cancel()
+sel = prim.selection { mode: prim.multipleSelection(), onSelectedChange: props.onChange }
+
+-- Modal/popover overlay: FocusScope trap + solvePosition + openAsync() with Async.onCancel
+ov: prim.Overlay<String, Bool> = prim.overlay { id: "confirm", modal: true }`;
+
+const stepperFullSnippet = String.raw`import ui = "exp/ui"
+import prim = "exp/ui/primitive"
+
+export struct StepperController
+    ids: prim.PartIds
+    valueState: prim.ControlledString
+    roving: prim.RovingList
+    disabled: ui.Signal<Bool>
+    mut label: String
+end
+
+export effect StepperScope
+    controller() -> StepperController
+end
+
+handler StepperScopeHandler(ctrl: StepperController): StepperScope
+    fn controller() => ctrl
+end
+
+export type StepperRootProps = {
+    id: String = ""
+    defaultValue: String = ""
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, prim.ChangeDetails) -> Unit = prim.noopChangeStr
+    orientation: prim.Orientation = prim.horizontal()
+    dir: prim.Direction = prim.ltr()
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+fn StepperController.trySelect(self, step: String, source: prim.InputSource) -> Bool
+    if self.disabled.peek() or self.roving.isDisabled(step) then
+        return false
+    end
+    if not self.valueState.request(step, "step-select", source) then
+        return false
+    end
+    _ = self.roving.setActiveValue(step)
+    prim.notifyAgent(self.ids.root, "stepChange", self.valueState.peek())
+    true
+end
+
+fn StepperController.onKey(self, step: String, ev: prim.KeyEvent) -> Bool
+    if self.disabled.peek() then return false end
+    if ev.key == "Enter" or ev.key == " " then
+        ev.preventDefault()
+        return self.trySelect(step, prim.sourceKeyboard())
+    end
+    match self.roving.onKey(ev) with
+        Some(nextStep) then self.trySelect(nextStep, prim.sourceKeyboard())
+        None then false
+    end
+end
+
+export fn StepperRoot(
+    props: StepperRootProps,
+    children: () -> Unit ! {Ui, StepperScope | e},
+) ! {Ui | e}
+    ctrl = StepperController {
+        ids: prim.idsWith(props.id, "stepper"),
+        valueState: prim.strState {
+            defaultValue: props.defaultValue,
+            value: props.value,
+            bind: props.bind,
+            onValueChange: props.onValueChange,
+        },
+        roving: prim.rovingList { orientation: props.orientation, dir: props.dir },
+        disabled: ui.signal(props.disabled),
+        label: props.ariaLabel,
+    }
+    prim.part {
+        name: "stepper",
+        slot: "root",
+        id: ctrl.ids.root,
+        class: props.class,
+        orientation: ctrl.roving.orientationName(),
+        dir: ctrl.roving.dirName(),
+        disabled: ctrl.disabled.get(),
+        use handle StepperScopeHandler(ctrl)
+        children()
+    }
+    -- Zero allocations when no AgentBridge is attached!
+    prim.exposeAgent do
+        {
+            id: ctrl.ids.root,
+            component: "stepper",
+            label: ctrl.label,
+            role: "tablist",
+            disabled: ctrl.disabled.peek(),
+            readState: do ["value": ctrl.valueState.peek(), "steps": "{ctrl.roving.count()}"] end,
+            actions: [
+                prim.action1("select", "Select a step by value", "value"),
+                prim.action0("next", "Advance to the next enabled step"),
+                prim.action0("prev", "Return to the previous enabled step"),
+            ],
+            perform: do |req|
+                if req.action == "select" then
+                    if ctrl.trySelect(prim.argOr(req, 0, ""), req.source) then
+                        prim.agentOk(ctrl.valueState.peek())
+                    else
+                        prim.agentCancelled()
+                    end
+                else if req.action == "next" then
+                    match ctrl.roving.nextValue(ctrl.valueState.peek()) with
+                        Some(v) then
+                            if ctrl.trySelect(v, req.source) then prim.agentOk(v) else prim.agentCancelled() end
+                        None then prim.agentCancelled()
+                    end
+                else if req.action == "prev" then
+                    match ctrl.roving.prevValue(ctrl.valueState.peek()) with
+                        Some(v) then
+                            if ctrl.trySelect(v, req.source) then prim.agentOk(v) else prim.agentCancelled() end
+                        None then prim.agentCancelled()
+                    end
+                else
+                    prim.agentError("unknown stepper action: {req.action}")
+                end
+            end,
+        }
+    end
+end
+
+export type StepProps = {
+    value: String
+    label: String = ""
+    disabled: Bool = false
+    asTag: String = ""
+    class: String = ""
+}
+
+export fn StepperStep(
+    props: StepProps,
+    children: () -> Unit ! {Ui, StepperScope | e},
+) ! {Ui, StepperScope | e}
+    ctrl = StepperScope.controller()
+    effDis = props.disabled or ctrl.disabled.get()
+    trigId = ctrl.ids.item("step", props.value)
+    ctrl.roving.register(props.value, trigId, props.label, effDis)
+    active = ctrl.valueState.get() == props.value
+    prim.part {
+        name: "stepper",
+        slot: "trigger",
+        tag: "button",
+        asTag: props.asTag,
+        id: trigId,
+        class: prim.cx(["step-btn", prim.cxIf(active, "step-active"), props.class]),
+        role: "tab",
+        selected: active,
+        disabled: effDis,
+        controls: ctrl.ids.item("panel", props.value),
+        tabIndex: Some(if effDis then -1 else ctrl.roving.tabIndexFor(props.value) end),
+        onClick: do _ = ctrl.trySelect(props.value, prim.sourceMouse()) end,
+        onKeyDown: ev => ctrl.onKey(props.value, ev),
+        children()
+    }
+end
+
+export type PanelProps = {
+    value: String
+    class: String = ""
+}
+
+export fn StepperPanel(
+    props: PanelProps,
+    children: () -> Unit ! {Ui, StepperScope | e},
+) ! {Ui, StepperScope | e}
+    ctrl = StepperScope.controller()
+    active = ctrl.valueState.get() == props.value
+    if not active then return () end
+    prim.part {
+        name: "stepper",
+        slot: "panel",
+        id: ctrl.ids.item("panel", props.value),
+        class: props.class,
+        role: "tabpanel",
+        labelledBy: ctrl.ids.item("step", props.value),
+        selected: active,
+        children()
+    }
+end`;
+
+const secretRevealSnippet = String.raw`import ui = "exp/ui"
+import prim = "exp/ui/primitive"
+
+export struct SecretRevealController
+    ids: prim.PartIds
+    secret: ui.Signal<String>
+    revealed: prim.ControlledBool
+    label: String
+end
+
+export effect SecretRevealScope
+    controller() -> SecretRevealController
+end
+
+handler SecretRevealScopeHandler(ctrl: SecretRevealController): SecretRevealScope
+    fn controller() => ctrl
+end
+
+export type SecretRootProps = {
+    id: String = ""
+    secret: String
+    defaultRevealed: Bool = false
+    bind: Option<ui.Signal<Bool>> = None
+    onRevealedChange: (Bool, prim.ChangeDetails) -> Unit = prim.noopChangeBool
+    ariaLabel: String = ""
+    class: String = ""
+}
+
+export fn SecretRoot(
+    props: SecretRootProps,
+    children: () -> Unit ! {Ui, SecretRevealScope | e},
+) ! {Ui | e}
+    ctrl = SecretRevealController {
+        ids: prim.idsWith(props.id, "secret"),
+        secret: ui.signal(props.secret),
+        revealed: prim.boolState {
+            defaultValue: props.defaultRevealed,
+            bind: props.bind,
+            onValueChange: props.onRevealedChange,
+        },
+        label: props.ariaLabel,
+    }
+    prim.part {
+        name: "secret-reveal",
+        slot: "root",
+        id: ctrl.ids.root,
+        class: props.class,
+        sensitive: true,
+        state: prim.stateAttr(ctrl.revealed.get(), "revealed", "masked"),
+        use handle SecretRevealScopeHandler(ctrl)
+        children()
+    }
+    prim.exposeAgent do
+        {
+            id: ctrl.ids.root,
+            component: "secret-reveal",
+            label: ctrl.label,
+            role: "region",
+            sensitive: true, -- Strictly masks all state & trace values as "[REDACTED]"!
+            readState: do
+                ["value": ctrl.secret.peek(), "revealed": prim.boolAttr(ctrl.revealed.peek())]
+            end,
+            actions: [prim.action0("toggle", "Toggle secret visibility")],
+            perform: do |req|
+                if req.action == "toggle" then
+                    if prim.toggleBool(ctrl.revealed, "toggle", req.source) then
+                        prim.agentOk("[REDACTED]")
+                    else
+                        prim.agentCancelled()
+                    end
+                else
+                    prim.agentError("unknown action: {req.action}")
+                end
+            end,
+        }
+    end
+end
+
+export type SecretValueProps = { class: String = "" }
+
+export fn SecretValue(props: SecretValueProps) ! {Ui, SecretRevealScope}
+    ctrl = SecretRevealScope.controller()
+    shown = if ctrl.revealed.get() then ctrl.secret.get() else "••••••••••••" end
+    prim.textPart(
+        {
+            name: "secret-reveal",
+            slot: "value",
+            tag: "code",
+            id: ctrl.ids.part("value"),
+            class: props.class,
+            sensitive: true,
+        },
+        shown,
+    )
+end
+
+export type SecretToggleProps = {
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+export fn SecretToggle(
+    props: SecretToggleProps,
+    children: () -> Unit ! {Ui, SecretRevealScope | e},
+) ! {Ui, SecretRevealScope | e}
+    ctrl = SecretRevealScope.controller()
+    prim.part {
+        name: "secret-reveal",
+        slot: "toggle",
+        tag: "button",
+        id: ctrl.ids.part("toggle"),
+        class: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaPressed: Some(ctrl.revealed.get()),
+        controls: ctrl.ids.part("value"),
+        onClick: do _ = prim.toggle(ctrl.revealed) end,
+        children()
+    }
+end`;
+
+const usageAndTestSnippet = String.raw`import ui = "exp/ui"
+import testing = "exp/ui/testing"
+
+#ui.component
+export fn CheckoutPage(step: ui.Signal<String>, revealed: ui.Signal<Bool>) ! {Ui}
+    StepperRoot {
+        id: "checkout",
+        ariaLabel: "Checkout",
+        bind: Some(step),
+        StepperStep { value: "account", label: "Account", "Account" },
+        StepperStep { value: "shipping", label: "Shipping", "Shipping" },
+        StepperStep { value: "pay", label: "Pay", "Pay" },
+        StepperPanel { value: "account", "Account details" },
+        StepperPanel { value: "shipping", "Shipping address" },
+        StepperPanel { value: "pay", "Payment method" },
+    }
+    SecretRoot {
+        id: "webhook-secret",
+        secret: "whsec_live_987654",
+        bind: Some(revealed),
+        ariaLabel: "Webhook Signing Secret",
+        SecretValue {},
+        SecretToggle { ariaLabel: "Reveal Secret", "Reveal" },
+    }
+end`;
+
+const orphanErrorSnippet = String.raw`#ui.component
+fn BrokenOrphanView() ! {Ui}
+    StepperStep { value: "account", "Account" }
+end
+
+-- exp check output:
+-- error[E0046]: unhandled effect escapes function boundary
+--   StepperScope is required by StepperStep, but no StepperRoot handles it!`;
+---
+
+<DocsLayout
+  title="Building Custom Primitives"
+  description="Author accessible, multi-target, agent-ready compound UI primitives in EXP with exp/ui/primitive — ordinary structs, lexical scope effects, zero web_dom, and zero overhead."
+  section="UI Kit"
+  headings={headings}
+  wide={true}
+>
+  <div class="not-prose my-5 flex flex-wrap items-center justify-between gap-2 border-y border-[var(--border-hairline)] py-2.5">
+    <div class="flex flex-wrap items-center gap-2">
+      <code class="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-code)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-primary)]">
+        import prim = "exp/ui/primitive"
+      </code>
+
+      <span class="inline-flex items-center rounded-lg border border-[var(--accent-pure-border)] bg-[var(--accent-pure-bg)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--accent-pure)]">
+        Web · SSR · Headless · Aether C99
+      </span>
+
+      <span class="inline-flex items-center rounded-lg border border-[var(--accent-effect-border)] bg-[var(--accent-effect-bg)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--accent-effect)]">
+        Zero web_dom · E0046 Scope Safety
+      </span>
+
+      <span class="inline-flex items-center rounded-lg border border-[var(--accent-error-border)] bg-[var(--accent-error-bg)] px-2 py-1 font-mono text-[10.5px] font-medium text-[var(--accent-error)]">
+        [REDACTED] Secrets
+      </span>
+    </div>
+  </div>
+
+  <p>
+    <code>exp/ui/primitive</code> is the lightweight, EXP-idiomatic authoring SDK for building your own
+    accessible compound components — wizards, disclosure cards, command palettes, secret revealers, or
+    domain-specific editors — with the same multi-target portability, compile-time orphan safety, and
+    <code>AgentBridge</code> support as the 58 built-in UI Kit primitives.
+  </p>
+
+  <h2 id="mental-model">The EXP-idiomatic authoring model</h2>
+  <p>
+    Unlike JavaScript/React primitive libraries that wrap components in stringly-typed descriptor maps,
+    runtime context providers, or factory functions, <code>exp/ui/primitive</code> leans directly into
+    EXP's language primitives:
+  </p>
+  <ul>
+    <li><strong>Ordinary structs &amp; functions</strong> for typed controllers and props with Hindley-Milner inference and default record fields.</li>
+    <li><strong>Lexical <code>effect MyScope</code></strong> with a private handler inside <code>Root</code> — zero dynamic context lookup and guaranteed compile-time <code>E0046</code> errors when a sub-part is rendered outside its <code>Root</code>.</li>
+    <li><strong>Mixed-entry brace calls</strong> (<code>prim.part &#123; ..., children() &#125;</code>) that take a zero-allocation fast path when no test observer or focus sink is active.</li>
+    <li><strong>Zero <code>web_dom</code> imports</strong> — every primitive compiles cleanly across Web DOM, SSR, Headless T0 (<code>exp test</code>), and Native Aether C99.</li>
+  </ul>
+
+  <CodeBlock code={scopePatternSnippet} lang="exp" title="The 10-line lexical scope pattern" />
+
+  <Callout tone="effect" title="Direct use handle inside mixed-entry brace calls">
+    Notice that <code>use handle StepperScopeHandler(ctrl)</code> and <code>children()</code> sit directly inside
+    <code>prim.part &#123; ... &#125;</code>. The EXP parser lowers trailing statements in a brace call directly into
+    the slot's child block, with zero extra closures or wrapper elements.
+  </Callout>
+
+  <h2 id="state">1. Controlled, uncontrolled &amp; bound state</h2>
+  <p>
+    Every primitive state constructor (<code>prim.state</code>, <code>prim.boolState</code>,
+    <code>prim.strState</code>, <code>prim.intState</code>, <code>prim.floatState</code>,
+    <code>prim.listState</code>, <code>prim.optStrState</code>) unifies uncontrolled defaults,
+    two-way signal binding (<code>bind: Some(sig)</code>), controlled getters (<code>value: Some(=&gt; ...)</code>),
+    non-<code>Option</code> change callbacks, <code>InputSource</code> attribution, and
+    <code>details.cancel()</code> transition vetoing in one call.
+  </p>
+
+  <CodeBlock code={stateSnippet} lang="exp" title="Unified state modes + details.cancel()" />
+
+  <h2 id="parts">2. Declarative parts, ARIA &amp; element substitution</h2>
+  <p>
+    <code>prim.part</code> (also aliased as <code>prim.slot</code>), <code>prim.voidPart</code>,
+    <code>prim.textPart</code>, and <code>prim.livePart</code> eliminate 32-field manual
+    <code>PartAttrs</code> and <code>PartCallbacks</code> boilerplate:
+  </p>
+  <ul>
+    <li><strong>Automatic <code>data-slot</code> &amp; <code>data-state</code>:</strong> derives <code>"open"</code>/<code>"closed"</code>, <code>"checked"</code>/<code>"unchecked"</code>, <code>"active"</code>/<code>"inactive"</code>, or <code>"on"</code>/<code>"off"</code> from your role and state props.</li>
+    <li><strong>Automatic ARIA wiring:</strong> sets <code>aria-expanded</code>, <code>aria-selected</code>, <code>aria-checked</code>, <code>aria-pressed</code>, <code>aria-controls</code>, <code>aria-labelledby</code>, <code>aria-disabled</code>, <code>aria-orientation</code>, and <code>data-sensitive</code>.</li>
+    <li><strong>Element substitution:</strong> pass <code>asTag: props.asTag</code> to swap tags (e.g. rendering a trigger as <code>&lt;a&gt;</code> automatically omits <code>type="button"</code>), or use effect-polymorphic <code>prim.renderPart(props, customRender, children)</code> for full custom wrappers.</li>
+    <li><strong>Zero-allocation fast path:</strong> when <code>!kit.needsPartTracking()</code>, <code>prim.part</code> emits <code>Ui.emitOpen</code> / <code>children()</code> / <code>Ui.emitClose</code> directly without allocating <code>PartAttrs</code>, <code>PartCallbacks</code>, or attribute lists.</li>
+  </ul>
+
+  <CodeBlock code={partSnippet} lang="exp" title="Zero-boilerplate part rendering" />
+
+  <h2 id="behaviors">3. Composable portable behaviors</h2>
+  <p>
+    <code>exp/ui/primitive</code> wraps the portable state machines from <code>exp/ui/behaviors</code>
+    (<code>FocusScope</code>, <code>RovingFocus</code>, <code>DismissController</code>,
+    <code>PresenceMachine</code>, <code>SelectionModel</code>, <code>TypeaheadBuffer</code>,
+    <code>solvePosition</code>, <code>DragState</code>) in single-call helpers that automatically bridge
+    active host handlers across Web, SSR, Headless T0, and Aether C99.
+  </p>
+
+  <CodeBlock code={behaviorsSnippet} lang="exp" title="Portable behavior helpers (zero web_dom)" />
+
+  <h2 id="agent">4. Lazy agent integration &amp; [REDACTED] privacy</h2>
+  <p>
+    Calling <code>prim.exposeAgent do &#123; ... &#125; end</code> registers your custom primitive with
+    <code>AgentBridge.snapshotJson()</code>, WebMCP tools, and <code>exp/ui/testing</code>'s
+    <code>session.act([...])</code>. When no <code>AgentBridge</code> is attached
+    (<code>!prim.hasAgentHook()</code>), <code>prim.exposeAgent</code> returns immediately without even
+    invoking its builder block — zero runtime allocations.
+  </p>
+  <p>
+    Setting <code>sensitive: true</code> enforces defense-in-depth redaction: every state map value,
+    action return value, and hook event detail is strictly masked as <code>"[REDACTED]"</code> across
+    <code>snapshotJson()</code> and <code>traceJson()</code>, even if a callback accidentally returns raw secret text.
+  </p>
+
+  <h2 id="stepper-example">Complete example: Compound Stepper</h2>
+  <p>
+    A complete, accessible multi-step wizard with roving keyboard navigation (Arrow/Home/End, RTL mirroring,
+    disabled-step skipping, and typeahead), controlled/bound state with <code>details.cancel()</code>,
+    <code>asTag</code> element substitution, lexical <code>StepperScope</code>, and semantic agent actions
+    (<code>select</code>, <code>next</code>, <code>prev</code>):
+  </p>
+
+  <CodeBlock code={stepperFullSnippet} lang="exp" title="stepper.exp — Complete custom compound primitive" />
+
+  <h2 id="secret-reveal-example">Complete example: Privacy-enforcing SecretReveal</h2>
+  <p>
+    Custom components handling API keys, tokens, or credentials set <code>sensitive: true</code> on both
+    their parts and <code>prim.exposeAgent</code> to guarantee zero secret leakage in agent snapshots and traces:
+  </p>
+
+  <CodeBlock code={secretRevealSnippet} lang="exp" title="secret_reveal.exp — Strict [REDACTED] custom primitive" />
+
+  <h2 id="testing-and-safety">Compile-time E0046 safety &amp; headless testing</h2>
+  <p>
+    Custom primitives compose cleanly inside <code>#ui.component</code> views with bare text literals,
+    and run inside <code>exp/ui/testing</code> with sub-millisecond keyboard, focus, ARIA, and agent assertions:
+  </p>
+
+  <CodeBlock code={usageAndTestSnippet} lang="exp" title="Using Stepper & SecretReveal inside #ui.component" />
+
+  <p>
+    If a caller accidentally renders <code>StepperStep</code> outside <code>StepperRoot</code>, EXP rejects
+    it at compile time with <code>E0046</code> — never a runtime <code>null</code> context crash:
+  </p>
+
+  <CodeBlock code={orphanErrorSnippet} lang="exp" title="Compile-time orphan part rejection (E0046)" />
+
+  <h2 id="api-reference">API reference</h2>
+  <div class="not-prose my-5 overflow-x-auto rounded-xl border border-[var(--border-hairline)]">
+    <table class="w-full border-collapse text-left text-[13px]">
+      <thead>
+        <tr class="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11.5px] text-[var(--ink-secondary)]">
+          <th class="px-4 py-2.5">Category</th>
+          <th class="px-4 py-2.5">Exports</th>
+          <th class="px-4 py-2.5">Purpose</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-[var(--border-hairline)]">
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">State</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>state</code>, <code>boolState</code>, <code>strState</code>, <code>intState</code>, <code>floatState</code>, <code>listState</code>, <code>optStrState</code>, <code>toggle</code>, <code>toggleBool</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Unified controlled, uncontrolled, and two-way <code>bind</code> state with <code>details.cancel()</code>.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Parts &amp; Slots</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>part</code> / <code>slot</code>, <code>voidPart</code> / <code>voidSlot</code>, <code>textPart</code>, <code>livePart</code>, <code>renderPart</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Zero-alloc fast-path part rendering, automatic ARIA/<code>data-state</code>, and <code>asTag</code>/wrapper substitution.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Behaviors</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>ids</code>, <code>idsWith</code>, <code>idPart</code>, <code>disclosure</code>, <code>rovingList</code>, <code>selection</code>, <code>overlay</code>, <code>solvePosition</code>, <code>announce</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Portable keyboard navigation, focus trapping, presence transitions, positioning, and <code>Async.onCancel</code> <code>openAsync()</code>.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Agent Bridge</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>exposeAgent</code>, <code>unexposeAgent</code>, <code>notifyAgent</code>, <code>action</code>, <code>action0</code>, <code>action1</code>, <code>agentOk</code>, <code>agentCancelled</code>, <code>agentError</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Lazy zero-alloc agent registration with strict <code>sensitive: true</code> <code>[REDACTED]</code> enforcement.</td>
+        </tr>
+        <tr>
+          <td class="px-4 py-2.5 font-medium text-[var(--ink-primary)]">Composition</td>
+          <td class="px-4 py-2.5 font-mono text-[12px]"><code>cx</code>, <code>cxIf</code>, <code>stateAttr</code>, <code>openState</code>, <code>checkedState</code>, <code>activeState</code>, <code>boolAttr</code>, <code>dataAttrs</code>, <code>mergeAttrs</code>, <code>mergeStyles</code>, <code>composeClick</code>, <code>composeKeyDown</code></td>
+          <td class="px-4 py-2.5 text-[var(--ink-secondary)]">Class merging, canonical data attributes, style merging, and user-first event handler composition.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</DocsLayout>

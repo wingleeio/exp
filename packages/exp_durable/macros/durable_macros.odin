@@ -190,6 +190,18 @@ handle_durable_export_class :: proc(ctx: ^m.Context) {
 
 	m.cb_str(&cb, "export fn ")
 	m.cb_str(&cb, stub_name)
+	m.cb_str(&cb, ".rpcTransport(self: ")
+	m.cb_str(&cb, stub_name)
+	m.cb_str(&cb, ") -> ")
+	m.cb_str(&cb, d_mod)
+	m.cb_line(&cb, ".RpcTransport")
+	m.cb_str(&cb, "    ")
+	m.cb_str(&cb, d_mod)
+	m.cb_line(&cb, ".doStubTransport(self.raw)")
+	m.cb_line(&cb, "end\n")
+
+	m.cb_str(&cb, "export fn ")
+	m.cb_str(&cb, stub_name)
 	m.cb_line(&cb, ".callJson<req, res, err>(")
 	m.cb_str(&cb, "    self: ")
 	m.cb_str(&cb, stub_name)

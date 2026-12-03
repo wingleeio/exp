@@ -80,6 +80,10 @@ target_is_js :: proc(ctx: ^Context) -> bool {
 	return ctx.target.backend == .Js
 }
 
+target_emit_js :: proc(ctx: ^Context) -> bool {
+	return ctx.target.backend == .Js && target_cfg_bool(ctx, "emit_js", false)
+}
+
 target_is_c :: proc(ctx: ^Context) -> bool {
 	return ctx.target.backend == .C
 }

@@ -12,12 +12,12 @@ import m "exp_sdk:exp_macro"
 variant_suffix_and_policy :: proc(variant: string) -> (suffix: string, pol: Encode_Policy, is_partial: bool, ok: bool) {
 	switch variant {
 	case "select":   return "Select",   .Public,   false, true
-	case "insert":   return "Insert",   .Public,   false, true
-	case "update":   return "Update",   .Public,   true,  true
+	case "insert":   return "Insert",   .Wire,     false, true
+	case "update":   return "Update",   .Wire,     true,  true
 	case "public":   return "Public",   .Public,   false, true
 	case "json":     return "Json",     .Public,   false, true
-	case "create":   return "Create",   .Public,   false, true
-	case "patch":    return "Patch",    .Public,   true,  true
+	case "create":   return "Create",   .Wire,     false, true
+	case "patch":    return "Patch",    .Wire,     true,  true
 	case "private":  return "Private",  .Private,  false, true
 	case "wire":     return "Wire",     .Wire,     false, true
 	case "database": return "Database", .Database, false, true
@@ -142,6 +142,17 @@ emit_preserved_field_attrs :: proc(cb: ^m.Code_Builder, sa: ^Schema_Attrs, s_mod
 		m.cb_str(cb, s_mod)
 		m.cb_line(cb, ".allowPublicSecret")
 	}
+	for rf in sa.refinements {
+		m.cb_str(cb, "    #")
+		m.cb_str(cb, s_mod)
+		m.cb_str(cb, ".refine(")
+		m.cb_str(cb, rf.fn_name)
+		if len(rf.message) > 0 {
+			m.cb_str(cb, ", ")
+			m.cb_quoted(cb, rf.message)
+		}
+		m.cb_line(cb, ")")
+	}
 }
 
 handle_schema_model :: proc(ctx: ^m.Context) {
@@ -225,7 +236,23 @@ handle_schema_model :: proc(ctx: ^m.Context) {
 			}
 			vf := f
 			if is_partial {
-				if vf.type_expr == nil || vf.type_expr.kind != .Option {
+				if vf.type_expr != nil && vf.type_expr.kind == .Option && vf.type_expr.inner != nil {
+					inner_te := vf.type_expr.inner
+					wrapped_src := strings.concatenate({s_mod, ".Patch<", inner_te.raw_src, ">"}, ctx.arena)
+					patch_te := new(Type_Expr, ctx.arena)
+					patch_te.kind = .Patch
+					patch_te.name = strings.concatenate({s_mod, ".Patch"}, ctx.arena)
+					patch_te.raw_src = wrapped_src
+					patch_te.inner = inner_te
+					vf.type_expr = patch_te
+					vf.default_src = strings.concatenate({s_mod, ".Patch.Unchanged"}, ctx.arena)
+					vf.reject_null_on_opt = false
+					vf.omit_none_on_encode = false
+				} else if vf.type_expr != nil && vf.type_expr.kind == .Patch {
+					vf.default_src = strings.concatenate({s_mod, ".Patch.Unchanged"}, ctx.arena)
+					vf.reject_null_on_opt = false
+					vf.omit_none_on_encode = false
+				} else {
 					wrapped_src := strings.concatenate({"Option<", vf.type_expr.raw_src, ">"}, ctx.arena)
 					opt_te := new(Type_Expr, ctx.arena)
 					opt_te.kind = .Option
@@ -233,8 +260,10 @@ handle_schema_model :: proc(ctx: ^m.Context) {
 					opt_te.raw_src = wrapped_src
 					opt_te.inner = vf.type_expr
 					vf.type_expr = opt_te
+					vf.default_src = "None"
+					vf.reject_null_on_opt = true
+					vf.omit_none_on_encode = true
 				}
-				vf.default_src = "None"
 			}
 			append(&v_fields, vf)
 

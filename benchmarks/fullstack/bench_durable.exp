@@ -1,5 +1,6 @@
--- bench_durable.exp: Workload 3 — Durable Object RPC Envelope Wrap/Unwrap + IdempotencyStore Hit
+-- bench_durable.exp: Workload 3 — Unified `#rpc.service` Frame Encode/Decode + `MemDoStorage` `IdempotencyStore` Hit
 import http = "exp/http"
+import rpc = "exp/rpc"
 import durable = "exp/durable"
 
 export fn benchDurableWorkload(iters: Int) -> Int
@@ -13,7 +14,7 @@ export fn benchDurableWorkload(iters: Int) -> Int
         sockets: Ref.new([:]),
         clockMs: Ref.new(1_700_000_000_000),
     }
-    use handle durable.storageHandler(env)
+    use handle durable.MemDoStorage(env)
 
     store = durable.IdempotencyStore.new()
     key = http.IdempotencyKey("idem-bench-001")
@@ -21,25 +22,18 @@ export fn benchDurableWorkload(iters: Int) -> Int
     payloadJson = "\{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"slug\":\"edge-billing\"\}"
     store.record(key, payloadJson, nowMs, 300000)
 
-    rawCodec = http.rawJsonCodec()
     acc = 0
     i = 0
     while i < iters do
-        wrapped = durable.wrapRpcOk(payloadJson)
-        unwrapped = handle
-            durable.unwrapRpcEnvelope(wrapped, rawCodec.decodeJson, rawCodec.decodeJson)
+        encoded = rpc.encodeRpcFrame(rpc.RpcFrame.Data(payloadJson))
+        decoded = handle
+            rpc.decodeRpcFrame(encoded)
         with
-            fail(http.TransportError.Unreachable(_)) => durable.RpcEnvelope.Err("")
-            fail(http.TransportError.Timeout(_)) => durable.RpcEnvelope.Err("")
-            fail(http.TransportError.Reset(_)) => durable.RpcEnvelope.Err("")
-            fail(http.TransportError.Evicted(_)) => durable.RpcEnvelope.Err("")
-            fail(http.TransportError.Overloaded(_)) => durable.RpcEnvelope.Err("")
-            fail(http.TransportError.UnknownOutcome(_)) => durable.RpcEnvelope.Err("")
-            fail(http.TransportError.DecodeError(_)) => durable.RpcEnvelope.Err("")
+            fail(_) => rpc.RpcFrame.End
         end
-        valLen = match unwrapped with
-            durable.RpcEnvelope.Ok(v) then v.len()
-            durable.RpcEnvelope.Err(_) then 0
+        valLen = match decoded with
+            rpc.RpcFrame.Data(v) then v.len()
+            _ then 0
         end
         hitLen = match store.lookup(key, nowMs + 1000) with
             Some(rec) then rec.responseJson.len()

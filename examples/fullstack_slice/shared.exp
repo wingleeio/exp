@@ -25,16 +25,21 @@ export struct Project
     #schema.generated(uuidV4: true)
     id: ProjectId
 
-    #schema.minLen(1)
-    #schema.maxLen(40)
+    #schema.length(1, 40)
     #schema.alias("project_name")
     name: String
 
     slug: ProjectSlug
 
+    #schema.maxLen(200)
+    description: Option<String> = None
+
     region: String = "iad"
 
     autoDeploy: Bool = true
+
+    #schema.range(1, 100)
+    maxInstances: Int = 1
 
     #schema.secret
     #schema.minLen(8)
@@ -42,15 +47,26 @@ export struct Project
 
     #schema.generated(now: true)
     createdAt: String
+
+    #schema.generated
+    updatedAt: Option<schema.Instant> = None
 end
 
 #derive(schema.Codec)
-export struct ProjectList
-    items: List<ProjectPublic> = []
+export struct ProjectQuery
+    region: Option<String> = None
+
+    #schema.range(1, 100)
+    limit: Int = 50
+end
+
+export struct User
+    id: String
+    role: String
 end
 
 -- ============================================================================
--- Typed Domain Errors (#schema.httpStatus)
+-- Typed Domain & Auth Errors (#schema.httpStatus — read cross-module by #http.api!)
 -- ============================================================================
 
 #derive(schema.Codec)
@@ -61,25 +77,27 @@ export enum ProjectError
     #schema.httpStatus(409)
     SlugTaken(slug: String)
 
+    #schema.httpStatus(409)
+    VersionConflict(expected: Int, actual: Int)
+
     #schema.httpStatus(429)
     QuotaExceeded(limit: Int)
 end
 
--- ============================================================================
--- Portable Validation Helpers (shared by Client UI Form & Server Boundaries)
--- ============================================================================
+#derive(schema.Codec)
+export enum AuthError
+    #schema.httpStatus(401)
+    Unauthenticated
 
-export fn validateProjectCreateJson(rawJson: String) -> Map<String, String>
-    match schema.tryDecode(=> ProjectCreate.decodeJson(rawJson)) with
-        schema.DecodeStep.OkVal(_) then [:]
-        schema.DecodeStep.ErrVal(err) then err.fieldErrors()
-    end
+    #schema.httpStatus(403)
+    Forbidden(reason: String)
 end
 
 export fn projectErrorMessage(err: ProjectError) -> String
     match err with
         ProjectError.NotFound(id) then "Project '{id}' was not found"
         ProjectError.SlugTaken(slug) then "Slug '{slug}' is already taken"
+        ProjectError.VersionConflict(exp, act) then "Version conflict: expected {exp}, got {act}"
         ProjectError.QuotaExceeded(limit) then "Project quota exceeded (max {limit})"
     end
 end

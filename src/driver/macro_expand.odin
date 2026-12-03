@@ -110,6 +110,19 @@ merge_target_config :: proc(
 	for kv in base_cfg.cfg {
 		append(&merged, kv)
 	}
+	if opts.emit_js && opts.target != .C {
+		has_emit_js := false
+		for &e in merged {
+			if e.key == "emit_js" {
+				e.val = "true"
+				has_emit_js = true
+				break
+			}
+		}
+		if !has_emit_js {
+			append(&merged, macro_host.Config_KV{key = "emit_js", val = "true"})
+		}
+	}
 	for kv in opts.cfg_entries {
 		found := false
 		for &e in merged {

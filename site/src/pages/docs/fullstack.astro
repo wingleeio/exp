@@ -4,66 +4,153 @@ import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
 
 const headings = [
-  { id: "mental-model", text: "The 60-second mental model", depth: 2 as const },
+  { id: "philosophy", text: "One compositional philosophy across UI & services", depth: 2 as const },
+  { id: "four-macros", text: "Four primary AOT macros, zero runtime DI", depth: 2 as const },
   { id: "packages", text: "Package responsibility map", depth: 2 as const },
-  { id: "vertical-slice", text: "Vertical-slice request flow", depth: 2 as const },
+  { id: "vertical-slice", text: "Vertical-slice architecture flow", depth: 2 as const },
   { id: "deep-dives", text: "Deep-dive guides", depth: 2 as const },
 ];
 
-const sliceOverviewSnippet = String.raw`-- shared.exp (0 server or DOM imports — compiles to Workers, Bun, Node, Web & C99)
+const unifiedContractSnippet = String.raw`import schema = "exp/schema"
+import http = "exp/http"
+
+#derive(schema.Codec)
+#schema.uuidV4
+export type ProjectId = distinct String
+
+#derive(schema.Codec)
+#schema.pattern("^[a-z0-9-]{3,40}$")
+export type ProjectSlug = distinct String
+
 #schema.version(1)
-#schema.model(variants: ["public", "create", "patch", "private", "database", "wire"])
+#schema.model(variants: ["public", "create", "patch", "database", "wire"])
 export struct Project
     #schema.generated(uuidV4: true)
     id: ProjectId
-    #schema.minLen(1)
-    #schema.maxLen(40)
-    #schema.alias("project_name")
+
+    #schema.length(1, 40)
     name: String
+
     slug: ProjectSlug
+    notes: Option<String> = None
+
     #schema.secret
     #schema.minLen(8)
     webhookSecret: schema.Secret<String>
+
+    #schema.generated(now: true)
+    createdAt: schema.Instant
 end
 
--- api.exp (declarative contract + OpenAPI 3.1.0 + server-side AuthGuard)
-#api.group(prefix: "/projects")
-export effect ProjectsApi
-    #api.post("/", status: 201)
-    #api.non_idempotent()
-    #api.auth("projects:write")
-    #api.error_status(variant: "SlugTaken", status: 409)
-    create(body: shared.ProjectCreate) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+#derive(schema.Codec)
+export enum ProjectError
+    #schema.httpStatus(404)
+    NotFound(id: String)
+    #schema.httpStatus(409)
+    SlugTaken(slug: String)
+end
+
+#derive(schema.Codec)
+export enum AuthError
+    #schema.httpStatus(401)
+    Unauthenticated
+    #schema.httpStatus(403)
+    Forbidden(reason: String)
+end
+
+export struct User
+    id: String
+    role: String
+end
+
+-- Auth is an ordinary application effect — zero auth baked into exp/http!
+export effect Auth
+    currentUser() -> User ! {Async}
+end
+
+#http.api("/projects", groups: { member: [AuthError] })
+export effect Projects
+    #http.get("/:id")
+    get(id: ProjectId) -> ProjectPublic ! {Async, Fail<ProjectError>}
+
+    #http.post("/", group: "member", status: 201, idempotency: "required")
+    create(body: ProjectCreate) -> ProjectPublic ! {Auth, Async, Fail<ProjectError>, Fail<AuthError>}
+
+    #http.patch("/:id", group: "member")
+    update(id: ProjectId, body: ProjectPatch) -> ProjectPublic ! {Auth, Async, Fail<ProjectError>, Fail<AuthError>}
 end`;
 
-const deepDiveCards = [
+const serveCompositionSnippet = String.raw`-- Declarative mixed-entry server: identical syntax to EXP UI brace calls!
+-- Closed ! {Async} route callbacks prove zero unhandled effects or errors escape.
+export fn buildServer(
+    authFor: (http.HttpRequest) -> Handler<Auth>,
+    projectsHandler: Handler<Projects>,
+) -> http.Server ! {Async}
+    http.serve {
+        port: 3000,
+        http.get("/health") do |_req|
+            http.json("\{\"healthy\":true\}")
+        end
+        http.mount(httpHandler {
+            default: do |_req, route|
+                use handle projectsHandler
+                dispatchDefault(route)
+            end,
+            member: do |req, route|
+                use handle authFor(req), projectsHandler
+                dispatchMember(route)
+            end,
+        })
+    }
+end`;
+
+const pillars = [
   {
-    eyebrow: "exp/schema",
-    title: "Schema, Models & LSP",
-    href: "/docs/schema",
-    summary:
-      "AOT #derive(schema.Codec) and #schema.model projections, 5 explicit Secret<T> serialization policies, schema evolution, recursive JSON Schema, and live LSP quick-fixes.",
+    eyebrow: "01 · Syntax",
+    title: "Mixed-entry brace calls",
+    detail:
+      "http.serve { port: 3000, http.get(...) ... }, rpc.serve { port: 8080, rpc.mount(...) }, ui.div { class: ..., ... }, and prim.part { ... } all share one declarative syntax — zero builder chains.",
   },
   {
-    eyebrow: "exp/http · exp/rpc",
-    title: "HTTP APIs, Auth & RPC",
-    href: "/docs/http-and-rpc",
-    summary:
-      "Compile-time checked #api.group contracts, OpenAPI 3.1.0, trusted server-side AuthGuard, explicit TransportError vs Fail<E>, Channel streaming, and IdempotencyKey retry rules.",
+    eyebrow: "02 · Safety",
+    title: "Callee-supplied lexical scopes",
+    detail:
+      "HttpRoutes, RpcRoutes, DialogScope, and StepperScope are supplied lexically by their enclosing block and statically rejected by E0046 if misplaced or leaked.",
   },
   {
-    eyebrow: "exp/durable",
-    title: "Durable Objects & Consistency",
-    href: "/docs/durable-objects",
-    summary:
-      "Real extends DurableObject classes, ephemeral vs durable DoStorage/DoSql, MigrationRunner, IdempotencyStore, Versioned<T> CAS, TransactionalOutbox, DoSockets, and TestNamespace.",
+    eyebrow: "03 · Architecture",
+    title: "Ordinary handlers, zero DI containers",
+    detail:
+      "Auth, business services, middleware, and Durable Object actors are plain EXP handlers wired via use handle — directly unit-testable with zero network or framework ceremony.",
   },
   {
-    eyebrow: "exp/platform · exp/runtime/*",
-    title: "Runtimes: Workers, Bun & Node",
-    href: "/docs/runtimes",
-    summary:
-      "Portable Clock/Random/Logger/Tracer/Crypto/HttpClient effects with deterministic TestRuntime alongside full native Cloudflare Workers, Bun, and Node.js bindings plus floor benchmarks.",
+    eyebrow: "04 · Compilation",
+    title: "Four focused AOT macros",
+    detail:
+      "#derive(schema.Codec), #schema.model, #http.api, and #rpc.service emit specialized codecs, routers, clients, and OpenAPI 3.1 ahead of time with zero runtime reflection.",
+  },
+];
+
+const macroRows = [
+  {
+    macro: "#derive(schema.Codec)",
+    packageName: "exp/schema",
+    generates: "AOT JSON/form encoders & decoders (native JS fast path + portable pure-EXP fallback), JSON Schema 2020-12 with $defs, .parse()/.validate()",
+  },
+  {
+    macro: "#schema.model(variants: [...])",
+    packageName: "exp/schema",
+    generates: "Typed projections (*Public, *Create, *Patch with 3-state Patch<T>, *Database, *Wire) + 5 orthogonal Secret<T> policies",
+  },
+  {
+    macro: "#http.api(\"/path\", groups: ...)",
+    packageName: "exp/http",
+    generates: "httpHandler, dispatchDefault/dispatch<Group>, ProjectsHttp remote effect, httpClient, testClient/testClientWith, real OpenAPI 3.1.0",
+  },
+  {
+    macro: "#rpc.service(\"name\", groups: ...)",
+    packageName: "exp/rpc",
+    generates: "rpcHandler, rpcOpenHandler, <Svc>Rpc unary + live #rpc.stream callback/scoped/affine client, rpcClient, testClient/testClientWith",
   },
 ];
 
@@ -72,83 +159,164 @@ const flowStages = [
     step: "01",
     file: "shared.exp",
     role: "Domain & Schema",
-    detail: "Branded IDs, #schema.model variants, 5 Secret<T> policies, typed ProjectError.",
+    detail: "Branded distinct IDs, #schema.model with 3-state Patch<T>, Instant, 5 Secret<T> policies, and #schema.httpStatus errors.",
   },
   {
     step: "02",
-    file: "api.exp",
-    role: "HTTP & Auth Contract",
-    detail: "#api.group routes, OpenAPI 3.1.0 spec, server-side AuthGuard & wire codecs.",
+    file: "projects_api.exp",
+    role: "HTTP Contract",
+    detail: "#http.api(\"/projects\"), application-defined effect Auth, ordinary handler LiveProjects, and real OpenAPI 3.1.",
   },
   {
     step: "03",
-    file: "worker.exp",
-    role: "Native Host Edge",
-    detail: "#cf.env Wrangler check, KV cache, AuthGuard, wire-safe DO RPC dispatch.",
+    file: "projects_actor.exp",
+    role: "Portable Actor",
+    detail: "One #rpc.service actor handler with IdempotencyStore, Versioned<T> CAS, DoSql audit log, and TransactionalOutbox.",
   },
   {
     step: "04",
-    file: "project_do.exp",
-    role: "Durable State",
-    detail: "IdempotencyStore, Versioned<T> CAS, DoSql audit log, alarm() outbox flush.",
+    file: "worker.exp",
+    role: "Native Host Edge",
+    detail: "#cf.env Wrangler check, http.buildHandler / httpHandler, #durable.export_class with CfDo* handlers and .rpcTransport().",
   },
   {
     step: "05",
     file: "e2e_test.exp",
     role: "One-Command Test",
-    detail: "TestRuntime + TestNamespace + UiTestSession run in-memory via exp test.",
+    detail: "TestRuntime + projects.testClient + durable.RpcTestNamespace + UiTestSession run in-memory via exp test.",
+  },
+];
+
+const deepDiveCards = [
+  {
+    eyebrow: "exp/schema",
+    title: "Schema, Models & LSP",
+    href: "/docs/schema",
+    summary:
+      "#schema.length/#schema.range/#schema.refine, schema.Instant, 3-state Patch<T>, 5 Secret<T> policies with .Wire write defaults, #schema.migrate, $defs JSON Schema, native JS fast path, and live LSP diagnostics.",
+  },
+  {
+    eyebrow: "exp/http · exp/rpc",
+    title: "HTTP APIs, Auth & RPC",
+    href: "/docs/http-and-rpc",
+    summary:
+      "Declarative http.serve, #http.api contracts, application-defined Auth, ordinary handlers & use handle middleware, ProjectsHttp with constructor error subtraction, and live #rpc.service / #rpc.stream streaming.",
+  },
+  {
+    eyebrow: "exp/durable",
+    title: "Durable Objects & Consistency",
+    href: "/docs/durable-objects",
+    summary:
+      "One portable #rpc.service actor running identically on durable.RpcTestNamespace and native Cloudflare CfDo* handlers, #durable.export_class + .rpcTransport(), IdempotencyStore, Versioned<T> CAS, and TransactionalOutbox.",
+  },
+  {
+    eyebrow: "exp/platform · exp/runtime/*",
+    title: "Runtimes: Workers, Bun & Node",
+    href: "/docs/runtimes",
+    summary:
+      "Portable Clock/Random/Logger/Tracer/Crypto/HttpClient effects with deterministic TestRuntime alongside full native Cloudflare Workers (#cf.env), Bun, and Node.js bindings.",
+  },
+  {
+    eyebrow: "exp/ui/primitive",
+    title: "Custom UI Primitives SDK",
+    href: "/docs/custom-primitives",
+    summary:
+      "The exact same mixed-entry brace calls, callee-supplied lexical scopes, and zero-overhead handlers applied to accessible multi-target compound UI components with lazy Agent Bridge integration.",
   },
 ];
 ---
 
 <DocsLayout
   title="Full-Stack Overview"
-  description="Modular exp/* packages for end-to-end typed services: AOT schemas, declarative HTTP/RPC contracts, Cloudflare Durable Objects, and full native Workers, Bun, and Node.js runtimes."
+  description="Idiomatic EXP full-stack architecture: mixed-entry brace calls, callee-supplied lexical scopes, ordinary handlers, and four AOT macros across exp/schema, exp/http, exp/rpc, exp/durable, and native runtimes."
   domain="fullstack"
   headings={headings}
   wide={true}
 >
-  <Callout tone="pure" title="Ordinary Libraries, Zero Compiler Magic Lock-In">
+  <Callout tone="pure" title="Ordinary Libraries, Zero Framework Lock-In">
     <p>
       Every package under <code>packages/exp_*</code> is an independently installable EXP library
-      built on algebraic effects, affine resources, and Odin Wasm32 macros. A Cloudflare Worker
-      never bundles <code>node:http</code>, pure domain models import zero network code, and every
-      layer runs deterministically inside a single <code>exp test</code> invocation.
+      built on lexical algebraic effects, affine resources, and Odin Wasm32 macros. A Cloudflare
+      Worker never bundles <code>node:http</code>, pure domain models import zero network code, and
+      the entire stack &mdash; browser UI, HTTP API, streaming RPC, and Durable Objects &mdash; runs
+      deterministically inside a single <code>exp test</code> invocation.
     </p>
   </Callout>
 
-  <h2 id="mental-model">The 60-second mental model</h2>
+  <h2 id="philosophy">One compositional philosophy across UI &amp; services</h2>
   <p>
-    Exp's full-stack architecture separates <strong>pure portable contracts</strong> from{" "}
-    <strong>native host runtimes</strong> using lexical algebraic effects instead of
-    lowest-common-denominator wrappers or runtime DI containers:
+    EXP UI (<code>exp/ui</code>, <code>exp/ui/primitive</code>) and EXP services (<code>exp/http</code>,{" "}
+    <code>exp/rpc</code>, <code>exp/durable</code>) share the exact same language-native design
+    rather than importing runtime DI containers or builder DSLs from other ecosystems:
   </p>
 
-  <ol>
-    <li>
-      <strong>Write domain models &amp; contracts once.</strong> Shared modules (
-      <code>shared.exp</code>, <code>api.exp</code>) depend only on <code>exp/schema</code> and{" "}
-      <code>exp/http</code>. The same codecs validate client form fields, server HTTP bodies,
-      database records, and RPC frames.
-    </li>
-    <li>
-      <strong>Keep distributed failure explicit in the effect row.</strong> Network uncertainty (
-      <code>Fail&lt;TransportError&gt;</code>, including <code>UnknownOutcome</code>) is never
-      conflated with typed domain errors (<code>Fail&lt;ProjectError&gt;</code>) or auth rejections.
-    </li>
-    <li>
-      <strong>Bind native host capabilities at the edge.</strong> Portable code asks for{" "}
-      <code>Clock</code>, <code>Random</code>, <code>Logger</code>, <code>Tracer</code>, or{" "}
-      <code>DoStorage</code>. Your entrypoint installs real Cloudflare Workers, Bun, or Node.js
-      handlers &mdash; or in-memory fault-injecting test handlers &mdash; with zero wrapper tax.
-    </li>
-  </ol>
+  <div class="not-prose my-6 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+    {
+      pillars.map((p) => (
+        <div class="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+          <div class="font-mono text-[11px] font-semibold text-[var(--accent-effect)]">
+            {p.eyebrow}
+          </div>
+          <div class="mt-1.5 text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--ink-primary)]">
+            {p.title}
+          </div>
+          <p class="mt-1.5 mb-0 text-[12.75px] leading-[1.58] text-[var(--ink-secondary)]">
+            {p.detail}
+          </p>
+        </div>
+      ))
+    }
+  </div>
+
+  <p>
+    Write domain schemas and HTTP/RPC contracts once. Distributed failures stay explicit in the
+    effect row: network uncertainty (<code>Fail&lt;http.RemoteError&gt;</code> or{" "}
+    <code>Fail&lt;rpc.RemoteError&gt;</code>, including <code>UnknownOutcome</code>) is never
+    conflated with typed domain rejections (<code>Fail&lt;ProjectError&gt;</code>) or application
+    authorization failures (<code>Fail&lt;AuthError&gt;</code>).
+  </p>
 
   <CodeBlock
-    code={sliceOverviewSnippet}
+    code={unifiedContractSnippet}
     lang="exp"
-    title="Shared domain + API contract (examples/fullstack_slice/{shared,api}.exp)"
+    title="Shared schema, application-defined Auth, and #http.api contract"
   />
+
+  <CodeBlock
+    code={serveCompositionSnippet}
+    lang="exp"
+    title="Declarative http.serve + ordinary handler mounting (zero framework boilerplate)"
+  />
+
+  <h2 id="four-macros">Four primary AOT macros, zero runtime DI</h2>
+  <p>
+    EXP keeps macros minimal, transparent, and inspectable via <code>exp expand</code>. Four
+    primary macros eliminate manual wire boilerplate across the entire stack while leaving business
+    logic, auth, middleware, and routing as ordinary EXP functions and handlers:
+  </p>
+
+  <div class="docs-table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Macro</th>
+          <th>Package</th>
+          <th>What It Generates Ahead of Time</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          macroRows.map((row) => (
+            <tr>
+              <td><code>{row.macro}</code></td>
+              <td><code>{row.packageName}</code></td>
+              <td>{row.generates}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
 
   <h2 id="packages">Package responsibility map</h2>
   <p>
@@ -169,53 +337,58 @@ const flowStages = [
       <tbody>
         <tr>
           <td><a href="/docs/schema"><code>exp/schema</code></a></td>
-          <td>AOT codecs, projections &amp; LSP checks</td>
-          <td><code>#derive(schema.Codec)</code>, <code>#schema.model</code>, 5 <code>Secret&lt;T&gt;</code> policies, <code>#schema.alias</code>, <code>UnknownFieldPolicy</code>, JSON Schema</td>
+          <td>AOT codecs, models &amp; LSP checks</td>
+          <td><code>#derive(schema.Codec)</code>, <code>#schema.model</code>, <code>#schema.length</code>/<code>range</code>/<code>refine</code>/<code>migrate</code>, <code>schema.Instant</code>, 3-state <code>Patch&lt;T&gt;</code>, 5 <code>Secret&lt;T&gt;</code> policies, <code>$defs</code> JSON Schema</td>
         </tr>
         <tr>
-          <td><a href="/docs/http-and-rpc"><code>exp/http</code> &amp; <code>exp/http/api</code></a></td>
-          <td>Typed HTTP contracts, routing &amp; auth</td>
-          <td><code>#api.group</code>, OpenAPI 3.1.0, <code>AuthGuard</code>, <code>RetrySafety</code>, <code>TransportError</code>, <code>ApiServer</code>, <code>TestApiClient</code></td>
+          <td><a href="/docs/http-and-rpc"><code>exp/http</code></a></td>
+          <td>Declarative HTTP servers &amp; typed APIs</td>
+          <td><code>http.serve</code>, <code>http.buildHandler</code>, <code>http.mount</code>, <code>#http.api</code>, <code>http.RemoteError</code>, <code>http.RetryConfig</code>, <code>http.FaultInjector</code>, OpenAPI 3.1.0</td>
         </tr>
         <tr>
-          <td><a href="/docs/http-and-rpc"><code>exp/rpc</code></a></td>
-          <td>Unary &amp; streaming RPC</td>
-          <td><code>unaryCall</code>, <code>streamCall</code>, NDJSON <code>WireFrame</code>, <code>Async.signal()</code> cancel, <code>callKeyedWithRetry</code>, <code>InProcessRpcTransport</code></td>
+          <td><a href="/docs/http-and-rpc#rpc-services"><code>exp/rpc</code></a></td>
+          <td>Typed unary &amp; live streaming RPC</td>
+          <td><code>#rpc.service</code>, <code>#rpc.stream</code>, <code>rpc.serve</code>, <code>rpc.mount</code>, affine <code>rpc.Stream&lt;T&gt;</code>, <code>rpc.RemoteError</code>, HTTP/WS/DO/in-process transports</td>
         </tr>
         <tr>
           <td><a href="/docs/durable-objects"><code>exp/durable</code></a></td>
-          <td>Cloudflare Durable Objects</td>
-          <td><code>#durable.export_class</code>, <code>DoStorage</code>/<code>DoSql</code>/<code>DoAlarms</code>/<code>DoSockets</code>, <code>IdempotencyStore</code>, <code>Versioned&lt;T&gt;</code> CAS, <code>TransactionalOutbox</code>, <code>TestNamespace</code></td>
+          <td>Portable Cloudflare Durable Objects</td>
+          <td><code>#durable.export_class</code> + <code>.rpcTransport()</code>, <code>CfDo*</code> &amp; <code>MemDo*</code> handlers, <code>IdempotencyStore</code>, <code>Versioned&lt;T&gt;</code> CAS, <code>TransactionalOutbox</code>, <code>RpcTestNamespace</code></td>
         </tr>
         <tr>
           <td><a href="/docs/runtimes"><code>exp/platform</code></a></td>
           <td>Portable host effects &amp; test harness</td>
-          <td><code>Clock</code>, <code>Random</code>, <code>Logger</code>, <code>Tracer</code>, <code>Crypto</code>, <code>HttpClient</code>, deterministic <code>TestRuntime</code></td>
+          <td><code>Clock</code>, <code>Random</code>, <code>Logger</code>, <code>Tracer</code>, <code>Crypto</code>, <code>HttpClient</code>, deterministic <code>TestEnv</code> / <code>TestRuntime</code></td>
         </tr>
         <tr>
-          <td><a href="/docs/runtimes"><code>exp/runtime/workerd</code></a></td>
+          <td><a href="/docs/runtimes#workerd"><code>exp/runtime/workerd</code></a></td>
           <td>Native Cloudflare Workers</td>
           <td><code>#cf.env(wrangler: "wrangler.jsonc")</code> static binding checks, <code>cf.KV</code>, <code>cf.R2</code>, <code>cf.D1</code>, <code>cf.Queue&lt;T&gt;</code>, <code>cf.DO</code>, <code>cf.worker</code></td>
         </tr>
         <tr>
-          <td><a href="/docs/runtimes"><code>exp/runtime/bun</code></a></td>
+          <td><a href="/docs/runtimes#bun"><code>exp/runtime/bun</code></a></td>
           <td>Native Bun runtime</td>
-          <td><code>Bun.serve</code> + pub/sub WebSockets, affine <code>bun:sqlite</code> <code>SqliteDb</code>, Argon2id, <code>Bun.s3</code></td>
+          <td><code>bun.serveAsync</code> / <code>bun.serveSync</code> + pub/sub WebSockets, affine <code>bun:sqlite</code> <code>SqliteDb</code>, Argon2id, <code>Bun.s3</code></td>
         </tr>
         <tr>
-          <td><a href="/docs/runtimes"><code>exp/runtime/node</code></a></td>
+          <td><a href="/docs/runtimes#node"><code>exp/runtime/node</code></a></td>
           <td>Native Node.js runtime</td>
-          <td><code>node:http</code>, affine <code>node:fs/promises</code> <code>FileHandle</code> + <code>FsError</code>, <code>node:net</code> TCP, affine <code>node:sqlite</code> <code>DatabaseSync</code></td>
+          <td><code>node.serveWebHandler</code>, <code>node:http</code>, affine <code>node:fs/promises</code> <code>FileHandle</code> + <code>FsError</code>, <code>node:net</code> TCP, affine <code>node:sqlite</code> <code>DatabaseSync</code></td>
+        </tr>
+        <tr>
+          <td><a href="/docs/custom-primitives"><code>exp/ui/primitive</code></a></td>
+          <td>Custom UI Primitive Authoring SDK</td>
+          <td><code>prim.part</code>/<code>slot</code>, <code>prim.state</code>, <code>prim.disclosure</code>, <code>prim.rovingList</code>, <code>prim.selection</code>, <code>prim.overlay</code>, lazy <code>prim.exposeAgent</code></td>
         </tr>
       </tbody>
     </table>
   </div>
 
-  <h2 id="vertical-slice">Vertical-slice request flow</h2>
+  <h2 id="vertical-slice">Vertical-slice architecture flow</h2>
   <p>
-    The reference implementation in <code>examples/fullstack_slice/</code> wires a complete project
-    control plane from browser UI form validation down to a Cloudflare Durable Object and its
-    transactional outbox &mdash; and verifies the entire stack with zero mocks or external sockets:
+    A complete EXP control plane wires shared domain schemas, a typed <code>#http.api</code> edge,
+    a portable <code>#rpc.service</code> Durable Object actor, and native runtime bindings &mdash;
+    and tests every boundary deterministically in memory with zero external sockets:
   </p>
 
   <div class="not-prose my-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -244,19 +417,16 @@ const flowStages = [
   </div>
 
   <p>
-    Every boundary in that pipeline is measured against optimized hand-written ES2022 JS floors in{" "}
-    <code>benchmarks/fullstack/</code>: <strong>1.13M ops/s</strong> for HTTP routing +{" "}
-    <code>AuthGuard</code> (<strong>1.98x</strong> floor, <strong>4.4 KB</strong> gz),{" "}
-    <strong>378k ops/s</strong> for Durable Object RPC envelopes + <code>IdempotencyStore</code>{" "}
-    (<strong>2.88x</strong> floor, <strong>2.4x lower</strong> heap/op), and{" "}
-    <strong>106k ops/s</strong> for 100% portable pure-EXP RFC-8259 schema decode/encode. See full
-    charts and numbers in <a href="/docs/runtimes#benchmarks">Runtimes &amp; Floors</a>.
+    Every layer is benchmarked against optimized hand-written ES2022 JS floors in{" "}
+    <code>benchmarks/fullstack/</code> with exact checksum parity verified across runs. Inspect
+    throughput, heap/op, bundle size, and compile latency charts in{" "}
+    <a href="/docs/runtimes#benchmarks">Runtimes &amp; Floors</a> and{" "}
+    <a href="/docs/benchmarks">Benchmarks</a>.
   </p>
 
   <h2 id="deep-dives">Deep-dive guides</h2>
   <p>
-    Each subsystem has a dedicated guide covering exact APIs, failure semantics, and production
-    patterns:
+    Explore each subsystem's exact APIs, failure semantics, and production patterns:
   </p>
 
   <div class="not-prose mt-5 grid grid-cols-1 gap-3.5 sm:grid-cols-2">

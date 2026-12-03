@@ -1,257 +1,32 @@
--- api.exp: Shared HTTP API contract, OpenAPI 3.1.0 spec generator, typed endpoints,
--- and server-side AuthGuard verifier. ZERO server runtime or browser imports!
+-- api.exp: Shared HTTP API contract (`#http.api`) + application-defined `Auth`.
+-- ZERO manual JsonCodec, ZERO TypedEndpoint, ZERO AuthGuard, ZERO duplicate error status tags!
 
 import http = "exp/http"
-import api = "exp/http/api"
-import schema = "exp/schema"
 import shared = "./shared"
 
--- ============================================================================
--- 1. Declarative #api.group Effect Contract (Compile-time validated!)
--- ============================================================================
+-- Application-defined Auth capability (zero auth baked into exp/http!)
+export effect Auth
+    currentUser() -> shared.User ! {Async}
+end
 
-#api.group(prefix: "/projects")
-export effect ProjectsApi
-    #api.get("/", status: 200)
-    list() -> shared.ProjectList
+#http.api("/projects", groups: { member: [shared.AuthError] })
+export effect Projects
+    #http.get("/")
+    list(query: shared.ProjectQuery) -> List<shared.ProjectPublic> ! {Async, Fail<shared.ProjectError>}
 
-    #api.get("/\{id\}", status: 200)
-    #api.error_status(variant: "NotFound", status: 404)
-    #api.error_status(variant: "SlugTaken", status: 409)
-    #api.error_status(variant: "QuotaExceeded", status: 429)
-    getById(id: String) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+    #http.get("/:id")
+    get(id: shared.ProjectId) -> shared.ProjectPublic ! {Async, Fail<shared.ProjectError>}
 
-    #api.post("/", status: 201)
-    #api.non_idempotent()
-    #api.auth("projects:write")
-    #api.error_status(variant: "NotFound", status: 404)
-    #api.error_status(variant: "SlugTaken", status: 409)
-    #api.error_status(variant: "QuotaExceeded", status: 429)
-    create(body: shared.ProjectCreate) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+    #http.post("/", group: "member", status: 201, idempotency: "required")
+    create(body: shared.ProjectCreate) -> shared.ProjectPublic ! {Auth, Async, Fail<shared.ProjectError>, Fail<shared.AuthError>}
 
-    #api.patch("/\{id\}", status: 200)
-    #api.non_idempotent()
-    #api.auth("projects:write")
-    #api.error_status(variant: "NotFound", status: 404)
-    #api.error_status(variant: "SlugTaken", status: 409)
-    #api.error_status(variant: "QuotaExceeded", status: 429)
-    patch(id: String, body: shared.ProjectPatch) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
+    #http.patch("/:id", group: "member")
+    update(id: shared.ProjectId, body: shared.ProjectPatch) -> shared.ProjectPublic ! {Auth, Async, Fail<shared.ProjectError>, Fail<shared.AuthError>}
+
+    #http.delete("/:id", group: "member")
+    delete(id: shared.ProjectId) -> Unit ! {Auth, Async, Fail<shared.ProjectError>, Fail<shared.AuthError>}
 end
 
 export fn projectsOpenApi() -> String
-    api.generateOpenApi(
-        api.ApiSpec {
-            title: "EXP Full-Stack Projects API",
-            version: "1.0.0",
-            description: "End-to-end typed project management API backed by Cloudflare Durable Objects",
-            groups: [ProjectsApi_spec()],
-        },
-    )
-end
-
--- ============================================================================
--- 2. Schema <-> HTTP Wire Codec Adapters
--- ============================================================================
-
-export fn schemaJsonCodec<t>(
-    encodeFn: (t) -> String,
-    decodeFn: (String) -> t ! {Fail<schema.SchemaError>},
-) -> http.JsonCodec<t>
-    {
-        encodeJson: encodeFn,
-        decodeJson: do |raw|
-            match schema.tryDecode(=> decodeFn(raw)) with
-                schema.DecodeStep.OkVal(v) then v
-                schema.DecodeStep.ErrVal(err) then
-                    fail(http.WireDecodeError.InvalidFormat(err.format()))
-            end
-        end,
-    }
-end
-
-export fn projectCreateWireCodec() -> http.JsonCodec<shared.ProjectCreate>
-    -- Policy 5 (Wire): carries webhookSecret across trusted HTTPS/RPC wire boundary
-    schemaJsonCodec(
-        (p: shared.ProjectCreate) => p.encodeWireJson(),
-        (raw: String) => shared.ProjectCreate.decodeJson(raw),
-    )
-end
-
-export fn projectPatchWireCodec() -> http.JsonCodec<shared.ProjectPatch>
-    schemaJsonCodec(
-        (p: shared.ProjectPatch) => p.encodeWireJson(),
-        (raw: String) => shared.ProjectPatch.decodeJson(raw),
-    )
-end
-
-export fn projectPublicCodec() -> http.JsonCodec<shared.ProjectPublic>
-    -- Policy 2 (Public): statically omits webhookSecret
-    schemaJsonCodec(
-        (p: shared.ProjectPublic) => p.encodePublicJson(),
-        (raw: String) => shared.ProjectPublic.decodeJson(raw),
-    )
-end
-
-export fn projectListCodec() -> http.JsonCodec<shared.ProjectList>
-    schemaJsonCodec(
-        (p: shared.ProjectList) => p.encodePublicJson(),
-        (raw: String) => shared.ProjectList.decodeJson(raw),
-    )
-end
-
-export fn projectErrorCodec() -> http.JsonCodec<shared.ProjectError>
-    schemaJsonCodec(
-        (e: shared.ProjectError) => e.encodeJson(),
-        (raw: String) => shared.ProjectError.decodeJson(raw),
-    )
-end
-
-export fn projectErrorStatus(err: shared.ProjectError) -> Int
-    err.httpStatus()
-end
-
--- ============================================================================
--- 3. Typed Endpoint Specifications (Shared by ApiServer & HttpApiClient)
--- ============================================================================
-
-export fn listProjectsEndpoint() -> api.TypedEndpoint<Unit, shared.ProjectList, shared.ProjectError>
-    api.typedEndpoint(
-        api.EndpointSpec {
-            name: "list",
-            method: http.Method.Get,
-            path: "/",
-            successStatus: 200,
-            idempotency: http.RetrySafety.Idempotent,
-            requiresAuth: false,
-            requiredScopes: [],
-            summary: "List all projects",
-            responseType: "ProjectList",
-        },
-        http.unitJsonCodec(),
-        projectListCodec(),
-        projectErrorCodec(),
-        projectErrorStatus,
-    )
-end
-
-fn pathIdReqCodec() -> http.JsonCodec<String>
-    {
-        encodeJson: (s: String) => http.jsonQuote(s),
-        decodeJson: do |raw|
-            t = raw.trim()
-            if t.len() == 0 or t == "null" then
-                ""
-            else
-                http.jsonDecodeString(t)
-            end
-        end,
-    }
-end
-
-export fn getProjectEndpoint() -> api.TypedEndpoint<String, shared.ProjectPublic, shared.ProjectError>
-    api.typedPathEndpoint(
-        api.EndpointSpec {
-            name: "getById",
-            method: http.Method.Get,
-            path: "/\{id\}",
-            successStatus: 200,
-            idempotency: http.RetrySafety.Idempotent,
-            requiresAuth: false,
-            requiredScopes: [],
-            summary: "Fetch project by UUID",
-            params: [api.ParamSchema { name: "id", location: "path", typeName: "String" }],
-            responseType: "ProjectPublic",
-            errors: [api.errorStatusSpec("NotFound", 404, "not_found")],
-        },
-        pathIdReqCodec(),
-        projectPublicCodec(),
-        projectErrorCodec(),
-        projectErrorStatus,
-        id => "/" ++ id,
-    )
-end
-
-export fn createProjectEndpoint() -> api.TypedEndpoint<shared.ProjectCreate, shared.ProjectPublic, shared.ProjectError>
-    api.typedEndpoint(
-        api.EndpointSpec {
-            name: "create",
-            method: http.Method.Post,
-            path: "/",
-            successStatus: 201,
-            idempotency: http.RetrySafety.NonIdempotent,
-            requiresAuth: true,
-            requiredScopes: ["projects:write"],
-            summary: "Create a new project",
-            requestType: Some("ProjectCreate"),
-            responseType: "ProjectPublic",
-            errors: [
-                api.errorStatusSpec("SlugTaken", 409, "slug_taken"),
-                api.errorStatusSpec("QuotaExceeded", 429, "quota_exceeded"),
-            ],
-        },
-        projectCreateWireCodec(),
-        projectPublicCodec(),
-        projectErrorCodec(),
-        projectErrorStatus,
-    )
-end
-
-export fn patchProjectEndpoint() -> api.TypedEndpoint<shared.ProjectPatch, shared.ProjectPublic, shared.ProjectError>
-    api.typedEndpoint(
-        api.EndpointSpec {
-            name: "patch",
-            method: http.Method.Patch,
-            path: "/\{id\}",
-            successStatus: 200,
-            idempotency: http.RetrySafety.NonIdempotent,
-            requiresAuth: true,
-            requiredScopes: ["projects:write"],
-            summary: "Update an existing project",
-            params: [api.ParamSchema { name: "id", location: "path", typeName: "String" }],
-            requestType: Some("ProjectPatch"),
-            responseType: "ProjectPublic",
-            errors: [
-                api.errorStatusSpec("NotFound", 404, "not_found"),
-                api.errorStatusSpec("SlugTaken", 409, "slug_taken"),
-            ],
-        },
-        projectPatchWireCodec(),
-        projectPublicCodec(),
-        projectErrorCodec(),
-        projectErrorStatus,
-    )
-end
-
-export fn patchProjectEndpointFor(projectId: String) -> api.TypedEndpoint<shared.ProjectPatch, shared.ProjectPublic, shared.ProjectError>
-    base = patchProjectEndpoint()
-    { ...base, buildPath: _ => "/" ++ projectId }
-end
-
--- ============================================================================
--- 4. Trusted Server-Side AuthGuard (Independent of Client Types)
--- ============================================================================
-
-export fn projectsAuthGuard() -> http.AuthGuard
-    http.AuthGuard {
-        verifier: http.bearerVerifier(
-            do |tok|
-                if tok == "tok-projects-writer" then
-                    http.Principal {
-                        subject: "user-ada",
-                        roles: ["admin"],
-                        scopes: ["projects:read", "projects:write"],
-                    }
-                else if tok == "tok-projects-reader" then
-                    http.Principal {
-                        subject: "user-bob",
-                        roles: ["viewer"],
-                        scopes: ["projects:read"],
-                    }
-                else
-                    fail(http.AuthError.InvalidToken("unknown or revoked bearer token"))
-                end
-            end,
-        ),
-        realm: "projects",
-    }
+    openApi("EXP Full-Stack Projects API", "1.0.0")
 end

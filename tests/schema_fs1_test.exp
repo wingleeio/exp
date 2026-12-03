@@ -1,0 +1,434 @@
+-- Comprehensive FS1 Conformance & 3-Backend Parity Suite for exp/schema
+-- Covers:
+--   1. #schema.length(min, max) on String, List<T>, Map<String, V>
+--   2. #schema.range(min, max) on Int and Float
+--   3. Collection constraints (#schema.nonEmpty, #schema.minLen, #schema.maxLen)
+--   4. #schema.refine(fnName) on distinct types & structs (cross-field validation) + .parse / .validate
+--   5. schema.Instant (parse, fromEpochMs, now, toIsoString, codec, JSON Schema, #schema.generated(now: true))
+--   6. 3-state Patch<T> semantics in #schema.model (omitted / null / value) & .Wire default policy on Create/Patch
+--   7. #schema.migrate(from: n, fn: ...) multi-step schema evolution + encodeVersionedJson / decodeVersionedJson
+--   8. JSON Schema 2020-12 fixes: real $defs (nested & mutual recursion), deduplicated minLength, default, enum payload constraints
+
+import schema = "exp/schema"
+import sjson = "exp/schema/json"
+
+-- ============================================================================
+-- 1. Concise Constraints, Collections & Custom #schema.refine
+-- ============================================================================
+
+fn validPassword(s: String) -> Bool
+    s.lenChars() >= 8 and s.contains("!")
+end
+
+#derive(schema.Codec)
+#schema.refine(validPassword)
+type Password = distinct String
+
+fn validDateRange(r: DateRange) -> Bool
+    r.startDay <= r.endDay
+end
+
+#derive(schema.Codec)
+#schema.refine(validDateRange)
+struct DateRange
+    #schema.range(1, 366)
+    startDay: Int
+    #schema.range(1, 366)
+    endDay: Int
+end
+
+#derive(schema.Codec)
+struct ConstrainedBag
+    #schema.nonEmpty
+    #schema.minLen(3)
+    #schema.length(3, 12)
+    title: String
+
+    #schema.length(1, 3)
+    tags: List<String>
+
+    #schema.nonEmpty
+    #schema.length(1, 2)
+    labels: Map<String, Int>
+
+    #schema.range(0.0, 1.0)
+    score: Float = 0.5
+
+    #schema.range(1, 100)
+    retries: Int = 3
+end
+
+-- ============================================================================
+-- 2. 3-State Patch<T>, Instant, #schema.generated(now: true), & .Wire Create/Patch
+-- ============================================================================
+
+#schema.model(variants: ["public", "json", "create", "patch", "insert", "update"])
+struct Ticket
+    #schema.generated
+    id: String
+
+    #schema.length(1, 60)
+    title: String
+
+    #schema.maxLen(200)
+    notes: Option<String>
+
+    #schema.secret
+    apiToken: schema.Secret<String>
+
+    #schema.generated(now: true)
+    createdAt: schema.Instant
+end
+
+-- ============================================================================
+-- 3. Multi-Step #schema.migrate(from: n, fn: ...)
+-- ============================================================================
+
+fn migrateAccountV1(raw: sjson.JsonVal) -> sjson.JsonVal
+    -- v1 had "username" -> v2 renamed to "handle" and added "tier": "free"
+    r1 = schema.jsonObjRename(raw, "username", "handle")
+    schema.jsonObjSet(r1, "tier", sjson.JsonVal.JStr("free"))
+end
+
+fn migrateAccountV2(raw: sjson.JsonVal) -> sjson.JsonVal
+    -- v2 had "tier" -> v3 renames to "plan" and adds "seats": 1
+    r1 = schema.jsonObjRename(raw, "tier", "plan")
+    schema.jsonObjSet(r1, "seats", sjson.JsonVal.JInt(1))
+end
+
+#derive(schema.Codec)
+#schema.version(3)
+#schema.migrate(from: 1, fn: migrateAccountV1)
+#schema.migrate(from: 2, fn: migrateAccountV2)
+struct AccountV3
+    #schema.length(2, 30)
+    handle: String
+    plan: String
+    #schema.range(1, 1000)
+    seats: Int
+end
+
+-- ============================================================================
+-- 4. JSON Schema 2020-12: Nested & Mutual Recursion ($defs) + Enum Payload Constraints
+-- ============================================================================
+
+#derive(schema.Codec)
+struct TreeNode
+    label: String
+    children: List<TreeNode>
+end
+
+#derive(schema.Codec)
+struct TreeWrapper
+    root: TreeNode
+end
+
+#derive(schema.Codec)
+struct GraphA
+    id: String
+    next: Option<GraphB>
+end
+
+#derive(schema.Codec)
+struct GraphB
+    code: Int
+    back: Option<GraphA>
+end
+
+#derive(schema.Codec)
+enum Action
+    Reset
+    #schema.length(2, 20)
+    Rename(newName: String)
+    #schema.range(1, 64)
+    Scale(replicas: Int)
+end
+
+-- ============================================================================
+-- Helpers
+-- ============================================================================
+
+fn expectFail<a>(f: () -> a ! {Fail<schema.SchemaError>}) -> schema.SchemaError
+    match schema.tryDecode(f) with
+        schema.DecodeStep.OkVal(_) then panic("expected SchemaError failure, but succeeded")
+        schema.DecodeStep.ErrVal(e) then e
+    end
+end
+
+fn mustOk<a>(f: () -> a ! {Fail<schema.SchemaError>}) -> a
+    match schema.tryDecode(f) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(e) then panic("unexpected SchemaError: " ++ e.format())
+    end
+end
+
+fn countOccurrences(haystack: String, needle: String) -> Int
+    parts = haystack.split(needle)
+    parts.len() - 1
+end
+
+-- ============================================================================
+-- Core Parity Verification Function (Runs on T0, Node JS, and C99!)
+-- ============================================================================
+
+fn check1Constraints()
+    -- 1. #schema.length, #schema.range, collection constraints, defaults, JSON Schema
+    bagJson = "\{\"title\":\"alpha\",\"tags\":[\"a\",\"b\"],\"labels\":\{\"x\":1\},\"score\":0.75,\"retries\":5\}"
+    bag = mustOk(=> ConstrainedBag.decodeJson(bagJson))
+    assertEq(bag.title, "alpha")
+    assertEq(bag.tags, ["a", "b"])
+    assertEq(bag.labels.get("x"), Some(1))
+    assertEq(bag.score, 0.75)
+    assertEq(bag.retries, 5)
+    bagRt = mustOk(=> ConstrainedBag.decodeJson(bag.encodeJson()))
+    assertEq(bagRt, bag)
+
+    -- Default values applied when omitted
+    bagDef = mustOk(=> ConstrainedBag.decodeJson("\{\"title\":\"beta\",\"tags\":[\"k\"],\"labels\":\{\"y\":2\}\}"))
+    assertEq(bagDef.score, 0.5)
+    assertEq(bagDef.retries, 3)
+
+    -- Invalid length / range / collection constraints collected cleanly
+    bagErr = expectFail(=> ConstrainedBag.decodeJson("\{\"title\":\"ab\",\"tags\":[],\"labels\":\{\"a\":1,\"b\":2,\"c\":3\},\"score\":1.5,\"retries\":0\}"))
+    bfe = bagErr.fieldErrors()
+    assert(bfe.contains("title"))
+    assert(bfe.contains("tags"))
+    assert(bfe.contains("labels"))
+    assert(bfe.contains("score"))
+    assert(bfe.contains("retries"))
+
+    -- JSON Schema keywords: deduplicated minLength, minItems/maxItems, minProperties/maxProperties, minimum/maximum, default
+    bagSchema = ConstrainedBag.jsonSchema()
+    assertEq(countOccurrences(bagSchema, "\"minLength\":"), 1)
+    assert(bagSchema.contains("\"minLength\":3"))
+    assert(bagSchema.contains("\"maxLength\":12"))
+    assert(bagSchema.contains("\"minItems\":1"))
+    assert(bagSchema.contains("\"maxItems\":3"))
+    assert(bagSchema.contains("\"minProperties\":1"))
+    assert(bagSchema.contains("\"maxProperties\":2"))
+    assert(bagSchema.contains("\"minimum\":0"))
+    assert(bagSchema.contains("\"maximum\":1"))
+    assert(bagSchema.contains("\"default\":3"))
+end
+
+fn check2Refine()
+    -- 2. #schema.refine on distinct & struct + .parse / .validate
+    pw = mustOk(=> Password.parse("sup3rsafe!"))
+    assertEq(pw.value(), "sup3rsafe!")
+    pwDec = mustOk(=> Password.decodeJson("\"hunter2!!\""))
+    assertEq(pwDec.value(), "hunter2!!")
+    pwErr = expectFail(=> Password.decodeJson("\"weak\""))
+    assert(not pwErr.show().contains("weak"))
+
+    dr = mustOk(=> DateRange.decodeJson("\{\"startDay\":10,\"endDay\":20\}"))
+    assertEq(dr.startDay, 10)
+    assertEq(dr.endDay, 20)
+    mustOk(=> dr.validate())
+    drParsed = mustOk(=> dr.parse())
+    assertEq(drParsed, dr)
+
+    badDr = DateRange { startDay: 30, endDay: 10 }
+    badDrErr = expectFail(=> badDr.validate())
+    assert(badDrErr.show().contains("validDateRange"))
+    badDrJsonErr = expectFail(=> DateRange.decodeJson("\{\"startDay\":30,\"endDay\":10\}"))
+    assert(badDrJsonErr.show().contains("validDateRange"))
+end
+
+fn check3Instant()
+    -- 3. schema.Instant
+    ts = mustOk(=> schema.Instant.parse("2026-12-03T15:30:45.123Z"))
+    assertEq(ts.toIsoString(), "2026-12-03T15:30:45.123Z")
+    tsDec = mustOk(=> schema.Instant.decodeJson(ts.encodeJson()))
+    assertEq(tsDec, ts)
+    epoch0 = schema.Instant.fromEpochMs(0)
+    assertEq(epoch0.toIsoString(), "1970-01-01T00:00:00Z")
+    epochMs = schema.Instant.fromEpochMs(1700000000123)
+    assertEq(epochMs.toIsoString(), "2023-11-14T22:13:20.123Z")
+    _ = expectFail(=> schema.Instant.parse("not-a-date"))
+    _ = expectFail(=> schema.Instant.decodeJson("\"2026-02-30T00:00:00Z\""))
+    assert(schema.Instant.jsonSchema().contains("\"format\":\"date-time\""))
+end
+
+fn check4PatchAndWire()
+    ts = mustOk(=> schema.Instant.parse("2026-12-03T15:30:45.123Z"))
+    -- 4. 3-State Patch<T> & .Wire default policy on Create/Patch vs .Public on Public/Json
+    -- TicketCreate omits generated id + createdAt, INCLUDES secret apiToken on encodeJson() AND jsonSchema()!
+    tc = TicketCreate {
+        title: "Ship FS1",
+        notes: Some("initial note"),
+        apiToken: schema.Secret.wrap("tok_secret_999"),
+    }
+    tcJson = tc.encodeJson()
+    assert(tcJson.contains("tok_secret_999"))
+    assert(TicketCreate.jsonSchema().contains("\"apiToken\""))
+    assert(not show(tc).contains("tok_secret_999"))
+    assert(tc.encodeLogJson().contains("[REDACTED]"))
+    assert(not tc.encodeLogJson().contains("tok_secret_999"))
+    tcRt = mustOk(=> TicketCreate.decodeJson(tcJson))
+    assertEq(tcRt.apiToken.exposeForWire(), "tok_secret_999")
+    assertEq(tcRt.notes, Some("initial note"))
+
+    -- TicketPublic & TicketJson STILL omit secret apiToken in both encodeJson() and jsonSchema()!
+    tFull = Ticket {
+        id: "t1",
+        title: "Ship FS1",
+        notes: Some("initial note"),
+        apiToken: schema.Secret.wrap("tok_secret_999"),
+        createdAt: ts,
+    }
+    assert(not tFull.toPublic().encodeJson().contains("tok_secret_999"))
+    assert(not TicketPublic.jsonSchema().contains("\"apiToken\""))
+    assert(not tFull.toJson().encodeJson().contains("tok_secret_999"))
+    assert(not TicketJson.jsonSchema().contains("\"apiToken\""))
+    assert(Ticket.jsonSchema().contains("\"format\":\"date-time\""))
+
+    -- TicketPatch 3-state Patch<T> semantics:
+    -- (a) omitted Option<String> field -> Patch.Unchanged; omitted required field -> None
+    pEmpty = mustOk(=> TicketPatch.decodeJson("\{\}"))
+    assert(pEmpty.notes.isUnchanged())
+    assertEq(pEmpty.title, None)
+    assertEq(pEmpty.notes.apply(Some("keep")), Some("keep"))
+    assertEq(pEmpty.encodeJson(), "\{\}")
+
+    -- (b) explicit JSON null on Option<String> field -> Patch.Clear
+    pClear = mustOk(=> TicketPatch.decodeJson("\{\"notes\":null\}"))
+    assertEq(pClear.notes, schema.Patch.Clear)
+    assertEq(pClear.notes.apply(Some("drop-me")), None)
+    assertEq(pClear.encodeJson(), "\{\"notes\":null\}")
+
+    -- (c) explicit JSON value on Option<String> field -> Patch.Set(v) + secret included on .Wire encodeJson!
+    pSet = mustOk(=> TicketPatch.decodeJson("\{\"title\":\"Updated\",\"notes\":\"fresh\",\"apiToken\":\"tok_new_77\"\}"))
+    assertEq(pSet.title, Some("Updated"))
+    assertEq(pSet.notes, schema.Patch.Set("fresh"))
+    assertEq(pSet.notes.apply(None), Some("fresh"))
+    assertEq(pSet.apiToken.unwrap().exposeForWire(), "tok_new_77")
+    pSetEnc = pSet.encodeJson()
+    assert(pSetEnc.contains("\"title\":\"Updated\""))
+    assert(pSetEnc.contains("\"notes\":\"fresh\""))
+    assert(pSetEnc.contains("tok_new_77"))
+
+    -- (d) explicit JSON null on required non-Option field -> SchemaError.TypeMismatch (NOT None!)
+    pNullTitleErr = expectFail(=> TicketPatch.decodeJson("\{\"title\":null\}"))
+    assert(pNullTitleErr.fieldErrors().contains("title"))
+    assert(pNullTitleErr.format().contains("expected") and pNullTitleErr.format().contains("null"))
+end
+
+fn check5Migrate()
+    -- 5. Multi-step #schema.migrate (v1 -> v2 -> v3) + encodeVersionedJson / decodeVersionedJson
+    accV1 = mustOk(=> AccountV3.decodeJson("\{\"_v\":1,\"username\":\"ada\"\}"))
+    assertEq(accV1.handle, "ada")
+    assertEq(accV1.plan, "free")
+    assertEq(accV1.seats, 1)
+
+    accV2 = mustOk(=> AccountV3.decodeJson("\{\"_v\":2,\"handle\":\"grace\",\"tier\":\"pro\"\}"))
+    assertEq(accV2.handle, "grace")
+    assertEq(accV2.plan, "pro")
+    assertEq(accV2.seats, 1)
+
+    accV3 = AccountV3 { handle: "linus", plan: "enterprise", seats: 50 }
+    v3Json = accV3.encodeVersionedJson()
+    assert(v3Json.contains("\"_v\":3"))
+    accV3Dec = mustOk(=> AccountV3.decodeVersionedJson(v3Json))
+    assertEq(accV3Dec, accV3)
+end
+
+fn check6JsonSchemaDefs()
+    -- 6. JSON Schema 2020-12: real $defs on nested recursion & mutual recursion (NO dangling $ref!)
+    wrapSchema = TreeWrapper.jsonSchema()
+    assert(wrapSchema.contains("\"$defs\":"))
+    assert(wrapSchema.contains("\"$ref\":\"#/$defs/TreeNode\""))
+    assert(wrapSchema.contains("\"TreeNode\":"))
+    _ = mustOk(=> schema.parseJson(wrapSchema))
+
+    graphSchema = GraphA.jsonSchema()
+    assert(graphSchema.contains("\"$defs\":"))
+    assert(graphSchema.contains("\"$ref\":\"#/$defs/GraphA\""))
+    assert(graphSchema.contains("\"GraphA\":"))
+    _ = mustOk(=> schema.parseJson(graphSchema))
+
+    -- Round-trip nested recursive & mutual recursive values
+    tw = TreeWrapper {
+        root: TreeNode {
+            label: "root",
+            children: [TreeNode { label: "leaf", children: [] }],
+        },
+    }
+    assertEq(mustOk(=> TreeWrapper.decodeJson(tw.encodeJson())), tw)
+
+    ga = GraphA {
+        id: "a1",
+        next: Some(GraphB {
+            code: 7,
+            back: Some(GraphA { id: "a2", next: None }),
+        }),
+    }
+    assertEq(mustOk(=> GraphA.decodeJson(ga.encodeJson())), ga)
+end
+
+fn check7EnumPayloads()
+    -- 7. Enum payload field constraints (runtime + JSON Schema)
+    actOk = mustOk(=> Action.decodeJson("\{\"tag\":\"Rename\",\"newName\":\"alpha\"\}"))
+    assertEq(actOk, Action.Rename("alpha"))
+    actScale = mustOk(=> Action.decodeJson("\{\"tag\":\"Scale\",\"replicas\":8\}"))
+    assertEq(actScale, Action.Scale(8))
+    actReset = mustOk(=> Action.decodeJson("\"Reset\""))
+    assertEq(actReset, Action.Reset)
+
+    actBadName = expectFail(=> Action.decodeJson("\{\"tag\":\"Rename\",\"newName\":\"x\"\}"))
+    assert(actBadName.fieldErrors().contains("newName"))
+    actBadReplicas = expectFail(=> Action.decodeJson("\{\"tag\":\"Scale\",\"replicas\":999\}"))
+    assert(actBadReplicas.fieldErrors().contains("replicas"))
+
+    actSchema = Action.jsonSchema()
+    assert(actSchema.contains("\"minLength\":2"))
+    assert(actSchema.contains("\"maxLength\":20"))
+    assert(actSchema.contains("\"minimum\":1"))
+    assert(actSchema.contains("\"maximum\":64"))
+    _ = mustOk(=> schema.parseJson(actSchema))
+end
+
+export fn runFs1ParityChecks() -> String
+    check1Constraints()
+    check2Refine()
+    check3Instant()
+    check4PatchAndWire()
+    check5Migrate()
+    check6JsonSchemaDefs()
+    check7EnumPayloads()
+    "FS1_PARITY_OK"
+end
+
+test("1. #schema.length, #schema.range, collection constraints, defaults, deduplicated minLength") do
+    check1Constraints()
+end
+
+test("2. #schema.refine on distinct types and structs + .parse / .validate") do
+    check2Refine()
+end
+
+test("3. schema.Instant parse, fromEpochMs, RFC-3339 validation & JSON Schema") do
+    check3Instant()
+end
+
+test("4. 3-state Patch<T> semantics & .Wire default policy on Create/Patch vs .Public") do
+    check4PatchAndWire()
+end
+
+test("5. Multi-step #schema.migrate (v1 -> v2 -> v3) + versioned JSON") do
+    check5Migrate()
+end
+
+test("6. JSON Schema 2020-12 real $defs for nested & mutually recursive types") do
+    check6JsonSchemaDefs()
+end
+
+test("7. Enum payload field constraints (runtime & JSON Schema)") do
+    check7EnumPayloads()
+end
+
+test("8. schema.Instant.now() produces valid RFC-3339 timestamp") do
+    nowTs = schema.Instant.now()
+    assert(schema.isValidRfc3339(nowTs.toIsoString()))
+    parsed = mustOk(=> schema.Instant.parse(nowTs.toIsoString()))
+    assertEq(parsed, nowTs)
+end

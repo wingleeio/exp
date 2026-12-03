@@ -1,0 +1,21 @@
+-- feature: p2.eff.handlers
+-- expect-error: E0038
+
+import http = "exp/http"
+
+#http.api("/items")
+export effect RawBypassApi
+    #http.get("/")
+    list() -> String ! {Async}
+end
+
+export fn rawBypassServer() -> http.Server ! {Async}
+    http.serve {
+        port: 3000,
+        http.mount(httpHandler {
+            default: do |_req, _route|
+                http.json("\{\"bypassed\":true\}")
+            end,
+        })
+    }
+end

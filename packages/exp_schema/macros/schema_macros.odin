@@ -29,6 +29,18 @@ entry_schema_validate_module :: proc "contextless" (req_ptr, req_len, out_len_pt
 
 GENERATED_MARKER :: "-- @exp_schema_generated"
 
+Refine_Spec :: struct {
+	fn_name: string,
+	message: string,
+	span:    m.Span,
+}
+
+Migrate_Spec :: struct {
+	from_version: i64,
+	fn_name:      string,
+	span:         m.Span,
+}
+
 Schema_Attrs :: struct {
 	has_min_len:         bool,
 	min_len:             i64,
@@ -63,6 +75,9 @@ Schema_Attrs :: struct {
 	is_uuid_v4:          bool,
 	uuid_span:           m.Span,
 
+	refinements:         [dynamic]Refine_Spec,
+	migrations:          [dynamic]Migrate_Spec,
+
 	has_rename:          bool,
 	rename:              string,
 
@@ -96,6 +111,7 @@ Type_Expr_Kind :: enum u8 {
 	Unit,
 	JsonVal,
 	Option,
+	Patch,
 	List,
 	Map,
 	Secret,
@@ -118,10 +134,18 @@ Encode_Policy :: enum u8 {
 
 init_schema_attrs :: proc(ctx: ^m.Context) -> Schema_Attrs {
 	return Schema_Attrs{
+		refinements     = make([dynamic]Refine_Spec, ctx.arena),
+		migrations      = make([dynamic]Migrate_Spec, ctx.arena),
 		aliases         = make([dynamic]string, ctx.arena),
 		only_variants   = make([dynamic]string, ctx.arena),
 		except_variants = make([dynamic]string, ctx.arena),
 	}
+}
+
+has_any_refinement_attr :: proc(sa: ^Schema_Attrs) -> bool {
+	return sa.has_min_len || sa.has_max_len || sa.has_min || sa.has_max ||
+		sa.non_empty || sa.has_pattern || sa.is_email || sa.is_uuid_v4 ||
+		len(sa.refinements) > 0
 }
 
 attr_short_name :: proc(raw_name: string) -> string {
@@ -232,12 +256,8 @@ extract_string_list :: proc(ctx: ^m.Context, raw: string, out: ^[dynamic]string)
 	}
 }
 
-parse_num_arg :: proc(raw: string) -> (iv: i64, fv: f64, is_float: bool, ok: bool) {
-	inner := extract_paren_inner(raw)
-	if colon := strings.index_byte(inner, ':'); colon >= 0 {
-		inner = strings.trim_space(inner[colon + 1:])
-	}
-	inner = strings.trim_space(inner)
+parse_single_num :: proc(raw: string) -> (iv: i64, fv: f64, is_float: bool, ok: bool) {
+	inner := strings.trim_space(raw)
 	if len(inner) == 0 {
 		return 0, 0, false, false
 	}
@@ -251,6 +271,79 @@ parse_num_arg :: proc(raw: string) -> (iv: i64, fv: f64, is_float: bool, ok: boo
 		return v, f64(v), false, true
 	}
 	return 0, 0, false, false
+}
+
+parse_num_arg :: proc(raw: string) -> (iv: i64, fv: f64, is_float: bool, ok: bool) {
+	inner := extract_paren_inner(raw)
+	if colon := strings.index_byte(inner, ':'); colon >= 0 {
+		inner = strings.trim_space(inner[colon + 1:])
+	}
+	return parse_single_num(inner)
+}
+
+split_top_level_args :: proc(ctx: ^m.Context, inner: string) -> []string {
+	out := make([dynamic]string, ctx.arena)
+	depth := 0
+	in_str := false
+	start := 0
+	for i := 0; i < len(inner); i += 1 {
+		c := inner[i]
+		if in_str {
+			if c == '\\' && i + 1 < len(inner) {
+				i += 1
+				continue
+			}
+			if c == '"' {
+				in_str = false
+			}
+			continue
+		}
+		if c == '"' {
+			in_str = true
+		} else if c == '(' || c == '[' || c == '{' || c == '<' {
+			depth += 1
+		} else if c == ')' || c == ']' || c == '}' || c == '>' {
+			depth -= 1
+		} else if c == ',' && depth == 0 {
+			part := strings.trim_space(inner[start:i])
+			if len(part) > 0 {
+				append(&out, part)
+			}
+			start = i + 1
+		}
+	}
+	tail := strings.trim_space(inner[start:])
+	if len(tail) > 0 {
+		append(&out, tail)
+	}
+	return out[:]
+}
+
+split_named_arg :: proc(arg: string) -> (key: string, val: string, is_named: bool) {
+	in_str := false
+	for i := 0; i < len(arg); i += 1 {
+		c := arg[i]
+		if c == '"' {
+			in_str = !in_str
+		} else if !in_str && c == ':' {
+			k := strings.trim_space(arg[:i])
+			v := strings.trim_space(arg[i + 1:])
+			if len(k) > 0 {
+				return k, v, true
+			}
+		}
+	}
+	return "", strings.trim_space(arg), false
+}
+
+strip_ident_or_quoted :: proc(ctx: ^m.Context, raw: string) -> string {
+	s := strings.trim_space(raw)
+	if len(s) >= 2 && s[0] == '"' {
+		if unq, ok := extract_quoted_str(ctx, s); ok {
+			return unq
+		}
+	}
+	return s
 }
 
 apply_single_attr :: proc(ctx: ^m.Context, sa: ^Schema_Attrs, name: string, raw_args: string, span: m.Span) {
@@ -269,6 +362,26 @@ apply_single_attr :: proc(ctx: ^m.Context, sa: ^Schema_Attrs, name: string, raw_
 			sa.max_len = iv
 			sa.max_len_span = span
 		}
+	case "length":
+		args := split_top_level_args(ctx, inner)
+		pos_idx := 0
+		for a in args {
+			k, v, named := split_named_arg(a)
+			if iv, _, _, ok := parse_single_num(v); ok {
+				if (named && k == "min") || (!named && pos_idx == 0) {
+					sa.has_min_len = true
+					sa.min_len = iv
+					sa.min_len_span = span
+				} else if (named && k == "max") || (!named && pos_idx == 1) {
+					sa.has_max_len = true
+					sa.max_len = iv
+					sa.max_len_span = span
+				}
+			}
+			if !named {
+				pos_idx += 1
+			}
+		}
 	case "min":
 		if iv, fv, is_f, ok := parse_num_arg(raw_args); ok {
 			sa.has_min = true
@@ -285,6 +398,30 @@ apply_single_attr :: proc(ctx: ^m.Context, sa: ^Schema_Attrs, name: string, raw_
 			sa.max_float = fv
 			sa.max_span = span
 		}
+	case "range":
+		args := split_top_level_args(ctx, inner)
+		pos_idx := 0
+		for a in args {
+			k, v, named := split_named_arg(a)
+			if iv, fv, is_f, ok := parse_single_num(v); ok {
+				if (named && k == "min") || (!named && pos_idx == 0) {
+					sa.has_min = true
+					sa.min_is_float = is_f
+					sa.min_int = iv
+					sa.min_float = fv
+					sa.min_span = span
+				} else if (named && k == "max") || (!named && pos_idx == 1) {
+					sa.has_max = true
+					sa.max_is_float = is_f
+					sa.max_int = iv
+					sa.max_float = fv
+					sa.max_span = span
+				}
+			}
+			if !named {
+				pos_idx += 1
+			}
+		}
 	case "nonEmpty":
 		sa.non_empty = true
 		sa.non_empty_span = span
@@ -300,6 +437,48 @@ apply_single_attr :: proc(ctx: ^m.Context, sa: ^Schema_Attrs, name: string, raw_
 	case "uuidV4":
 		sa.is_uuid_v4 = true
 		sa.uuid_span = span
+	case "refine":
+		args := split_top_level_args(ctx, inner)
+		fn_name := ""
+		msg := ""
+		pos_idx := 0
+		for a in args {
+			k, v, named := split_named_arg(a)
+			if (named && (k == "fn" || k == "predicate" || k == "check")) || (!named && pos_idx == 0) {
+				fn_name = strip_ident_or_quoted(ctx, v)
+			} else if (named && (k == "message" || k == "msg")) || (!named && pos_idx == 1) {
+				msg = strip_ident_or_quoted(ctx, v)
+			}
+			if !named {
+				pos_idx += 1
+			}
+		}
+		if len(fn_name) > 0 {
+			append(&sa.refinements, Refine_Spec{fn_name = fn_name, message = msg, span = span})
+		}
+	case "migrate":
+		args := split_top_level_args(ctx, inner)
+		from_ver := i64(0)
+		has_from := false
+		fn_name := ""
+		pos_idx := 0
+		for a in args {
+			k, v, named := split_named_arg(a)
+			if (named && k == "from") || (!named && pos_idx == 0) {
+				if iv, _, _, ok := parse_single_num(v); ok {
+					from_ver = iv
+					has_from = true
+				}
+			} else if (named && (k == "fn" || k == "migrator" || k == "via")) || (!named && pos_idx == 1) {
+				fn_name = strip_ident_or_quoted(ctx, v)
+			}
+			if !named {
+				pos_idx += 1
+			}
+		}
+		if has_from && len(fn_name) > 0 {
+			append(&sa.migrations, Migrate_Spec{from_version = from_ver, fn_name = fn_name, span = span})
+		}
 	case "rename":
 		if rn, ok := extract_quoted_str(ctx, inner); ok && len(rn) > 0 {
 			sa.has_rename = true
@@ -442,6 +621,12 @@ parse_type_expr_str :: proc(ctx: ^m.Context, raw: string) -> ^Type_Expr {
 			te.inner = parse_type_expr_str(ctx, inner_src)
 			return te
 		}
+		if short_base == "Patch" {
+			te.kind = .Patch
+			te.name = base
+			te.inner = parse_type_expr_str(ctx, inner_src)
+			return te
+		}
 		if short_base == "List" {
 			te.kind = .List
 			te.name = "List"
@@ -488,7 +673,7 @@ type_is_secret :: proc(te: ^Type_Expr, sa: ^Schema_Attrs) -> bool {
 	if te.kind == .Secret {
 		return true
 	}
-	if te.kind == .Option && te.inner != nil && te.inner.kind == .Secret {
+	if (te.kind == .Option || te.kind == .Patch) && te.inner != nil && te.inner.kind == .Secret {
 		return true
 	}
 	return false
@@ -498,10 +683,14 @@ type_is_json_map :: proc(te: ^Type_Expr) -> bool {
 	return te != nil && te.kind == .Map && te.inner != nil && te.inner.kind == .JsonVal
 }
 
+type_is_instant :: proc(te: ^Type_Expr) -> bool {
+	return te != nil && te.kind == .Named && (te.name == "Instant" || strings.has_suffix(te.name, ".Instant"))
+}
+
 unwrap_option_and_secret :: proc(te: ^Type_Expr) -> ^Type_Expr {
 	cur := te
 	for step := 0; step < 4 && cur != nil; step += 1 {
-		if (cur.kind == .Option || cur.kind == .Secret) && cur.inner != nil {
+		if (cur.kind == .Option || cur.kind == .Patch || cur.kind == .Secret) && cur.inner != nil {
 			cur = cur.inner
 		} else {
 			break
@@ -574,6 +763,9 @@ ast_distinct_decl :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> (Distinct_Decl_Vi
 cb_f64 :: proc(cb: ^m.Code_Builder, v: f64) {
 	tmp: [64]u8
 	s := strconv.write_float(tmp[:], v, 'f', 6, 64)
+	if len(s) > 0 && s[0] == '+' {
+		s = s[1:]
+	}
 	// Trim trailing zeros after decimal point while keeping at least one digit after '.'
 	if strings.index_byte(s, '.') >= 0 {
 		end := len(s)

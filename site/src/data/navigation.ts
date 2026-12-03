@@ -238,6 +238,12 @@ export const UI_KIT_SIDEBAR: NavGroup[] = [
         description: "Multi-target UI macros (Web DOM, SSR, C99 Aether, Headless AI), #ui.store services, and O(1) Selector.",
       },
       {
+        title: "Building Custom Primitives",
+        href: "/docs/custom-primitives",
+        description: "Author accessible, multi-target, agent-ready compound components with exp/ui/primitive.",
+        badge: "SDK",
+      },
+      {
         title: "Behaviors & Targets",
         href: "/docs/ui-kit#targets",
         description: "Portable FocusHost, OverlayHost, AnnouncerHost, MediaHost, and TimerHost across all 4 targets.",
@@ -266,7 +272,9 @@ export function inferDocsDomain(pathname: string): DocsDomain {
     normalized === "/docs/ui-kit" ||
     normalized.startsWith("/docs/ui-kit/") ||
     normalized === "/docs/exp-ui" ||
-    normalized.startsWith("/docs/exp-ui/")
+    normalized.startsWith("/docs/exp-ui/") ||
+    normalized === "/docs/custom-primitives" ||
+    normalized.startsWith("/docs/custom-primitives/")
   ) {
     return "ui-kit";
   }

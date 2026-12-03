@@ -1,0 +1,789 @@
+-- Comprehensive unit & end-to-end integration test suite for redesigned `exp/http`
+-- and the `#http.api` AOT macro:
+--   1. Cross-module `#schema.httpStatus` (via `examples/fullstack_slice/shared.exp`, ZERO `#api.error_status`)
+--   2. Application-defined `Auth` + `SessionAuth(req)` + `DeviceAuth` + `LiveProjects`
+--      (bidirectional `Auth` ONLY on `create`/`update`/`delete`)
+--   3. Declarative mixed-entry `http.serve { port: 3000, http.get("/health") ..., http.mount(httpHandler { ... }) }`,
+--      `http.buildHandler`, and open-row `http.serveHandler` / `http.runWithHandler`
+--   4. Generated `ProjectsHttp` client via `testClient`, `testClientWith`, `httpClient`,
+--      constructor-level error subtraction (`AuthError.Unauthenticated` vs `AuthError.Forbidden`),
+--      and deterministic fault injection (`TransientTimeout`, `DropReplyAfterCommit`,
+--      `UnknownOutcome`, keyed replay, unkeyed mutation retry refusal, `CorruptBody`, `Cancelled`)
+--   5. Real OpenAPI 3.1 JSON (`openApi`) with actual `Type.jsonSchema()` constraints & error bodies
+--   6. `#api.api(..., namespace: "ping")` via `exp/http/api` re-export (multi-API module support)
+
+import http = "exp/http"
+import api = "exp/http/api"
+import schema = "exp/schema"
+import shared = "../examples/fullstack_slice/shared"
+
+-- ============================================================================
+-- 1. Application-Defined Auth, Query & Stats Schemas
+-- ============================================================================
+
+#derive(schema.Codec)
+export enum AuthError
+    #schema.httpStatus(401)
+    Unauthenticated
+
+    #schema.httpStatus(403)
+    Forbidden(reason: String)
+end
+
+#derive(schema.Codec)
+export struct ProjectQuery
+    region: Option<String> = None
+    limit: Int = 20
+end
+
+#derive(schema.Codec)
+export struct ProjectStats
+    total: Int
+end
+
+#derive(schema.Codec)
+export struct ProjectSummary
+    id: String
+    label: String
+end
+
+export struct User
+    id: String
+    role: String
+end
+
+-- Application-defined Auth capability (ZERO auth baked into `exp/http`!)
+export effect Auth
+    currentUser() -> User ! {Async}
+end
+
+-- ============================================================================
+-- 2. Primary `#http.api` Contract (Cross-Module `#schema.httpStatus`, ZERO Codecs!)
+-- ============================================================================
+
+#http.api("/projects", groups: { member: [AuthError] })
+export effect Projects
+    #http.get("/")
+    list(query: ProjectQuery) -> List<shared.ProjectPublic> ! {Async, Fail<shared.ProjectError>}
+
+    #http.get("/stats")
+    stats() -> ProjectStats ! {Async}
+
+    #http.get("/:id")
+    get(id: shared.ProjectId) -> shared.ProjectPublic ! {Async, Fail<shared.ProjectError>}
+
+    #http.get("/:id/summary")
+    summary(id: shared.ProjectId) -> ProjectSummary ! {Async, Fail<shared.ProjectError>}
+
+    #http.post("/", group: "member", status: 201, idempotency: "required")
+    create(body: shared.ProjectCreate) -> shared.ProjectPublic ! {Auth, Async, Fail<shared.ProjectError>, Fail<AuthError>}
+
+    #http.patch("/:id", group: "member")
+    update(id: shared.ProjectId, body: shared.ProjectPatch) -> shared.ProjectPublic ! {Auth, Async, Fail<shared.ProjectError>, Fail<AuthError>}
+
+    #http.delete("/:id", group: "member")
+    delete(id: shared.ProjectId) -> Unit ! {Auth, Async, Fail<shared.ProjectError>, Fail<AuthError>}
+end
+
+-- Secondary API using `exp/http/api` re-export + `namespace: "ping"` (zero collision!)
+#api.api("/v2/ping", namespace: "ping")
+export effect PingService
+    #api.get("/")
+    check() -> String ! {Async}
+end
+
+-- ============================================================================
+-- 3. Ordinary Application Handlers (Zero HTTP Imports Required in Business Logic!)
+-- ============================================================================
+
+struct RepoState
+    items: Ref<List<shared.ProjectPublic>>
+    nextSeq: Ref<Int>
+    insertCalls: Ref<Int>
+    quotaLimit: Ref<Int>
+end
+
+fn newRepoState() -> RepoState
+    RepoState {
+        items: Ref.new([]),
+        nextSeq: Ref.new(1),
+        insertCalls: Ref.new(0),
+        quotaLimit: Ref.new(10),
+    }
+end
+
+effect Sessions
+    lookup(token: String) -> Option<User> ! {Async}
+end
+
+handler TestSessions(tokens: Map<String, User>): Sessions
+    fn lookup(token) => tokens.get(token)
+end
+
+handler SessionAuth(req: http.HttpRequest): Auth
+    user = match req.header("authorization") with
+        None then fail(AuthError.Unauthenticated)
+        Some(hdr) then
+            if not hdr.startsWith("Bearer ") then
+                fail(AuthError.Unauthenticated)
+            else
+                tok = hdr.slice(7, hdr.len()).trim()
+                match Sessions.lookup(tok) with
+                    Some(u) then u
+                    None then fail(AuthError.Unauthenticated)
+                end
+            end
+    end
+    fn currentUser() => user
+end
+
+handler DeviceAuth(identity: User): Auth
+    fn currentUser() => identity
+end
+
+fn makeUuidForSeq(seq: Int) -> shared.ProjectId
+    tail = if seq < 10 then
+        "00000000000" ++ show(seq)
+    else
+        "0000000000" ++ show(seq)
+    end
+    raw = "550e8400-e29b-41d4-a716-" ++ tail
+    handle
+        shared.ProjectId.decodeStr(raw)
+    with
+        fail(_) => panic("valid deterministic uuid v4")
+    end
+end
+
+handler LiveProjects(state: RepoState): Projects
+    fn list(query)
+        all = state.items.get()
+        filtered = match query.region with
+            None then all
+            Some(r) then all.filter(p => p.region == r)
+        end
+        if filtered.len() > query.limit and query.limit >= 0 then
+            filtered.slice(0, query.limit)
+        else
+            filtered
+        end
+    end
+
+    fn stats()
+        ProjectStats { total: state.items.get().len() }
+    end
+
+    fn get(id)
+        for p in state.items.get() do
+            if p.id.value() == id.value() then
+                return p
+            end
+        end
+        fail(shared.ProjectError.NotFound(id.value()))
+    end
+
+    fn summary(id)
+        for p in state.items.get() do
+            if p.id.value() == id.value() then
+                return ProjectSummary { id: p.id.value(), label: p.name ++ " (" ++ p.region ++ ")" }
+            end
+        end
+        fail(shared.ProjectError.NotFound(id.value()))
+    end
+
+    fn create(body)
+        actor = Auth.currentUser()
+        if actor.role != "admin" then
+            fail(AuthError.Forbidden("requires admin role"))
+        end
+        cur = state.items.get()
+        lim = state.quotaLimit.get()
+        if cur.len() >= lim then
+            fail(shared.ProjectError.QuotaExceeded(lim))
+        end
+        for p in cur do
+            if p.slug.value() == body.slug.value() then
+                fail(shared.ProjectError.SlugTaken(body.slug.value()))
+            end
+        end
+        state.insertCalls.set(state.insertCalls.get() + 1)
+        seq = state.nextSeq.get()
+        state.nextSeq.set(seq + 1)
+        created = shared.ProjectPublic {
+            id: makeUuidForSeq(seq),
+            name: body.name,
+            slug: body.slug,
+            region: body.region,
+            autoDeploy: body.autoDeploy,
+            createdAt: "2026-12-03T00:00:00Z",
+        }
+        state.items.set(cur.push(created))
+        created
+    end
+
+    fn update(id, body)
+        actor = Auth.currentUser()
+        if actor.role != "admin" then
+            fail(AuthError.Forbidden("requires admin role"))
+        end
+        cur = state.items.get()
+        next: List<shared.ProjectPublic> = []
+        found: Option<shared.ProjectPublic> = None
+        for p in cur do
+            if p.id.value() == id.value() then
+                upd = shared.ProjectPublic {
+                    id: p.id,
+                    name: body.name.unwrapOr(p.name),
+                    slug: body.slug.unwrapOr(p.slug),
+                    region: body.region.unwrapOr(p.region),
+                    autoDeploy: body.autoDeploy.unwrapOr(p.autoDeploy),
+                    createdAt: p.createdAt,
+                }
+                next = next.push(upd)
+                found = Some(upd)
+            else
+                next = next.push(p)
+            end
+        end
+        match found with
+            Some(u) then
+                state.items.set(next)
+                u
+            None then fail(shared.ProjectError.NotFound(id.value()))
+        end
+    end
+
+    fn delete(id)
+        actor = Auth.currentUser()
+        if actor.role != "admin" then
+            fail(AuthError.Forbidden("requires admin role"))
+        end
+        cur = state.items.get()
+        next: List<shared.ProjectPublic> = []
+        removed = false
+        for p in cur do
+            if p.id.value() == id.value() then
+                removed = true
+            else
+                next = next.push(p)
+            end
+        end
+        if not removed then
+            fail(shared.ProjectError.NotFound(id.value()))
+        end
+        state.items.set(next)
+    end
+end
+
+handler LivePing: PingService
+    fn check() => "pong-v2"
+end
+
+-- ============================================================================
+-- 4. Helpers & Declarative Mixed-Entry Server Builder
+-- ============================================================================
+
+fn makeTokens() -> Map<String, User>
+    [
+        "tok-admin": User { id: "u_ada", role: "admin" },
+        "tok-viewer": User { id: "u_bob", role: "viewer" },
+    ]
+end
+
+fn signReq(tok: String) -> (http.HttpRequest) -> http.HttpRequest
+    do |req|
+        if tok.len() == 0 then
+            req
+        else
+            req.withHeader("Authorization", "Bearer " ++ tok)
+        end
+    end
+end
+
+fn sampleCreate(slugStr: String, nameStr: String, region: String) -> shared.ProjectCreate
+    slug = handle
+        shared.ProjectSlug.decodeStr(slugStr)
+    with
+        fail(_) => panic("valid sample slug")
+    end
+    shared.ProjectCreate {
+        name: nameStr,
+        slug: slug,
+        region: region,
+        autoDeploy: true,
+        webhookSecret: schema.Secret.wrap("whsec_super_secret_123"),
+    }
+end
+
+fn buildServer(state: RepoState, tokens: Map<String, User>) -> http.Server ! {Async}
+    http.serve {
+        port: 3000,
+        http.get("/health") do |_req|
+            http.json("\{\"healthy\":true\}")
+        end
+        http.get("/ping") do |_req|
+            http.text("pong")
+        end
+        http.mount(httpHandler {
+            default: do |_req, route|
+                use handle LiveProjects(state)
+                dispatchDefault(route)
+            end,
+            member: do |req, route|
+                use handle TestSessions(tokens), SessionAuth(req), LiveProjects(state)
+                dispatchMember(route)
+            end,
+        })
+        http.mount(pingHttpHandler {
+            default: do |_req, route|
+                use handle LivePing
+                pingDispatchDefault(route)
+            end,
+        })
+    }
+end
+
+-- ============================================================================
+-- Test 1: Direct Tier-1 Application Tests (Zero HTTP!) + Swappable DeviceAuth
+-- ============================================================================
+
+test("1. direct application unit tests (zero HTTP) + swappable DeviceAuth") do
+    state = newRepoState()
+    admin = User { id: "u_admin", role: "admin" }
+    hsmAdmin = User { id: "dev_hsm_01", role: "admin" }
+
+    -- list & stats need ZERO Auth handler!
+    emptyStats = handle
+        use handle LiveProjects(state)
+        Projects.stats()
+    with
+        fail(_) => panic("stats cannot fail")
+    end
+    assertEq(emptyStats.total, 0)
+
+    -- create with DeviceAuth (zero changes to LiveProjects!)
+    created = handle
+        use handle DeviceAuth(admin), LiveProjects(state)
+        Projects.create(sampleCreate("direct-one", "Direct One", "iad"))
+    with
+        fail(_) => panic("direct create should succeed")
+    end
+    assertEq(created.slug.value(), "direct-one")
+
+    second = handle
+        use handle DeviceAuth(hsmAdmin), LiveProjects(state)
+        Projects.create(sampleCreate("direct-two", "Direct Two", "fra"))
+    with
+        fail(_) => panic("hsm create should succeed")
+    end
+    assertEq(second.slug.value(), "direct-two")
+    assertEq(state.items.get().len(), 2)
+end
+
+-- ============================================================================
+-- Test 2: Declarative `http.serve`, `http.buildHandler`, Open-Row `http.serveHandler`
+-- ============================================================================
+
+test("2. declarative mixed-entry http.serve, buildHandler, open-row serveHandler & 400/404/405") do
+    state = newRepoState()
+    tokens = makeTokens()
+    srv = buildServer(state, tokens)
+    assertEq(srv.port, 3000)
+    assertEq(srv.host, "127.0.0.1")
+
+    -- Raw /health JSON and /ping text routes
+    rHealth = srv.dispatch(http.HttpRequest { method: http.Method.Get, path: "/health" })
+    assertEq(rHealth.status, 200)
+    assert(rHealth.body.contains("\"healthy\":true"))
+
+    rPing = srv.dispatch(http.HttpRequest { method: http.Method.Get, path: "/ping" })
+    assertEq(rPing.status, 200)
+    assertEq(rPing.body, "pong")
+
+    -- 405 on raw route & 405 on mounted API route & 404 on unknown route
+    r405Raw = srv.dispatch(http.HttpRequest { method: http.Method.Post, path: "/health" })
+    assertEq(r405Raw.status, 405)
+
+    r405Api = srv.dispatch(http.HttpRequest { method: http.Method.Put, path: "/projects" })
+    assertEq(r405Api.status, 405)
+
+    r404 = srv.dispatch(http.HttpRequest { method: http.Method.Get, path: "/does-not-exist" })
+    assertEq(r404.status, 404)
+
+    -- 400 validation failed on non-UUID ProjectId path param & malformed JSON body
+    r400Path = srv.dispatch(http.HttpRequest { method: http.Method.Get, path: "/projects/not-a-uuid" })
+    assertEq(r400Path.status, 400)
+
+    r400Body = srv.dispatch(
+        http.HttpRequest { method: http.Method.Post, path: "/projects", body: "\{invalid-json" }
+            .withHeader("Authorization", "Bearer tok-admin"),
+    )
+    assertEq(r400Body.status, 400)
+
+    -- Secondary namespaced API mounted via `exp/http/api` re-export
+    use handle pingTestClient(srv.asMounted())
+    v2Ping = handle
+        PingServiceHttp.check()
+    with
+        fail(_) => panic("v2 ping should succeed")
+    end
+    assertEq(v2Ping, "pong-v2")
+
+    -- Standalone `http.buildHandler` (Workers/Node/Bun style)
+    standalone = http.buildHandler(do
+        http.get("/ready") do |_req|
+            http.text("ready")
+        end
+    end)
+    rReady = standalone(http.HttpRequest { method: http.Method.Get, path: "/ready" })
+    assertEq(rReady.status, 200)
+    assertEq(rReady.body, "ready")
+
+    -- Open-row `http.serveHandler` preserving ambient `TestSessions` & `LiveProjects` outside `httpHandler`!
+    use handle TestSessions(tokens), LiveProjects(state)
+    mountedOpen = httpHandler {
+        default: do |_req, route|
+            dispatchDefault(route)
+        end,
+        member: do |req, route|
+            use handle SessionAuth(req)
+            dispatchMember(route)
+        end,
+    }
+    openSrv = http.serveHandler { port: 4000, handler: mountedOpen.handle }
+    assertEq(openSrv.port, 4000)
+    openResps = http.runWithHandler(
+        { port: 4000, handler: openSrv.handle },
+        [
+            http.HttpRequest { method: http.Method.Get, path: "/projects/stats" },
+            http.HttpRequest {
+                method: http.Method.Post,
+                path: "/projects",
+                body: sampleCreate("open-slug", "Open Slug", "iad").encodeWireJson(),
+            },
+        ],
+    )
+    assertEq(openResps[0].status, 200)
+    assert(openResps[0].body.contains("\"total\":0"))
+    assertEq(openResps[1].status, 401)
+end
+
+-- ============================================================================
+-- Test 3: Full End-to-End `ProjectsHttp` Round Trip (CRUD + Query + Static/Multi-Seg + Domain Errors)
+-- ============================================================================
+
+test("3. ProjectsHttp full round-trip: create, list(query), stats, get, summary, update, delete, 404/409/429") do
+    state = newRepoState()
+    state.quotaLimit.set(2)
+    srv = buildServer(state, makeTokens())
+
+    -- Exercise `httpClient { baseUrl, prepare, retry, send }` config syntax!
+    use handle httpClient {
+        baseUrl: "https://api.example.com",
+        prepare: signReq("tok-admin"),
+        retry: { attempts: 3, backoff: 10.ms() },
+        send: Some(srv.transport()),
+    }
+
+    -- 1. Create two projects in different regions (with required IdempotencyKey!)
+    p1 = handle
+        ProjectsHttp.create(sampleCreate("alpha-iad", "Alpha IAD", "iad"), http.IdempotencyKey("idem-a1"))
+    with
+        fail(_) => panic("create p1 must succeed")
+    end
+    assertEq(p1.name, "Alpha IAD")
+    assertEq(p1.region, "iad")
+
+    p2 = handle
+        ProjectsHttp.create(sampleCreate("beta-fra", "Beta FRA", "fra"), http.IdempotencyKey("idem-b1"))
+    with
+        fail(_) => panic("create p2 must succeed")
+    end
+    assertEq(p2.region, "fra")
+
+    -- 2. Static route `/projects/stats` takes precedence over `/:id`!
+    st = handle
+        ProjectsHttp.stats()
+    with
+        fail(_) => panic("stats must succeed")
+    end
+    assertEq(st.total, 2)
+
+    -- 3. Multi-segment route `/projects/:id/summary`
+    sum = handle
+        ProjectsHttp.summary(p1.id)
+    with
+        fail(_) => panic("summary must succeed")
+    end
+    assertEq(sum.id, p1.id.value())
+    assertEq(sum.label, "Alpha IAD (iad)")
+
+    -- 4. Query param filtering on GET `/projects?region=fra`
+    fraOnly = handle
+        ProjectsHttp.list(ProjectQuery { region: Some("fra"), limit: 10 })
+    with
+        fail(_) => panic("list fra must succeed")
+    end
+    assertEq(fraOnly.len(), 1)
+    assertEq(fraOnly[0].slug.value(), "beta-fra")
+
+    -- 5. GET by id + PATCH update
+    fetched = handle
+        ProjectsHttp.get(p1.id)
+    with
+        fail(_) => panic("get must succeed")
+    end
+    assertEq(fetched.id.value(), p1.id.value())
+
+    updated = handle
+        ProjectsHttp.update(p1.id, shared.ProjectPatch { name: Some("Alpha Updated"), region: Some("sjc") })
+    with
+        fail(_) => panic("update must succeed")
+    end
+    assertEq(updated.name, "Alpha Updated")
+    assertEq(updated.region, "sjc")
+
+    -- 6. QuotaExceeded (429 from cross-module `#schema.httpStatus(429)` — NOT swallowed as Overloaded!)
+    quotaRes = handle
+        _ = ProjectsHttp.create(sampleCreate("gamma-over", "Gamma", "iad"), http.IdempotencyKey("idem-g1"))
+        "unexpected-ok"
+    with
+        fail(shared.ProjectError.QuotaExceeded(lim)) => "quota:" ++ show(lim)
+        fail(_) => "other"
+    end
+    assertEq(quotaRes, "quota:2")
+
+    -- 7. Duplicate slug (409 from cross-module `#schema.httpStatus(409)`)
+    state.quotaLimit.set(10)
+    dupRes = handle
+        _ = ProjectsHttp.create(sampleCreate("alpha-iad", "Dup", "iad"), http.IdempotencyKey("idem-dup"))
+        "unexpected-ok"
+    with
+        fail(shared.ProjectError.SlugTaken(s)) => "slug-taken:" ++ s
+        fail(_) => "other"
+    end
+    assertEq(dupRes, "slug-taken:alpha-iad")
+
+    -- 8. DELETE (204) + GET -> 404 NotFound
+    _ = handle
+        ProjectsHttp.delete(p1.id)
+    with
+        fail(_) => panic("delete must succeed")
+    end
+    notFoundRes = handle
+        _ = ProjectsHttp.get(p1.id)
+        "unexpected-ok"
+    with
+        fail(shared.ProjectError.NotFound(mid)) => "not-found:" ++ mid
+        fail(_) => "other"
+    end
+    assertEq(notFoundRes, "not-found:" ++ p1.id.value())
+end
+
+-- ============================================================================
+-- Test 4: Constructor-Level Error Subtraction (`AuthError.Unauthenticated` vs `Forbidden`)
+-- ============================================================================
+
+fn createWithUnauthFallback(
+    body: shared.ProjectCreate,
+    key: http.IdempotencyKey,
+) -> Option<shared.ProjectPublic> ! {
+    ProjectsHttp,
+    Async,
+    Fail<shared.ProjectError>,
+    Fail<AuthError[Forbidden]>,
+    Fail<http.RemoteError>,
+}
+    handle
+        Some(ProjectsHttp.create(body, key))
+    with
+        fail(AuthError.Unauthenticated) => None
+    end
+end
+
+test("4. constructor-level error subtraction distinguishes 401 Unauthenticated vs 403 Forbidden") do
+    state = newRepoState()
+    srv = buildServer(state, makeTokens())
+
+    -- Case A: Unauthenticated (1-arg `testClient` without auth header) -> 401 subtracted to None!
+    unauthRes = handle
+        use handle testClient(srv.asMounted())
+        createWithUnauthFallback(sampleCreate("unauth-proj", "Unauth", "iad"), http.IdempotencyKey("k-unauth"))
+    with
+        fail(_) => panic("Unauthenticated should have been subtracted")
+    end
+    assertEq(unauthRes, None)
+
+    -- Case B: Viewer token -> 403 Forbidden propagates statically!
+    forbidRes = handle
+        use handle testClientWith(srv.asMounted(), { prepare: signReq("tok-viewer") })
+        _ = createWithUnauthFallback(sampleCreate("viewer-proj", "Viewer", "iad"), http.IdempotencyKey("k-viewer"))
+        "unexpected-ok"
+    with
+        fail(AuthError.Forbidden(reason)) => "forbidden:" ++ reason
+        fail(_) => "other"
+    end
+    assertEq(forbidRes, "forbidden:requires admin role")
+end
+
+-- ============================================================================
+-- Test 5: Deterministic Fault Injection (Retry GET, UnknownOutcome + Key Replay,
+--         Refusal to Retry Unkeyed Mutation, CorruptBody, Cancelled)
+-- ============================================================================
+
+test("5. deterministic fault injection: retry GET, UnknownOutcome & key replay, unkeyed mutation refusal") do
+    state = newRepoState()
+    srv = buildServer(state, makeTokens())
+
+    -- 5a. Idempotent GET retries across 2 TransientTimeouts and succeeds on attempt 3
+    getFaults = http.FaultInjector.new([
+        http.FaultAction.TransientTimeout,
+        http.FaultAction.TransientTimeout,
+    ])
+    listed = handle
+        use handle testClientWith(srv.asMounted(), {
+            retry: { attempts: 3, backoff: 10.ms() },
+            faults: Some(getFaults),
+        })
+        ProjectsHttp.list(ProjectQuery {})
+    with
+        fail(_) => panic("idempotent GET must succeed after retries")
+    end
+    assertEq(listed.len(), 0)
+    assertEq(getFaults.attempts(), 3)
+
+    -- 5b. DropReplyAfterCommit on keyed POST with attempts=1 -> RemoteError.UnknownOutcome (server DID commit!)
+    dropOnce = http.FaultInjector.new([http.FaultAction.DropReplyAfterCommit])
+    unknownRes = handle
+        use handle testClientWith(srv.asMounted(), {
+            prepare: signReq("tok-admin"),
+            retry: { attempts: 1, backoff: 10.ms() },
+            faults: Some(dropOnce),
+        })
+        _ = ProjectsHttp.create(sampleCreate("drop-proj", "Drop Proj", "iad"), http.IdempotencyKey("idem-drop-1"))
+        "unexpected-ok"
+    with
+        fail(http.RemoteError.UnknownOutcome(_)) => "unknown-outcome"
+        fail(_) => "other"
+    end
+    assertEq(unknownRes, "unknown-outcome")
+    assertEq(state.insertCalls.get(), 1)
+
+    -- 5c. Replay with SAME IdempotencyKey("idem-drop-1") returns cached 201 WITHOUT a second insert!
+    replayed = handle
+        use handle testClientWith(srv.asMounted(), {
+            prepare: signReq("tok-admin"),
+            retry: { attempts: 2, backoff: 10.ms() },
+        })
+        ProjectsHttp.create(sampleCreate("drop-proj", "Drop Proj", "iad"), http.IdempotencyKey("idem-drop-1"))
+    with
+        fail(_) => panic("keyed replay must return cached 201")
+    end
+    assertEq(replayed.slug.value(), "drop-proj")
+    assertEq(state.insertCalls.get(), 1)
+
+    -- 5d. Unkeyed PATCH mutation NEVER auto-retries even when client retry.attempts == 3!
+    patchFaults = http.FaultInjector.new([http.FaultAction.TransientTimeout])
+    patchOutcome = handle
+        use handle testClientWith(srv.asMounted(), {
+            prepare: signReq("tok-admin"),
+            retry: { attempts: 3, backoff: 10.ms() },
+            faults: Some(patchFaults),
+        })
+        _ = ProjectsHttp.update(replayed.id, shared.ProjectPatch { name: Some("Should Not Retry") })
+        "unexpected-ok"
+    with
+        fail(http.RemoteError.Timeout(_)) => "timed-out-no-retry"
+        fail(_) => "other"
+    end
+    assertEq(patchOutcome, "timed-out-no-retry")
+    assertEq(patchFaults.attempts(), 1)
+
+    -- 5e. Direct `http.sendWithRetry` refuses NonIdempotent without key when attempts > 1!
+    refused = handle
+        _ = http.sendWithRetry(
+            {
+                baseUrl: "",
+                prepare: http.identityRequest,
+                retry: { attempts: 3, backoff: 10.ms() },
+                send: Some(srv.transport()),
+                faults: None,
+            },
+            http.HttpRequest { method: http.Method.Post, path: "/projects", body: "" },
+            http.RetrySafety.NonIdempotent,
+            None,
+        )
+        "unexpected-ok"
+    with
+        fail(http.RemoteError.NonIdempotentRetryRefused(_)) => "refused"
+        fail(_) => "other"
+    end
+    assertEq(refused, "refused")
+
+    -- 5f. CorruptBody -> RemoteError.InvalidResponse (never retried!)
+    corruptFault = http.FaultInjector.new([http.FaultAction.CorruptBody("\{not-valid-project")])
+    corruptRes = handle
+        use handle testClientWith(srv.asMounted(), {
+            retry: { attempts: 3, backoff: 10.ms() },
+            faults: Some(corruptFault),
+        })
+        _ = ProjectsHttp.get(replayed.id)
+        "unexpected-ok"
+    with
+        fail(http.RemoteError.InvalidResponse(_)) => "invalid-response"
+        fail(_) => "other"
+    end
+    assertEq(corruptRes, "invalid-response")
+    assertEq(corruptFault.attempts(), 1)
+
+    -- 5g. Cancelled fault -> RemoteError.Cancelled
+    cancelFault = http.FaultInjector.new([http.FaultAction.Cancelled])
+    cancelRes = handle
+        use handle testClientWith(srv.asMounted(), {
+            retry: { attempts: 3, backoff: 10.ms() },
+            faults: Some(cancelFault),
+        })
+        _ = ProjectsHttp.list(ProjectQuery {})
+        "unexpected-ok"
+    with
+        fail(http.RemoteError.Cancelled) => "cancelled"
+        fail(_) => "other"
+    end
+    assertEq(cancelRes, "cancelled")
+    assertEq(cancelFault.attempts(), 1)
+end
+
+-- ============================================================================
+-- Test 6: Real OpenAPI 3.1 JSON Containing Actual `Type.jsonSchema()` Constraints
+-- ============================================================================
+
+test("6. real OpenAPI 3.1 generator emits valid JSON with schema constraints, required fields & error statuses") do
+    oa = openApi("Projects API", "1.0.0")
+
+    -- Must parse as 100% valid JSON via exp/schema!
+    match schema.tryDecode(=> schema.parseJson(oa)) with
+        schema.DecodeStep.OkVal(_) then ()
+        schema.DecodeStep.ErrVal(err) then panic("OpenAPI output must be valid JSON: " ++ err.format())
+    end
+
+    assert(oa.contains("\"openapi\":\"3.1.0\""))
+    assert(oa.contains("\"title\":\"Projects API\""))
+    assert(oa.contains("\"version\":\"1.0.0\""))
+    assert(oa.contains("\"/projects\""))
+    assert(oa.contains("\"/projects/\{id\}\""))
+    assert(oa.contains("\"/projects/stats\""))
+    assert(oa.contains("\"/projects/\{id\}/summary\""))
+    assert(oa.contains("\"Idempotency-Key\""))
+    assert(oa.contains("\"components\":\{\"schemas\":\{"))
+    -- Actual constraints from `shared.ProjectCreate.jsonSchema()` & `shared.ProjectSlug.jsonSchema()`!
+    assert(oa.contains("\"minLength\":1"))
+    assert(oa.contains("\"maxLength\":40"))
+    assert(oa.contains("^[a-z0-9-]\{3,40\}$"))
+    assert(oa.contains("\"required\":["))
+    -- Error status codes from cross-module `#schema.httpStatus` & local `AuthError`!
+    assert(oa.contains("\"401\""))
+    assert(oa.contains("\"403\""))
+    assert(oa.contains("\"404\""))
+    assert(oa.contains("\"409\""))
+    assert(oa.contains("\"429\""))
+end

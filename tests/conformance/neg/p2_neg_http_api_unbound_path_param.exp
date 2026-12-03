@@ -1,0 +1,11 @@
+-- feature: p2.eff.handlers
+-- expect-error: E0078
+-- expect-error: does not match any parameter
+
+import http = "exp/http"
+
+#http.api("/items")
+export effect BadParamItems
+    #http.get("/:missing")
+    getItem(id: String) -> String ! {Async}
+end

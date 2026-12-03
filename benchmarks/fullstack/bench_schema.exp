@@ -1,10 +1,12 @@
 -- bench_schema.exp: Workload 1 — Schema Decode + Validate + Encode (`ProjectCreate` & `ProjectJson`)
+-- Uses FS1's `#schema.length`, `#schema.range`, `schema.Instant`, and JS fast-path codec!
 import schema = "exp/schema"
 import shared = "../../examples/fullstack_slice/shared"
 
 export fn benchSchemaWorkload(iters: Int) -> Int
-    rawCreate = "\{\"name\":\"Edge Billing\",\"slug\":\"edge-billing\",\"region\":\"fra\",\"autoDeploy\":true,\"webhookSecret\":\"whsec_live_benchmark_001\"\}"
+    rawCreate = "\{\"name\":\"Edge Billing\",\"slug\":\"edge-billing\",\"description\":\"Primary gateway\",\"region\":\"fra\",\"autoDeploy\":true,\"maxInstances\":8,\"webhookSecret\":\"whsec_live_benchmark_001\"\}"
     pid = shared.ProjectId("550e8400-e29b-41d4-a716-446655440000")
+    ts = schema.Instant.fromEpochMs(1_700_000_000_000)
     acc = 0
     i = 0
     while i < iters do
@@ -14,9 +16,12 @@ export fn benchSchemaWorkload(iters: Int) -> Int
                     id: pid,
                     name: c.name,
                     slug: c.slug,
+                    description: c.description,
                     region: c.region,
                     autoDeploy: c.autoDeploy,
+                    maxInstances: c.maxInstances,
                     createdAt: "2026-12-03T00:00:00Z",
+                    updatedAt: Some(ts),
                 }
                 encoded = pj.encodeJson()
                 match schema.tryDecode(=> shared.ProjectJson.decodeJson(encoded)) with

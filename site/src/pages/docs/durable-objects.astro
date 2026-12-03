@@ -4,63 +4,283 @@ import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
 
 const headings = [
-  { id: "export-class", text: "Real ES classes via #durable.export_class", depth: 2 as const },
-  { id: "ephemeral-vs-durable", text: "Ephemeral memory vs DoStorage & DoSql", depth: 2 as const },
-  { id: "migrations", text: "Explicit schema migrations (MigrationRunner)", depth: 2 as const },
-  { id: "idempotency-and-cas", text: "IdempotencyStore & Versioned<T> CAS", depth: 2 as const },
-  { id: "outbox-and-sockets", text: "TransactionalOutbox & DoSockets", depth: 2 as const },
-  { id: "test-namespace", text: "Fault-injecting TestNamespace", depth: 2 as const },
+  { id: "portable-actor", text: "One portable #rpc.service actor", depth: 2 as const },
+  { id: "export-class", text: "Cloudflare Workers #durable.export_class & CfDo* handlers", depth: 2 as const },
+  { id: "ephemeral-and-migrations", text: "Ephemeral memory, DoStorage/DoSql & MigrationRunner", depth: 2 as const },
+  { id: "idempotency-and-cas", text: "IdempotencyStore & Versioned<T> CAS fencing", depth: 2 as const },
+  { id: "outbox-and-sockets", text: "TransactionalOutbox & Hibernatable DoSockets", depth: 2 as const },
+  { id: "rpc-test-namespace", text: "Deterministic fault injection with RpcTestNamespace", depth: 2 as const },
 ];
 
-const exportClassSnippet = String.raw`import durable = "exp/durable"
-import http = "exp/http"
-import shared = "./shared"
+const portableActorSnippet = String.raw`import http = "exp/http"
+import rpc = "exp/rpc"
+import schema = "exp/schema"
+import durable = "exp/durable"
 
--- Emits real ES2022 module output expected by Cloudflare Workers / workerd:
---   export class ProjectStoreDO extends DurableObject { ... }
--- PLUS a generated typed RPC stub: ProjectStoreDOStub
+#derive(schema.Codec)
+export enum ProjectActorError
+    NotFound(id: String)
+    SlugTaken(slug: String)
+    VersionConflict(expected: Int, actual: Int)
+end
+
+#derive(schema.Codec)
+export struct StoredProject
+    id: String
+    name: String
+    slug: String
+end
+
+#derive(schema.Codec)
+export struct ProjectSnapshot
+    id: String
+    name: String
+    slug: String
+    version: Int
+    replayed: Bool = false
+    ephemeralHits: Int = 0
+    auditCount: Int = 0
+    outboxPending: Int = 0
+end
+
+-- Strictly ephemeral hot cache: wiped on DO eviction / cold restart!
+export struct ActorEphemeral
+    hotCache: Ref<Map<String, StoredProject>>
+    cacheHits: Ref<Int>
+end
+
+-- Unified #rpc.service actor contract: zero manual wire codecs or envelopes!
+#rpc.service("projects_actor", prefix: true)
+export effect ProjectsActor
+    #rpc.unary
+    #rpc.nonIdempotent(keyRequired: true)
+    create(id: String, name: String, slug: String) -> ProjectSnapshot ! {DoStorage, DoSql, DoAlarms, DoClock, Async, Fail<ProjectActorError>}
+
+    #rpc.unary
+    #rpc.idempotent
+    get(id: String) -> ProjectSnapshot ! {DoStorage, DoSql, Async, Fail<ProjectActorError>}
+
+    #rpc.unary
+    #rpc.idempotent
+    rename(id: String, newName: String, expectedVersion: Int) -> ProjectSnapshot ! {DoStorage, DoSql, Async, Fail<ProjectActorError>}
+end
+
+fn decodeStored(raw: String) -> StoredProject ! {Fail<http.WireDecodeError>}
+    match schema.tryDecode(do StoredProject.decodeJson(raw) end) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(err) then fail(http.WireDecodeError.InvalidFormat(err.format()))
+    end
+end
+
+fn decodeSnap(raw: String) -> ProjectSnapshot ! {Fail<http.WireDecodeError>}
+    match schema.tryDecode(do ProjectSnapshot.decodeJson(raw) end) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(err) then fail(http.WireDecodeError.InvalidFormat(err.format()))
+    end
+end
+
+-- ONE SINGLE PORTABLE ACTOR HANDLER:
+-- Runs identically under MemDo* (RpcTestNamespace in exp test) AND CfDo* (Cloudflare Workers)!
+export handler LiveProjectsActor(eph: ActorEphemeral, reqKey: Option<http.IdempotencyKey>): ProjectsActor
+    idemStore = durable.IdempotencyStore.withPrefix("__actor_idem:")
+    outbox = durable.TransactionalOutbox.withConfig("__actor_outbox:", 3, 200)
+
+    fn create(id, name, slug)
+        now = DoClock.nowMs()
+        effKey = match reqKey with
+            Some(k) then k
+            None then http.IdempotencyKey("auto:" ++ id)
+        end
+        (snap, wasReplayed) = handle
+            durable.runIdempotent(
+                idemStore,
+                effKey,
+                60000,
+                now,
+                (s: ProjectSnapshot) => s.encodeWireJson(),
+                decodeSnap,
+                do
+                    slugKey = "slug:" ++ slug
+                    if DoStorage.get(slugKey).isSome() then
+                        fail(ProjectActorError.SlugTaken(slug))
+                    end
+                    proj = StoredProject { id: id, name: name, slug: slug }
+                    ver = handle
+                        durable.initVersioned("proj:" ++ id, proj, (p: StoredProject) => p.encodeWireJson())
+                    with
+                        fail(_) => fail(ProjectActorError.VersionConflict(0, 1))
+                    end
+                    DoStorage.put(slugKey, id)
+                    _ = DoSql.exec("CREATE TABLE IF NOT EXISTS actor_audit (kind TEXT, pid TEXT)", [])
+                    _ = DoSql.exec("INSERT INTO actor_audit VALUES (?, ?)", ["created", id])
+                    outbox.enqueue("evt-" ++ id, "project.created", proj.encodeWireJson(), now)
+                    eph.hotCache.set(eph.hotCache.get().set(id, proj))
+                    audits = DoSql.query("SELECT * FROM actor_audit", []).len()
+                    ProjectSnapshot {
+                        id: id,
+                        name: name,
+                        slug: slug,
+                        version: ver.version,
+                        replayed: false,
+                        ephemeralHits: eph.cacheHits.get(),
+                        auditCount: audits,
+                        outboxPending: outbox.pendingCount(),
+                    }
+                end,
+            )
+        with
+            fail(_) => fail(ProjectActorError.NotFound(id))
+        end
+        { ...snap, replayed: wasReplayed }
+    end
+
+    fn get(id)
+        verOpt = handle
+            durable.loadVersioned("proj:" ++ id, decodeStored)
+        with
+            fail(_) => None
+        end
+        match verOpt with
+            None then fail(ProjectActorError.NotFound(id))
+            Some(ver) then
+                if eph.hotCache.get().contains(id) then
+                    eph.cacheHits.set(eph.cacheHits.get() + 1)
+                else
+                    eph.hotCache.set(eph.hotCache.get().set(id, ver.value))
+                end
+                audits = DoSql.query("SELECT * FROM actor_audit", []).len()
+                ProjectSnapshot {
+                    id: ver.value.id,
+                    name: ver.value.name,
+                    slug: ver.value.slug,
+                    version: ver.version,
+                    ephemeralHits: eph.cacheHits.get(),
+                    auditCount: audits,
+                    outboxPending: outbox.pendingCount(),
+                }
+        end
+    end
+
+    fn rename(id, newName, expectedVersion)
+        verOpt = handle
+            durable.loadVersioned("proj:" ++ id, decodeStored)
+        with
+            fail(_) => None
+        end
+        match verOpt with
+            None then fail(ProjectActorError.NotFound(id))
+            Some(cur) then
+                updated = { ...cur.value, name: newName }
+                nextVer = handle
+                    durable.casPut("proj:" ++ id, expectedVersion, updated, (p: StoredProject) => p.encodeWireJson())
+                with
+                    fail(_) => fail(ProjectActorError.VersionConflict(expectedVersion, cur.version))
+                end
+                eph.hotCache.set(eph.hotCache.get().set(id, updated))
+                audits = DoSql.query("SELECT * FROM actor_audit", []).len()
+                ProjectSnapshot {
+                    id: updated.id,
+                    name: updated.name,
+                    slug: updated.slug,
+                    version: nextVer.version,
+                    ephemeralHits: eph.cacheHits.get(),
+                    auditCount: audits,
+                    outboxPending: outbox.pendingCount(),
+                }
+        end
+    end
+end`;
+
+const exportClassCfSnippet = String.raw`-- Production Cloudflare Workers entrypoint mounting the EXACT SAME LiveProjectsActor!
+export struct CfActorState
+    ctx: durable.CfDurableObjectState
+    env: durable.CfEnv
+    eph: ActorEphemeral
+end
+
+fn cfInit(ctx: durable.CfDurableObjectState, env: durable.CfEnv) -> CfActorState
+    CfActorState {
+        ctx: ctx,
+        env: env,
+        eph: ActorEphemeral { hotCache: Ref.new([:]), cacheHits: Ref.new(0) },
+    }
+end
+
+-- dispatchOpenRpcOnCfState installs all 5 native CfDo* handlers automatically:
+-- CfDoStorage, CfDoSql, CfDoAlarms, CfDoSockets, CfDoClock!
+fn cfInvokeRpc(
+    st: CfActorState,
+    _svc: String,
+    method: String,
+    payloadJson: String,
+    headersJson: String,
+    idemKey: Option<String>,
+) -> String ! {Async}
+    durable.dispatchOpenRpcOnCfState(
+        st.ctx,
+        "projects_actor",
+        method,
+        payloadJson,
+        headersJson,
+        idemKey,
+        projectsActorRpcOpenHandler {
+            default: do |req, route|
+                use handle LiveProjectsActor(st.eph, req.idempotencyKey)
+                dispatchProjectsActorDefault(route)
+            end,
+        },
+    )
+end
+
+fn cfAlarm(st: CfActorState) -> Unit ! {Async}
+    outbox = durable.TransactionalOutbox.withConfig("__actor_outbox:", 3, 200)
+    durable.runAlarmOnCfState(st.ctx, do
+        _ = outbox.flush(do |_entry| None end)
+        ()
+    end)
+end
+
+-- Emits standard ES2022 'export class ProjectStoreDO extends DurableObject'
+-- PLUS generated ProjectStoreDOStub with .rpcTransport()!
 #durable.export_class(name: "ProjectStoreDO")
 export fn projectStoreDoClass()
     {
-        __init: cfProjectInit,
-        invokeJson: cfInvokeJson,
+        __init: cfInit,
+        invokeRpc: cfInvokeRpc,
         alarm: cfAlarm,
     }
 end
 
--- Typed caller stub separates Fail<ProjectError> from Fail<TransportError>
-export fn callProjectDo<req, res>(
-    env: Env,
-    method: String,
-    payload: req,
-    reqCodec: http.JsonCodec<req>,
-    resCodec: http.JsonCodec<res>,
-) -> res ! {Async, Fail<shared.ProjectError>, Fail<http.TransportError>}
-    stub = ProjectStoreDOStub.fromNamespace(env.projects, "workspace-default")
-    match stub.callJson(method, payload, reqCodec, resCodec, projectErrorCodec()) with
-        durable.RpcEnvelope.Ok(val) then val
-        durable.RpcEnvelope.Err(err) then fail(err)
-    end
+-- Caller plugs stub.rpcTransport() straight into generated #rpc.service client:
+-- typed Fail<ProjectActorError> stays strictly orthogonal to Fail<rpc.RemoteError>!
+export fn callCfProjectStore(
+    ns: durable.CfDurableObjectNamespace,
+    actorId: String,
+    id: String,
+    name: String,
+    slug: String,
+    key: http.IdempotencyKey,
+) -> ProjectSnapshot ! {Async, Fail<ProjectActorError>, Fail<rpc.RemoteError>}
+    stub = ProjectStoreDOStub.fromNamespace(ns, actorId)
+    use handle projectsActorRpcClient(rpc.RpcClientConfig {
+        url: "do://ProjectStoreDO/" ++ actorId,
+        transport: Some(stub.rpcTransport()),
+        retry: rpc.RetryConfig { attempts: 3, backoff: 25.ms() },
+    })
+    ProjectsActorRpc.create(id, name, slug, key)
 end`;
 
-const ephemeralDurableSnippet = String.raw`-- Strictly ephemeral in-memory hot state: wiped on DO eviction / cold restart!
-export struct ProjectDoEphemeral
-    slugCache: Ref<Map<String, String>>
-    cacheHits: Ref<Int>
-    migrationsAppliedOnWake: Int
-end
+const migrationsSnippet = String.raw`import durable = "exp/durable"
 
--- Durable state is accessed ONLY through explicit algebraic effects:
---   DoStorage (KV + atomic transaction), DoSql (embedded SQLite), DoAlarms, DoSockets, DoClock
 export fn projectMigrations() -> List<durable.Migration>
     [
         durable.migration(
             1,
-            "create_project_audit_table",
+            "create_actor_audit_table",
             do |env|
-                use handle durable.sqlHandler(env)
+                use handle durable.MemDoSql(env)
                 _ = DoSql.exec(
-                    "CREATE TABLE IF NOT EXISTS project_audit (event_kind TEXT, project_id TEXT, slug TEXT)",
+                    "CREATE TABLE IF NOT EXISTS actor_audit (kind TEXT, pid TEXT)",
                     [],
                 )
             end,
@@ -68,199 +288,268 @@ export fn projectMigrations() -> List<durable.Migration>
     ]
 end
 
--- Runs deterministically on cold start / wake-up; already-applied versions are skipped
-rep = durable.runMigrations(env, projectMigrations())`;
+-- Applied versions are persisted in DoStorage; subsequent cold starts skip them in O(1)
+export fn runActorMigrations(env: durable.DoEnv) -> durable.MigrationReport ! {DoStorage}
+    durable.runMigrations(env, projectMigrations())
+end`;
 
-const idemCasSnippet = String.raw`-- 1. IdempotencyStore: persists (key, status, responseJson, expiresAt) atomically.
---    Survives DropReplyAfterCommit AND DO evict() without duplicating rows!
-(reply, wasReplayed) = durable.runIdempotent(
-    idemStore,
-    effKey,
-    300000, -- 5-minute TTL
-    now,
-    (r: ProjectVersionedReply) => r.encodePublicJson(),
-    decodeReplyJson,
-    do
-        verProj = durable.initVersioned(
-            "proj:item:" ++ projectId.value(),
-            proj,
-            (p: shared.Project) => p.encodeDbJson(), -- Policy 4: Database
-        )
-        _ = DoSql.exec(
-            "INSERT INTO project_audit VALUES (?, ?, ?)",
-            ["project.created", projectId.value(), slugStr],
-        )
-        outbox.enqueue(
-            "evt-create-" ++ projectId.value(),
-            "project.created",
-            proj.toPublic().encodePublicJson(),
-            now,
-        )
-        ProjectVersionedReply { project: proj.toPublic(), version: verProj.version }
-    end,
-)
+const outboxSocketsSnippet = String.raw`import durable = "exp/durable"
 
--- 2. Optimistic CAS fencing: rejects stale expectedVersion with Fail<ConflictError>
-saved = durable.casPut(
-    "proj:item:" ++ pid,
-    wantVersion,
-    updatedProj,
-    (p: shared.Project) => p.encodeDbJson(),
-)`;
+-- 1. Flush TransactionalOutbox in alarm() strictly OUTSIDE any DoStorage transaction
+export fn flushProjectOutbox(
+    deliver: (durable.OutboxEntry) -> Option<String>,
+) -> durable.OutboxFlushReport ! {DoStorage, DoAlarms}
+    outbox = durable.TransactionalOutbox.withConfig("__actor_outbox:", 3, 200)
+    outbox.flush(deliver)
+end
 
-const outboxSocketsSnippet = String.raw`-- 1. TransactionalOutbox flushed from alarm() strictly OUTSIDE DoStorage transaction
-outbox = durable.TransactionalOutbox.withConfig("__proj_outbox:", 3, 250)
-
--- Inside alarm(env, _): at-least-once delivery with retry scheduling & dead-letter cap
-report = outbox.flush(do |entry|
-    -- Return None on delivery success, or Some(errMsg) to retry / dead-letter
-    publishWebhook(entry.topic, entry.payloadJson)
-end)
-
--- 2. Hibernatable WebSockets via DoSockets effect (attachments survive hibernation/eviction)
-export fn handleWsJoin(socketId: String, workspace: String, userId: String) -> Unit ! {DoSockets}
+-- 2. Hibernatable WebSockets via portable DoSockets effect
+--    (backed by CfDoSockets in workerd and MemDoSockets in RpcTestNamespace!)
+export fn handleRoomJoin(socketId: String, workspace: String, userId: String) -> Unit ! {DoSockets}
     DoSockets.accept(socketId, workspace, userId)
-    _ = DoSockets.broadcast(Some(workspace), "\{\"event\":\"joined\",\"user\":\"" ++ userId ++ "\"\}")
+    _ = DoSockets.broadcast(
+        Some(workspace),
+        "\{\"event\":\"joined\",\"user\":\"" ++ userId ++ "\"\}",
+    )
 end
 
 export fn callerForSocket(socketId: String) -> Option<String> ! {DoSockets}
     DoSockets.getAttachment(socketId)
 end`;
 
-const testNamespaceSnippet = String.raw`-- Deterministic single-threaded fault-injection test inside exp test (0 network, 0 flakiness)
-outboxDelivered: Ref<List<String>> = Ref.new([])
-ns = durable.TestNamespace.withStartTime(
-    projectDo.projectActorSpec(10, outboxDelivered),
-    1_700_000_000_000,
-)
+const rpcTestNamespaceSnippet = String.raw`-- Deterministic fault-injection testing of LiveProjectsActor in exp test (0 network, 0 flakiness!)
+export fn verifyPortableActorUnderFaults() ! {Async}
+    deliveredEvents: Ref<List<String>> = Ref.new([])
+    outboxCfg = durable.TransactionalOutbox.withConfig("__actor_outbox:", 3, 200)
 
--- 1. Commit mutation + idempotency record + outbox, THEN drop the reply on the wire!
-ns.injectNextFault("workspace-default", durable.Fault.DropReplyAfterCommit("socket dropped"))
--- Caller observes Fail<TransportError.UnknownOutcome>
+    spec = durable.rpcActorSpec(
+        do |_env|
+            ActorEphemeral { hotCache: Ref.new([:]), cacheHits: Ref.new(0) }
+        end,
+        do |env, eph|
+            projectsActorRpcHandler {
+                default: do |req, route|
+                    use handle
+                        durable.MemDoStorage(env)
+                        durable.MemDoSql(env)
+                        durable.MemDoAlarms(env)
+                        durable.MemDoSockets(env)
+                        durable.MemDoClock(env)
+                        LiveProjectsActor(eph, req.idempotencyKey)
+                    end
+                    dispatchProjectsActorDefault(route)
+                end,
+            }
+        end,
+        do |env, _eph|
+            use handle durable.MemDoStorage(env), durable.MemDoAlarms(env)
+            _ = outboxCfg.flush(do |entry|
+                deliveredEvents.set(deliveredEvents.get().push(entry.eventId ++ ":" ++ entry.topic))
+                None
+            end)
+            ()
+        end,
+    )
 
--- 2. Force cold eviction: wipes ProjectDoEphemeral; durable DoStorage & DoSql survive
-ns.evict("workspace-default")
-assert(not ns.isResident("workspace-default"))
+    ns = durable.RpcTestNamespace.withStartTime(spec, 5000)
 
--- 3. Retry with the SAME IdempotencyKey -> replays exact committed reply (0 duplicates!)
-match ns.call("workspace-default", ProjectActorReq.Create(req, retryId, ts, Some(idemKey))) with
-    durable.ActorOutcome.Ok(ProjectActorReply.ProjectOk(rep)) then
-        assert(rep.replayed)
-        assertEq(rep.project.id, originalId)
-    _ then assert(false)
-end
+    -- 1. Drop reply AFTER commit: keyed retry replays exact committed snapshot (0 duplicate rows!)
+    ns.injectNextFault("ws-1", durable.Fault.DropReplyAfterCommit("link dropped after commit"))
 
--- 4. Advance virtual clock to trigger alarm() and flush TransactionalOutbox
-fired = ns.advanceTimeMs(10)
-assertEq(fired, 1)
-assertEq(outboxDelivered.get().len(), 1)`;
+    use handle projectsActorRpcClient(rpc.RpcClientConfig {
+        url: "do://ProjectStoreDO/ws-1",
+        transport: Some(ns.transportFor("ws-1")),
+        retry: rpc.RetryConfig { attempts: 3, backoff: 5.ms() },
+    })
+
+    created = handle
+        ProjectsActorRpc.create("prj_1", "Alpha", "alpha", rpc.idempotencyKey("k-create-1"))
+    with
+        fail(_) => panic("keyed retry must replay committed snapshot")
+    end
+    assertEq(created.replayed, true)
+    assertEq(created.version, 1)
+
+    -- 2. Force cold eviction: wipes ActorEphemeral while durable DoStorage + DoSql + Outbox survive!
+    ns.evict("ws-1")
+    assertEq(ns.isResident("ws-1"), false)
+    cold = handle
+        ProjectsActorRpc.get("prj_1")
+    with
+        fail(_) => panic("cold read must recover from durable storage")
+    end
+    assertEq(cold.ephemeralHits, 0)
+    assertEq(ns.coldStarts("ws-1"), 2)
+
+    -- 3. Stale CAS rename fails with typed ProjectActorError.VersionConflict(1, 2)
+    _ = handle
+        ProjectsActorRpc.rename("prj_1", "Alpha v2", 1)
+    with
+        fail(_) => panic("version 1 -> 2 must succeed")
+    end
+    conflict = handle
+        _ = ProjectsActorRpc.rename("prj_1", "Stale Write", 1)
+        "ok"
+    with
+        fail(ProjectActorError.VersionConflict(exp, act)) => "conflict:" ++ show(exp) ++ "!=" ++ show(act)
+        fail(_) => "other"
+    end
+    assertEq(conflict, "conflict:1!=2")
+
+    -- 4. DuplicateAlarm fires alarm() twice, yet TransactionalOutbox delivers the event ONCE!
+    ns.injectNextFault("ws-1", durable.Fault.DuplicateAlarm)
+    _ = handle
+        ProjectsActorRpc.get("prj_1")
+    with
+        fail(_) => panic("arm alarm")
+    end
+    fired = ns.advanceTimeMs(100)
+    assertEq(fired, 2)
+    assertEq(deliveredEvents.get(), ["evt-prj_1:project.created"])
+end`;
 ---
 
 <DocsLayout
   title="Durable Objects & Consistency"
-  description="Real Cloudflare Durable Object classes, explicit ephemeral vs durable effects, schema migrations, idempotency stores, CAS fencing, transactional outbox alarms, hibernatable WebSockets, and deterministic fault-injection tests."
+  description="One portable #rpc.service Durable Object actor running identically on durable.RpcTestNamespace and native Cloudflare CfDo* handlers, #durable.export_class with .rpcTransport(), IdempotencyStore, Versioned<T> CAS, TransactionalOutbox, and DoSockets."
   domain="fullstack"
   headings={headings}
   wide={true}
 >
   <p>
-    <code>exp/durable</code> models Cloudflare Durable Objects around their actual distributed
-    failure modes: sudden eviction, lost replies after commit, concurrent stale writes, duplicate
-    alarms, and WebSocket hibernation. All five Durable Object capabilities &mdash;{" "}
-    <code>DoStorage</code>, <code>DoSql</code>, <code>DoAlarms</code>, <code>DoSockets</code>,
-    and <code>DoClock</code> &mdash; are ordinary EXP algebraic effects, so the same actor logic
-    deploys as a real <code>workerd</code> ES class and runs deterministically under fault
-    injection inside <code>exp test</code>.
+    <code>exp/durable</code> unifies Cloudflare Durable Objects with <code>#rpc.service</code>{" "}
+    around the real failure modes of stateful actors: sudden eviction, replies lost after commit,
+    concurrent stale writes, duplicate alarms, and WebSocket hibernation. Because all five Durable
+    Object capabilities &mdash; <code>DoStorage</code>, <code>DoSql</code>, <code>DoAlarms</code>,{" "}
+    <code>DoSockets</code>, and <code>DoClock</code> &mdash; are ordinary EXP algebraic effects,
+    <strong>one single portable actor handler</strong> runs identically in production on native
+    Cloudflare <code>CfDo*</code> handlers and in <code>exp test</code> under{" "}
+    <code>durable.RpcTestNamespace</code>.
   </p>
 
-  <h2 id="export-class">Real ES classes via <code>#durable.export_class</code></h2>
+  <h2 id="portable-actor">One portable <code>#rpc.service</code> actor</h2>
+  <p>
+    Define your actor's RPC contract once with <code>#rpc.service("projects_actor", prefix: true)</code>{" "}
+    and write an ordinary handler (<code>LiveProjectsActor</code>) using <code>DoStorage</code>,{" "}
+    <code>DoSql</code>, <code>DoAlarms</code>, and <code>DoClock</code>. Zero manual wire codecs,
+    zero separate test-vs-production actor implementations:
+  </p>
+
+  <CodeBlock
+    code={portableActorSnippet}
+    lang="exp"
+    title="Portable #rpc.service Durable Object actor (runs identically in tests & workerd)"
+  />
+
+  <h2 id="export-class">Cloudflare Workers <code>#durable.export_class</code> &amp; <code>CfDo*</code> handlers</h2>
   <p>
     Cloudflare Workers requires Durable Objects to be exported as ES classes extending{" "}
     <code>DurableObject</code>. Annotating an entrypoint with{" "}
     <code>#durable.export_class(name: "ProjectStoreDO")</code> emits standard{" "}
-    <code>export class ProjectStoreDO extends DurableObject</code> alongside a typed client stub (
-    <code>ProjectStoreDOStub</code>) that encodes and decodes wire-safe{" "}
-    <code>RpcEnvelope&lt;V, E&gt;</code> payloads without mixing transport faults into domain
-    errors.
-  </p>
-
-  <CodeBlock code={exportClassSnippet} lang="exp" title="examples/fullstack_slice/{project_do,worker}.exp" />
-
-  <h2 id="ephemeral-vs-durable">Ephemeral memory vs durable <code>DoStorage</code> &amp; <code>DoSql</code></h2>
-  <p>
-    Durable Objects can be evicted from memory at any time between turns. Treating in-memory fields
-    as durable storage causes silent data loss in production. <code>exp/durable</code> enforces a
-    clean structural boundary:
+    <code>export class ProjectStoreDO extends DurableObject</code> plus a typed{" "}
+    <code>ProjectStoreDOStub</code> exposing <code>.rpcTransport()</code>:
   </p>
 
   <ul>
     <li>
-      <strong>Ephemeral state</strong> (like <code>ProjectDoEphemeral.slugCache</code>) lives in a
-      plain struct allocated on wake-up and is intentionally wiped whenever <code>evict()</code>{" "}
-      fires.
+      <strong><code>durable.dispatchOpenRpcOnCfState(...)</code></strong> installs all five native
+      Cloudflare effect handlers &mdash; <code>CfDoStorage</code>, <code>CfDoSql</code>,{" "}
+      <code>CfDoAlarms</code>, <code>CfDoSockets</code>, and <code>CfDoClock</code> &mdash; and
+      dispatches straight into your generated <code>projectsActorRpcOpenHandler</code>.
     </li>
     <li>
-      <strong>Durable state</strong> flows exclusively through <code>DoStorage</code> (key-value +
-      atomic <code>durable.transaction</code> with automatic LIFO rollback on <code>Fail</code>,
-      early return, cancel, or defect) and <code>DoSql</code> (embedded SQLite tables).
+      <strong><code>durable.runAlarmOnCfState(...)</code></strong> installs the same five native
+      handlers around your portable alarm body (e.g. <code>outbox.flush(...)</code>).
+    </li>
+    <li>
+      <strong><code>stub.rpcTransport()</code></strong> plugs directly into{" "}
+      <code>projectsActorRpcClient(rpc.RpcClientConfig &#123; ... &#125;)</code>, preserving typed{" "}
+      <code>Fail&lt;ProjectActorError&gt;</code> strictly separate from{" "}
+      <code>Fail&lt;rpc.RemoteError&gt;</code>.
     </li>
   </ul>
 
-  <h2 id="migrations">Explicit schema migrations (<code>MigrationRunner</code>)</h2>
-  <p>
-    Declare forward-only migrations with <code>durable.migration(version, name, up)</code> and run{" "}
-    <code>durable.runMigrations(env, migs)</code> during actor wake-up. Applied versions are
-    tracked durably via <code>durable.currentSchemaVersion()</code>, so subsequent cold starts
-    after eviction skip completed migrations in O(1).
-  </p>
+  <CodeBlock
+    code={exportClassCfSnippet}
+    lang="exp"
+    title="#durable.export_class, CfDo* handlers & stub.rpcTransport() caller"
+  />
 
-  <CodeBlock code={ephemeralDurableSnippet} lang="exp" title="Ephemeral cache + versioned DoSql migrations" />
-
-  <h2 id="idempotency-and-cas"><code>IdempotencyStore</code> &amp; <code>Versioned&lt;T&gt;</code> CAS fencing</h2>
+  <h2 id="ephemeral-and-migrations">Ephemeral memory, <code>DoStorage</code>/<code>DoSql</code> &amp; <code>MigrationRunner</code></h2>
   <p>
-    Two primitives eliminate the most common stateful actor bugs:
+    Durable Objects can be evicted from memory at any time between turns. Treating in-memory fields
+    as durable state silently loses data in production. <code>exp/durable</code> enforces a crisp
+    boundary:
   </p>
 
   <ul>
     <li>
-      <strong><code>IdempotencyStore</code> + <code>durable.runIdempotent</code></strong> persists{" "}
-      <code>(key, status, responseJson, expiresAt)</code> atomically alongside the mutation. If the
-      network drops the reply after commit (<code>DropReplyAfterCommit -&gt; UnknownOutcome</code>)
-      and the DO is evicted before the client retries, replaying the same{" "}
-      <code>IdempotencyKey</code> returns the exact committed response with zero duplicate writes.
+      <strong>Ephemeral state</strong> (like <code>ActorEphemeral.hotCache</code>) lives in a
+      plain struct allocated on wake-up and is intentionally wiped on eviction.
+    </li>
+    <li>
+      <strong>Durable state</strong> flows exclusively through <code>DoStorage</code> (key-value +
+      atomic <code>durable.transaction</code> with LIFO rollback on <code>Fail</code>, early return,
+      cancel, or defect) and <code>DoSql</code> (strongly consistent embedded SQLite).
+    </li>
+    <li>
+      <strong>Forward-only migrations:</strong> declare migrations with{" "}
+      <code>durable.migration(version, name, up)</code> and execute{" "}
+      <code>durable.runMigrations(env, migs)</code> on wake-up. Already-applied versions skip in
+      O(1) via <code>durable.currentSchemaVersion()</code>.
+    </li>
+  </ul>
+
+  <CodeBlock code={migrationsSnippet} lang="exp" title="Versioned schema migrations via MigrationRunner" />
+
+  <h2 id="idempotency-and-cas"><code>IdempotencyStore</code> &amp; <code>Versioned&lt;T&gt;</code> CAS fencing</h2>
+  <p>
+    Two composable primitives eliminate duplicate writes and lost updates inside stateful actors:
+  </p>
+
+  <ul>
+    <li>
+      <strong><code>IdempotencyStore</code> + <code>durable.runIdempotent</code></strong> stores{" "}
+      <code>(key, status, responseJson, expiresAt)</code> atomically inside the same{" "}
+      <code>durable.transaction</code> as your mutation. When a link drops after commit (
+      <code>DropReplyAfterCommit -&gt; rpc.RemoteError.UnknownOutcome</code>) or the DO evicts
+      before retry, replaying with the same <code>IdempotencyKey</code> returns the exact committed
+      snapshot (<code>wasReplayed == true</code>) with zero duplicate rows.
     </li>
     <li>
       <strong><code>Versioned&lt;T&gt;</code> CAS</strong> (<code>initVersioned</code>,{" "}
       <code>loadVersioned</code>, <code>casPut</code>) wraps records with a monotonic version
-      counter inside <code>durable.transaction</code>, raising <code>Fail&lt;ConflictError&gt;</code>{" "}
-      whenever a concurrent writer or stale client sends an outdated version.
+      inside <code>durable.transaction</code>, raising <code>Fail&lt;durable.ConflictError&gt;</code>{" "}
+      whenever a stale writer passes an outdated <code>expectedVersion</code>.
     </li>
   </ul>
 
-  <CodeBlock code={idemCasSnippet} lang="exp" title="Atomic idempotency deduplication & CAS updates" />
-
-  <h2 id="outbox-and-sockets"><code>TransactionalOutbox</code> &amp; Hibernatable WebSockets (<code>DoSockets</code>)</h2>
+  <h2 id="outbox-and-sockets"><code>TransactionalOutbox</code> &amp; Hibernatable <code>DoSockets</code></h2>
   <p>
-    Never call external HTTP APIs or queues inside a storage transaction: if the remote call
-    succeeds and the transaction rolls back (or vice versa), state diverges permanently. Instead,{" "}
+    Never perform external network I/O inside a storage transaction: if the remote call succeeds and
+    the local transaction rolls back (or vice versa), state permanently diverges. Instead,{" "}
     <code>TransactionalOutbox</code> enqueues events atomically inside local storage and flushes
     them asynchronously from <code>alarm()</code> strictly outside the write transaction, complete
-    with retry alarms and a configurable dead-letter cap.
+    with retry alarms, deduplication across <code>Fault.DuplicateAlarm</code>, and a configurable
+    dead-letter cap.
   </p>
 
   <p>
-    For real-time rooms and collaborative workspaces, <code>DoSockets</code> exposes Cloudflare's
-    Hibernatable WebSockets API as an algebraic effect (<code>accept</code>, <code>send</code>,{" "}
-    <code>broadcast</code>, <code>close</code>, <code>count</code>, <code>getAttachment</code>),
-    preserving serialized per-socket attachments across hibernation and eviction.
+    For collaborative rooms and real-time presence, <code>DoSockets</code> exposes Cloudflare's
+    Hibernatable WebSockets API (<code>accept</code>, <code>send</code>, <code>broadcast</code>,{" "}
+    <code>close</code>, <code>count</code>, <code>getAttachment</code>) as a portable effect,
+    paired with <code>durable.acceptCfWebSocket</code> in production workers so serialized
+    attachments survive hibernation and eviction.
   </p>
 
-  <CodeBlock code={outboxSocketsSnippet} lang="exp" title="Outbox alarm flush & hibernatable DoSockets" />
+  <CodeBlock code={outboxSocketsSnippet} lang="exp" title="Outbox alarm flush & portable DoSockets" />
 
-  <h2 id="test-namespace">Deterministic fault-injection testing (<code>TestNamespace</code>)</h2>
+  <h2 id="rpc-test-namespace">Deterministic fault injection with <code>RpcTestNamespace</code></h2>
   <p>
-    Every distributed edge case is testable in milliseconds inside <code>exp test</code> using{" "}
-    <code>durable.TestNamespace</code> &mdash; single-threaded, virtual-clocked, and zero network:
+    Test the exact same <code>#rpc.service</code> actor, wire framing, idempotency keys, CAS
+    conflicts, cold restarts, and outbox alarms in milliseconds inside <code>exp test</code> with{" "}
+    <code>durable.RpcTestNamespace</code> &mdash; single-threaded, virtual-clocked, and zero
+    network:
   </p>
 
   <div class="docs-table-wrap">
@@ -274,35 +563,35 @@ assertEq(outboxDelivered.get().len(), 1)`;
       <tbody>
         <tr>
           <td><code>Fault.DropReplyAfterCommit(msg)</code></td>
-          <td>DO commits storage, idempotency key, and outbox, then drops the reply (caller gets <code>UnknownOutcome</code>).</td>
+          <td>Actor commits storage, idempotency record, and outbox, then drops the reply (client observes <code>rpc.RemoteError.UnknownOutcome</code> and safely replays with <code>IdempotencyKey</code>).</td>
         </tr>
         <tr>
           <td><code>Fault.Evicted(msg)</code> / <code>ns.evict(id)</code></td>
-          <td>Drops resident actor &amp; wipes ephemeral memory; next call triggers cold start &amp; increments <code>coldStarts(id)</code>.</td>
+          <td>Drops resident actor &amp; wipes ephemeral memory while preserving durable <code>DoStorage</code>, <code>DoSql</code>, alarms, and sockets; increments <code>ns.coldStarts(id)</code> on wake.</td>
         </tr>
         <tr>
-          <td><code>Fault.Timeout(ms)</code> / <code>Fault.Reset(msg)</code></td>
-          <td>Simulates mid-flight link failure or deadline expiry across DO RPC boundaries.</td>
-        </tr>
-        <tr>
-          <td><code>Fault.Overloaded(retryMs)</code></td>
-          <td>Exercises caller backoff and backpressure handling without burning real quotas.</td>
+          <td><code>Fault.Timeout(ms)</code> / <code>Fault.Reset(msg)</code> / <code>Fault.Overloaded(ms)</code></td>
+          <td>Simulates mid-flight deadline expiry, connection resets, or backpressure across DO RPC boundaries.</td>
         </tr>
         <tr>
           <td><code>Fault.DuplicateAlarm</code> / <code>ns.advanceTimeMs(dt)</code></td>
-          <td>Advances virtual clock to fire scheduled alarms and proves alarm handlers remain idempotent under duplicate delivery.</td>
+          <td>Advances the virtual clock to fire scheduled alarms twice and proves <code>TransactionalOutbox</code> remains idempotent under at-least-once alarm delivery.</td>
         </tr>
       </tbody>
     </table>
   </div>
 
-  <CodeBlock code={testNamespaceSnippet} lang="exp" title="examples/fullstack_slice/e2e_test.exp" />
+  <CodeBlock
+    code={rpcTestNamespaceSnippet}
+    lang="exp"
+    title="Testing LiveProjectsActor under DropReplyAfterCommit, eviction, CAS & DuplicateAlarm"
+  />
 
-  <Callout tone="effect" title="Next: Deploy to Cloudflare Workers, Bun, or Node.js">
+  <Callout tone="effect" title="Next: Deploy on Cloudflare Workers, Bun, or Node.js">
     <p>
       Read <a href="/docs/runtimes">Runtimes: Workers, Bun &amp; Node</a> to wire portable{" "}
-      <code>exp/platform</code> effects and native host bindings, and inspect the verified
-      full-stack floor benchmarks.
+      <code>exp/platform</code> effects and mount your <code>http.buildHandler</code> /{" "}
+      <code>#http.api</code> handlers directly on native host runtimes.
     </p>
   </Callout>
 </DocsLayout>

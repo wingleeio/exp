@@ -4,259 +4,370 @@ import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
 
 const headings = [
-  { id: "models-and-codecs", text: "AOT codecs & #schema.model", depth: 2 as const },
-  { id: "refinements-and-brands", text: "Refinements & branded distinct IDs", depth: 2 as const },
-  { id: "secret-policies", text: "5 orthogonal Secret<T> policies", depth: 2 as const },
-  { id: "evolution-and-json-schema", text: "Schema evolution & JSON Schema", depth: 2 as const },
-  { id: "lsp-validation", text: "Live LSP literal checks & quick-fixes", depth: 2 as const },
+  { id: "constraints-and-refinements", text: "Concise constraints, #schema.refine & Instant", depth: 2 as const },
+  { id: "models-and-patch", text: "#schema.model & 3-state Patch<T>", depth: 2 as const },
+  { id: "secret-policies", text: "5 orthogonal Secret<T> policies & .Wire write defaults", depth: 2 as const },
+  { id: "evolution-and-json-schema", text: "#schema.migrate, $defs JSON Schema & JS fast path", depth: 2 as const },
+  { id: "lsp-validation", text: "Live LSP diagnostics & quick-fixes", depth: 2 as const },
 ];
 
-const sharedModelSnippet = String.raw`import schema = "exp/schema"
+const constraintsRefineSnippet = String.raw`import schema = "exp/schema"
 
+fn validPassword(s: String) -> Bool
+    s.lenChars() >= 8 and s.contains("!")
+end
+
+-- Branded distinct type with custom predicate refinement (.parse / .validate / JSON codec)
 #derive(schema.Codec)
-#schema.uuidV4
-export type ProjectId = distinct String
+#schema.refine(validPassword)
+export type Password = distinct String
 
+fn validDateRange(r: DateRange) -> Bool
+    r.startDay <= r.endDay
+end
+
+-- Cross-field struct refinement + concise #schema.range(min, max)
 #derive(schema.Codec)
-#schema.pattern("^[a-z0-9-]{3,40}$")
-export type ProjectSlug = distinct String
+#schema.refine(validDateRange)
+export struct DateRange
+    #schema.range(1, 366)
+    startDay: Int
+    #schema.range(1, 366)
+    endDay: Int
+end
 
-#schema.version(1)
-#schema.model(variants: [
-    "select", "insert", "public", "json", "create", "patch", "private", "database", "wire"
-])
-export struct Project
-    #schema.generated(uuidV4: true)
-    id: ProjectId
+-- #schema.length(min, max) works on String, List<T>, and Map<String, V>;
+-- #schema.range(min, max) works on Int and Float; defaults emit into JSON Schema!
+#derive(schema.Codec)
+export struct DeployConfig
+    #schema.length(1, 80)
+    title: String
 
-    #schema.minLen(1)
-    #schema.maxLen(40)
-    #schema.alias("project_name")
-    name: String
+    #schema.length(1, 5)
+    regions: List<String>
 
-    slug: ProjectSlug
-    region: String = "iad"
-    autoDeploy: Bool = true
+    #schema.length(1, 10)
+    labels: Map<String, Int>
+
+    #schema.range(0.0, 1.0)
+    canaryWeight: Float = 0.1
+
+    #schema.range(1, 100)
+    retries: Int = 3
+
+    scheduledAt: schema.Instant
+end
+
+-- Enum payload field constraints validate at runtime AND emit into JSON Schema 2020-12
+#derive(schema.Codec)
+export enum Action
+    Reset
+    #schema.length(2, 20)
+    Rename(newName: String)
+    #schema.range(1, 64)
+    Scale(replicas: Int)
+end`;
+
+const instantUsageSnippet = String.raw`import schema = "exp/schema"
+
+export fn checkInstant() -> String ! {Async, Fail<schema.SchemaError>}
+    ts = schema.Instant.parse("2026-12-03T15:30:45.123Z")
+    epoch0 = schema.Instant.fromEpochMs(0) -- "1970-01-01T00:00:00Z"
+    _now = schema.Instant.now() -- uses Async.now() (virtual-clock friendly!)
+    -- Round-trips as RFC-3339 string and emits {"type":"string","format":"date-time"}
+    roundTripped = schema.Instant.decodeJson(ts.encodeJson())
+    assertEq(roundTripped, ts)
+    epoch0.toIsoString()
+end`;
+
+const modelPatchSnippet = String.raw`import schema = "exp/schema"
+
+#schema.model(variants: ["public", "json", "create", "patch", "insert", "update", "private", "database", "wire"])
+export struct Ticket
+    #schema.generated
+    id: String
+
+    #schema.length(1, 60)
+    title: String
+
+    #schema.maxLen(200)
+    notes: Option<String>
 
     #schema.secret
-    #schema.minLen(8)
-    webhookSecret: schema.Secret<String>
+    apiToken: schema.Secret<String>
 
     #schema.generated(now: true)
-    createdAt: String
+    createdAt: schema.Instant
+end
+
+export fn applyTicketPatch(currentNotes: Option<String>, rawPatchJson: String) -> Option<String> ! {Fail<schema.SchemaError>}
+    patch = TicketPatch.decodeJson(rawPatchJson)
+    -- 3-state schema.Patch<String> on optional fields:
+    --   {}                 -> patch.notes == Patch.Unchanged  (keeps currentNotes)
+    --   {"notes": null}    -> patch.notes == Patch.Clear      (clears to None)
+    --   {"notes": "fresh"} -> patch.notes == Patch.Set("fresh")
+    -- Meanwhile required non-Option fields like title become Option<String>,
+    -- and {"title": null} fails with SchemaError.TypeMismatch (NOT None!).
+    patch.notes.apply(currentNotes)
+end`;
+
+const secretPoliciesSnippet = String.raw`import schema = "exp/schema"
+
+export fn verifySecretPolicies(ts: schema.Instant) ! {Fail<schema.SchemaError>}
+    -- Write models (*Create / *Patch) default to Policy 5 (.Wire):
+    -- encodeJson() & jsonSchema() INCLUDE apiToken so HTTP/RPC clients can send it,
+    -- while show() and encodeLogJson() STILL mask every secret as "[REDACTED]"!
+    tc = TicketCreate {
+        title: "Ship schema v2",
+        notes: Some("initial note"),
+        apiToken: schema.Secret.wrap("tok_secret_999"),
+    }
+    assert(tc.encodeJson().contains("tok_secret_999"))
+    assert(TicketCreate.jsonSchema().contains("\"apiToken\""))
+    assert(not show(tc).contains("tok_secret_999"))
+    assert(tc.encodeLogJson().contains("[REDACTED]"))
+    assert(not tc.encodeLogJson().contains("tok_secret_999"))
+
+    -- Public / Json read models statically OMIT #schema.secret fields!
+    t = Ticket {
+        id: "t_01",
+        title: "Ship schema v2",
+        notes: Some("initial note"),
+        apiToken: schema.Secret.wrap("tok_secret_999"),
+        createdAt: ts,
+    }
+    assert(not t.toPublic().encodeJson().contains("tok_secret_999"))
+    assert(not TicketPublic.jsonSchema().contains("\"apiToken\""))
+
+    -- Private / Database / Wire boundaries expose credentials explicitly:
+    assert(t.toPrivate().encodeJson().contains("tok_secret_999"))
+    assert(t.encodeDbJson().contains("tok_secret_999"))
+    assert(t.toWire().encodeJson().contains("tok_secret_999"))
+    _rawWire = tc.apiToken.exposeForWire()
+end`;
+
+const migrateDefsSnippet = String.raw`import schema = "exp/schema"
+
+fn migrateAccountV1(raw: schema.JsonVal) -> schema.JsonVal
+    -- v1 had "username" -> v2 renamed to "handle" and added "tier": "free"
+    r1 = schema.jsonObjRename(raw, "username", "handle")
+    schema.jsonObjSet(r1, "tier", schema.jStr("free"))
+end
+
+fn migrateAccountV2(raw: schema.JsonVal) -> schema.JsonVal
+    -- v2 had "tier" -> v3 renames to "plan" and adds "seats": 1
+    r1 = schema.jsonObjRename(raw, "tier", "plan")
+    schema.jsonObjSet(r1, "seats", schema.jInt(1))
 end
 
 #derive(schema.Codec)
-export enum ProjectError
-    #schema.httpStatus(404)
-    NotFound(id: String)
-    #schema.httpStatus(409)
-    SlugTaken(slug: String)
-    #schema.httpStatus(429)
-    QuotaExceeded(limit: Int)
-end`;
+#schema.version(3)
+#schema.migrate(from: 1, fn: migrateAccountV1)
+#schema.migrate(from: 2, fn: migrateAccountV2)
+export struct AccountV3
+    #schema.length(2, 30)
+    handle: String
+    plan: String
+    #schema.range(1, 1000)
+    seats: Int
+end
 
-const formValidationSnippet = String.raw`-- Shared validation runs identically in browser forms and server HTTP handlers
-export fn validateProjectCreateJson(rawJson: String) -> Map<String, String>
-    match schema.tryDecode(=> ProjectCreate.decodeJson(rawJson)) with
-        schema.DecodeStep.OkVal(_) then [:]
-        schema.DecodeStep.ErrVal(err) then err.fieldErrors()
-    end
-end`;
-
-const secretPoliciesSnippet = String.raw`proj = shared.Project {
-    id: shared.ProjectId("550e8400-e29b-41d4-a716-446655440000"),
-    name: "Core Edge",
-    slug: shared.ProjectSlug("core-edge"),
-    region: "iad",
-    autoDeploy: true,
-    webhookSecret: schema.Secret.wrap("whsec_live_999"),
-    createdAt: "2026-12-03T00:00:00Z",
-}
-
--- 1. Show / Log: ALWAYS "[REDACTED]"
-assert(show(proj).contains("[REDACTED]"))
-assert(not show(proj).contains("whsec_live_999"))
-
--- 2. Public / Json: statically omits #schema.secret fields from ProjectPublic
-assert(not proj.toPublic().encodeJson().contains("webhookSecret"))
-
--- 3. Private: carries secret across trusted internal service boundaries
-assert(proj.toPrivate().encodeJson().contains("whsec_live_999"))
-
--- 4. Database: persists intact or encrypts via exposeForDbWith(encrypt)
-assert(proj.encodeDbJson().contains("whsec_live_999"))
-cipher = proj.webhookSecret.exposeForDbWith(encryptAesGcm)
-
--- 5. Wire: explicit HTTPS / RPC wire codec (e.g. ProjectCreate -> DO)
-assert(proj.toWire().encodeJson().contains("whsec_live_999"))`;
-
-const evolutionSnippet = String.raw`-- Legacy wire key "project_name" decodes cleanly into ProjectCreate.name via #schema.alias
-assertEq(shared.Project.schemaVersion(), 1)
-
-rawLegacy = "\{\"project_name\":\"Legacy Name\",\"slug\":\"legacy-app\",\"webhookSecret\":\"whsec_12345678\"\}"
-decoded = ProjectCreate.decodeJson(rawLegacy)
-assertEq(decoded.name, "Legacy Name")
-
--- Configurable UnknownFieldPolicy: Strip (default) | Reject | Preserve
-strictOpts = schema.DecodeOptions {
-    unknownFields: schema.UnknownFieldPolicy.Reject,
-    coerceStrings: false,
-}
-strictVal = ProjectCreate.decodeJsonWith(rawLegacy, strictOpts)
-
--- Recursive cycle-safe JSON Schema emission (tracks visited types via jsonSchemaWith)
-docSchema: String = ProjectPublic.jsonSchema()`;
-
-const lspBeforeSnippet = String.raw`-- Phase 2 validation macro runs inside exp lsp and exp check:
-badCreate = ProjectCreate {
-    -- 61 chars > #schema.maxLen(40) -> error[schema/max-len] + quick-fix
-    name: "This project display name is way longer than forty characters",
-    -- fails #schema.pattern("^[a-z0-9-]{3,40}$") -> error[schema/pattern]
-    slug: ProjectSlug("INVALID_SLUG!"),
-    webhookSecret: schema.Secret.wrap("whsec_live_1234"),
-}
+-- Nested & mutually recursive types emit valid JSON Schema 2020-12 with real $defs
+#derive(schema.Codec)
+export struct TreeNode
+    label: String
+    children: List<TreeNode>
+end
 
 #derive(schema.Codec)
-struct RateLimit
-    #schema.min(1)
-    #schema.max(1000)
+export struct TreeWrapper
+    root: TreeNode
+end
+
+export fn runEvolutionAndSchema() -> String ! {Fail<schema.SchemaError>}
+    -- Chains v1 -> v2 -> v3 automatically when decoding {"_v":1,"username":"ada"}
+    acc = AccountV3.decodeJson("\{\"_v\":1,\"username\":\"ada\"\}")
+    assertEq(acc.handle, "ada")
+    assertEq(acc.plan, "free")
+    assertEq(acc.seats, 1)
+
+    -- Stamped versioned JSON round-trip ({"_v":3,...})
+    stamped = acc.encodeVersionedJson()
+    assertEq(AccountV3.decodeVersionedJson(stamped), acc)
+
+    -- Real JSON Schema 2020-12 with "$defs":{"TreeNode":...} and "$ref":"#/$defs/TreeNode"
+    TreeWrapper.jsonSchema()
+end`;
+
+const lspBeforeSnippet = String.raw`-- Phase 2 validation macro runs live inside exp lsp and exp check:
+#derive(schema.Codec)
+struct Config
+    #schema.length(1, 40)
+    name: String
+    #schema.range(1, 1000)
     perSecond: Int
 end
 
--- 0 < #schema.min(1) -> error[schema/min] + quick-fix clamps literal to 1
-badLimit = RateLimit { perSecond: 0 }`;
+fn brokenExamples(rawSlug: String, token: schema.Secret<String>)
+    -- 1. error[schema/direct-secret-access]: touching .secretPayload directly is forbidden!
+    _leaked = token.secretPayload
 
-const lspDiagSnippet = String.raw`error[schema/max-len]: ProjectCreate.name length 61 exceeds #schema.maxLen(40)
-  --> app.exp:3:11
-   |
- 3 |     name: "This project display name is way longer than forty characters",
-   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = quick-fix (CodeAction / exp fix): replace with "This project display name is way longer "
+    -- 2. warning[schema/unchecked-refined-ctor] + quick-fix: ProjectSlug.parse(rawSlug)
+    _unchecked = shared.ProjectSlug(rawSlug)
+
+    -- 3. error[schema/max-len] + quick-fix truncation; error[schema/min] + quick-fix clamp
+    _bad = Config {
+        name: "This project display name is way longer than forty characters",
+        perSecond: 0,
+    }
+
+    -- 4. error[schema/pattern]: constant literal fails #schema.pattern("^[a-z0-9-]{3,40}$")
+    _badSlug = shared.ProjectSlug("INVALID_SLUG!")
+end`;
+
+const lspDiagSnippet = String.raw`error[schema/direct-secret-access]: direct access to .secretPayload is forbidden;
+  use .exposePrivate(), .exposeForDb(), or .exposeForWire() instead
+  --> app.exp:12:21
+
+warning[schema/unchecked-refined-ctor]: calling refined distinct constructor
+  'shared.ProjectSlug(...)' on a non-literal expression bypasses validation;
+  use 'shared.ProjectSlug.parse(...)' or 'shared.ProjectSlug.validate(...)' instead
+  --> app.exp:15:18
+  = quick-fix (CodeAction / exp fix): replace with shared.ProjectSlug.parse(rawSlug)
+
+error[schema/max-len]: Config.name length 61 exceeds #schema.maxLen(40)
+  --> app.exp:19:15
+  = quick-fix (CodeAction / exp fix): replace with "This project display name is way longer "
+
+error[schema/min]: Config.perSecond value 0 is less than #schema.min(1)
+  --> app.exp:20:20
+  = quick-fix (CodeAction / exp fix): replace with 1
 
 error[schema/pattern]: ProjectSlug does not match #schema.pattern("^[a-z0-9-]{3,40}$")
-  --> app.exp:5:23
-   |
- 5 |     slug: ProjectSlug("INVALID_SLUG!"),
-   |                       ^^^^^^^^^^^^^^^
-
-error[schema/min]: RateLimit.perSecond value 0 is less than #schema.min(1)
-  --> app.exp:17:35
-   |
-17 | badLimit = RateLimit { perSecond: 0 }
-   |                                   ^
-   = quick-fix (CodeAction / exp fix): replace with 1`;
+  --> app.exp:24:35`;
 ---
 
 <DocsLayout
   title="Schema, Models & LSP"
-  description="Ahead-of-time codecs, multi-variant domain models, branded distinct IDs, 5 explicit Secret<T> serialization policies, schema evolution, and live LSP literal diagnostics."
+  description="Ahead-of-time codecs, concise length/range/refine constraints, schema.Instant, 3-state Patch<T>, 5 orthogonal Secret<T> policies, multi-step #schema.migrate, $defs JSON Schema, native JS fast path, and live LSP diagnostics."
   domain="fullstack"
   headings={headings}
   wide={true}
 >
   <p>
-    <code>exp/schema</code> compiles data definitions into specialized encoders, RFC-8259 decoders,
-    typed variant structs, and JSON Schema emitters ahead of time via Odin Wasm32 macros. Because
-    the parser and regex engine are 100% portable pure EXP, the same schema behaves identically
-    across browser forms, Cloudflare Workers, Bun, Node.js, and C99.
+    <code>exp/schema</code> compiles data definitions into specialized encoders, validators, typed
+    variant structs, and JSON Schema 2020-12 emitters ahead of time via Odin Wasm32 macros. Every
+    constraint is checked at runtime decode boundaries, reflected into OpenAPI/JSON Schema, and
+    verified live on source literals and secret accesses inside <code>exp lsp</code> and{" "}
+    <code>exp check</code>.
   </p>
 
-  <h2 id="models-and-codecs">AOT codecs &amp; <code>#schema.model</code></h2>
+  <h2 id="constraints-and-refinements">Concise constraints, <code>#schema.refine</code> &amp; <code>schema.Instant</code></h2>
   <p>
-    Annotate ordinary structs, enums, and distinct types with <code>#derive(schema.Codec)</code> to
-    generate zero-reflection JSON codecs and <code>jsonSchema()</code>. For domain entities that
-    need distinct shapes across public APIs, mutations, and storage, <code>#schema.model</code>{" "}
-    synthesizes typed projections directly from one source struct:
-  </p>
-
-  <ul>
-    <li>
-      <strong><code>public</code> / <code>json</code></strong> &mdash; omits{" "}
-      <code>#schema.secret</code> fields so credentials cannot leak into external API payloads.
-    </li>
-    <li>
-      <strong><code>create</code> / <code>insert</code></strong> &mdash; omits{" "}
-      <code>#schema.generated(...)</code> server-assigned fields like UUIDs and timestamps while
-      honoring default values.
-    </li>
-    <li>
-      <strong><code>patch</code></strong> &mdash; wraps mutable fields in <code>Option&lt;T&gt;</code>{" "}
-      for partial updates while preserving all field constraints.
-    </li>
-    <li>
-      <strong><code>private</code> / <code>database</code> / <code>wire</code></strong> &mdash;
-      explicitly carry secret fields across internal, persistence, and wire boundaries.
-    </li>
-  </ul>
-
-  <CodeBlock code={sharedModelSnippet} lang="exp" title="examples/fullstack_slice/shared.exp" />
-
-  <p>
-    Error enums annotated with <code>#schema.httpStatus(...)</code> emit{" "}
-    <code>err.httpStatus()</code> alongside their wire codec, and <code>SchemaError.fieldErrors()</code>{" "}
-    maps every field-level failure directly onto UI form inputs:
-  </p>
-
-  <CodeBlock code={formValidationSnippet} lang="exp" title="Shared client + server validation" />
-
-  <h2 id="refinements-and-brands">Refinements &amp; branded <code>distinct</code> IDs</h2>
-  <p>
-    Combining <code>distinct</code> nominal types with schema refinement attributes eliminates
-    argument-swapping bugs (such as passing a <code>ProjectSlug</code> where a{" "}
-    <code>ProjectId</code> is expected) without allocating wrapper objects at runtime.
+    Annotate ordinary structs, enums, and <code>distinct</code> types with{" "}
+    <code>#derive(schema.Codec)</code>. Concise attributes cover strings, collections, numbers,
+    custom predicates, cross-field struct invariants, and RFC-3339 timestamps:
   </p>
 
   <div class="docs-table-wrap">
     <table>
       <thead>
         <tr>
-          <th>Attribute</th>
+          <th>Attribute / Type</th>
           <th>Applies To</th>
           <th>Compile-Time &amp; Runtime Effect</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td><code>#schema.uuidV4</code></td>
+          <td><code>#schema.length(min, max)</code></td>
+          <td><code>String</code>, <code>List&lt;T&gt;</code>, <code>Map&lt;String, V&gt;</code></td>
+          <td>Enforces UTF-8 rune length or collection size bounds; emits deduplicated <code>minLength</code>/<code>maxLength</code>, <code>minItems</code>/<code>maxItems</code>, or <code>minProperties</code>/<code>maxProperties</code>.</td>
+        </tr>
+        <tr>
+          <td><code>#schema.range(min, max)</code></td>
+          <td><code>Int</code>, <code>Float</code></td>
+          <td>Enforces inclusive numeric bounds; emits <code>minimum</code>/<code>maximum</code> and LSP clamp quick-fixes (<code>schema/min</code>, <code>schema/max</code>).</td>
+        </tr>
+        <tr>
+          <td><code>#schema.refine(fnName)</code></td>
+          <td><code>distinct</code> types &amp; <code>struct</code>s</td>
+          <td>Runs any pure EXP predicate (including cross-field checks like <code>r.startDay &lt;= r.endDay</code>) on <code>decodeJson</code>, <code>.parse(...)</code>, and <code>.validate()</code>.</td>
+        </tr>
+        <tr>
+          <td><code>schema.Instant</code></td>
+          <td>RFC-3339 UTC/offset timestamps</td>
+          <td>Validates calendar dates &amp; fractional seconds (<code>parse</code>, <code>fromEpochMs</code>, <code>now</code>, <code>toIsoString</code>), pairs with <code>#schema.generated(now: true)</code>, and emits <code>"format": "date-time"</code>.</td>
+        </tr>
+        <tr>
+          <td><code>#schema.uuidV4</code> / <code>#schema.pattern("...")</code> / <code>#schema.email</code></td>
           <td><code>String</code> / <code>distinct String</code></td>
-          <td>Validates RFC 4122 UUID v4 format at decode time and on literals (<code>schema/uuid-v4</code>).</td>
+          <td>Validates format at decode time and checks regex syntax + constant literals live in <code>exp lsp</code>.</td>
         </tr>
         <tr>
-          <td><code>#schema.pattern("...")</code></td>
-          <td><code>String</code> / <code>distinct String</code></td>
-          <td>Compiles and checks regex syntax at macro time; enforces match at decode &amp; literal check (<code>schema/pattern</code>).</td>
-        </tr>
-        <tr>
-          <td><code>#schema.minLen(n)</code> / <code>#schema.maxLen(n)</code></td>
-          <td><code>String</code></td>
-          <td>Checks UTF-8 rune length bounds; emits in-place truncation quick-fix on over-long literals (<code>schema/max-len</code>).</td>
-        </tr>
-        <tr>
-          <td><code>#schema.nonEmpty</code> / <code>#schema.email</code></td>
-          <td><code>String</code></td>
-          <td>Rejects blank strings or malformed addresses at decode time and inline in <code>exp lsp</code>.</td>
-        </tr>
-        <tr>
-          <td><code>#schema.min(n)</code> / <code>#schema.max(n)</code></td>
-          <td><code>Int</code> / <code>Float</code></td>
-          <td>Enforces inclusive numeric range; emits clamping quick-fix on out-of-range literals (<code>schema/min</code>, <code>schema/max</code>).</td>
-        </tr>
-        <tr>
-          <td><code>#schema.generated(...)</code></td>
-          <td>Entity fields</td>
-          <td>Marks server-generated fields (e.g. <code>uuidV4: true</code>, <code>now: true</code>) excluded from <code>Create</code> variants.</td>
+          <td><code>#schema.httpStatus(code)</code></td>
+          <td>Error <code>enum</code> constructors</td>
+          <td>Binds HTTP status codes directly on domain errors (consumed cross-module by <code>#http.api</code> and OpenAPI 3.1 with zero duplication).</td>
         </tr>
       </tbody>
     </table>
   </div>
 
-  <h2 id="secret-policies">5 explicit orthogonal policies for <code>Secret&lt;T&gt;</code></h2>
+  <CodeBlock
+    code={constraintsRefineSnippet}
+    lang="exp"
+    title="Constraints, #schema.refine (distinct + cross-field), Instant & enum payloads"
+  />
+
+  <CodeBlock code={instantUsageSnippet} lang="exp" title="First-class RFC-3339 schema.Instant" />
+
+  <h2 id="models-and-patch"><code>#schema.model</code> &amp; 3-state <code>Patch&lt;T&gt;</code></h2>
+  <p>
+    Domain entities rarely have one shape across database rows, public responses, create inputs, and
+    partial updates. <code>#schema.model(variants: [...])</code> synthesizes typed projection
+    structs directly from one source struct:
+  </p>
+
+  <ul>
+    <li>
+      <strong><code>public</code> / <code>json</code></strong> &mdash; statically omits{" "}
+      <code>#schema.secret</code> fields so credentials cannot leak into external responses.
+    </li>
+    <li>
+      <strong><code>create</code> / <code>insert</code></strong> &mdash; omits{" "}
+      <code>#schema.generated(...)</code> server-assigned fields (such as UUID v4 IDs and{" "}
+      <code>schema.Instant</code> timestamps) while honoring field defaults and carrying write-model
+      secrets under the <code>.Wire</code> policy.
+    </li>
+    <li>
+      <strong><code>patch</code> / <code>update</code></strong> &mdash; solves JSON partial-update
+      ambiguity cleanly with <strong>3-state <code>schema.Patch&lt;T&gt;</code></strong>:
+      optional fields (<code>Option&lt;T&gt;</code>) become{" "}
+      <code>schema.Patch&lt;T&gt;</code> (<code>Unchanged</code> when omitted,{" "}
+      <code>Clear</code> when explicitly <code>null</code>, <code>Set(v)</code> when present),
+      while required non-<code>Option</code> fields become <code>Option&lt;T&gt;</code> and reject
+      explicit JSON <code>null</code> with <code>SchemaError.TypeMismatch</code>!
+    </li>
+    <li>
+      <strong><code>private</code> / <code>database</code> / <code>wire</code></strong> &mdash;
+      explicitly transport or persist secret fields across internal, storage, and wire boundaries.
+    </li>
+  </ul>
+
+  <CodeBlock
+    code={modelPatchSnippet}
+    lang="exp"
+    title="#schema.model with 3-state Patch<T> (omitted vs null vs value)"
+  />
+
+  <h2 id="secret-policies">5 orthogonal <code>Secret&lt;T&gt;</code> policies &amp; <code>.Wire</code> write defaults</h2>
   <p>
     A single global <code>toJSON</code> redaction hook is a trap: redacting everywhere silently
-    writes <code>"[REDACTED]"</code> into your database or breaks outbound signed webhooks, while
-    exposing everywhere leaks credentials into logs and HTTP responses. <code>exp/schema</code>{" "}
-    forces every boundary to choose one of five explicit policies:
+    writes <code>"[REDACTED]"</code> into storage or strips credentials out of outbound{" "}
+    <code>Create</code> requests, while exposing everywhere leaks secrets into logs and public API
+    responses. <code>exp/schema</code> separates all five boundaries explicitly &mdash; and defaults
+    write projections (<code>*Create</code> / <code>*Patch</code>) to Policy 5 (<code>.Wire</code>)
+    while keeping <code>*Public</code> / <code>*Json</code> read projections strictly redacted:
   </p>
 
   <div class="docs-table-wrap">
@@ -273,90 +384,117 @@ error[schema/min]: RateLimit.perSecond value 0 is less than #schema.min(1)
         <tr>
           <td class="font-mono font-semibold text-[var(--ink-primary)]">1</td>
           <td class="font-semibold text-[var(--ink-primary)]">Show / Log</td>
-          <td><code>show(x)</code>, <code>Secret.show()</code>, <code>Secret.formatForLog()</code></td>
-          <td><strong>Always</strong> emits <code>"[REDACTED]"</code>. Structured logs, traces, and error formatters never print plaintext secrets.</td>
+          <td><code>show(x)</code>, <code>encodeLogJson()</code>, <code>Secret.show()</code>, <code>formatForLog()</code></td>
+          <td><strong>Always</strong> emits <code>"[REDACTED]"</code> &mdash; even on <code>*Create</code> / <code>*Patch</code> write models.</td>
         </tr>
         <tr>
           <td class="font-mono font-semibold text-[var(--ink-primary)]">2</td>
           <td class="font-semibold text-[var(--ink-primary)]">Public</td>
-          <td><code>toPublic()</code>, <code>encodePublicJson()</code></td>
-          <td>Statically omits <code>#schema.secret</code> fields from the public struct projection (compile error <code>schema/secret-in-public</code> if exposed accidentally).</td>
+          <td><code>*Public</code>, <code>*Json</code>, <code>toPublic()</code>, <code>encodePublicJson()</code></td>
+          <td>Statically omits <code>#schema.secret</code> fields from both JSON and JSON Schema (compile error <code>schema/secret-in-public</code> unless opted in with <code>#schema.allowPublicSecret</code>).</td>
         </tr>
         <tr>
           <td class="font-mono font-semibold text-[var(--ink-primary)]">3</td>
           <td class="font-semibold text-[var(--ink-primary)]">Private</td>
-          <td><code>toPrivate()</code>, <code>encodePrivateJson()</code>, <code>Secret.exposePrivate()</code></td>
-          <td>Transports secret fields across trusted internal service-to-service boundaries inside your private network.</td>
+          <td><code>*Private</code>, <code>toPrivate()</code>, <code>encodePrivateJson()</code>, <code>Secret.exposePrivate()</code></td>
+          <td>Carries secret fields explicitly across trusted internal service boundaries.</td>
         </tr>
         <tr>
           <td class="font-mono font-semibold text-[var(--ink-primary)]">4</td>
           <td class="font-semibold text-[var(--ink-primary)]">Database</td>
-          <td><code>toDatabase()</code>, <code>encodeDbJson()</code>, <code>exposeForDb()</code>, <code>exposeForDbWith(encrypt)</code></td>
-          <td>Persists intact or passes through an explicit encryption hook &mdash; never silently corrupts storage with <code>"[REDACTED]"</code>.</td>
+          <td><code>*Database</code>, <code>encodeDbJson()</code>, <code>exposeForDb()</code>, <code>exposeForDbWith(encrypt)</code></td>
+          <td>Persists raw or encrypted values cleanly &mdash; never silently corrupts storage with <code>"[REDACTED]"</code>.</td>
         </tr>
         <tr>
           <td class="font-mono font-semibold text-[var(--ink-primary)]">5</td>
           <td class="font-semibold text-[var(--ink-primary)]">Wire</td>
-          <td><code>toWire()</code>, <code>encodeWireJson()</code>, <code>Secret.exposeForWire()</code></td>
-          <td>Serializes credentials explicitly across HTTPS / RPC wire boundaries such as <code>ProjectCreate</code> and <code>DoCreateCmd</code>.</td>
+          <td><code>*Create</code> / <code>*Patch</code> default, <code>*Wire</code>, <code>encodeWireJson()</code>, <code>Secret.exposeForWire()</code></td>
+          <td>Serializes write-model credentials cleanly across HTTPS / RPC wire boundaries and includes them in write-model JSON Schemas.</td>
         </tr>
       </tbody>
     </table>
   </div>
 
-  <CodeBlock code={secretPoliciesSnippet} lang="exp" title="Verifying all 5 Secret<T> boundaries" />
+  <CodeBlock code={secretPoliciesSnippet} lang="exp" title="Write-model .Wire defaults vs Public/Log redaction" />
 
-  <h2 id="evolution-and-json-schema">Schema evolution &amp; recursive JSON Schema</h2>
+  <h2 id="evolution-and-json-schema"><code>#schema.migrate</code>, <code>$defs</code> JSON Schema &amp; native JS fast path</h2>
   <p>
-    Long-lived APIs and Durable Object records evolve across deployments. <code>exp/schema</code>{" "}
-    treats compatibility as first-class metadata rather than ad-hoc decoding glue:
+    Long-lived APIs and Durable Objects evolve across releases without breaking persisted records:
   </p>
 
   <ul>
     <li>
-      <strong><code>#schema.version(n)</code></strong> generates <code>T.schemaVersion()</code> so
-      persisted payloads and migrations track exact schema revisions.
+      <strong>Multi-step <code>#schema.migrate(from: n, fn: ...)</code>:</strong> pair{" "}
+      <code>#schema.version(3)</code> with sequential JSON migrators (<code>v1 -&gt; v2 -&gt; v3</code>).
+      <code>decodeJson</code> / <code>decodeVersionedJson</code> inspects <code>_v</code> and chains
+      every intermediate migrator before running v3 validation, while{" "}
+      <code>encodeVersionedJson()</code> stamps <code>"_v": 3</code> automatically.
     </li>
     <li>
-      <strong><code>#schema.alias("legacy_name")</code></strong> accepts older wire keys during
-      decode while always emitting the canonical field name on encode, enabling zero-downtime
-      renames.
+      <strong><code>#schema.alias("legacy_name")</code> &amp; <code>UnknownFieldPolicy</code>:</strong>{" "}
+      accept legacy keys during rolling deploys and choose <code>Strip</code> (default),{" "}
+      <code>Reject</code>, or <code>Preserve</code> per boundary via <code>decodeJsonWith</code>.
     </li>
     <li>
-      <strong><code>UnknownFieldPolicy</code></strong> lets each boundary select{" "}
-      <code>Strip</code> (default), <code>Reject</code> (strict external inputs), or{" "}
-      <code>Preserve</code> (forward-compatible passthrough).
+      <strong>JSON Schema 2020-12 with real <code>$defs</code>:</strong> nested and mutually
+      recursive types (like <code>TreeWrapper -&gt; TreeNode</code> or{" "}
+      <code>GraphA &lt;-&gt; GraphB</code>) automatically hoist shared definitions into{" "}
+      <code>$defs</code> with valid <code>#/$defs/TypeName</code> references &mdash; zero dangling{" "}
+      <code>$ref</code>s, deduplicated <code>minLength</code>, and accurate <code>default</code>{" "}
+      values.
     </li>
     <li>
-      <strong>Recursive JSON Schema</strong> via <code>T.jsonSchema()</code> delegates to cycle-safe{" "}
-      <code>T.jsonSchemaWith(seen)</code> so self-referential trees and nested models emit valid
-      JSON Schema without infinite recursion.
+      <strong>Dual compilation via <code>target_emit_js</code>:</strong> when compiling to JS
+      targets (<code>m.target_emit_js(ctx)</code>), <code>#derive(schema.Codec)</code> emits a
+      specialized native fast path using V8/JSC <code>JSON.parse</code> + inline type/constraint
+      checks, seamlessly falling back to the pure-EXP RFC-8259 parser whenever an input fails so you
+      still get exact multi-error <code>SchemaError.fieldErrors()</code> path trees. On T0 and
+      native C99 targets, the JS fast path is never emitted &mdash; 100% pure EXP parity with zero
+      JS leakage.
     </li>
   </ul>
 
-  <CodeBlock code={evolutionSnippet} lang="exp" title="Evolution, UnknownFieldPolicy & JSON Schema" />
+  <CodeBlock
+    code={migrateDefsSnippet}
+    lang="exp"
+    title="Multi-step #schema.migrate (v1 -> v2 -> v3) & $defs recursive JSON Schema"
+  />
 
-  <h2 id="lsp-validation">Live LSP literal validation &amp; quick-fixes</h2>
+  <h2 id="lsp-validation">Live LSP diagnostics &amp; quick-fixes</h2>
   <p>
-    <code>exp/schema</code> registers a Phase 2 semantic validation macro that runs directly inside{" "}
-    <code>exp check</code> and <code>exp lsp</code>. Whenever a struct literal or distinct-type
-    constructor violates a static refinement (<code>schema/max-len</code>,{" "}
-    <code>schema/min-len</code>, <code>schema/pattern</code>, <code>schema/min</code>,{" "}
-    <code>schema/max</code>, <code>schema/email</code>, <code>schema/uuid-v4</code>), the error
-    appears inline as you type &mdash; with machine-applicable CodeActions for length truncation and
-    numeric clamping via your editor or <code>exp fix --write</code>.
+    <code>exp/schema</code> registers a Phase 2 semantic validation macro that runs inside both{" "}
+    <code>exp check</code> and <code>exp lsp</code>. Beyond static literal checks (
+    <code>schema/max-len</code>, <code>schema/min-len</code>, <code>schema/pattern</code>,{" "}
+    <code>schema/min</code>, <code>schema/max</code>, <code>schema/email</code>,{" "}
+    <code>schema/uuid-v4</code>), it statically prevents secret leakage and unchecked refinement
+    bypasses:
   </p>
 
+  <ul>
+    <li>
+      <strong><code>schema/direct-secret-access</code> (error):</strong> rejects any direct read of{" "}
+      <code>.secretPayload</code> outside <code>exp/schema</code>, enforcing explicit{" "}
+      <code>.exposePrivate()</code>, <code>.exposeForDb()</code>, or <code>.exposeForWire()</code>.
+    </li>
+    <li>
+      <strong><code>schema/unchecked-refined-ctor</code> (warning + quick-fix):</strong> warns
+      whenever a refined <code>distinct</code> constructor (like <code>ProjectSlug(raw)</code> or{" "}
+      <code>schema.Instant(raw)</code>) is called on a non-literal runtime value outside its
+      defining module, offering a one-click CodeAction to rewrite it to <code>.parse(raw)</code>.
+    </li>
+  </ul>
+
   <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
-    <CodeBlock code={lspBeforeSnippet} lang="exp" title="Before: invalid literals in source" />
-    <CodeBlock code={lspDiagSnippet} lang="bash" title="exp lsp / exp check diagnostics & fixes" />
+    <CodeBlock code={lspBeforeSnippet} lang="exp" title="Invalid literals, direct secret access & unchecked ctors" />
+    <CodeBlock code={lspDiagSnippet} lang="bash" title="exp lsp / exp check diagnostics & quick-fixes" />
   </div>
 
-  <Callout tone="effect" title="Next: Wire Your Schemas Into Typed HTTP & RPC">
+  <Callout tone="effect" title="Next: Wire Your Schemas Into #http.api & #rpc.service">
     <p>
-      See <a href="/docs/http-and-rpc">HTTP APIs, Auth &amp; RPC</a> to expose{" "}
-      <code>ProjectCreate</code>, <code>ProjectPublic</code>, and <code>ProjectError</code> through
-      compile-time checked <code>#api.group</code> contracts, OpenAPI 3.1.0, and streaming RPC.
+      Read <a href="/docs/http-and-rpc">HTTP APIs, Auth &amp; RPC</a> to expose your{" "}
+      <code>#schema.model</code> projections and <code>#schema.httpStatus</code> errors through
+      declarative <code>http.serve</code>, <code>#http.api</code>, and live <code>#rpc.stream</code>{" "}
+      services.
     </p>
   </Callout>
 </DocsLayout>

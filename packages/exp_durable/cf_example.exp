@@ -1,9 +1,34 @@
--- Real Cloudflare Workers Durable Object compiled from EXP via #durable.export_class.
--- Emits `import { DurableObject as $__ext_cls_1 } from "cloudflare:workers"`
--- and `export class LedgerDO extends $__ext_cls_1 { ... }`, plus typed LedgerDOStub.
+-- Real Cloudflare Workers Durable Object compiled from EXP via `#rpc.service` + `#durable.export_class`.
+-- Emits `import { DurableObject as $__ext_cls_1 } from "cloudflare:workers"`,
+-- `export class LedgerDO extends $__ext_cls_1 { ... }`, and typed `LedgerDOStub.rpcTransport()`.
+-- ZERO manual `JsonCodec` records! ZERO manual `RpcEnvelope` unwrapping!
 
 import http = "exp/http"
+import rpc = "exp/rpc"
 import durable = "exp/durable"
+import schema = "exp/schema"
+
+#derive(schema.Codec)
+enum LedgerError
+    NonPositiveAmount(amount: Int)
+end
+
+#derive(schema.Codec)
+export struct BalanceSnapshot
+    balance: Int
+    replayed: Bool = false
+end
+
+#rpc.service("ledger")
+export effect Ledger
+    #rpc.unary
+    #rpc.idempotent
+    getBalance() -> BalanceSnapshot ! {DoStorage, Async, Fail<LedgerError>}
+
+    #rpc.unary
+    #rpc.nonIdempotent(keyRequired: true)
+    deposit(amount: Int) -> BalanceSnapshot ! {DoStorage, DoClock, Async, Fail<LedgerError>}
+end
 
 struct LedgerDoState
     ctx: durable.CfDurableObjectState
@@ -11,86 +36,115 @@ struct LedgerDoState
     ephemeralHits: Ref<Int>
 end
 
-fn ledgerInit(ctx: durable.CfDurableObjectState, env: durable.CfEnv) -> LedgerDoState
-    LedgerDoState {
-        ctx: ctx,
-        env: env,
-        ephemeralHits: Ref.new(0),
-    }
-end
-
-fn ledgerInvokeJson(state: LedgerDoState, method: String, payloadJson: String) -> String ! {Async}
-    state.ephemeralHits.set(state.ephemeralHits.get() + 1)
-    storage = state.ctx.storage
-    if method == "getBalance" then
-        bal = match storage.getStr("balance") with
-            Some(s) then
-                match s.toInt() with
-                    Some(n) then n
-                    None then 0
-                end
-            None then 0
-        end
-        durable.wrapRpcOk(show(bal))
-    else if method == "deposit" then
-        amtOpt = handle
-            Some(http.jsonDecodeInt(payloadJson))
-        with
-            fail(http.WireDecodeError.InvalidJson(_)) => None
-            fail(http.WireDecodeError.MissingField(_)) => None
-            fail(http.WireDecodeError.InvalidFormat(_)) => None
-            fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
-        end
-        match amtOpt with
-            None then durable.wrapRpcErr("\{\"code\":\"invalid_amount\"\}")
-            Some(amt) then
-                if amt <= 0 then
-                    durable.wrapRpcErr("\{\"code\":\"non_positive_amount\"\}")
-                else
-                    cur = match storage.getStr("balance") with
-                        Some(s) then
-                            match s.toInt() with
-                                Some(n) then n
-                                None then 0
-                            end
-                        None then 0
-                    end
-                    nextBal = cur + amt
-                    storage.putStr("balance", show(nextBal))
-                    durable.wrapRpcOk(show(nextBal))
-                end
-        end
-    else
-        durable.wrapRpcErr("\{\"code\":\"unknown_method\"\}")
+fn decodeBalanceWire(raw: String) -> BalanceSnapshot ! {Fail<http.WireDecodeError>}
+    match schema.tryDecode(=> BalanceSnapshot.decodeJson(raw)) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(err) then fail(http.WireDecodeError.InvalidFormat(err.format()))
     end
 end
 
-fn ledgerAlarm(state: LedgerDoState) -> Unit ! {Async}
-    storage = state.ctx.storage
-    storage.putStr("last_alarm_hits", show(state.ephemeralHits.get()))
+handler LiveLedger(hits: Ref<Int>, reqKey: Option<http.IdempotencyKey>): Ledger
+    idemStore = durable.IdempotencyStore.withPrefix("__ledger_idem:")
+
+    fn getBalance()
+        hits.set(hits.get() + 1)
+        bal = match DoStorage.get("balance") with
+            Some(s) then s.toInt().unwrapOr(0)
+            None then 0
+        end
+        BalanceSnapshot { balance: bal, replayed: false }
+    end
+
+    fn deposit(amount)
+        hits.set(hits.get() + 1)
+        if amount <= 0 then
+            fail(LedgerError.NonPositiveAmount(amount))
+        end
+        now = DoClock.nowMs()
+        key = reqKey.unwrapOr(http.IdempotencyKey("auto:" ++ show(now)))
+        (snap, wasReplayed) = handle
+            durable.runIdempotent(
+                idemStore,
+                key,
+                60000,
+                now,
+                (s: BalanceSnapshot) => s.encodeJson(),
+                decodeBalanceWire,
+                do
+                    cur = match DoStorage.get("balance") with
+                        Some(s) then s.toInt().unwrapOr(0)
+                        None then 0
+                    end
+                    nextBal = cur + amount
+                    DoStorage.put("balance", show(nextBal))
+                    BalanceSnapshot { balance: nextBal, replayed: false }
+                end,
+            )
+        with
+            fail(http.WireDecodeError.InvalidJson(_)) => fail(LedgerError.NonPositiveAmount(amount))
+            fail(http.WireDecodeError.MissingField(_)) => fail(LedgerError.NonPositiveAmount(amount))
+            fail(http.WireDecodeError.InvalidFormat(_)) => fail(LedgerError.NonPositiveAmount(amount))
+            fail(http.WireDecodeError.UnexpectedStatus(_, _)) => fail(LedgerError.NonPositiveAmount(amount))
+        end
+        { ...snap, replayed: wasReplayed }
+    end
+end
+
+fn ledgerInit(ctx: durable.CfDurableObjectState, env: durable.CfEnv) -> LedgerDoState
+    LedgerDoState { ctx: ctx, env: env, ephemeralHits: Ref.new(0) }
+end
+
+fn ledgerInvokeRpc(
+    st: LedgerDoState,
+    _svc: String,
+    method: String,
+    payloadJson: String,
+    headersJson: String,
+    idemKey: Option<String>,
+) -> String ! {Async}
+    durable.dispatchOpenRpcOnCfState(
+        st.ctx,
+        "ledger",
+        method,
+        payloadJson,
+        headersJson,
+        idemKey,
+        rpcOpenHandler {
+            default: do |req, route|
+                use handle LiveLedger(st.ephemeralHits, req.idempotencyKey)
+                dispatchDefault(route)
+            end,
+        },
+    )
+end
+
+fn ledgerAlarm(st: LedgerDoState) -> Unit ! {Async}
+    durable.runAlarmOnCfState(st.ctx, do
+        DoStorage.put("last_alarm_hits", show(st.ephemeralHits.get()))
+    end)
 end
 
 #durable.export_class(name: "LedgerDO")
 export fn ledgerDoClass()
     {
         __init: ledgerInit,
-        invokeJson: ledgerInvokeJson,
+        invokeRpc: ledgerInvokeRpc,
         alarm: ledgerAlarm,
     }
 end
 
--- Typed caller using the macro-generated LedgerDOStub with wire-safe error envelopes!
+-- Typed caller using generated `LedgerDOStub.rpcTransport()` + `LedgerRpc` (ZERO JsonCodec / RpcEnvelope!)
 export fn depositViaStub(
     ns: durable.CfDurableObjectNamespace,
     accountId: String,
     amount: Int,
-) -> durable.RpcEnvelope<Int, String> ! {Async, Fail<http.TransportError>}
+    key: http.IdempotencyKey,
+) -> BalanceSnapshot ! {Async, Fail<LedgerError>, Fail<rpc.RemoteError>}
     stub = LedgerDOStub.fromNamespace(ns, accountId)
-    stub.callJson(
-        "deposit",
-        amount,
-        http.intJsonCodec(),
-        http.intJsonCodec(),
-        http.rawJsonCodec(),
-    )
+    use handle rpcClient(rpc.RpcClientConfig {
+        url: "do://LedgerDO/" ++ accountId,
+        transport: Some(stub.rpcTransport()),
+        retry: rpc.RetryConfig { attempts: 3, backoff: 25.ms() },
+    })
+    LedgerRpc.deposit(amount, key)
 end

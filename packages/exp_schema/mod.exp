@@ -31,11 +31,19 @@ export fn maxLen(n: Int)
 end
 
 #macro(kind: "inert", targets: ["field", "type"])
+export fn length(min: Int, max: Int)
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
 export fn min(n: Int)
 end
 
 #macro(kind: "inert", targets: ["field", "type"])
 export fn max(n: Int)
+end
+
+#macro(kind: "inert", targets: ["field", "type"])
+export fn range(min: Int, max: Int)
 end
 
 #macro(kind: "inert", targets: ["field", "type"])
@@ -52,6 +60,14 @@ end
 
 #macro(kind: "inert", targets: ["field", "type"])
 export fn uuidV4()
+end
+
+#macro(kind: "inert", targets: ["struct", "type", "field"])
+export fn refine(predicate: String)
+end
+
+#macro(kind: "inert", targets: ["struct"])
+export fn migrate(from: Int, migrator: String)
 end
 
 #macro(kind: "inert", targets: ["field", "ctor"])
@@ -351,6 +367,39 @@ export fn Secret.fromWire<t>(v: t) -> Secret<t>
 end
 
 -- ============================================================================
+-- 3-State Patch<t> Semantics (Unchanged | Set(value) | Clear)
+-- ============================================================================
+
+export enum Patch<t>
+    Unchanged
+    Set(value: t)
+    Clear
+end
+
+export fn Patch.apply<t>(self: Patch<t>, current: Option<t>) -> Option<t>
+    match self with
+        Patch.Unchanged then current
+        Patch.Set(v) then Some(v)
+        Patch.Clear then None
+    end
+end
+
+export fn Patch.isUnchanged<t>(self: Patch<t>) -> Bool
+    match self with
+        Patch.Unchanged then true
+        _ then false
+    end
+end
+
+export fn Patch.map<a, b>(self: Patch<a>, f: (a) -> b) -> Patch<b>
+    match self with
+        Patch.Unchanged then Patch.Unchanged
+        Patch.Set(v) then Patch.Set(f(v))
+        Patch.Clear then Patch.Clear
+    end
+end
+
+-- ============================================================================
 -- First-Class Codec & StringCodec Structural Contracts
 -- ============================================================================
 
@@ -559,6 +608,264 @@ export fn isRejectUnknown(opts: DecodeOptions) -> Bool
         UnknownFieldPolicy.Reject then true
         _ then false
     end
+end
+
+export fn isPreserveUnknown(opts: DecodeOptions) -> Bool
+    match opts.unknownFields with
+        UnknownFieldPolicy.Preserve then true
+        _ then false
+    end
+end
+
+export fn isDefaultDecodeOpts(opts: DecodeOptions) -> Bool
+    if opts.coerceStrings then
+        return false
+    end
+    match opts.unknownFields with
+        UnknownFieldPolicy.Strip then true
+        _ then false
+    end
+end
+
+export fn checkStrLen(
+    errs: List<SchemaError>,
+    path: String,
+    val: String,
+    nonEmpty: Bool,
+    minLen: Int,
+    maxLen: Int,
+) -> List<SchemaError>
+    out = errs
+    if nonEmpty and val.trim().isEmpty() then
+        out = out.push(SchemaError.Refinement(path, "nonEmpty", "must not be empty"))
+    end
+    if minLen >= 0 or maxLen >= 0 then
+        clen = val.lenChars()
+        if minLen >= 0 and clen < minLen then
+            out = out.push(SchemaError.Refinement(path, "minLen", "must be at least " ++ show(minLen) ++ " characters"))
+        end
+        if maxLen >= 0 and clen > maxLen then
+            out = out.push(SchemaError.Refinement(path, "maxLen", "must be at most " ++ show(maxLen) ++ " characters"))
+        end
+    end
+    out
+end
+
+export fn checkCollLen(
+    errs: List<SchemaError>,
+    path: String,
+    clen: Int,
+    nonEmpty: Bool,
+    minLen: Int,
+    maxLen: Int,
+) -> List<SchemaError>
+    out = errs
+    if nonEmpty and clen == 0 then
+        out = out.push(SchemaError.Refinement(path, "nonEmpty", "must not be empty"))
+    end
+    if minLen >= 0 and clen < minLen then
+        out = out.push(SchemaError.Refinement(path, "minLen", "must have at least " ++ show(minLen) ++ " items"))
+    end
+    if maxLen >= 0 and clen > maxLen then
+        out = out.push(SchemaError.Refinement(path, "maxLen", "must have at most " ++ show(maxLen) ++ " items"))
+    end
+    out
+end
+
+export fn checkIntRange(
+    errs: List<SchemaError>,
+    path: String,
+    val: Int,
+    hasMin: Bool,
+    minV: Int,
+    hasMax: Bool,
+    maxV: Int,
+) -> List<SchemaError>
+    out = errs
+    if hasMin and val < minV then
+        out = out.push(SchemaError.Refinement(path, "min", "must be >= " ++ show(minV)))
+    end
+    if hasMax and val > maxV then
+        out = out.push(SchemaError.Refinement(path, "max", "must be <= " ++ show(maxV)))
+    end
+    out
+end
+
+export fn checkFloatRange(
+    errs: List<SchemaError>,
+    path: String,
+    val: Float,
+    hasMin: Bool,
+    minV: Float,
+    hasMax: Bool,
+    maxV: Float,
+) -> List<SchemaError>
+    out = errs
+    if hasMin and val < minV then
+        out = out.push(SchemaError.Refinement(path, "min", "must be >= " ++ show(minV)))
+    end
+    if hasMax and val > maxV then
+        out = out.push(SchemaError.Refinement(path, "max", "must be <= " ++ show(maxV)))
+    end
+    out
+end
+
+-- ============================================================================
+-- Schema Evolution, Versioned JSON & JSON Schema 2020-12 Helpers
+-- ============================================================================
+
+export fn jsonVersion(raw: JsonVal) -> Option<Int>
+    match raw with
+        j.JsonVal.JObj(entries) then
+            match j.objLookup(entries, "_v") with
+                Some(j.JsonVal.JInt(v)) then Some(v)
+                _ then
+                    match j.objLookup(entries, "schemaVersion") with
+                        Some(j.JsonVal.JInt(v)) then Some(v)
+                        _ then None
+                    end
+            end
+        _ then None
+    end
+end
+
+export fn jsonObjGet(raw: JsonVal, key: String) -> Option<JsonVal>
+    match raw with
+        j.JsonVal.JObj(entries) then j.objLookup(entries, key)
+        _ then None
+    end
+end
+
+export fn jsonObjSet(raw: JsonVal, key: String, val: JsonVal) -> JsonVal
+    match raw with
+        j.JsonVal.JObj(entries) then
+            list = entries
+            out: List<(String, JsonVal)> = []
+            replaced = false
+            for e in list do
+                if e.0 == key then
+                    out = out.push((key, val))
+                    replaced = true
+                else
+                    out = out.push(e)
+                end
+            end
+            if not replaced then
+                out = out.push((key, val))
+            end
+            j.JsonVal.JObj(out)
+        other then other
+    end
+end
+
+export fn jsonObjRemove(raw: JsonVal, key: String) -> JsonVal
+    match raw with
+        j.JsonVal.JObj(entries) then
+            list = entries
+            out: List<(String, JsonVal)> = []
+            for e in list do
+                if e.0 != key then
+                    out = out.push(e)
+                end
+            end
+            j.JsonVal.JObj(out)
+        other then other
+    end
+end
+
+export fn jsonObjRename(raw: JsonVal, oldKey: String, newKey: String) -> JsonVal
+    match jsonObjGet(raw, oldKey) with
+        Some(v) then jsonObjSet(jsonObjRemove(raw, oldKey), newKey, v)
+        None then raw
+    end
+end
+
+export fn prependJsonVersion(objJson: String, ver: Int) -> String
+    verPair = "\"_v\":" ++ show(ver)
+    if objJson == "\{\}" then
+        return "\{" ++ verPair ++ "\}"
+    end
+    n = objJson.len()
+    if n >= 2 and objJson.startsWith("\{") then
+        return "\{" ++ verPair ++ "," ++ objJson.slice(1, n)
+    end
+    objJson
+end
+
+export fn addJsonSchemaDefault(propSchema: String, defaultJson: String) -> String
+    n = propSchema.len()
+    if n >= 2 and propSchema.endsWith("\}") then
+        if propSchema == "\{\}" then
+            return "\{\"default\":" ++ defaultJson ++ "\}"
+        end
+        return propSchema.slice(0, n - 1) ++ ",\"default\":" ++ defaultJson ++ "\}"
+    end
+    propSchema
+end
+
+export fn appendJsonSchemaDefs(rootSchema: String, defs: Map<String, String>) -> String
+    if defs.isEmpty() then
+        return rootSchema
+    end
+    parts: List<String> = []
+    for (k, v) in defs.entries() do
+        if not v.isEmpty() then
+            parts = parts.push(j.encodeJsonStr(k) ++ ":" ++ v)
+        end
+    end
+    if parts.isEmpty() then
+        return rootSchema
+    end
+    defsJson = "\"$defs\":\{" ++ parts.join(",") ++ "\}"
+    n = rootSchema.len()
+    if n >= 2 and rootSchema.endsWith("\}") then
+        if rootSchema == "\{\}" then
+            return "\{" ++ defsJson ++ "\}"
+        end
+        return rootSchema.slice(0, n - 1) ++ "," ++ defsJson ++ "\}"
+    end
+    rootSchema
+end
+
+export fn markJsonSchemaDef(defs: Ref<Map<String, String>>, name: String)
+    cur = defs.get()
+    if not cur.contains(name) then
+        defs.set(cur.set(name, ""))
+    end
+end
+
+export fn needsJsonSchemaDef(defs: Ref<Map<String, String>>, name: String) -> Bool
+    defs.get().contains(name)
+end
+
+export fn storeJsonSchemaDef(defs: Ref<Map<String, String>>, name: String, body: String)
+    defs.set(defs.get().set(name, body))
+end
+
+export fn checkJsonSchemaCycle(name: String, seen: List<String>, defs: Ref<Map<String, String>>) -> Option<String>
+    if seen.contains(name) then
+        if seen.len() == 1 and seen[0] == name then
+            return Some("\{\"$ref\":\"#\"\}")
+        end
+        markJsonSchemaDef(defs, name)
+        return Some("\{\"$ref\":\"#/$defs/" ++ name ++ "\"\}")
+    end
+    None
+end
+
+export fn finishJsonSchema(name: String, innerBody: String, seen: List<String>, defs: Ref<Map<String, String>>) -> String
+    body = "\{" ++ innerBody ++ "\}"
+    if seen.len() > 0 then
+        if needsJsonSchemaDef(defs, name) then
+            storeJsonSchemaDef(defs, name, body)
+            return "\{\"$ref\":\"#/$defs/" ++ name ++ "\"\}"
+        end
+        return body
+    end
+    if needsJsonSchemaDef(defs, name) then
+        storeJsonSchemaDef(defs, name, body)
+    end
+    appendJsonSchemaDefs("\{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"," ++ innerBody ++ "\}", defs.get())
 end
 
 export fn typeMismatchErr(raw: JsonVal, path: String, expected: String) -> SchemaError
@@ -770,6 +1077,139 @@ export fn lookupParam(
         end
     end
     None
+end
+
+fn lookupParamAt(params: Map<String, String>, prefix: String, wire: String, aliases: List<String>) -> Option<String>
+    k = joinPath(prefix, wire)
+    match params.get(k) with
+        Some(v) then return Some(v)
+        None then ()
+    end
+    for al in aliases do
+        match params.get(joinPath(prefix, al)) with
+            Some(v) then return Some(v)
+            None then ()
+        end
+    end
+    None
+end
+
+export fn decodeParamTreeReq<a>(
+    params: Map<String, String>,
+    prefix: String,
+    wire: String,
+    dec: (Map<String, String>, String) -> a ! {Fail<SchemaError>},
+    errs: Ref<List<SchemaError>>,
+) -> Option<a>
+    k = joinPath(prefix, wire)
+    match tryDecode(=> dec(params, k)) with
+        DecodeStep.OkVal(v) then Some(v)
+        DecodeStep.ErrVal(e) then
+            errs.set(appendErr(errs.get(), e))
+            None
+    end
+end
+
+export fn decodeParamTreeDef<a>(
+    params: Map<String, String>,
+    prefix: String,
+    wire: String,
+    dec: (Map<String, String>, String) -> a ! {Fail<SchemaError>},
+    defVal: a,
+) -> Option<a>
+    k = joinPath(prefix, wire)
+    match tryDecode(=> dec(params, k)) with
+        DecodeStep.OkVal(v) then Some(v)
+        DecodeStep.ErrVal(_) then Some(defVal)
+    end
+end
+
+export fn decodeParamReq<a>(
+    params: Map<String, String>,
+    prefix: String,
+    wire: String,
+    aliases: List<String>,
+    dec: (String, String) -> a ! {Fail<SchemaError>},
+    errs: Ref<List<SchemaError>>,
+) -> Option<a>
+    k = joinPath(prefix, wire)
+    match lookupParamAt(params, prefix, wire, aliases) with
+        None then
+            errs.set(errs.get().push(SchemaError.MissingField(prefix, wire)))
+            None
+        Some(sv) then
+            match tryDecode(=> dec(sv, k)) with
+                DecodeStep.OkVal(v) then Some(v)
+                DecodeStep.ErrVal(e) then
+                    errs.set(appendErr(errs.get(), e))
+                    None
+            end
+    end
+end
+
+export fn decodeParamDef<a>(
+    params: Map<String, String>,
+    prefix: String,
+    wire: String,
+    aliases: List<String>,
+    dec: (String, String) -> a ! {Fail<SchemaError>},
+    defVal: a,
+    errs: Ref<List<SchemaError>>,
+) -> Option<a>
+    k = joinPath(prefix, wire)
+    match lookupParamAt(params, prefix, wire, aliases) with
+        None then Some(defVal)
+        Some(sv) then
+            match tryDecode(=> dec(sv, k)) with
+                DecodeStep.OkVal(v) then Some(v)
+                DecodeStep.ErrVal(e) then
+                    errs.set(appendErr(errs.get(), e))
+                    None
+            end
+    end
+end
+
+export fn decodeParamOpt<a>(
+    params: Map<String, String>,
+    prefix: String,
+    wire: String,
+    aliases: List<String>,
+    dec: (String, String) -> a ! {Fail<SchemaError>},
+    defVal: Option<a>,
+    errs: Ref<List<SchemaError>>,
+) -> Option<a>
+    k = joinPath(prefix, wire)
+    match lookupParamAt(params, prefix, wire, aliases) with
+        None then defVal
+        Some(sv) then
+            match tryDecode(=> dec(sv, k)) with
+                DecodeStep.OkVal(v) then Some(v)
+                DecodeStep.ErrVal(e) then
+                    errs.set(appendErr(errs.get(), e))
+                    None
+            end
+    end
+end
+
+export fn decodeParamPatch<a>(
+    params: Map<String, String>,
+    prefix: String,
+    wire: String,
+    aliases: List<String>,
+    dec: (String, String) -> a ! {Fail<SchemaError>},
+    errs: Ref<List<SchemaError>>,
+) -> Patch<a>
+    k = joinPath(prefix, wire)
+    match lookupParamAt(params, prefix, wire, aliases) with
+        None then Patch.Unchanged
+        Some(sv) then
+            match tryDecode(=> dec(sv, k)) with
+                DecodeStep.OkVal(v) then Patch.Set(v)
+                DecodeStep.ErrVal(e) then
+                    errs.set(appendErr(errs.get(), e))
+                    Patch.Unchanged
+            end
+    end
 end
 
 export fn decodeStrFromStr(s: String, _path: String) -> String ! {Fail<SchemaError>}
@@ -1720,4 +2160,780 @@ export fn boolStrCodec() -> StringCodec<Bool>
         encodeStr: b => if b then "true" else "false" end,
         decodeStr: s => decodeBoolFromStr(s, ""),
     }
+end
+
+-- ============================================================================
+-- RFC-3339 Instant Timestamp Type (JSON Schema format: "date-time")
+-- Placed after primitive decoders so top-level `schema.decodeStr` stays first.
+-- ============================================================================
+
+export type Instant = distinct String
+
+fn isLeapYear(y: Int) -> Bool
+    (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+end
+
+fn daysInMonth(y: Int, m: Int) -> Int
+    if m == 2 then
+        if isLeapYear(y) then 29 else 28 end
+    else if m == 4 or m == 6 or m == 9 or m == 11 then
+        30
+    else
+        31
+    end
+end
+
+fn parse2Digits(bs: Bytes, pos: Int) -> Int
+    d0 = bs.get(pos).unwrapOr(-1) - 48
+    d1 = bs.get(pos + 1).unwrapOr(-1) - 48
+    if d0 < 0 or d0 > 9 or d1 < 0 or d1 > 9 then
+        -1
+    else
+        d0 * 10 + d1
+    end
+end
+
+fn parse4Digits(bs: Bytes, pos: Int) -> Int
+    hi = parse2Digits(bs, pos)
+    lo = parse2Digits(bs, pos + 2)
+    if hi < 0 or lo < 0 then
+        -1
+    else
+        hi * 100 + lo
+    end
+end
+
+export fn isValidRfc3339(s: String) -> Bool
+    bs = s.toBytes()
+    n = bs.len()
+    -- Minimum: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
+    if n < 20 then
+        return false
+    end
+    if bs.get(4).unwrapOr(-1) != 45 or bs.get(7).unwrapOr(-1) != 45 then
+        return false
+    end
+    sep = bs.get(10).unwrapOr(-1)
+    if sep != 84 and sep != 116 then
+        return false
+    end
+    if bs.get(13).unwrapOr(-1) != 58 or bs.get(16).unwrapOr(-1) != 58 then
+        return false
+    end
+    yr = parse4Digits(bs, 0)
+    mo = parse2Digits(bs, 5)
+    dy = parse2Digits(bs, 8)
+    hr = parse2Digits(bs, 11)
+    mn = parse2Digits(bs, 14)
+    sc = parse2Digits(bs, 17)
+    if yr < 0 or mo < 1 or mo > 12 or dy < 1 or dy > daysInMonth(yr, mo) then
+        return false
+    end
+    if hr < 0 or hr > 23 or mn < 0 or mn > 59 or sc < 0 or sc > 60 then
+        return false
+    end
+    pos = 19
+    if pos < n and bs.get(pos).unwrapOr(-1) == 46 then
+        pos = pos + 1
+        fracStart = pos
+        while pos < n do
+            c = bs.get(pos).unwrapOr(-1)
+            if c >= 48 and c <= 57 then
+                pos = pos + 1
+            else
+                break
+            end
+        end
+        if pos == fracStart or pos - fracStart > 9 then
+            return false
+        end
+    end
+    if pos >= n then
+        return false
+    end
+    tz = bs.get(pos).unwrapOr(-1)
+    if tz == 90 or tz == 122 then
+        return pos + 1 == n
+    end
+    if tz == 43 or tz == 45 then
+        if pos + 6 != n or bs.get(pos + 3).unwrapOr(-1) != 58 then
+            return false
+        end
+        oh = parse2Digits(bs, pos + 1)
+        om = parse2Digits(bs, pos + 4)
+        return oh >= 0 and oh <= 23 and om >= 0 and om <= 59
+    end
+    false
+end
+
+fn floorDiv(a: Int, b: Int) -> Int
+    q = a / b
+    r = a % b
+    if r < 0 then q - 1 else q end
+end
+
+fn floorMod(a: Int, b: Int) -> Int
+    r = a % b
+    if r < 0 then r + b else r end
+end
+
+fn pad2(n: Int) -> String
+    if n < 10 then "0" ++ show(n) else show(n) end
+end
+
+fn pad3(n: Int) -> String
+    if n < 10 then "00" ++ show(n)
+    else if n < 100 then "0" ++ show(n)
+    else show(n)
+    end
+end
+
+fn pad4(n: Int) -> String
+    if n < 10 then "000" ++ show(n)
+    else if n < 100 then "00" ++ show(n)
+    else if n < 1000 then "0" ++ show(n)
+    else show(n)
+    end
+end
+
+export fn Instant.fromEpochMs(epochMs: Int) -> Instant
+    totalSec = floorDiv(epochMs, 1000)
+    ms = floorMod(epochMs, 1000)
+    days = floorDiv(totalSec, 86400)
+    secOfDay = floorMod(totalSec, 86400)
+    hr = secOfDay / 3600
+    mn = (secOfDay % 3600) / 60
+    sc = secOfDay % 60
+    z = days + 719468
+    era = floorDiv(z, 146097)
+    doe = z - era * 146097
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp = (5 * doy + 2) / 153
+    d = doy - (153 * mp + 2) / 5 + 1
+    m = if mp < 10 then mp + 3 else mp - 9 end
+    yr = if m <= 2 then y + 1 else y end
+    base = pad4(yr) ++ "-" ++ pad2(m) ++ "-" ++ pad2(d) ++ "T" ++ pad2(hr) ++ ":" ++ pad2(mn) ++ ":" ++ pad2(sc)
+    if ms == 0 then
+        Instant(base ++ "Z")
+    else
+        Instant(base ++ "." ++ pad3(ms) ++ "Z")
+    end
+end
+
+export fn Instant.now() -> Instant ! {Async}
+    raw = Async.now()
+    ms = if raw > 100_000_000_000_000 then raw / 1_000_000 else raw end
+    Instant.fromEpochMs(ms)
+end
+
+export fn Instant.validateAt(raw: String, path: String) -> Instant ! {Fail<SchemaError>}
+    if not isValidRfc3339(raw) then
+        fail(SchemaError.Refinement(path, "instant", "must be a valid RFC-3339 timestamp"))
+    end
+    Instant(raw)
+end
+
+export fn Instant.validate(raw: String) -> Instant ! {Fail<SchemaError>}
+    Instant.validateAt(raw, "")
+end
+
+export fn Instant.parse(raw: String) -> Instant ! {Fail<SchemaError>}
+    Instant.validateAt(raw, "")
+end
+
+export fn Instant.toIsoString(self: Instant) -> String
+    self.value()
+end
+
+export fn Instant.show(self: Instant) -> String
+    self.value()
+end
+
+export fn Instant.formatForLog(self: Instant) -> String
+    self.value()
+end
+
+export fn Instant.encodePublicJson(self: Instant) -> String
+    j.encodeJsonStr(self.value())
+end
+
+export fn Instant.encodePrivateJson(self: Instant) -> String
+    self.encodePublicJson()
+end
+
+export fn Instant.encodeDbJson(self: Instant) -> String
+    self.encodePublicJson()
+end
+
+export fn Instant.encodeWireJson(self: Instant) -> String
+    self.encodePublicJson()
+end
+
+export fn Instant.encodeJson(self: Instant) -> String
+    self.encodePublicJson()
+end
+
+export fn Instant.decodeAt(raw: JsonVal, path: String, opts: DecodeOptions) -> Instant ! {Fail<SchemaError>}
+    Instant.validateAt(decodeStr(raw, path, opts), path)
+end
+
+export fn Instant.decode(raw: JsonVal) -> Instant ! {Fail<SchemaError>}
+    Instant.decodeAt(raw, "", defaultDecodeOptions())
+end
+
+export fn Instant.decodeWith(raw: JsonVal, opts: DecodeOptions) -> Instant ! {Fail<SchemaError>}
+    Instant.decodeAt(raw, "", opts)
+end
+
+export fn Instant.decodeJson(s: String) -> Instant ! {Fail<SchemaError>}
+    Instant.decodeAt(parseJson(s), "", defaultDecodeOptions())
+end
+
+export fn Instant.decodeJsonWith(s: String, opts: DecodeOptions) -> Instant ! {Fail<SchemaError>}
+    Instant.decodeAt(parseJson(s), "", opts)
+end
+
+export fn Instant.encodeStr(self: Instant) -> String
+    self.value()
+end
+
+export fn Instant.decodeStrAt(s: String, path: String) -> Instant ! {Fail<SchemaError>}
+    Instant.validateAt(s, path)
+end
+
+export fn Instant.decodeStr(s: String) -> Instant ! {Fail<SchemaError>}
+    Instant.validateAt(s, "")
+end
+
+export fn Instant.decodeStringTreeAt(params: Map<String, String>, prefix: String) -> Instant ! {Fail<SchemaError>}
+    match params.get(prefix) with
+        None then fail(SchemaError.MissingField("", prefix))
+        Some(sv) then Instant.validateAt(sv, prefix)
+    end
+end
+
+export fn Instant.jsonSchemaInto(seen: List<String>, defs: Ref<Map<String, String>>) -> String
+    _ = seen
+    _ = defs
+    "\{\"type\":\"string\",\"format\":\"date-time\"\}"
+end
+
+export fn Instant.jsonSchemaWith(seen: List<String>) -> String
+    _ = seen
+    "\{\"type\":\"string\",\"format\":\"date-time\"\}"
+end
+
+export fn Instant.jsonSchema() -> String
+    "\{\"type\":\"string\",\"format\":\"date-time\"\}"
+end
+
+export fn Instant.codec() -> Codec<Instant>
+    {
+        encodeJson: x => x.encodeJson(),
+        decodeJson: s => Instant.decodeJson(s),
+        decodeForm: m => Instant.decodeStringTreeAt(m, ""),
+        jsonSchema: => Instant.jsonSchema(),
+    }
+end
+
+export fn Instant.stringCodec() -> StringCodec<Instant>
+    {
+        encodeStr: x => x.encodeStr(),
+        decodeStr: s => Instant.decodeStr(s),
+    }
+end
+
+export fn instantCodec() -> Codec<Instant>
+    Instant.codec()
+end
+
+export fn instantStrCodec() -> StringCodec<Instant>
+    Instant.stringCodec()
+end
+
+-- ============================================================================
+-- JS Target Performance-Floor Helpers (#extern(js))
+-- ONLY called by code emitted when `m.target_emit_js(ctx)` is true!
+-- Never invoked on T0 or --target=c; zero top-level #extern initializers.
+-- ============================================================================
+
+#extern(js, type: "unknown")
+export type JsVal
+
+#extern(js, type: "RegExp")
+export type JsRegExp
+
+export struct JsParseEx
+    message: String
+end
+
+#extern(js, global: "JSON.parse", raw: true, throws: JsParseEx)
+export fn jsParseRaw(s: String) -> JsVal ! {Fail<JsParseEx>}
+end
+
+#extern(js, global: "JSON.stringify", raw: true)
+export fn jsEncodeStr(s: String) -> String
+end
+
+#extern(js, new: "RegExp", raw: true)
+export fn jsNewRegExp(pat: String) -> JsRegExp
+end
+
+#extern(js, method: "test", raw: true)
+export fn JsRegExp.test(self: JsRegExp, s: String) -> Bool
+end
+
+#extern(js, index_get: true, raw: true)
+export fn jsProp(obj: JsVal, key: String) -> JsVal
+end
+
+#extern(js, get: "constructor", raw: true)
+fn jsCtor(v: JsVal) -> JsVal
+end
+
+#extern(js, global: "Object.getPrototypeOf", raw: true)
+fn jsGetProto(v: JsVal) -> JsVal
+end
+
+#extern(js, global: "Object.is", raw: true)
+export fn jsIs(a: JsVal, b: JsVal) -> Bool
+end
+
+#extern(js, global: "Object.is", raw: true, null_none: true)
+fn jsIsNullArg(a: JsVal, b: Option<Int>) -> Bool
+end
+
+#extern(js, global: "Array.isArray", raw: true)
+export fn jsIsArray(v: JsVal) -> Bool
+end
+
+#extern(js, global: "Number.isSafeInteger", raw: true)
+export fn jsIsSafeInt(v: JsVal) -> Bool
+end
+
+#extern(js, global: "Number.isFinite", raw: true)
+export fn jsIsFiniteNum(v: JsVal) -> Bool
+end
+
+#extern(js, global: "Object.keys", raw: true)
+export fn jsObjectKeys(v: JsVal) -> List<String>
+end
+
+#extern(js, global: "Object.hasOwn", raw: true)
+export fn jsHasOwn(obj: JsVal, key: String) -> Bool
+end
+
+#extern(js, val: "String", raw: true)
+fn jsStringCtor() -> JsVal
+end
+
+#extern(js, val: "Object.prototype", raw: true)
+fn jsObjProto() -> JsVal
+end
+
+#extern(js, identity: true, raw: true)
+fn jsOptToVal(x: Option<Int>) -> JsVal
+end
+
+#extern(js, identity: true, raw: true)
+fn jsBoolToVal(b: Bool) -> JsVal
+end
+
+#extern(js, identity: true, raw: true)
+export fn jsAsString(v: JsVal) -> String
+end
+
+#extern(js, identity: true, raw: true)
+export fn jsAsInt(v: JsVal) -> Int
+end
+
+#extern(js, identity: true, raw: true)
+export fn jsAsFloat(v: JsVal) -> Float
+end
+
+#extern(js, identity: true, raw: true)
+export fn jsAsBool(v: JsVal) -> Bool
+end
+
+#extern(js, identity: true, raw: true)
+export fn jsAsValList(v: JsVal) -> List<JsVal>
+end
+
+#extern(js, method: "push", raw: true, range: "u32")
+fn jsArrPush<a>(arr: List<a>, v: a) -> Int
+end
+
+#extern(js, get: "length", raw: true, range: "u32")
+fn jsStrLen16(s: String) -> Int
+end
+
+#extern(js, method: "charCodeAt", raw: true, range: "u32")
+fn jsCharCodeAt(s: String, idx: Int) -> Int
+end
+
+export fn jsIsUndef(v: JsVal) -> Bool
+    jsIs(v, jsOptToVal(None))
+end
+
+export fn jsIsNull(v: JsVal) -> Bool
+    jsIsNullArg(v, None)
+end
+
+export fn jsIsPlainObj(v: JsVal) -> Bool
+    if jsIsUndef(v) or jsIsNull(v) then
+        return false
+    end
+    jsIs(jsGetProto(v), jsObjProto())
+end
+
+export fn jsIsStr(v: JsVal) -> Bool
+    if jsIsUndef(v) or jsIsNull(v) then
+        return false
+    end
+    jsIs(jsCtor(v), jsStringCtor())
+end
+
+export fn jsIsBool(v: JsVal) -> Bool
+    jsIs(v, jsBoolToVal(true)) or jsIs(v, jsBoolToVal(false))
+end
+
+export fn jsTryParseObj(s: String) -> Option<JsVal>
+    handle
+        v = jsParseRaw(s)
+        if jsIsPlainObj(v) then Some(v) else None end
+    with
+        fail(JsParseEx(_)) => None
+    end
+end
+
+export fn jsTryParseVal(s: String) -> Option<JsVal>
+    handle
+        Some(jsParseRaw(s))
+    with
+        fail(JsParseEx(_)) => None
+    end
+end
+
+export fn jsDecodeJsonFast<a>(
+    s: String,
+    fast: (JsVal) -> Option<a>,
+    slow: (JsonVal, String, DecodeOptions) -> a ! {Fail<SchemaError>},
+) -> a ! {Fail<SchemaError>}
+    match jsTryParseVal(s) with
+        Some(v) then
+            match fast(v) with
+                Some(ok) then return ok
+                None then ()
+            end
+        None then ()
+    end
+    slow(parseJson(s), "", defaultDecodeOptions())
+end
+
+export fn jsDecodeJsonFastWith<a>(
+    s: String,
+    opts: DecodeOptions,
+    fast: (JsVal) -> Option<a>,
+    slow: (JsonVal, String, DecodeOptions) -> a ! {Fail<SchemaError>},
+) -> a ! {Fail<SchemaError>}
+    if not opts.coerceStrings and not isRejectUnknown(opts) then
+        match jsTryParseVal(s) with
+            Some(v) then
+                match fast(v) with
+                    Some(ok) then return ok
+                    None then ()
+                end
+            None then ()
+        end
+    end
+    slow(parseJson(s), "", opts)
+end
+
+export fn jsEncodeList<a>(xs: List<a>, enc: (a) -> String) -> String
+    if xs.isEmpty() then
+        return "[]"
+    end
+    parts: List<String> = []
+    for x in xs do
+        _ = jsArrPush(parts, enc(x))
+    end
+    "[" ++ parts.join(",") ++ "]"
+end
+
+export fn jsEncodeMap<a>(mp: Map<String, a>, enc: (a) -> String) -> String
+    if mp.isEmpty() then
+        return "\{\}"
+    end
+    parts: List<String> = []
+    for (k, v) in mp.entries() do
+        _ = jsArrPush(parts, jsEncodeStr(k) ++ ":" ++ enc(v))
+    end
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+export fn jsIsValidEmail(s: String) -> Bool
+    n = jsStrLen16(s)
+    if n < 3 or n > 254 then
+        return false
+    end
+    atPos = -1
+    i = 0
+    while i < n do
+        c = jsCharCodeAt(s, i)
+        if c <= 32 or c >= 127 then
+            return false
+        end
+        if c == 64 then
+            if atPos >= 0 then
+                return false
+            end
+            atPos = i
+        end
+        i = i + 1
+    end
+    if atPos <= 0 or atPos >= n - 3 then
+        return false
+    end
+    if jsCharCodeAt(s, 0) == 46 or jsCharCodeAt(s, atPos - 1) == 46 then
+        return false
+    end
+    domStart = atPos + 1
+    if jsCharCodeAt(s, domStart) == 46 or jsCharCodeAt(s, n - 1) == 46 then
+        return false
+    end
+    hasDot = false
+    lastDot = -1
+    j = domStart
+    while j < n do
+        c = jsCharCodeAt(s, j)
+        if c == 46 then
+            if j > domStart and jsCharCodeAt(s, j - 1) == 46 then
+                return false
+            end
+            hasDot = true
+            lastDot = j
+        else if not (isAsciiWord(c) or c == 45) then
+            return false
+        end
+        j = j + 1
+    end
+    hasDot and (n - lastDot - 1) >= 2
+end
+
+export fn jsIsValidUuidV4(s: String) -> Bool
+    if jsStrLen16(s) != 36 then
+        return false
+    end
+    if jsCharCodeAt(s, 8) != 45 or jsCharCodeAt(s, 13) != 45 or jsCharCodeAt(s, 18) != 45 or jsCharCodeAt(s, 23) != 45 then
+        return false
+    end
+    if jsCharCodeAt(s, 14) != 52 then
+        return false
+    end
+    c19 = jsCharCodeAt(s, 19)
+    if not (c19 == 56 or c19 == 57 or c19 == 97 or c19 == 98 or c19 == 65 or c19 == 66) then
+        return false
+    end
+    i = 0
+    while i < 36 do
+        if i != 8 and i != 13 and i != 14 and i != 18 and i != 19 and i != 23 then
+            c = jsCharCodeAt(s, i)
+            if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)) then
+                return false
+            end
+        end
+        i = i + 1
+    end
+    true
+end
+
+fn jsParse2Digits(s: String, pos: Int) -> Int
+    d0 = jsCharCodeAt(s, pos) - 48
+    d1 = jsCharCodeAt(s, pos + 1) - 48
+    if d0 < 0 or d0 > 9 or d1 < 0 or d1 > 9 then
+        -1
+    else
+        d0 * 10 + d1
+    end
+end
+
+fn jsParse4Digits(s: String, pos: Int) -> Int
+    hi = jsParse2Digits(s, pos)
+    lo = jsParse2Digits(s, pos + 2)
+    if hi < 0 or lo < 0 then
+        -1
+    else
+        hi * 100 + lo
+    end
+end
+
+export fn jsIsValidRfc3339(s: String) -> Bool
+    n = jsStrLen16(s)
+    if n < 20 then
+        return false
+    end
+    if jsCharCodeAt(s, 4) != 45 or jsCharCodeAt(s, 7) != 45 then
+        return false
+    end
+    sep = jsCharCodeAt(s, 10)
+    if sep != 84 and sep != 116 then
+        return false
+    end
+    if jsCharCodeAt(s, 13) != 58 or jsCharCodeAt(s, 16) != 58 then
+        return false
+    end
+    yr = jsParse4Digits(s, 0)
+    mo = jsParse2Digits(s, 5)
+    dy = jsParse2Digits(s, 8)
+    hr = jsParse2Digits(s, 11)
+    mn = jsParse2Digits(s, 14)
+    sc = jsParse2Digits(s, 17)
+    if yr < 0 or mo < 1 or mo > 12 or dy < 1 or dy > daysInMonth(yr, mo) then
+        return false
+    end
+    if hr < 0 or hr > 23 or mn < 0 or mn > 59 or sc < 0 or sc > 60 then
+        return false
+    end
+    pos = 19
+    if pos < n and jsCharCodeAt(s, pos) == 46 then
+        pos = pos + 1
+        fracStart = pos
+        while pos < n do
+            c = jsCharCodeAt(s, pos)
+            if c >= 48 and c <= 57 then
+                pos = pos + 1
+            else
+                break
+            end
+        end
+        if pos == fracStart or pos - fracStart > 9 then
+            return false
+        end
+    end
+    if pos >= n then
+        return false
+    end
+    tz = jsCharCodeAt(s, pos)
+    if tz == 90 or tz == 122 then
+        return pos + 1 == n
+    end
+    if tz == 43 or tz == 45 then
+        if pos + 6 != n or jsCharCodeAt(s, pos + 3) != 58 then
+            return false
+        end
+        oh = jsParse2Digits(s, pos + 1)
+        om = jsParse2Digits(s, pos + 4)
+        return oh >= 0 and oh <= 23 and om >= 0 and om <= 59
+    end
+    false
+end
+
+export fn jsDecodeInstantVal(v: JsVal) -> Option<Instant>
+    if not jsIsStr(v) then
+        return None
+    end
+    s = jsAsString(v)
+    if jsIsValidRfc3339(s) then Some(Instant(s)) else None end
+end
+
+export fn Instant.decodeJsVal(v: JsVal) -> Option<Instant>
+    jsDecodeInstantVal(v)
+end
+
+export fn jsDecodeStrVal(v: JsVal) -> Option<String>
+    if jsIsStr(v) then Some(jsAsString(v)) else None end
+end
+
+export fn jsDecodeIntVal(v: JsVal) -> Option<Int>
+    if jsIsSafeInt(v) then Some(jsAsInt(v) + 0) else None end
+end
+
+export fn jsDecodeFloatVal(v: JsVal) -> Option<Float>
+    if jsIsFiniteNum(v) then Some(jsAsFloat(v)) else None end
+end
+
+export fn jsDecodeBoolVal(v: JsVal) -> Option<Bool>
+    if jsIsBool(v) then Some(jsAsBool(v)) else None end
+end
+
+export fn jsDecodeUnitVal(v: JsVal) -> Option<Unit>
+    if jsIsNull(v) then Some(()) else None end
+end
+
+export fn jsDecodeStrListVal(v: JsVal) -> Option<List<String>>
+    if not jsIsArray(v) then
+        return None
+    end
+    items = jsAsValList(v)
+    out: List<String> = []
+    for item in items do
+        if not jsIsStr(item) then
+            return None
+        end
+        _ = jsArrPush(out, jsAsString(item))
+    end
+    Some(out)
+end
+
+export fn jsDecodeIntListVal(v: JsVal) -> Option<List<Int>>
+    if not jsIsArray(v) then
+        return None
+    end
+    items = jsAsValList(v)
+    out: List<Int> = []
+    for item in items do
+        if not jsIsSafeInt(item) then
+            return None
+        end
+        _ = jsArrPush(out, jsAsInt(item) + 0)
+    end
+    Some(out)
+end
+
+export fn jsDecodeStrMapVal(v: JsVal) -> Option<Map<String, String>>
+    if not jsIsPlainObj(v) then
+        return None
+    end
+    keys = jsObjectKeys(v)
+    out: Map<String, String> = [:]
+    for k in keys do
+        mv = jsProp(v, k)
+        if not jsIsStr(mv) then
+            return None
+        end
+        out = out.set(k, jsAsString(mv))
+    end
+    Some(out)
+end
+
+export fn jsDecodeListVal<a>(v: JsVal, decElem: (JsVal) -> Option<a>) -> Option<List<a>>
+    if not jsIsArray(v) then
+        return None
+    end
+    items = jsAsValList(v)
+    out: List<a> = []
+    for item in items do
+        match decElem(item) with
+            Some(ev) then _ = jsArrPush(out, ev)
+            None then return None
+        end
+    end
+    Some(out)
+end
+
+export fn jsDecodeMapVal<a>(v: JsVal, decElem: (JsVal) -> Option<a>) -> Option<Map<String, a>>
+    if not jsIsPlainObj(v) then
+        return None
+    end
+    keys = jsObjectKeys(v)
+    out: Map<String, a> = [:]
+    for k in keys do
+        match decElem(jsProp(v, k)) with
+            Some(ev) then out = out.set(k, ev)
+            None then return None
+        end
+    end
+    Some(out)
 end

@@ -1,6 +1,6 @@
--- exp/http/api: Declarative typed HTTP API contracts, ApiServer dispatcher,
--- HttpApiClient, failure-injecting TestApiClient, OpenAPI 3.1 generator,
--- and compile-time + live LSP route/contract validation macros.
+-- exp/http/api: Re-export of `#http.api` macro plus [DEPRECATED] compat shims
+-- (`EndpointSpec`, `TypedEndpoint`, `ApiServer`, `HttpApiClient`, `TestApiClient`).
+-- New code should import `exp/http` directly and use `#http.api(...)`.
 
 import http = "exp/http"
 
@@ -8,6 +8,15 @@ import http = "exp/http"
 -- 1. Compile-Time Macros & Inert Endpoint Attributes
 -- ============================================================================
 
+#macro(package: "./macros", entry: "http_api", kind: "attribute", targets: ["effect"], phases: ["syntax"])
+export fn api(prefix: String)
+end
+
+#macro(package: "./macros", entry: "http_api_expand", kind: "attribute", targets: ["fn", "handler"], phases: ["semantic_transform"])
+export fn _apiExpand(spec: String)
+end
+
+-- [DEPRECATED] Legacy `#api.group` / `#api.server` macros kept during Wave 1->2 transition.
 #macro(package: "./macros", entry: "api_group", kind: "attribute", targets: ["effect", "struct"], phases: ["syntax"])
 export fn group(prefix: String)
 end
@@ -16,9 +25,8 @@ end
 export fn server(prefix: String)
 end
 
-#macro(package: "./macros", entry: "api_validate_module", kind: "validate_module", targets: ["module"], phases: ["validate"])
-export fn api_validate_module()
-end
+-- Note: module validator `validateModule` is exported by `exp/http` and propagates
+-- transitively to any module importing `exp/http/api` (preventing duplicate runs).
 
 #macro(kind: "inert", targets: ["effect_op", "field", "fn"])
 export fn get(path: String, status: Int)

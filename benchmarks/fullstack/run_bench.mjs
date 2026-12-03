@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Reproducible Node.js/V8 Physical Performance Floor Benchmark Suite:
 // Compares compiled EXP vs optimized hand-written ES2022 JS baselines across 4 full-stack workloads:
-//   1. Schema Decode + Validate + Encode (ProjectCreate & ProjectJson)
-//   2. HTTP Router Dispatch (GET /projects/{id} + POST /projects + AuthGuard)
-//   3. Durable Object RPC Envelope + IdempotencyStore Hit
+//   1. Schema Decode + Validate + Encode (`ProjectCreate` & `ProjectJson` with `#schema.length`, `#schema.range`, `Instant`)
+//   2. Static `#http.api` Generated Router (`projects.httpHandler`: `GET /projects/:id` + `POST /projects` + Auth)
+//   3. Unified `#rpc.service` Frame Encode/Decode + `MemDoStorage` `IdempotencyStore` Hit
 //   4. UI Kit Headless Dialog + Select Update Cycle (10,000 open/highlight/select transitions)
 //
 // Measures: ops/sec, median ns/op, ratio vs hand-written JS floor, V8 heap delta (bytes/op),
@@ -102,10 +102,10 @@ async function measureBundleSize(entryPath, exportName = null) {
   return { rawBytes, minBytes, gzBytes };
 }
 
-function benchmarkFn(fn, batchOps, warmupRuns = 3, measuredRuns = 9) {
+async function benchmarkFn(fn, batchOps, isAsync = false, warmupRuns = 3, measuredRuns = 9) {
   let checksum = 0;
   for (let w = 0; w < warmupRuns; w++) {
-    checksum = Number(fn(batchOps));
+    checksum = Number(isAsync ? await fn(batchOps) : fn(batchOps));
   }
 
   const nsPerOpSamples = [];
@@ -118,7 +118,7 @@ function benchmarkFn(fn, batchOps, warmupRuns = 3, measuredRuns = 9) {
     }
     const heapBefore = process.memoryUsage().heapUsed;
     const t0 = process.hrtime.bigint();
-    checksum = Number(fn(batchOps));
+    checksum = Number(isAsync ? await fn(batchOps) : fn(batchOps));
     const t1 = process.hrtime.bigint();
     const heapAfter = process.memoryUsage().heapUsed;
 
@@ -155,26 +155,29 @@ const workloads = [
     jsFn: baselines.benchSchemaBaselineJs,
     batchOps: 2000,
     expArg: (n) => BigInt(n),
+    isAsync: false,
   },
   {
     id: "W2_http_router",
-    title: "HTTP Router Dispatch (GET /projects/{id} + POST /projects + AuthGuard)",
+    title: "Static #http.api Router (projects.httpHandler: GET /projects/:id + POST /projects + Auth)",
     expFile: path.join(__dirname, "bench_http_router.exp"),
     expExport: "benchHttpRouterWorkload",
     jsExport: "benchHttpRouterBaselineJs",
     jsFn: baselines.benchHttpRouterBaselineJs,
-    batchOps: 10000,
+    batchOps: 5000,
     expArg: (n) => BigInt(n),
+    isAsync: true,
   },
   {
     id: "W3_durable",
-    title: "Durable Object RPC Envelope Wrap/Unwrap + IdempotencyStore Hit",
+    title: "Unified #rpc.service Frame Encode/Decode + MemDoStorage IdempotencyStore Hit",
     expFile: path.join(__dirname, "bench_durable.exp"),
     expExport: "benchDurableWorkload",
     jsExport: "benchDurableBaselineJs",
     jsFn: baselines.benchDurableBaselineJs,
     batchOps: 5000,
     expArg: (n) => BigInt(n),
+    isAsync: false,
   },
   {
     id: "W4_ui_kit",
@@ -185,16 +188,18 @@ const workloads = [
     jsFn: baselines.benchUiKitBaselineJs,
     batchOps: 10000,
     expArg: (n) => BigInt(n),
+    isAsync: false,
   },
   {
     id: "W4b_ui_kit_headless_env",
-    title: "UI Kit Dialog + Select Update Cycle — HeadlessBehaviorEnv (exposes focusHistory O(N^2))",
+    title: "UI Kit Dialog + Select Update Cycle — HeadlessBehaviorEnv (10,000 transitions)",
     expFile: path.join(__dirname, "bench_ui_kit.exp"),
     expExport: "benchUiKitHeadlessEnv",
     jsExport: "benchUiKitBaselineJs",
     jsFn: baselines.benchUiKitBaselineJs,
     batchOps: 10000,
     expArg: (n) => BigInt(n),
+    isAsync: false,
   },
 ];
 
@@ -213,8 +218,8 @@ for (const w of workloads) {
   const expMod = await import(pathToFileURL(mjsPath).href);
   const expFn = (n) => expMod[w.expExport](w.expArg(n));
 
-  const expStats = benchmarkFn(expFn, w.batchOps);
-  const jsStats = benchmarkFn(w.jsFn, w.batchOps);
+  const expStats = await benchmarkFn(expFn, w.batchOps, w.isAsync);
+  const jsStats = await benchmarkFn(w.jsFn, w.batchOps, w.isAsync);
 
   assert.equal(
     expStats.checksum,
@@ -302,47 +307,12 @@ const resultsMd = `# EXP Full-Stack Physical Performance Floor Benchmarks
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 ${tableRows}
 
-## Generated JS Inspection & Concrete Hotspots
+## Architecture Notes (Post-FS1–FS4 Redesign)
 
-Inspecting the emitted ES2022 JS (\`benchmarks/fullstack/dist/*.mjs\`) explains every multiplier above down to exact runtime helpers and package lines:
-
-### 1. Global String Runtime Hotspot (\`src/js_backend/runtime.odin:408,411\`)
-- Emitted runtime defines:
-  - \`$strLenChars = s => Array.from(s).length\`
-  - \`$strSlice = (s, a, b) => { const c = Array.from(s); return c.slice(...$cl(c.length, a, b)).join(""); }\`
-- **Impact across ALL 4 workloads:** Every \`s.len()\` and \`s.slice(a, b)\` allocates a full Unicode code-point array via \`Array.from(s)\` even on pure-ASCII strings. Inside character-scanning loops (\`raw.slice(i, i + 1)\`), this turns an \`O(N)\` scan into **\`O(N²)\`** with thousands of temporary arrays per call.
-- **Concrete optimization:** Add an ASCII fast-path in \`src/js_backend/runtime.odin:408-411\` (or track ASCII / UTF-16 code units vs scalar code points; e.g. \`!/[^\\x00-\\x7f]/.test(s)\` or single-pass UTF-16 surrogate check before falling back to \`Array.from\`), and emit \`s.length\` directly for \`s.len() > 0\` / \`s.len() == 0\` checks!
-
-### 2. W1 — \`exp/schema\` Decode + Validate + Encode (\`bench_schema.mjs\`)
-- **Measured:** ~${fmtNum(results[0].ratioVsJsFloor, 2)}x vs hand-written ES2022 \`JSON.parse\` + native \`RegExp\` + \`JSON.stringify\`; **${fmtInt(results[0].exp.gzBytes)} B** gzipped (${fmtInt(results[0].exp.minBytes)} B minified), **${fmtNum(results[0].compileMs, 2)} ms** cold compile.
-- **Why:**
-  1. \`packages/exp_schema/json.exp:347\` (\`parseJsonRaw\`) runs a pure-EXP byte-by-byte RFC-8259 parser allocating \`new TextEncoder().encode(s)\`, a tagged \`JsonVal\` AST (\`JObj(List<(String, JsonVal)>)\`), and a fresh \`new TextDecoder("utf-8", { fatal: true })\` per decoded string (\`src/js_backend/runtime.odin\`), rather than using native \`JSON.parse\` on \`--target=js\`.
-  2. \`packages/exp_schema/mod.exp:1272\` (\`regexMatch\`, 546 lines of emitted JS in \`bench_schema.mjs\`) interprets \`"^[a-z0-9-]{3,40}$"\` from source on every decode instead of hoisting a native JS \`RegExp\` literal on \`--target=js\`.
-  3. Macro-generated \`decodeAt\` (\`packages/exp_schema/macros/schema_codec.odin\`) allocates a closure \`() => $f88___clos(...)\` + \`tryDecode\` \`DecodeStep\` box + linear \`lookupField\` scan + \`knownKeys\`/\`aliases\` arrays per field on the happy path.
-- **Optimization upside:** Using JS-target \`JSON.parse\` + hoisted \`RegExp\` + direct inline happy-path field checks (falling back to multi-error collection only on failure) can close the gap from ~${fmtNum(results[0].ratioVsJsFloor, 1)}x down to ~1.2–2.0x AND cut gzipped size by >50% (removing the 546-line regex interpreter + JSON parser on JS target).
-
-### 3. W2 — \`exp/http\` Router Dispatch + AuthGuard (\`bench_http_router.mjs\`)
-- **Measured:** ~${fmtNum(results[1].ratioVsJsFloor, 2)}x vs hand-written ES2022 router; **${fmtInt(results[1].exp.gzBytes)} B** gzipped, **${fmtNum(results[1].compileMs, 2)} ms** cold compile!
-- **Why:**
-  1. \`packages/exp_http/mod.exp:865\` (\`splitPathSegments\`) runs inside \`matchRoute\` (\`mod.exp:924\`) for **every** candidate route in the router linear scan, calling \`$strIndexOf\`, \`split("/")\`, and \`$strLenChars(part)\` (\`Array.from\`) repeatedly per route entry.
-  2. \`matchRoute\` allocates an empty \`Map\` (\`$mN()\`) before knowing whether the route matches.
-  3. \`bearerVerifier\` calls \`$strLenChars\` and \`$strSlice(trimmed, 0, 7)\` (allocating \`Array.from\`) on the \`Authorization\` header.
-- **Optimization upside:** Pre-splitting \`req.path\` once in \`dispatchCore\`, deferring \`params\` map allocation until a param segment matches, and fixing \`$strLenChars\`/\`$strSlice\` ASCII fast-paths should bring W2 to ~1.5–2.5x of the hand-written JS floor.
-
-### 4. W3 — \`exp/durable\` RPC Envelope + IdempotencyStore Hit (\`bench_durable.mjs\`)
-- **Measured:** ~${fmtNum(results[2].ratioVsJsFloor, 2)}x vs hand-written ES2022 JS; **${fmtInt(results[2].exp.gzBytes)} B** gzipped, **${fmtNum(results[2].compileMs, 2)} ms** cold compile.
-- **Why (single dominant bottleneck!):**
-  - \`packages/exp_http/mod.exp:78-211\` (\`findJsonStringEnd\`, \`findJsonValueEnd\`, \`skipWs\`, \`jsonExtractRawField\`) scans JSON strings character-by-character using \`raw.slice(i, i + 1)\`, which calls \`$strSlice\` -> \`Array.from(raw)\` on **every single character** (\`O(N²)\`).
-  - \`packages/exp_durable/mod.exp:141\` (\`decodeIdemRecord\`) calls \`jsonExtractRawField\` **5 separate times** (for \`"k"\`, \`"st"\`, \`"r"\`, \`"c"\`, \`"e"\`), and \`unwrapRpcEnvelope\` (\`mod.exp:693\`) calls it **2 more times** (\`"ok"\`, \`"v"\`), scanning the entire string from index 0 every time.
-- **Optimization upside:** Switching \`exp/http\`'s JSON helpers to byte-slice \`Uint8Array\` indexing (like \`exp/schema/json.exp\`) or native \`JSON.parse\` on JS target, plus parsing the idempotency record in a single pass, will yield a **>100x speedup** on W3 immediately.
-
-### 5. W4 — \`exp/ui/kit/{dialog,select}\` Update Cycle (\`bench_ui_kit.mjs\`)
-- **Steady-State O(1) Host (\`W4_ui_kit\`, \`AetherBehaviorHost\` + per-cycle \`flushFrame()\`):**
-  - **${fmtInt(results[3].exp.opsPerSec)} ops/s (${fmtNum(results[3].exp.medianNsPerOp)} ns/op, ${fmtNum(results[3].exp.heapBytesPerOp)} B/op heap delta)** — executing full \`DialogController.open\` + \`SelectController.open\` (including \`PositionSolver.solvePosition\`) + 2x \`SelectionModel.moveNext\` + \`SelectController.setValue\` + \`dialog.close\` + \`flushFrame\` in **~${fmtNum(results[3].exp.medianNsPerOp / 1000, 2)} µs per full 6-step UI cycle**!
-  - Remaining delta vs the bare-object JS state machine (~${fmtNum(results[3].ratioVsJsFloor, 1)}x): per-transition \`ChangeDetails\` + \`PositionSolver\` rect/placement records, \`ControlledState.request\` closures, \`notifyAgentEvent\` lookups, and \`[...list, item]\` immutable list copies inside \`FocusHost\`/\`OverlayHost\`/\`TimerHost\`.
-- **\`HeadlessBehaviorEnv\` Regression Exposed (\`W4b_ui_kit_headless_env\`):**
-  - **${fmtInt(results[4].exp.opsPerSec)} ops/s (${fmtNum(results[4].exp.medianNsPerOp)} ns/op, ${fmtNum(results[4].exp.heapBytesPerOp)} B/op heap delta)** — **~${fmtNum(results[4].exp.medianNsPerOp / results[3].exp.medianNsPerOp, 0)}x slower** than the steady-state host!
-  - **Exact cause:** \`packages/exp_ui/targets/headless.exp:306,324,342\` appends \`env.focusHistory = env.focusHistory.push(id)\` on every focus change, which lowers to an \`O(N)\` array copy \`env.focusHistory = [...env.focusHistory, id]\` on an unboundedly growing list (\`O(N²)\` over 10,000 cycles). Likewise \`headless.exp:430,444\` (\`env.timers\`, \`env.frames\`) and \`aether.exp:419,433\` do not prune cancelled entries when the cancel closure runs (\`entry.cancelled = true\`), causing \`O(N²)\` array-spread copies if many frames/timers are scheduled and cancelled before flushing.
+- **W1 (\`exp/schema\` — FS1):** Exercises \`ProjectCreate\` & \`ProjectJson\` with \`#schema.length(1, 40)\`, \`#schema.range(1, 100)\`, \`#schema.pattern\`, \`#schema.uuidV4\`, \`#schema.secret\`, \`#schema.alias\`, and \`schema.Instant\` using FS1's JS fast-path codec (**${fmtInt(results[0].exp.opsPerSec)} ops/s**, **${fmtNum(results[0].ratioVsJsFloor, 2)}x** vs hand-written \`JSON.parse\` + \`RegExp\` + \`JSON.stringify\`, **${fmtInt(results[0].exp.gzBytes)} B** gzipped).
+- **W2 (\`#http.api\` — FS2):** Benchmarks the AOT static generated router \`projects.httpHandler\` directly (replacing legacy dynamic \`http.Router\` + \`http.AuthGuard\`), including full \`GET /projects/:id\` UUIDv4 path validation, \`POST /projects\` bearer \`Auth\` handler + \`ProjectCreate\` body validation, and \`ProjectPublic\` serialization (**${fmtInt(results[1].exp.opsPerSec)} ops/s**, **${fmtNum(results[1].ratioVsJsFloor, 2)}x** vs hand-written async ES2022 static router, **${fmtInt(results[1].exp.gzBytes)} B** gzipped).
+- **W3 (\`#rpc.service\` + \`exp/durable\` — FS3):** Benchmarks unified \`rpc.encodeRpcFrame\` / \`rpc.decodeRpcFrame\` (\`RpcFrame.Data\`) + \`durable.MemDoStorage\` + \`durable.IdempotencyStore\` lookup hit with TTL verification (**${fmtInt(results[2].exp.opsPerSec)} ops/s**, **${fmtNum(results[2].ratioVsJsFloor, 2)}x** vs hand-written ES2022 JS, **${fmtInt(results[2].exp.gzBytes)} B** gzipped).
+- **W4 & W4b (\`exp/ui/kit/{dialog,select}\`):** Benchmarks 10,000 full 6-step headless Dialog + Select open/position/highlight/commit/close cycles under both \`AetherBehaviorHost\` (**${fmtInt(results[3].exp.opsPerSec)} ops/s**, **${fmtNum(results[3].exp.medianNsPerOp)} ns/op**) and \`HeadlessBehaviorEnv\` (**${fmtInt(results[4].exp.opsPerSec)} ops/s**, **${fmtNum(results[4].exp.medianNsPerOp)} ns/op**).
 `;
 
 fs.writeFileSync(path.join(__dirname, "RESULTS.md"), resultsMd);

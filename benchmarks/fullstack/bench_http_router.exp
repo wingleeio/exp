@@ -1,52 +1,89 @@
--- bench_http_router.exp: Workload 2 — HTTP Router Dispatch (`GET /projects/{id}` + `POST /projects` + AuthGuard)
+-- bench_http_router.exp: Workload 2 — Static `#http.api` Generated Router (`projects.httpHandler`)
+-- Replaces legacy `http.Router` + `http.AuthGuard` with the AOT static route table,
+-- application-defined `Auth` handler, and typed `ProjectId` / `ProjectCreate` / `ProjectPublic` codecs!
 import http = "exp/http"
+import schema = "exp/schema"
+import shared = "../../examples/fullstack_slice/shared"
+import projects = "../../examples/fullstack_slice/api"
 
-fn buildBenchRouter() -> http.Router
-    guard = http.AuthGuard {
-        verifier: http.bearerVerifier(
-            do |tok|
-                if tok == "tok-projects-writer" then
-                    http.Principal {
-                        subject: "user-ada",
-                        roles: ["admin"],
-                        scopes: ["projects:read", "projects:write"],
-                    }
-                else
-                    fail(http.AuthError.InvalidToken("invalid token"))
-                end
-            end,
-        ),
-        requiredScopes: ["projects:write"],
-        realm: "projects",
-    }
-
-    http.Router.new()
-        .get(
-            "/projects/\{id\}",
-            do |req|
-                pid = match req.params.get("id") with
-                    Some(v) then v
-                    None then ""
-                end
-                http.jsonResponse(200, "\{\"id\":" ++ http.jsonQuote(pid) ++ ",\"ok\":true\}")
-            end,
-        )
-        .post(
-            "/projects",
-            http.guardRoute(
-                guard,
-                do |req, principal|
-                    http.jsonResponse(
-                        201,
-                        "\{\"by\":" ++ http.jsonQuote(principal.subject) ++ ",\"bytes\":" ++ show(req.body.len()) ++ "\}",
-                    )
-                end,
-            ),
-        )
+handler BenchAuth(req: http.HttpRequest): Auth
+    user = match req.header("authorization") with
+        None then fail(shared.AuthError.Unauthenticated)
+        Some(hdr) then
+            if hdr == "Bearer tok-projects-writer" then
+                shared.User { id: "user-ada", role: "admin" }
+            else
+                fail(shared.AuthError.Unauthenticated)
+            end
+    end
+    fn currentUser() => user
 end
 
-export fn benchHttpRouterWorkload(iters: Int) -> Int
-    router = buildBenchRouter()
+handler BenchProjects(sampleId: shared.ProjectId, sampleSlug: shared.ProjectSlug, ts: schema.Instant): Projects
+    fn list(_query) => []
+
+    fn get(id)
+        shared.ProjectPublic {
+            id: id,
+            name: "Edge",
+            slug: sampleSlug,
+            region: "iad",
+            autoDeploy: true,
+            maxInstances: 1,
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: Some(ts),
+        }
+    end
+
+    fn create(body)
+        if Auth.currentUser().role != "admin" then
+            fail(shared.AuthError.Forbidden("admin required"))
+        end
+        shared.ProjectPublic {
+            id: sampleId,
+            name: body.name,
+            slug: body.slug,
+            description: body.description,
+            region: body.region,
+            autoDeploy: body.autoDeploy,
+            maxInstances: body.maxInstances,
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: Some(ts),
+        }
+    end
+
+    fn update(id, _body)
+        if Auth.currentUser().role != "admin" then
+            fail(shared.AuthError.Forbidden("admin required"))
+        end
+        fail(shared.ProjectError.NotFound(id.value()))
+    end
+
+    fn delete(id)
+        if Auth.currentUser().role != "admin" then
+            fail(shared.AuthError.Forbidden("admin required"))
+        end
+        fail(shared.ProjectError.NotFound(id.value()))
+    end
+end
+
+export fn benchHttpRouterWorkload(iters: Int) -> Int ! {Async}
+    sampleId = shared.ProjectId("550e8400-e29b-41d4-a716-446655440000")
+    sampleSlug = shared.ProjectSlug("edge-app")
+    ts = schema.Instant.fromEpochMs(1_700_000_000_000)
+
+    mounted = projects.httpHandler {
+        default: do |_req, route|
+            use handle BenchProjects(sampleId, sampleSlug, ts)
+            projects.dispatchDefault(route)
+        end,
+        member: do |req, route|
+            use handle BenchAuth(req), BenchProjects(sampleId, sampleSlug, ts)
+            projects.dispatchMember(route)
+        end,
+    }
+    dispatch = mounted.handle
+
     getReq = http.makeRequest(
         http.Method.Get,
         "/projects/550e8400-e29b-41d4-a716-446655440000",
@@ -55,14 +92,14 @@ export fn benchHttpRouterWorkload(iters: Int) -> Int
     postReq = http.makeRequest(
         http.Method.Post,
         "/projects",
-        "\{\"name\":\"Edge\",\"slug\":\"edge-app\"\}",
+        "\{\"name\":\"Edge\",\"slug\":\"edge-app\",\"region\":\"iad\",\"autoDeploy\":true,\"webhookSecret\":\"whsec_bench_0001\"\}",
     ).withHeader("Authorization", "Bearer tok-projects-writer")
 
     acc = 0
     i = 0
     while i < iters do
-        r1 = router.handleRequest(getReq)
-        r2 = router.handleRequest(postReq)
+        r1 = dispatch(getReq)
+        r2 = dispatch(postReq)
         acc = acc + r1.status + r1.body.len() + r2.status + r2.body.len()
         i = i + 1
     end

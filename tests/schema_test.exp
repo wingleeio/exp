@@ -415,7 +415,11 @@ test("Schema evolution: UnknownFieldPolicy (Strip/Reject/Preserve), #schema.alia
     assert(reEncoded.contains("\"legacy_flag\":true"))
     assert(reEncoded.contains("\"extra_num\":99"))
 
-    -- Explicit extra field on FlexibleEvent populated via UnknownFieldPolicy.Preserve
+    -- Explicit extra field on FlexibleEvent: Strip leaves extra empty, Preserve populates extra!
+    evStrip = mustDecode(=> FlexibleEvent.decodeJson("\{\"kind\":\"deploy\",\"region\":\"iad\",\"v\":3\}"))
+    assertEq(evStrip.kind, "deploy")
+    assert(evStrip.extra.isEmpty())
+
     ev = mustDecode(=> FlexibleEvent.decodeJsonWith("\{\"kind\":\"deploy\",\"region\":\"iad\",\"v\":3\}", schema.preserveDecodeOptions()))
     assertEq(ev.kind, "deploy")
     assertEq(ev.extra.get("region"), Some(sjson.JsonVal.JStr("iad")))
@@ -551,17 +555,35 @@ test("#schema.model generated variants: Project, Create, Patch, Json, Public, Se
     pcDec = mustDecode(=> roundTrip(ProjectCreate.codec(), pc))
     assertEq(pcDec, pc)
 
-    -- ProjectPatch & ProjectUpdate make fields partial Option<T> = None
+    -- ProjectPatch & ProjectUpdate make required non-Option fields partial Option<T> = None
+    -- Omitted -> None, explicit null -> SchemaError.TypeMismatch, encode omits None
     patch = ProjectPatch { name: Some("Renamed Proj") }
     assertEq(patch.slug, None)
     assertEq(patch.seats, None)
+    assertEq(patch.encodeJson(), "\{\"name\":\"Renamed Proj\"\}")
     patchDec = mustDecode(=> ProjectPatch.decodeJson("\{\"name\":\"Renamed Proj\"\}"))
     assertEq(patchDec.name, Some("Renamed Proj"))
     assertEq(patchDec.slug, None)
+    nullErr = expectSchemaFail(=> ProjectPatch.decodeJson("\{\"name\":null\}"))
+    assert(nullErr.fieldErrors().contains("name"))
 
     upd = ProjectUpdate { seats: Some(42) }
     updDec = mustDecode(=> roundTrip(ProjectUpdate.codec(), upd))
     assertEq(updDec.seats, Some(42))
+
+    -- Policy 1 log JSON redacts secrets cleanly
+    logJson = proj.encodeLogJson()
+    assert(not logJson.contains("whsec_live_abc12345"))
+    assert(logJson.contains("[REDACTED]"))
+
+    -- Checked .parse constructors on distinct types + Instant + Patch helpers
+    parsedId = mustDecode(=> ProjectId.parse("550e8400-e29b-41d4-a716-446655440000"))
+    assertEq(parsedId, pid)
+    parsedTs = mustDecode(=> schema.Instant.parse("2026-12-03T10:11:12Z"))
+    assertEq(parsedTs.toIsoString(), "2026-12-03T10:11:12Z")
+    assert(schema.Patch.Unchanged.isUnchanged())
+    assertEq(schema.Patch.Clear.apply(Some("old")), None)
+    assertEq(schema.Patch.Set("new").apply(Some("old")), Some("new"))
 
     -- ProjectInsert omits generated id/createdAt
     ins = ProjectInsert { name: "Inserted", slug: "inserted-1", seats: 3 }

@@ -1,0 +1,14 @@
+-- feature: p2.eff.handlers
+-- expect-error: E0078
+-- expect-error: duplicate/conflicting HTTP route
+
+import http = "exp/http"
+
+#http.api("/items")
+export effect DupItems
+    #http.get("/:id")
+    byId(id: String) -> String ! {Async}
+
+    #http.get("/:slug")
+    bySlug(slug: String) -> String ! {Async}
+end

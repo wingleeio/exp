@@ -1,0 +1,19 @@
+-- feature: p2.eff.handlers
+-- expect-error: E0078
+-- expect-error: has no #schema.httpStatus(code)
+
+import http = "exp/http"
+import schema = "exp/schema"
+
+#derive(schema.Codec)
+export enum UnmappedErr
+    #schema.httpStatus(404)
+    Missing(id: String)
+    ForgotStatus(detail: String)
+end
+
+#http.api("/items")
+export effect MissingStatusItems
+    #http.get("/:id")
+    getItem(id: String) -> String ! {Async, Fail<UnmappedErr>}
+end

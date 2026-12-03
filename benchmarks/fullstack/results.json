@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-03T13:24:14.343Z",
+  "timestamp": "2026-12-03T19:07:39.208Z",
   "runtime": "Node.js v24.22.1",
   "platform": "linux/x64",
   "esbuildMinified": true,
@@ -9,136 +9,136 @@
       "id": "W1_schema",
       "title": "Schema Decode + Validate + Encode (ProjectCreate & ProjectJson)",
       "batchOps": 2000,
-      "checksum": 338000,
-      "compileMs": 1138.46,
+      "checksum": 506000,
+      "compileMs": 968.31,
       "exp": {
-        "opsPerSec": 149372,
-        "medianNsPerOp": 6694.7,
-        "minNsPerOp": 6633,
-        "heapDeltaBytes": 1035944,
-        "heapBytesPerOp": 518,
-        "rawBytes": 82328,
-        "minBytes": 26766,
-        "gzBytes": 9045
+        "opsPerSec": 309562,
+        "medianNsPerOp": 3230.4,
+        "minNsPerOp": 2684.8,
+        "heapDeltaBytes": 337104,
+        "heapBytesPerOp": 168.6,
+        "rawBytes": 76291,
+        "minBytes": 26433,
+        "gzBytes": 9261
       },
       "jsBaseline": {
-        "opsPerSec": 1013754,
-        "medianNsPerOp": 986.4,
-        "minNsPerOp": 922.6,
-        "heapDeltaBytes": 520592,
-        "heapBytesPerOp": 260.3,
-        "minBytes": 1938,
-        "gzBytes": 709
+        "opsPerSec": 727230,
+        "medianNsPerOp": 1375.1,
+        "minNsPerOp": 1172.7,
+        "heapDeltaBytes": 65216,
+        "heapBytesPerOp": 32.6,
+        "minBytes": 2882,
+        "gzBytes": 971
       },
-      "ratioVsJsFloor": 6.79
+      "ratioVsJsFloor": 2.35
     },
     {
       "id": "W2_http_router",
-      "title": "HTTP Router Dispatch (GET /projects/{id} + POST /projects + AuthGuard)",
-      "batchOps": 10000,
-      "checksum": 4840000,
-      "compileMs": 18.55,
+      "title": "Static #http.api Router (projects.httpHandler: GET /projects/:id + POST /projects + Auth)",
+      "batchOps": 5000,
+      "checksum": 4165000,
+      "compileMs": 1216.37,
       "exp": {
-        "opsPerSec": 1002135,
-        "medianNsPerOp": 997.9,
-        "minNsPerOp": 880.6,
-        "heapDeltaBytes": 90896,
-        "heapBytesPerOp": 9.1,
-        "rawBytes": 25962,
-        "minBytes": 11121,
-        "gzBytes": 4393
+        "opsPerSec": 264613,
+        "medianNsPerOp": 3779.1,
+        "minNsPerOp": 3488.2,
+        "heapDeltaBytes": 714808,
+        "heapBytesPerOp": 143,
+        "rawBytes": 103763,
+        "minBytes": 38694,
+        "gzBytes": 12949
       },
       "jsBaseline": {
-        "opsPerSec": 1889672,
-        "medianNsPerOp": 529.2,
-        "minNsPerOp": 394.9,
-        "heapDeltaBytes": 1260760,
-        "heapBytesPerOp": 126.1,
-        "minBytes": 1585,
-        "gzBytes": 814
+        "opsPerSec": 724162,
+        "medianNsPerOp": 1380.9,
+        "minNsPerOp": 1264.7,
+        "heapDeltaBytes": 1393544,
+        "heapBytesPerOp": 278.7,
+        "minBytes": 2765,
+        "gzBytes": 1185
       },
-      "ratioVsJsFloor": 1.89
+      "ratioVsJsFloor": 2.74
     },
     {
       "id": "W3_durable",
-      "title": "Durable Object RPC Envelope Wrap/Unwrap + IdempotencyStore Hit",
+      "title": "Unified #rpc.service Frame Encode/Decode + MemDoStorage IdempotencyStore Hit",
       "batchOps": 5000,
       "checksum": 670000,
-      "compileMs": 39.13,
+      "compileMs": 1703.69,
       "exp": {
-        "opsPerSec": 347157,
-        "medianNsPerOp": 2880.5,
-        "minNsPerOp": 2630.2,
-        "heapDeltaBytes": 792904,
-        "heapBytesPerOp": 158.6,
-        "rawBytes": 41661,
-        "minBytes": 14284,
-        "gzBytes": 5571
+        "opsPerSec": 386980,
+        "medianNsPerOp": 2584.1,
+        "minNsPerOp": 2309.2,
+        "heapDeltaBytes": 821176,
+        "heapBytesPerOp": 164.2,
+        "rawBytes": 37312,
+        "minBytes": 12933,
+        "gzBytes": 5089
       },
       "jsBaseline": {
-        "opsPerSec": 950499,
-        "medianNsPerOp": 1052.1,
-        "minNsPerOp": 1023.7,
-        "heapDeltaBytes": 1901168,
-        "heapBytesPerOp": 380.2,
-        "minBytes": 489,
-        "gzBytes": 366
+        "opsPerSec": 1125892,
+        "medianNsPerOp": 888.2,
+        "minNsPerOp": 874.1,
+        "heapDeltaBytes": 1918224,
+        "heapBytesPerOp": 383.6,
+        "minBytes": 492,
+        "gzBytes": 363
       },
-      "ratioVsJsFloor": 2.74
+      "ratioVsJsFloor": 2.91
     },
     {
       "id": "W4_ui_kit",
       "title": "UI Kit Dialog + Select Update Cycle — Steady-State O(1) Host (10,000 transitions)",
       "batchOps": 10000,
       "checksum": 40000,
-      "compileMs": 1671.94,
+      "compileMs": 923.66,
       "exp": {
-        "opsPerSec": 744270,
-        "medianNsPerOp": 1343.6,
-        "minNsPerOp": 980.4,
-        "heapDeltaBytes": 585920,
-        "heapBytesPerOp": 58.6,
+        "opsPerSec": 798788,
+        "medianNsPerOp": 1251.9,
+        "minNsPerOp": 904.4,
+        "heapDeltaBytes": 650752,
+        "heapBytesPerOp": 65.1,
         "rawBytes": 86253,
         "minBytes": 30091,
         "gzBytes": 10570
       },
       "jsBaseline": {
-        "opsPerSec": 83698118,
-        "medianNsPerOp": 11.9,
-        "minNsPerOp": 5.2,
+        "opsPerSec": 53493099,
+        "medianNsPerOp": 18.7,
+        "minNsPerOp": 9.9,
         "heapDeltaBytes": 480504,
         "heapBytesPerOp": 48.1,
         "minBytes": 833,
         "gzBytes": 391
       },
-      "ratioVsJsFloor": 112.46
+      "ratioVsJsFloor": 66.97
     },
     {
       "id": "W4b_ui_kit_headless_env",
-      "title": "UI Kit Dialog + Select Update Cycle — HeadlessBehaviorEnv (exposes focusHistory O(N^2))",
+      "title": "UI Kit Dialog + Select Update Cycle — HeadlessBehaviorEnv (10,000 transitions)",
       "batchOps": 10000,
       "checksum": 40000,
-      "compileMs": 1682.12,
+      "compileMs": 954.61,
       "exp": {
-        "opsPerSec": 645079,
-        "medianNsPerOp": 1550.2,
-        "minNsPerOp": 1498.1,
-        "heapDeltaBytes": 497632,
-        "heapBytesPerOp": 49.8,
+        "opsPerSec": 714925,
+        "medianNsPerOp": 1398.7,
+        "minNsPerOp": 1271.2,
+        "heapDeltaBytes": 478312,
+        "heapBytesPerOp": 47.8,
         "rawBytes": 86253,
         "minBytes": 29518,
         "gzBytes": 10378
       },
       "jsBaseline": {
-        "opsPerSec": 193772163,
-        "medianNsPerOp": 5.2,
-        "minNsPerOp": 5.1,
+        "opsPerSec": 221263414,
+        "medianNsPerOp": 4.5,
+        "minNsPerOp": 4.4,
         "heapDeltaBytes": 480312,
         "heapBytesPerOp": 48,
         "minBytes": 833,
         "gzBytes": 391
       },
-      "ratioVsJsFloor": 300.39
+      "ratioVsJsFloor": 309.49
     }
   ]
 }

@@ -1,0 +1,14 @@
+-- feature: p2.eff.handlers
+-- expect-error: E0040
+
+import http = "exp/http"
+
+#http.api("/items")
+export effect KeyedItemsApi
+    #http.post("/", status: 201, idempotency: "required")
+    create(body: String) -> String ! {Async}
+end
+
+export fn callWithoutKey() -> String ! {KeyedItemsApiHttp, Async, Fail<http.RemoteError>}
+    KeyedItemsApiHttp.create("hello")
+end

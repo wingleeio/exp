@@ -1,7 +1,7 @@
--- ui_app.exp: Portable Full-Stack EXP UI Application (Form + Field + Label + Input +
--- Dialog + Select + Button + Toggle + Overlays + Toast + Agent Bridge).
--- Declarative mixed-entry API: ZERO `do |s| use handle s`, ZERO `Ui.emitText`, ZERO `Some(onClick)`.
--- ZERO `web_dom` or browser imports; ordinary `for`/`if`/`match` control flow.
+-- ui_app.exp: Portable Full-Stack EXP UI Application integrated with `#http.api` (`ProjectsHttp`)
+-- and schema-typed `form.Root { schema: shared.ProjectCreate, ... }`!
+-- Declarative mixed-entry API: ZERO manual JSON builders, ZERO `TestApiClientProjectsHandler`,
+-- ZERO `web_dom` imports. Preserves strict `[REDACTED]` handling for `webhookSecret`!
 -- Compiles cleanly to BOTH Web JS (`--target=js`) AND Native C99 Aether (`--target=c --cfg ui=aether`).
 
 import ui = "exp/ui"
@@ -19,12 +19,13 @@ import toggle = "exp/ui/kit/toggle"
 import overlays = "exp/ui/kit/overlays"
 import toast = "exp/ui/kit/toast"
 import ag = "exp/ui/agent"
+import http = "exp/http"
 import schema = "exp/schema"
 import shared = "./shared"
-import apiContract = "./api"
+import projects = "./api"
 
 -- ============================================================================
--- 1. Region Options & Shared Schema-to-Form Validation Bridge
+-- 1. Region Options & Host Helpers
 -- ============================================================================
 
 export fn regionOptions() -> List<select.SelectOption>
@@ -34,30 +35,6 @@ export fn regionOptions() -> List<select.SelectOption>
         select.option("sin", "Asia Pacific (sin)", false),
         select.option("syd", "Australia (syd - Maintenance)", true),
     ]
-end
-
-export fn buildCreatePayloadJson(
-    vals: Map<String, String>,
-    region: String,
-    autoDeploy: Bool,
-) -> String
-    name = match vals.get("name") with
-        Some(v) then v
-        None then ""
-    end
-    slug = match vals.get("slug") with
-        Some(v) then v
-        None then ""
-    end
-    secret = match vals.get("webhookSecret") with
-        Some(v) then v
-        None then ""
-    end
-    "\{\"name\":" ++ schema.encodeStr(name) ++
-        ",\"slug\":" ++ schema.encodeStr(slug) ++
-        ",\"region\":" ++ schema.encodeStr(region) ++
-        ",\"autoDeploy\":" ++ (if autoDeploy then "true" else "false" end) ++
-        ",\"webhookSecret\":" ++ schema.encodeStr(secret) ++ "\}"
 end
 
 fn resolveDialogWithHosts(
@@ -89,32 +66,46 @@ fn announceToastError(store: toast.ToastStore, title: String, desc: String) -> S
 end
 
 -- ============================================================================
--- 2. Application State & Controllers
+-- 2. Application State & Typed `ProjectsHttp` Actions
 -- ============================================================================
 
 export struct ProjectConsoleState
     projects: ui.Signal<List<shared.ProjectPublic>>
     lastError: ui.Signal<Option<String>>
+    pendingCreate: Ref<Option<shared.ProjectCreate>>
+    refreshRequested: Ref<Bool>
+    createSeq: Ref<Int>
     dialogCtrl: dialog.DialogController<String, shared.ProjectPublic>
     formCtrl: form.FormController
     regionCtrl: select.SelectController
     autoDeployCtrl: toggle.ToggleController
     overlayMgr: overlays.OverlayManager
-    apiHandler: Handler<ProjectsApi>
 end
 
-export fn createProjectConsole(
-    apiHandler: Handler<ProjectsApi>,
-    overlayMgr: overlays.OverlayManager,
-) -> ProjectConsoleState
+export fn createProjectConsole(overlayMgr: overlays.OverlayManager) -> ProjectConsoleState
     projectsSig: ui.Signal<List<shared.ProjectPublic>> = ui.signal([])
     lastErrSig: ui.Signal<Option<String>> = ui.signal(None)
+    pendingCreate: Ref<Option<shared.ProjectCreate>> = Ref.new(None)
+    refreshRequested = Ref.new(false)
 
     dlgCtrl: dialog.DialogController<String, shared.ProjectPublic> = dialog.dialogController {
         id: "create-project-dlg",
         modal: true,
         dismissible: true,
         label: "Create Project",
+    }
+
+    fCtrl = form.formController {
+        id: "create-project-form",
+        label: "Create Project Form",
+        initialValues: [
+            "name": "",
+            "slug": "",
+            "region": "iad",
+            "autoDeploy": "true",
+            "maxInstances": "1",
+            "webhookSecret": "",
+        ],
     }
 
     regCtrl = select.selectController {
@@ -124,99 +115,108 @@ export fn createProjectConsole(
         defaultValue: ["iad"],
         placeholder: "Choose deployment region",
         label: "Region",
+        onValueChange: do |vals, _|
+            match vals.get(0) with
+                Some(r) then fCtrl.setField("region", r)
+                None then ()
+            end
+        end,
     }
 
     autoCtrl = toggle.toggleController {
         id: "project-autodeploy",
         defaultPressed: true,
         label: "Auto-deploy on push",
-    }
-
-    currentRegion = do
-        match regCtrl.firstValue() with
-            Some(r) then r
-            None then "iad"
-        end
-    end
-
-    fCtrl = form.formController {
-        id: "create-project-form",
-        label: "Create Project Form",
-        initialValues: [
-            "name": "",
-            "slug": "",
-            "webhookSecret": "",
-        ],
-        -- Bind form validation directly to shared.ProjectCreate.decodeJson + SchemaError.fieldErrors()!
-        validate: do |vals: Map<String, String>|
-            raw = buildCreatePayloadJson(vals, currentRegion(), autoCtrl.isPressed())
-            match schema.tryDecode(=> shared.ProjectCreate.decodeJson(raw)) with
-                schema.DecodeStep.OkVal(_) then [:]
-                schema.DecodeStep.ErrVal(err) then err.fieldErrors()
-            end
-        end,
-        onSubmit: do |vals: Map<String, String>, f: form.FormController|
-            raw = buildCreatePayloadJson(vals, currentRegion(), autoCtrl.isPressed())
-            decoded = match schema.tryDecode(=> shared.ProjectCreate.decodeJson(raw)) with
-                schema.DecodeStep.OkVal(v) then Some(v)
-                schema.DecodeStep.ErrVal(err) then
-                    f.setErrors(err.fieldErrors())
-                    None
-            end
-            match decoded with
-                None then ()
-                Some(createReq) then
-                    use handle apiHandler
-                    handle
-                        created = ProjectsApi.create(createReq)
-                        projectsSig.setForce(projectsSig.peek().push(created))
-                        lastErrSig.set(None)
-                        f.reset()
-                        _ = resolveDialogWithHosts(dlgCtrl, created)
-                        _ = announceToastSuccess(
-                            overlayMgr.toasts,
-                            "Project created",
-                            created.name ++ " (" ++ created.slug.value() ++ ")",
-                        )
-                    with
-                        fail(shared.ProjectError.NotFound(id)) =>
-                            msg = "Project '" ++ id ++ "' was not found"
-                            f.setFieldError("name", msg)
-                            lastErrSig.set(Some(msg))
-                        fail(shared.ProjectError.SlugTaken(slugStr)) =>
-                            msg = "Slug '" ++ slugStr ++ "' is already taken"
-                            f.setFieldError("slug", msg)
-                            lastErrSig.set(Some(msg))
-                        fail(shared.ProjectError.QuotaExceeded(limit)) =>
-                            msg = "Project quota exceeded (max " ++ show(limit) ++ ")"
-                            f.setFieldError("name", msg)
-                            lastErrSig.set(Some(msg))
-                            _ = announceToastError(overlayMgr.toasts, "Quota exceeded", msg)
-                    end
-            end
+        onPressedChange: do |pressed, _|
+            fCtrl.setField("autoDeploy", if pressed then "true" else "false" end)
         end,
     }
 
     ProjectConsoleState {
         projects: projectsSig,
         lastError: lastErrSig,
+        pendingCreate: pendingCreate,
+        refreshRequested: refreshRequested,
+        createSeq: Ref.new(0),
         dialogCtrl: dlgCtrl,
         formCtrl: fCtrl,
         regionCtrl: regCtrl,
         autoDeployCtrl: autoCtrl,
         overlayMgr: overlayMgr,
-        apiHandler: apiHandler,
     }
 end
 
-export fn ProjectConsoleState.refreshProjects(self)
-    use handle self.apiHandler
-    listed = ProjectsApi.list()
-    self.projects.setForce(listed.items)
+export fn ProjectConsoleState.queueCreate(self, req: shared.ProjectCreate)
+    self.pendingCreate.set(Some(req))
+end
+
+export fn ProjectConsoleState.submitPending(self) -> Option<shared.ProjectPublic> ! {ProjectsHttp, Async}
+    match self.pendingCreate.get() with
+        None then None
+        Some(createReq) then
+            self.pendingCreate.set(None)
+            seq = self.createSeq.get() + 1
+            self.createSeq.set(seq)
+            key = http.IdempotencyKey("ui-create-" ++ show(seq))
+            handle
+                created = ProjectsHttp.create(createReq, key)
+                self.projects.setForce(self.projects.peek().push(created))
+                self.lastError.set(None)
+                self.formCtrl.reset()
+                _ = resolveDialogWithHosts(self.dialogCtrl, created)
+                _ = announceToastSuccess(
+                    self.overlayMgr.toasts,
+                    "Project created",
+                    created.name ++ " (" ++ created.slug.value() ++ ")",
+                )
+                Some(created)
+            with
+                fail(shared.ProjectError.NotFound(id)) =>
+                    msg = shared.projectErrorMessage(shared.ProjectError.NotFound(id))
+                    self.formCtrl.setFieldError("name", msg)
+                    self.lastError.set(Some(msg))
+                    None
+                fail(shared.ProjectError.SlugTaken(slugStr)) =>
+                    msg = shared.projectErrorMessage(shared.ProjectError.SlugTaken(slugStr))
+                    self.formCtrl.setFieldError("slug", msg)
+                    self.lastError.set(Some(msg))
+                    None
+                fail(shared.ProjectError.VersionConflict(exp, act)) =>
+                    msg = shared.projectErrorMessage(shared.ProjectError.VersionConflict(exp, act))
+                    self.formCtrl.setFieldError("name", msg)
+                    self.lastError.set(Some(msg))
+                    None
+                fail(shared.ProjectError.QuotaExceeded(limit)) =>
+                    msg = shared.projectErrorMessage(shared.ProjectError.QuotaExceeded(limit))
+                    self.formCtrl.setFieldError("name", msg)
+                    self.lastError.set(Some(msg))
+                    _ = announceToastError(self.overlayMgr.toasts, "Quota exceeded", msg)
+                    None
+                fail(shared.AuthError.Unauthenticated) =>
+                    self.lastError.set(Some("Authentication required"))
+                    None
+                fail(shared.AuthError.Forbidden(reason)) =>
+                    self.lastError.set(Some("Forbidden: " ++ reason))
+                    None
+                fail(_) =>
+                    self.lastError.set(Some("Network error while creating project"))
+                    None
+            end
+    end
+end
+
+export fn ProjectConsoleState.refreshProjects(self) -> Unit ! {ProjectsHttp, Async}
+    self.refreshRequested.set(false)
+    handle
+        listed = ProjectsHttp.list(shared.ProjectQuery {})
+        self.projects.setForce(listed)
+    with
+        fail(_) => self.lastError.set(Some("Failed to refresh projects"))
+    end
 end
 
 -- ============================================================================
--- 3. CreateProjectDialog & Full Workspace View (Declarative Mixed-Entry, Zero web_dom)
+-- 3. CreateProjectDialog & Workspace View (Schema-Typed `form.Root`, Zero `web_dom`)
 -- ============================================================================
 
 #ui.component
@@ -228,9 +228,11 @@ export fn CreateProjectDialog(state: ProjectConsoleState) ! {Ui}
         dialog.Content {
             dialog.Title { "Create Project" },
             dialog.Description { "Configure project metadata, region, and webhook secret." },
-            form.RawRoot {
+            form.Root {
                 controller: Some(state.formCtrl),
+                schema: shared.ProjectCreate,
                 ariaLabel: "Create Project Form",
+                onSubmit: req => state.queueCreate(req),
                 field.Root {
                     id: "fld-name",
                     name: "name",
@@ -306,7 +308,7 @@ export fn ProjectWorkspaceApp(state: ProjectConsoleState) ! {Ui}
             ariaLabel: "Projects Workspace",
             button.Root {
                 id: "btn-refresh-projects",
-                onClick: => state.refreshProjects(),
+                onClick: => state.refreshRequested.set(true),
                 "Refresh Projects",
             },
             CreateProjectDialog(state),
@@ -330,7 +332,6 @@ export fn ProjectWorkspaceApp(state: ProjectConsoleState) ! {Ui}
     }
 end
 
--- Agent Bridge helper for semantic inspection & scripted automation
 export fn createAppAgentBridge() -> ag.AgentBridge
     ag.createAgentBridge(ag.allowAllPolicy())
 end

@@ -1,37 +1,1537 @@
--- exp/rpc: Typed unary & server-streaming RPC with explicit idempotency enforcement,
--- JSON-RPC / NDJSON wire framing, Async.signal() cancellation, and fault-injecting
--- InProcessRpcTransport.
---
--- Distributed-systems invariants:
---   1. TransportError (Unreachable, Timeout, Reset, Evicted, Overloaded, UnknownOutcome,
---      DecodeError) is strictly separated from typed DomainErr outcomes and server Defects.
---   2. Every procedure declares RpcIdempotency (Idempotent | NonIdempotent).
---      callWithRetry REFUSES to auto-retry NonIdempotent calls unless an explicit
---      IdempotencyKey is provided.
---   3. Streaming cancellation binds to Async.signal() + Async.onCancel, emitting explicit
---      WireFrame.Cancel(callId) and closing the output Channel deterministically.
+-- exp/rpc: Idiomatic declarative RPC services (`#rpc.service`), mixed-entry `rpc.serve`,
+-- interchangeable transports (in-process, HTTP, WebSocket, Cloudflare DO stub, custom),
+-- live bounded-buffer + structured-cancellation streaming (`#rpc.stream` + affine `rpc.Stream<t>`),
+-- crisp `RemoteError` separation, and deterministic fault injection.
 
 import http = "exp/http"
+import schema = "exp/schema"
 
 -- ============================================================================
--- 1. Shared Distributed Types & Idempotency Classification
+-- 1. Compile-Time Macros & Inert Service Attributes
 -- ============================================================================
 
-export type TransportError = http.TransportError
+#macro(package: "./macros", entry: "rpc_service", kind: "attribute", targets: ["effect"], phases: ["syntax"])
+export fn service(name: String)
+end
+
+#macro(package: "./macros", entry: "rpc_resolve_err_catch", kind: "attribute", targets: ["fn"], phases: ["semantic"])
+export fn __resolve_err_catch(typeName: String, shortName: String)
+end
+
+#macro(package: "./macros", entry: "rpc_validate_module", kind: "validate_module", targets: ["module"], phases: ["validate"])
+export fn rpc_validate_module()
+end
+
+#macro(kind: "inert", targets: ["effect_op"])
+export fn unary()
+end
+
+#macro(kind: "inert", targets: ["effect_op"])
+export fn stream()
+end
+
+#macro(kind: "inert", targets: ["effect_op"])
+export fn idempotent()
+end
+
+#macro(kind: "inert", targets: ["effect_op"])
+export fn nonIdempotent()
+end
+
+-- ============================================================================
+-- 2. Shared Distributed Types & Crisp `RemoteError`
+-- ============================================================================
+
 export type IdempotencyKey = http.IdempotencyKey
-export type RetryPolicy = http.RetryPolicy
-export type WireDecodeError = http.WireDecodeError
-export type JsonCodec<t> = http.JsonCodec<t>
+
+export fn idempotencyKey(raw: String) -> http.IdempotencyKey
+    http.IdempotencyKey(raw)
+end
 
 export enum RpcIdempotency
     Idempotent
     NonIdempotent
 end
 
+-- Strictly separated from typed domain errors (`Fail<DomainErr>`).
+-- Transport, framing, timeout, cancellation, and protocol errors NEVER
+-- impersonate domain errors.
+export enum RemoteError
+    Network(detail: String)
+    Timeout(timeoutMs: Int)
+    InvalidResponse(detail: String)
+    ProtocolIncompatible(detail: String)
+    ServerError(detail: String)
+    UnknownOutcome(detail: String)
+    Cancelled(reason: String)
+    StreamClosed(reason: String)
+end
+
+export struct RetryConfig
+    attempts: Int = 1
+    backoff: Int = 50.ms()
+    maxBackoff: Int = 2000.ms()
+    retryUnknownOutcomeWithKey: Bool = true
+end
+
+export fn defaultRetryConfig() -> RetryConfig
+    RetryConfig {
+        attempts: 3,
+        backoff: 50.ms(),
+        maxBackoff: 2000.ms(),
+        retryUnknownOutcomeWithKey: true,
+    }
+end
+
+export fn noRetryConfig() -> RetryConfig
+    RetryConfig {
+        attempts: 1,
+        backoff: 0.ms(),
+        maxBackoff: 0.ms(),
+        retryUnknownOutcomeWithKey: false,
+    }
+end
+
+export fn isRetryableRemoteError(err: RemoteError, allowUnknownOutcome: Bool) -> Bool
+    match err with
+        RemoteError.Network(_) then true
+        RemoteError.Timeout(_) then true
+        RemoteError.ServerError(_) then true
+        RemoteError.UnknownOutcome(_) then allowUnknownOutcome
+        RemoteError.InvalidResponse(_) then false
+        RemoteError.ProtocolIncompatible(_) then false
+        RemoteError.Cancelled(_) then false
+        RemoteError.StreamClosed(_) then false
+    end
+end
+
+export fn retryDelayForAttempt(cfg: RetryConfig, attempt: Int) -> Int
+    if cfg.backoff <= 0 then
+        return 0
+    end
+    delay = cfg.backoff
+    i = 1
+    while i < attempt do
+        delay = delay * 2
+        if cfg.maxBackoff > 0 and delay > cfg.maxBackoff then
+            delay = cfg.maxBackoff
+            break
+        end
+        i = i + 1
+    end
+    delay
+end
+
+-- ============================================================================
+-- 3. Wire Requests & Single-Pass `RpcFrame` Framing
+-- ============================================================================
+
+export struct RpcRequest
+    service: String
+    method: String
+    payloadJson: String
+    callId: String = ""
+    idempotencyKey: Option<http.IdempotencyKey> = None
+    headers: Map<String, String> = [:]
+    timeoutMs: Int = 5000
+end
+
+export enum RpcFrame
+    Data(payloadJson: String)
+    DomainErr(errorType: String, errorJson: String)
+    ProtocolErr(code: String, message: String)
+    End
+end
+
+export fn encodeStringMapJson(m: Map<String, String>) -> String
+    parts: List<String> = []
+    for (k, v) in m.entries() do
+        parts = parts.push(http.jsonQuote(k) ++ ":" ++ http.jsonQuote(v))
+    end
+    "\{" ++ parts.join(",") ++ "\}"
+end
+
+export fn decodeStringMapJson(raw: String) -> Map<String, String>
+    trimmed = raw.trim()
+    if trimmed.len() < 2 or trimmed.slice(0, 1) != "\{" then
+        return [:]
+    end
+    step = schema.tryDecode(do
+        jv = schema.parseJson(trimmed)
+        schema.expectObj(jv, "")
+    end)
+    out: Map<String, String> = [:]
+    match step with
+        schema.DecodeStep.OkVal(entries) then
+            for (k, v) in entries do
+                match schema.asStr(v) with
+                    Some(s) then out = out.set(k, s)
+                    None then ()
+                end
+            end
+        schema.DecodeStep.ErrVal(_) then ()
+    end
+    out
+end
+
+export fn encodeRpcFrame(frame: RpcFrame) -> String
+    match frame with
+        RpcFrame.Data(payloadJson) then
+            "\{\"k\":\"d\",\"p\":" ++ payloadJson ++ "\}"
+        RpcFrame.DomainErr(errType, errJson) then
+            "\{\"k\":\"e\",\"t\":" ++ http.jsonQuote(errType) ++ ",\"e\":" ++ errJson ++ "\}"
+        RpcFrame.ProtocolErr(code, message) then
+            "\{\"k\":\"p\",\"c\":" ++ http.jsonQuote(code) ++ ",\"m\":" ++ http.jsonQuote(message) ++ "\}"
+        RpcFrame.End then
+            "\{\"k\":\"x\"\}"
+    end
+end
+
+fn decodeJsonStrSpan(raw: String, isAscii: Bool, bs: Bytes, startIdx: Int, endIdx: Int) -> Option<String>
+    if endIdx - startIdx < 2 then
+        return None
+    end
+    if bs.get(startIdx).unwrapOr(-1) != 34 or bs.get(endIdx - 1).unwrapOr(-1) != 34 then
+        return None
+    end
+    if endIdx - startIdx == 2 then
+        return Some("")
+    end
+    inner = if isAscii then
+        raw.slice(startIdx + 1, endIdx - 1)
+    else
+        String.fromBytes(bs.slice(startIdx + 1, endIdx - 1))
+    end
+    Some(http.jsonUnescape(inner))
+end
+
+export fn decodeRpcFrame(raw: String) -> RpcFrame ! {Fail<RemoteError>}
+    bs = raw.toBytes()
+    n = bs.len()
+    isAscii = n == raw.lenChars()
+    i = http.jsonSkipWsBytes(bs, n, 0)
+    if i >= n or bs.get(i).unwrapOr(-1) != 123 then
+        fail(RemoteError.InvalidResponse("RPC frame must be a JSON object"))
+    end
+    i = http.jsonSkipWsBytes(bs, n, i + 1)
+    kind = ""
+    hasKind = false
+    pRaw = ""
+    hasP = false
+    tVal = ""
+    hasT = false
+    eRaw = ""
+    hasE = false
+    cVal = ""
+    hasC = false
+    mVal = ""
+    hasM = false
+
+    while i < n do
+        b = bs.get(i).unwrapOr(-1)
+        if b == 125 then
+            break
+        end
+        if b == 44 then
+            i = http.jsonSkipWsBytes(bs, n, i + 1)
+            continue
+        end
+        if b != 34 then
+            fail(RemoteError.InvalidResponse("invalid key in RPC frame"))
+        end
+        endKey = http.jsonFindStringEndBytes(bs, n, i)
+        if endKey < 0 then
+            fail(RemoteError.InvalidResponse("unterminated key string in RPC frame"))
+        end
+        kStart = i + 1
+        kLen = endKey - kStart
+        colonPos = http.jsonSkipWsBytes(bs, n, endKey + 1)
+        if colonPos >= n or bs.get(colonPos).unwrapOr(-1) != 58 then
+            fail(RemoteError.InvalidResponse("missing ':' in RPC frame"))
+        end
+        valStart = http.jsonSkipWsBytes(bs, n, colonPos + 1)
+        valEnd = http.jsonFindValueEndBytes(bs, n, valStart)
+        if valEnd < 0 then
+            fail(RemoteError.InvalidResponse("invalid value in RPC frame"))
+        end
+        if kLen == 1 then
+            k0 = bs.get(kStart).unwrapOr(-1)
+            if k0 == 107 then
+                match decodeJsonStrSpan(raw, isAscii, bs, valStart, valEnd) with
+                    Some(v) then
+                        kind = v
+                        hasKind = true
+                    None then fail(RemoteError.InvalidResponse("frame field 'k' must be String"))
+                end
+            else if k0 == 112 then
+                pRaw = if isAscii then raw.slice(valStart, valEnd) else String.fromBytes(bs.slice(valStart, valEnd)) end
+                hasP = true
+            else if k0 == 116 then
+                match decodeJsonStrSpan(raw, isAscii, bs, valStart, valEnd) with
+                    Some(v) then
+                        tVal = v
+                        hasT = true
+                    None then fail(RemoteError.InvalidResponse("frame field 't' must be String"))
+                end
+            else if k0 == 101 then
+                eRaw = if isAscii then raw.slice(valStart, valEnd) else String.fromBytes(bs.slice(valStart, valEnd)) end
+                hasE = true
+            else if k0 == 99 then
+                match decodeJsonStrSpan(raw, isAscii, bs, valStart, valEnd) with
+                    Some(v) then
+                        cVal = v
+                        hasC = true
+                    None then fail(RemoteError.InvalidResponse("frame field 'c' must be String"))
+                end
+            else if k0 == 109 then
+                match decodeJsonStrSpan(raw, isAscii, bs, valStart, valEnd) with
+                    Some(v) then
+                        mVal = v
+                        hasM = true
+                    None then fail(RemoteError.InvalidResponse("frame field 'm' must be String"))
+                end
+            end
+        end
+        i = http.jsonSkipWsBytes(bs, n, valEnd)
+    end
+
+    if not hasKind then
+        fail(RemoteError.InvalidResponse("RPC frame missing kind field 'k'"))
+    end
+    if kind == "d" then
+        if not hasP then
+            fail(RemoteError.InvalidResponse("RPC data frame missing payload 'p'"))
+        end
+        RpcFrame.Data(pRaw)
+    else if kind == "e" then
+        if not hasT or not hasE then
+            fail(RemoteError.InvalidResponse("RPC domain error frame missing 't' or 'e'"))
+        end
+        RpcFrame.DomainErr(tVal, eRaw)
+    else if kind == "p" then
+        code = if hasC then cVal else "server_error" end
+        msg = if hasM then mVal else "remote protocol error" end
+        RpcFrame.ProtocolErr(code, msg)
+    else if kind == "x" then
+        RpcFrame.End
+    else
+        fail(RemoteError.ProtocolIncompatible("unknown RPC frame kind: " ++ kind))
+    end
+end
+
+export fn encodeRpcFramesNdjson(frames: List<RpcFrame>) -> String
+    lines: List<String> = []
+    for fr in frames do
+        lines = lines.push(encodeRpcFrame(fr))
+    end
+    if lines.isEmpty() then "" else lines.join("\n") ++ "\n" end
+end
+
+export fn decodeRpcFramesNdjson(raw: String) -> List<RpcFrame> ! {Fail<RemoteError>}
+    out: List<RpcFrame> = []
+    for line in raw.split("\n") do
+        t = line.trim()
+        if t.len() == 0 then
+            continue
+        end
+        out = out.push(decodeRpcFrame(t))
+    end
+    out
+end
+
+export fn encodeRpcRequestJson(req: RpcRequest) -> String
+    idemPart = match req.idempotencyKey with
+        Some(k) then ",\"idempotencyKey\":" ++ http.jsonQuote(k.value())
+        None then ""
+    end
+    "\{\"service\":" ++ http.jsonQuote(req.service) ++
+        ",\"method\":" ++ http.jsonQuote(req.method) ++
+        ",\"callId\":" ++ http.jsonQuote(req.callId) ++
+        ",\"payload\":" ++ req.payloadJson ++
+        ",\"headers\":" ++ encodeStringMapJson(req.headers) ++
+        ",\"timeoutMs\":" ++ show(req.timeoutMs) ++ idemPart ++ "\}"
+end
+
+export fn decodeRpcRequestJson(raw: String) -> RpcRequest ! {Fail<RemoteError>}
+    entries = decodeSchemaOrRemote(
+        "RPC request",
+        do
+            jv = schema.parseJson(raw)
+            schema.expectObj(jv, "")
+        end,
+    )
+    opts = schema.defaultDecodeOptions()
+    svc = match schema.lookupField1(entries, "service") with
+        Some(v) then
+            match schema.asStr(v) with
+                Some(s) then s
+                None then fail(RemoteError.InvalidResponse("RPC request 'service' must be String"))
+            end
+        None then fail(RemoteError.InvalidResponse("RPC request missing 'service'"))
+    end
+    meth = match schema.lookupField1(entries, "method") with
+        Some(v) then
+            match schema.asStr(v) with
+                Some(s) then s
+                None then fail(RemoteError.InvalidResponse("RPC request 'method' must be String"))
+            end
+        None then fail(RemoteError.InvalidResponse("RPC request missing 'method'"))
+    end
+    cid = match schema.lookupField1(entries, "callId") with
+        Some(v) then schema.asStr(v).unwrapOr("")
+        None then ""
+    end
+    payloadJson = match schema.lookupField1(entries, "payload") with
+        Some(v) then schema.stringifyJson(v)
+        None then "\{\}"
+    end
+    hdrs: Map<String, String> = [:]
+    match schema.lookupField1(entries, "headers") with
+        Some(hv) then
+            match schema.tryDecode(do schema.expectObj(hv, "headers") end) with
+                schema.DecodeStep.OkVal(hs) then
+                    for (hk, hval) in hs do
+                        match schema.asStr(hval) with
+                            Some(sv) then hdrs = hdrs.set(hk, sv)
+                            None then ()
+                        end
+                    end
+                schema.DecodeStep.ErrVal(_) then ()
+            end
+        None then ()
+    end
+    idem = match schema.lookupField1(entries, "idempotencyKey") with
+        Some(v) then
+            match schema.asStr(v) with
+                Some(k) then Some(http.IdempotencyKey(k))
+                None then None
+            end
+        None then None
+    end
+    timeout = match schema.lookupField1(entries, "timeoutMs") with
+        Some(v) then schema.asInt(v, opts).unwrapOr(5000)
+        None then 5000
+    end
+    RpcRequest {
+        service: svc,
+        method: meth,
+        payloadJson: payloadJson,
+        callId: cid,
+        idempotencyKey: idem,
+        headers: hdrs,
+        timeoutMs: timeout,
+    }
+end
+
+-- ============================================================================
+-- 4. Lexical Service Registration (`RpcRoutes`, `rpc.mount`, `rpc.serve`, `rpc.buildDispatcher`)
+-- ============================================================================
+
+-- Internal frame emission effect installed automatically by generated `rpcHandler`.
+-- Keeps generated `dispatchDefault(route)` single-argument without exposing raw frames!
+export effect RpcSink
+    emitFrame(frame: RpcFrame) -> Unit ! {Async}
+end
+
+export handler FrameSink(sendFrame: (RpcFrame) -> Unit ! {Async}): RpcSink
+    fn emitFrame(frame) => sendFrame(frame)
+end
+
+export type RpcServeOpts = { port: Int }
+
+export type RpcServiceHandlerFn = (RpcRequest, (RpcFrame) -> Unit ! {Async}) -> Unit ! {Async}
+
+export struct MountedRpcService
+    service: String
+    handleFrame: RpcServiceHandlerFn
+end
+
+-- Closed `! {Async}` service handler ensures zero unhandled effects or errors
+-- can cross into the server and prevents `RpcRoutes` capability escape (`E0046`).
+export effect RpcRoutes
+    addService(service: MountedRpcService) -> Unit
+end
+
+export fn mount(service: MountedRpcService) -> Unit ! {RpcRoutes}
+    RpcRoutes.addService(service)
+end
+
+export struct RpcDispatcher
+    port: Int = 8080
+    services: Map<String, MountedRpcService> = [:]
+end
+
+export fn buildDispatcher(
+    setup: () -> Unit ! {RpcRoutes | e},
+) -> RpcDispatcher ! {| e}
+    svcs: Map<String, MountedRpcService> = [:]
+    handle
+        setup()
+    with
+        RpcRoutes.addService(svc) =>
+            svcs = svcs.set(svc.service, svc)
+            ()
+    end
+    RpcDispatcher { port: 8080, services: svcs }
+end
+
+export fn serve(
+    opts: RpcServeOpts,
+    setup: () -> Unit ! {RpcRoutes, Async | e},
+) -> RpcDispatcher ! {Async | e}
+    svcs: Map<String, MountedRpcService> = [:]
+    handle
+        setup()
+    with
+        RpcRoutes.addService(svc) =>
+            svcs = svcs.set(svc.service, svc)
+            ()
+    end
+    RpcDispatcher { port: opts.port, services: svcs }
+end
+
+export fn RpcDispatcher.serviceNames(self: RpcDispatcher) -> List<String>
+    out: List<String> = []
+    for (k, _) in self.services.entries() do
+        out = out.push(k)
+    end
+    out
+end
+
+export fn RpcDispatcher.dispatch(
+    self: RpcDispatcher,
+    req: RpcRequest,
+    sendFrame: (RpcFrame) -> Unit ! {Async},
+) -> Unit ! {Async, Fail<RemoteError>}
+    match self.services.get(req.service) with
+        None then
+            fail(RemoteError.ProtocolIncompatible("unknown RPC service: " ++ req.service))
+        Some(mounted) then
+            mounted.handleFrame(req, sendFrame)
+    end
+end
+
+export fn RpcDispatcher.dispatchToNdjson(
+    self: RpcDispatcher,
+    req: RpcRequest,
+) -> String ! {Async}
+    frames: Ref<List<RpcFrame>> = Ref.new([])
+    match self.services.get(req.service) with
+        None then
+            frames.set([RpcFrame.ProtocolErr("unknown_service", "unknown RPC service: " ++ req.service)])
+        Some(mounted) then
+            mounted.handleFrame(
+                req,
+                do |fr|
+                    frames.set(frames.get().push(fr))
+                end,
+            )
+    end
+    encodeRpcFramesNdjson(frames.get())
+end
+
+export fn MountedRpcService.dispatchToNdjson(
+    self: MountedRpcService,
+    req: RpcRequest,
+) -> String ! {Async}
+    frames: Ref<List<RpcFrame>> = Ref.new([])
+    self.handleFrame(
+        req,
+        do |fr|
+            frames.set(frames.get().push(fr))
+        end,
+    )
+    encodeRpcFramesNdjson(frames.get())
+end
+
+-- ============================================================================
+-- 5. Interchangeable `RpcTransport`, `RpcClientConfig` & Deterministic `FaultInjector`
+-- ============================================================================
+
+export enum RpcTransportKind
+    InProcess
+    Http
+    WebSocket
+    DurableObject
+    Custom(name: String)
+end
+
+export struct RpcTransport
+    kind: RpcTransportKind
+    invokeStream: (RpcRequest, (RpcFrame) -> Unit ! {Async}) -> Unit ! {Async, Fail<RemoteError>}
+    onCancel: Option<(String) -> Unit> = None
+end
+
+export type RpcPrepareFn = (RpcRequest) -> RpcRequest ! {Async}
+
+export struct RpcClientConfig
+    url: String = ""
+    prepare: Option<RpcPrepareFn> = None
+    retry: RetryConfig = RetryConfig {}
+    transport: Option<RpcTransport> = None
+    bufferSize: Int = 16
+    onStreamClose: Option<() -> Unit> = None
+end
+
+export enum RpcFaultAction
+    PassThrough
+    NetworkError(detail: String)
+    Timeout(timeoutMs: Int)
+    ServerError(detail: String)
+    InvalidResponse(detail: String)
+    ProtocolIncompatible(detail: String)
+    -- Executes & commits on server, THEN drops the reply -> RemoteError.UnknownOutcome!
+    DropReplyAfterCommit(detail: String)
+    -- Delivers the exact same request twice to server (at-least-once replay)!
+    DuplicateDelivery
+    -- Cancels mid-stream after emitting `afterItems` items -> RemoteError.Cancelled!
+    CancelStreamAfter(afterItems: Int, reason: String)
+end
+
+export struct FaultInjector
+    actions: Ref<List<RpcFaultAction>>
+    attemptsSeen: Ref<Int>
+    serverExecs: Ref<Int>
+    cancelledCalls: Ref<List<String>>
+end
+
+export fn FaultInjector.new(actions: List<RpcFaultAction>) -> FaultInjector
+    FaultInjector {
+        actions: Ref.new(actions),
+        attemptsSeen: Ref.new(0),
+        serverExecs: Ref.new(0),
+        cancelledCalls: Ref.new([]),
+    }
+end
+
+export fn FaultInjector.empty() -> FaultInjector
+    FaultInjector.new([])
+end
+
+export fn FaultInjector.inject(self: FaultInjector, action: RpcFaultAction)
+    self.actions.set(self.actions.get().push(action))
+end
+
+export fn FaultInjector.nextAction(self: FaultInjector) -> RpcFaultAction
+    self.attemptsSeen.set(self.attemptsSeen.get() + 1)
+    cur = self.actions.get()
+    if cur.isEmpty() then
+        RpcFaultAction.PassThrough
+    else
+        head = cur[0]
+        self.actions.set(cur.slice(1, cur.len()))
+        head
+    end
+end
+
+export fn FaultInjector.recordServerExec(self: FaultInjector)
+    self.serverExecs.set(self.serverExecs.get() + 1)
+end
+
+export fn FaultInjector.recordCancel(self: FaultInjector, callId: String)
+    self.cancelledCalls.set(self.cancelledCalls.get().push(callId))
+end
+
+export fn FaultInjector.totalAttempts(self: FaultInjector) -> Int
+    self.attemptsSeen.get()
+end
+
+export fn FaultInjector.serverExecCount(self: FaultInjector) -> Int
+    self.serverExecs.get()
+end
+
+export fn FaultInjector.cancelledCallIds(self: FaultInjector) -> List<String>
+    self.cancelledCalls.get()
+end
+
+fn runWithFaults(
+    dispatchFn: (RpcRequest, (RpcFrame) -> Unit ! {Async}) -> Unit ! {Async, Fail<RemoteError>},
+    faults: FaultInjector,
+    req: RpcRequest,
+    sendFrame: (RpcFrame) -> Unit ! {Async},
+) -> Unit ! {Async, Fail<RemoteError>}
+    match faults.nextAction() with
+        RpcFaultAction.PassThrough then
+            faults.recordServerExec()
+            dispatchFn(req, sendFrame)
+        RpcFaultAction.NetworkError(d) then
+            fail(RemoteError.Network(d))
+        RpcFaultAction.Timeout(ms) then
+            fail(RemoteError.Timeout(ms))
+        RpcFaultAction.ServerError(d) then
+            fail(RemoteError.ServerError(d))
+        RpcFaultAction.InvalidResponse(d) then
+            fail(RemoteError.InvalidResponse(d))
+        RpcFaultAction.ProtocolIncompatible(d) then
+            fail(RemoteError.ProtocolIncompatible(d))
+        RpcFaultAction.DropReplyAfterCommit(d) then
+            -- Server ACTUALLY executes & commits, then reply is dropped!
+            faults.recordServerExec()
+            dispatchFn(req, do |_| () end)
+            fail(RemoteError.UnknownOutcome(d))
+        RpcFaultAction.DuplicateDelivery then
+            faults.recordServerExec()
+            dispatchFn(req, do |_| () end)
+            faults.recordServerExec()
+            dispatchFn(req, sendFrame)
+        RpcFaultAction.CancelStreamAfter(limit, reason) then
+            faults.recordServerExec()
+            seen = Ref.new(0)
+            cut = Ref.new(false)
+            dispatchFn(
+                req,
+                do |fr|
+                    if not cut.get() then
+                        match fr with
+                            RpcFrame.Data(_) then
+                                c = seen.get()
+                                if c >= limit then
+                                    cut.set(true)
+                                else
+                                    seen.set(c + 1)
+                                    sendFrame(fr)
+                                end
+                            _ then
+                                sendFrame(fr)
+                        end
+                    end
+                end,
+            )
+            if cut.get() then
+                fail(RemoteError.Cancelled(reason))
+            end
+    end
+end
+
+export fn inProcessTransport(service: MountedRpcService) -> RpcTransport
+    RpcTransport {
+        kind: RpcTransportKind.InProcess,
+        invokeStream: do |req, sendFrame|
+            if req.service != service.service then
+                fail(RemoteError.ProtocolIncompatible("unknown RPC service: " ++ req.service))
+            end
+            service.handleFrame(req, sendFrame)
+        end,
+    }
+end
+
+export fn faultInjectingTransport(service: MountedRpcService, faults: FaultInjector) -> RpcTransport
+    RpcTransport {
+        kind: RpcTransportKind.InProcess,
+        invokeStream: do |req, sendFrame|
+            runWithFaults(
+                do |r, sf|
+                    if r.service != service.service then
+                        fail(RemoteError.ProtocolIncompatible("unknown RPC service: " ++ r.service))
+                    end
+                    service.handleFrame(r, sf)
+                end,
+                faults,
+                req,
+                sendFrame,
+            )
+        end,
+        onCancel: Some(do |cid| faults.recordCancel(cid) end),
+    }
+end
+
+export fn dispatcherTransport(dispatcher: RpcDispatcher) -> RpcTransport
+    RpcTransport {
+        kind: RpcTransportKind.InProcess,
+        invokeStream: do |req, sendFrame|
+            dispatcher.dispatch(req, sendFrame)
+        end,
+    }
+end
+
+export fn faultInjectingDispatcherTransport(
+    dispatcher: RpcDispatcher,
+    faults: FaultInjector,
+) -> RpcTransport
+    RpcTransport {
+        kind: RpcTransportKind.InProcess,
+        invokeStream: do |req, sendFrame|
+            runWithFaults(
+                do |r, sf| dispatcher.dispatch(r, sf) end,
+                faults,
+                req,
+                sendFrame,
+            )
+        end,
+        onCancel: Some(do |cid| faults.recordCancel(cid) end),
+    }
+end
+
+export fn RpcDispatcher.asTransport(self: RpcDispatcher) -> RpcTransport
+    dispatcherTransport(self)
+end
+
+export fn RpcDispatcher.asTransportWithFaults(
+    self: RpcDispatcher,
+    faults: FaultInjector,
+) -> RpcTransport
+    faultInjectingDispatcherTransport(self, faults)
+end
+
+export fn httpTransport(
+    url: String,
+    sendHttp: (http.HttpRequest) -> http.HttpResponse ! {Async, Fail<RemoteError>},
+) -> RpcTransport
+    RpcTransport {
+        kind: RpcTransportKind.Http,
+        invokeStream: do |req, sendFrame|
+            base = if url.endsWith("/") then url.slice(0, url.len() - 1) else url end
+            fullPath = base ++ "/" ++ req.service ++ "/" ++ req.method
+            hreq = http.makeRequest(http.Method.Post, fullPath, req.payloadJson)
+                .withHeader("content-type", "application/json")
+            for (k, v) in req.headers.entries() do
+                hreq = hreq.withHeader(k, v)
+            end
+            hreq = match req.idempotencyKey with
+                Some(ik) then hreq.withIdempotencyKey(ik)
+                None then hreq
+            end
+            resp = sendHttp(hreq)
+            if resp.status >= 500 then
+                fail(RemoteError.ServerError("HTTP " ++ show(resp.status) ++ ": " ++ resp.body))
+            else if resp.status == 404 or resp.status == 405 then
+                fail(RemoteError.ProtocolIncompatible("HTTP " ++ show(resp.status) ++ ": " ++ resp.body))
+            else if resp.status < 200 or resp.status >= 300 then
+                fail(RemoteError.InvalidResponse("HTTP " ++ show(resp.status) ++ ": " ++ resp.body))
+            end
+            frames = decodeRpcFramesNdjson(resp.body)
+            for fr in frames do
+                sendFrame(fr)
+            end
+        end,
+    }
+end
+
+export fn webSocketTransport(
+    sendWs: (String, (String) -> Unit ! {Async}) -> Unit ! {Async, Fail<RemoteError>},
+    onCancel: Option<(String) -> Unit>,
+) -> RpcTransport
+    RpcTransport {
+        kind: RpcTransportKind.WebSocket,
+        invokeStream: do |req, sendFrame|
+            wireReq = encodeRpcRequestJson(req)
+            decodeErr: Ref<Option<RemoteError>> = Ref.new(None)
+            sendWs(
+                wireReq,
+                do |rawFrame|
+                    if decodeErr.get().isNone() then
+                        frOpt = handle
+                            Some(decodeRpcFrame(rawFrame))
+                        with
+                            fail(RemoteError.Network(d)) =>
+                                decodeErr.set(Some(RemoteError.Network(d)))
+                                None
+                            fail(RemoteError.Timeout(ms)) =>
+                                decodeErr.set(Some(RemoteError.Timeout(ms)))
+                                None
+                            fail(RemoteError.InvalidResponse(d)) =>
+                                decodeErr.set(Some(RemoteError.InvalidResponse(d)))
+                                None
+                            fail(RemoteError.ProtocolIncompatible(d)) =>
+                                decodeErr.set(Some(RemoteError.ProtocolIncompatible(d)))
+                                None
+                            fail(RemoteError.ServerError(d)) =>
+                                decodeErr.set(Some(RemoteError.ServerError(d)))
+                                None
+                            fail(RemoteError.UnknownOutcome(d)) =>
+                                decodeErr.set(Some(RemoteError.UnknownOutcome(d)))
+                                None
+                            fail(RemoteError.Cancelled(r)) =>
+                                decodeErr.set(Some(RemoteError.Cancelled(r)))
+                                None
+                            fail(RemoteError.StreamClosed(r)) =>
+                                decodeErr.set(Some(RemoteError.StreamClosed(r)))
+                                None
+                        end
+                        match frOpt with
+                            Some(fr) then sendFrame(fr)
+                            None then ()
+                        end
+                    end
+                end,
+            )
+            match decodeErr.get() with
+                Some(re) then fail(re)
+                None then ()
+            end
+        end,
+        onCancel: onCancel,
+    }
+end
+
+export fn customTransport(
+    name: String,
+    invokeStream: (RpcRequest, (RpcFrame) -> Unit ! {Async}) -> Unit ! {Async, Fail<RemoteError>},
+    onCancel: Option<(String) -> Unit>,
+) -> RpcTransport
+    RpcTransport {
+        kind: RpcTransportKind.Custom(name),
+        invokeStream: invokeStream,
+        onCancel: onCancel,
+    }
+end
+
+-- ============================================================================
+-- 6. Idiomatic Streaming Abstractions (Affine `Stream<t>` + Borrowed `StreamReader<t>`)
+--    Internal bounded-buffer + structured-cancellation stream engine.
+--    ZERO exposed `Channel`, `Async.spawn`, `StreamChunk`, or `Ref<Bool>` in app code!
+-- ============================================================================
+
+fn closeFrameChannel(ch: Channel<RpcFrame>)
+    ch.close()
+end
+
+fn closeStrChannel(ch: Channel<String>)
+    ch.close()
+end
+
+-- Non-affine borrowed pull cursor passed into scoped `open*` / `with*` bodies.
+export struct StreamReader<t>
+    pullNext: () -> Option<t> ! {Async, Fail<RemoteError>}
+    closedRef: Ref<Bool>
+end
+
+export fn StreamReader.next<t>(self: StreamReader<t>) -> Option<t> ! {Async, Fail<RemoteError>}
+    if self.closedRef.get() then
+        None
+    else
+        self.pullNext()
+    end
+end
+
+export fn StreamReader.isClosed<t>(self: StreamReader<t>) -> Bool
+    self.closedRef.get()
+end
+
+export fn StreamReader.forEach<t>(
+    self: StreamReader<t>,
+    emit: (t) -> Unit ! {Async | e},
+) -> Unit ! {Async, Fail<RemoteError> | e}
+    while not self.closedRef.get() do
+        match self.next() with
+            Some(item) then emit(item)
+            None then break
+        end
+    end
+end
+
+export fn StreamReader.collect<t>(self: StreamReader<t>) -> List<t> ! {Async, Fail<RemoteError>}
+    out: List<t> = []
+    while not self.closedRef.get() do
+        match self.next() with
+            Some(item) then out = out.push(item)
+            None then break
+        end
+    end
+    out
+end
+
+export fn StreamReader.take<t>(self: StreamReader<t>, limit: Int) -> List<t> ! {Async, Fail<RemoteError>}
+    out: List<t> = []
+    while out.len() < limit and not self.closedRef.get() do
+        match self.next() with
+            Some(item) then out = out.push(item)
+            None then break
+        end
+    end
+    out
+end
+
+-- General-purpose affine stream handle:
+-- Defining `fn Stream.close(self)` makes `Stream<t>` affine -> EXP automatically
+-- invokes `close()` on normal exit, typed `Fail`, early return, or cancellation,
+-- and statically rejects escaping closure capture (`E0050`)!
+export struct Stream<t>
+    pullNext: () -> Option<t> ! {Async, Fail<RemoteError>}
+    closedRef: Ref<Bool>
+    onCloseFn: () -> Unit
+end
+
+export fn Stream.close<t>(self: Stream<t>)
+    if not self.closedRef.get() then
+        self.closedRef.set(true)
+        self.onCloseFn()
+    end
+end
+
+export fn Stream.reader<t>(self: Stream<t>) -> StreamReader<t>
+    StreamReader { pullNext: self.pullNext, closedRef: self.closedRef }
+end
+
+export fn Stream.isClosed<t>(self: Stream<t>) -> Bool
+    self.closedRef.get()
+end
+
+export fn Stream.next<t>(self: Stream<t>) -> Option<t> ! {Async, Fail<RemoteError>}
+    if self.closedRef.get() then
+        None
+    else
+        self.pullNext()
+    end
+end
+
+export fn Stream.forEach<t>(
+    self: Stream<t>,
+    emit: (t) -> Unit ! {Async | e},
+) -> Unit ! {Async, Fail<RemoteError> | e}
+    while not self.closedRef.get() do
+        match self.next() with
+            Some(item) then emit(item)
+            None then break
+        end
+    end
+end
+
+export fn Stream.collect<t>(self: Stream<t>) -> List<t> ! {Async, Fail<RemoteError>}
+    out: List<t> = []
+    while not self.closedRef.get() do
+        match self.next() with
+            Some(item) then out = out.push(item)
+            None then break
+        end
+    end
+    out
+end
+
+export fn Stream.take<t>(self: Stream<t>, limit: Int) -> List<t> ! {Async, Fail<RemoteError>}
+    out: List<t> = []
+    while out.len() < limit and not self.closedRef.get() do
+        match self.next() with
+            Some(item) then out = out.push(item)
+            None then break
+        end
+    end
+    out
+end
+
+-- ============================================================================
+-- 7. Core Client Invocation Engine (Called by `#rpc.service` Generated Clients)
+-- ============================================================================
+
+fn resolveClientTransport(cfg: RpcClientConfig) -> RpcTransport ! {Fail<RemoteError>}
+    match cfg.transport with
+        Some(t) then t
+        None then
+            fail(RemoteError.Network("no RpcTransport configured for URL '" ++ cfg.url ++ "'"))
+    end
+end
+
+fn prepareClientRequest(
+    cfg: RpcClientConfig,
+    service: String,
+    method: String,
+    payloadJson: String,
+    callId: String,
+    idempotencyKey: Option<http.IdempotencyKey>,
+) -> RpcRequest ! {Async}
+    base = RpcRequest {
+        service: service,
+        method: method,
+        payloadJson: payloadJson,
+        callId: callId,
+        idempotencyKey: idempotencyKey,
+    }
+    match cfg.prepare with
+        Some(prep) then prep(base)
+        None then base
+    end
+end
+
+fn protocolErrToRemoteError(code: String, msg: String) -> RemoteError
+    if code == "unknown_method" or code == "unknown_service" or code == "incompatible" then
+        RemoteError.ProtocolIncompatible(code ++ ": " ++ msg)
+    else if code == "invalid_params" then
+        RemoteError.InvalidResponse(code ++ ": " ++ msg)
+    else
+        RemoteError.ServerError(code ++ ": " ++ msg)
+    end
+end
+
+-- Decode a schema value, mapping SchemaError cleanly into RemoteError.InvalidResponse
+export fn decodeSchemaOrRemote<t>(
+    label: String,
+    decodeFn: () -> t ! {Fail<schema.SchemaError>},
+) -> t ! {Fail<RemoteError>}
+    match schema.tryDecode(decodeFn) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(err) then
+            fail(RemoteError.InvalidResponse(label ++ ": " ++ err.format()))
+    end
+end
+
+-- Server-side parameter decode helper used by `#rpc.service` generated dispatchers.
+-- Converts any SchemaError into an explicit `RpcFrame.ProtocolErr("invalid_params", ...)` frame!
+export fn decodeParamsOrEmit<t>(
+    decodeFn: () -> t ! {Fail<schema.SchemaError>},
+) -> Option<t> ! {RpcSink, Async}
+    match schema.tryDecode(decodeFn) with
+        schema.DecodeStep.OkVal(v) then Some(v)
+        schema.DecodeStep.ErrVal(err) then
+            RpcSink.emitFrame(RpcFrame.ProtocolErr("invalid_params", err.format()))
+            None
+    end
+end
+
+-- Execute a unary RPC call with strict idempotency-guarded retry discipline,
+-- transport preparation, single-pass frame decoding, and exact domain-error propagation.
+export fn invokeUnary<t>(
+    cfg: RpcClientConfig,
+    callCounter: Ref<Int>,
+    service: String,
+    method: String,
+    payloadJson: String,
+    idempotency: RpcIdempotency,
+    idempotencyKey: Option<http.IdempotencyKey>,
+    decodeResult: (String) -> t ! {Fail<RemoteError>},
+    onDomainErr: (String, String) -> Unit ! {Fail<RemoteError> | e},
+) -> t ! {Async, Fail<RemoteError> | e}
+    transport = resolveClientTransport(cfg)
+    canRetry = match idempotency with
+        RpcIdempotency.Idempotent then true
+        RpcIdempotency.NonIdempotent then idempotencyKey.isSome()
+    end
+    maxAttempts = if cfg.retry.attempts < 1 then 1 else cfg.retry.attempts end
+    if not canRetry and maxAttempts > 1 then
+        fail(
+            RemoteError.ProtocolIncompatible(
+                "refused to auto-retry non-idempotent RPC '" ++ service ++ "." ++ method ++
+                    "' without an explicit IdempotencyKey",
+            ),
+        )
+    end
+    allowUnknown = idempotencyKey.isSome() and cfg.retry.retryUnknownOutcomeWithKey
+
+    attempt = 0
+    while attempt < maxAttempts do
+        attempt = attempt + 1
+        n = callCounter.get() + 1
+        callCounter.set(n)
+        cid = service ++ "-" ++ method ++ "-" ++ show(n)
+        req = prepareClientRequest(cfg, service, method, payloadJson, cid, idempotencyKey)
+
+        dataPayload: Ref<Option<String>> = Ref.new(None)
+        domainErr: Ref<Option<(String, String)>> = Ref.new(None)
+        protoErr: Ref<Option<(String, String)>> = Ref.new(None)
+        attemptRemoteErr: Ref<Option<RemoteError>> = Ref.new(None)
+
+        handle
+            transport.invokeStream(
+                req,
+                do |fr|
+                    match fr with
+                        RpcFrame.Data(raw) then dataPayload.set(Some(raw))
+                        RpcFrame.DomainErr(et, ej) then domainErr.set(Some((et, ej)))
+                        RpcFrame.ProtocolErr(c, m) then protoErr.set(Some((c, m)))
+                        RpcFrame.End then ()
+                    end
+                end,
+            )
+        with
+            fail(RemoteError.Network(d)) => attemptRemoteErr.set(Some(RemoteError.Network(d)))
+            fail(RemoteError.Timeout(ms)) => attemptRemoteErr.set(Some(RemoteError.Timeout(ms)))
+            fail(RemoteError.InvalidResponse(d)) => attemptRemoteErr.set(Some(RemoteError.InvalidResponse(d)))
+            fail(RemoteError.ProtocolIncompatible(d)) => attemptRemoteErr.set(Some(RemoteError.ProtocolIncompatible(d)))
+            fail(RemoteError.ServerError(d)) => attemptRemoteErr.set(Some(RemoteError.ServerError(d)))
+            fail(RemoteError.UnknownOutcome(d)) => attemptRemoteErr.set(Some(RemoteError.UnknownOutcome(d)))
+            fail(RemoteError.Cancelled(r)) => attemptRemoteErr.set(Some(RemoteError.Cancelled(r)))
+            fail(RemoteError.StreamClosed(r)) => attemptRemoteErr.set(Some(RemoteError.StreamClosed(r)))
+        end
+
+        match attemptRemoteErr.get() with
+            Some(re) then
+                if canRetry and attempt < maxAttempts and isRetryableRemoteError(re, allowUnknown) then
+                    delay = retryDelayForAttempt(cfg.retry, attempt)
+                    if delay > 0 then
+                        Async.sleep(delay)
+                    end
+                    continue
+                else
+                    fail(re)
+                end
+            None then ()
+        end
+
+        -- Domain errors are NEVER retried
+        match domainErr.get() with
+            Some((et, ej)) then onDomainErr(et, ej)
+            None then ()
+        end
+
+        match protoErr.get() with
+            Some((c, m)) then
+                re = protocolErrToRemoteError(c, m)
+                if canRetry and attempt < maxAttempts and isRetryableRemoteError(re, allowUnknown) then
+                    delay = retryDelayForAttempt(cfg.retry, attempt)
+                    if delay > 0 then
+                        Async.sleep(delay)
+                    end
+                    continue
+                else
+                    fail(re)
+                end
+            None then ()
+        end
+
+        match dataPayload.get() with
+            Some(raw) then return decodeResult(raw)
+            None then fail(RemoteError.InvalidResponse("unary RPC reply missing data frame"))
+        end
+    end
+
+    fail(RemoteError.Network("RPC exhausted retry attempts"))
+end
+
+export enum RpcOpenOutcome<r>
+    Ok(value: r)
+    DomainErr(errorType: String, errorJson: String)
+end
+
+-- Live bounded-buffer + structured-cancellation callback streaming engine.
+-- Producer runs concurrently in a child fiber pushing into bounded `Channel<RpcFrame>`,
+-- while `emit` runs on the caller's fiber with full ambient effects `| e`!
+-- Returns `Some((errType, errJson))` if the stream terminated with a domain error.
+export fn invokeCallbackStream<t>(
+    cfg: RpcClientConfig,
+    callCounter: Ref<Int>,
+    service: String,
+    method: String,
+    payloadJson: String,
+    decodeItem: (String) -> t ! {Fail<RemoteError>},
+    emit: (t) -> Unit ! {Async | e},
+) -> Option<(String, String)> ! {Async, Fail<RemoteError> | e}
+    transport = resolveClientTransport(cfg)
+    n = callCounter.get() + 1
+    callCounter.set(n)
+    cid = service ++ "-" ++ method ++ "-" ++ show(n)
+    req = prepareClientRequest(cfg, service, method, payloadJson, cid, None)
+    bufCap = if cfg.bufferSize < 1 then 16 else cfg.bufferSize end
+
+    frameCh: Channel<RpcFrame> = Channel.bounded(bufCap)
+    cancelled = Ref.new(false)
+    domainErr: Ref<Option<(String, String)>> = Ref.new(None)
+    remoteErr: Ref<Option<RemoteError>> = Ref.new(None)
+    cancelSink = transport.onCancel
+
+    _sig = Async.signal()
+    unsub = Async.onCancel do
+        if not cancelled.get() then
+            cancelled.set(true)
+            closeFrameChannel(frameCh)
+            match cancelSink with
+                Some(cb) then cb(cid)
+                None then ()
+            end
+        end
+    end
+    defer unsub()
+
+    Async.scope do
+        prod = Async.spawn do
+            defer closeFrameChannel(frameCh)
+            handle
+                transport.invokeStream(
+                    req,
+                    do |fr|
+                        if not cancelled.get() then
+                            frameCh.send(fr)
+                        end
+                    end,
+                )
+            with
+                fail(RemoteError.Network(d)) => remoteErr.set(Some(RemoteError.Network(d)))
+                fail(RemoteError.Timeout(ms)) => remoteErr.set(Some(RemoteError.Timeout(ms)))
+                fail(RemoteError.InvalidResponse(d)) => remoteErr.set(Some(RemoteError.InvalidResponse(d)))
+                fail(RemoteError.ProtocolIncompatible(d)) => remoteErr.set(Some(RemoteError.ProtocolIncompatible(d)))
+                fail(RemoteError.ServerError(d)) => remoteErr.set(Some(RemoteError.ServerError(d)))
+                fail(RemoteError.UnknownOutcome(d)) => remoteErr.set(Some(RemoteError.UnknownOutcome(d)))
+                fail(RemoteError.Cancelled(r)) => remoteErr.set(Some(RemoteError.Cancelled(r)))
+                fail(RemoteError.StreamClosed(r)) => remoteErr.set(Some(RemoteError.StreamClosed(r)))
+            end
+        end
+
+        for frame in frameCh do
+            match frame with
+                RpcFrame.Data(raw) then
+                    item = decodeItem(raw)
+                    emit(item)
+                RpcFrame.DomainErr(et, ej) then
+                    domainErr.set(Some((et, ej)))
+                    cancelled.set(true)
+                    closeFrameChannel(frameCh)
+                    break
+                RpcFrame.ProtocolErr(c, m) then
+                    remoteErr.set(Some(protocolErrToRemoteError(c, m)))
+                    cancelled.set(true)
+                    closeFrameChannel(frameCh)
+                    break
+                RpcFrame.End then
+                    break
+            end
+        end
+        cancelled.set(true)
+        closeFrameChannel(frameCh)
+        prod.cancel()
+    end
+
+    match remoteErr.get() with
+        Some(re) then fail(re)
+        None then ()
+    end
+    domainErr.get()
+end
+
+-- Live bounded-buffer scoped pull streaming engine powering `open<Method>` & `with<Method>`.
+-- Peeks the first frame so initial domain errors surface before `body` runs, wraps an affine
+-- `Stream<t>` that closes deterministically on exit/fail/early return, and cancels the producer!
+export fn invokeOpenStream<t, r>(
+    cfg: RpcClientConfig,
+    callCounter: Ref<Int>,
+    service: String,
+    method: String,
+    payloadJson: String,
+    decodeItem: (String) -> t ! {Fail<RemoteError>},
+    body: (StreamReader<t>) -> r ! {Async, Fail<RemoteError> | e},
+) -> RpcOpenOutcome<r> ! {Async, Fail<RemoteError> | e}
+    transport = resolveClientTransport(cfg)
+    n = callCounter.get() + 1
+    callCounter.set(n)
+    cid = service ++ "-" ++ method ++ "-" ++ show(n)
+    req = prepareClientRequest(cfg, service, method, payloadJson, cid, None)
+    bufCap = if cfg.bufferSize < 1 then 16 else cfg.bufferSize end
+
+    frameCh: Channel<RpcFrame> = Channel.bounded(bufCap)
+    cancelled = Ref.new(false)
+    eofRef = Ref.new(false)
+    closedRef = Ref.new(false)
+    domainErr: Ref<Option<(String, String)>> = Ref.new(None)
+    remoteErr: Ref<Option<RemoteError>> = Ref.new(None)
+    peeked: Ref<Option<RpcFrame>> = Ref.new(None)
+    resultOpt: Ref<Option<r>> = Ref.new(None)
+    cancelSink = transport.onCancel
+    closeHook = cfg.onStreamClose
+
+    _sig = Async.signal()
+    unsub = Async.onCancel do
+        if not cancelled.get() then
+            cancelled.set(true)
+            eofRef.set(true)
+            closeFrameChannel(frameCh)
+            match cancelSink with
+                Some(cb) then cb(cid)
+                None then ()
+            end
+        end
+    end
+    defer unsub()
+
+    Async.scope do
+        prod = Async.spawn do
+            defer closeFrameChannel(frameCh)
+            handle
+                transport.invokeStream(
+                    req,
+                    do |fr|
+                        if not cancelled.get() then
+                            frameCh.send(fr)
+                        end
+                    end,
+                )
+            with
+                fail(RemoteError.Network(d)) => remoteErr.set(Some(RemoteError.Network(d)))
+                fail(RemoteError.Timeout(ms)) => remoteErr.set(Some(RemoteError.Timeout(ms)))
+                fail(RemoteError.InvalidResponse(d)) => remoteErr.set(Some(RemoteError.InvalidResponse(d)))
+                fail(RemoteError.ProtocolIncompatible(d)) => remoteErr.set(Some(RemoteError.ProtocolIncompatible(d)))
+                fail(RemoteError.ServerError(d)) => remoteErr.set(Some(RemoteError.ServerError(d)))
+                fail(RemoteError.UnknownOutcome(d)) => remoteErr.set(Some(RemoteError.UnknownOutcome(d)))
+                fail(RemoteError.Cancelled(r)) => remoteErr.set(Some(RemoteError.Cancelled(r)))
+                fail(RemoteError.StreamClosed(r)) => remoteErr.set(Some(RemoteError.StreamClosed(r)))
+            end
+        end
+
+        firstFrame = frameCh.receive()
+        shouldRunBody = match firstFrame with
+            None then
+                eofRef.set(true)
+                remoteErr.get().isNone() and domainErr.get().isNone()
+            Some(RpcFrame.DomainErr(et, ej)) then
+                domainErr.set(Some((et, ej)))
+                cancelled.set(true)
+                eofRef.set(true)
+                closeFrameChannel(frameCh)
+                false
+            Some(RpcFrame.ProtocolErr(c, m)) then
+                remoteErr.set(Some(protocolErrToRemoteError(c, m)))
+                cancelled.set(true)
+                eofRef.set(true)
+                closeFrameChannel(frameCh)
+                false
+            Some(RpcFrame.End) then
+                eofRef.set(true)
+                true
+            Some(fr) then
+                peeked.set(Some(fr))
+                true
+        end
+
+        if shouldRunBody then
+            pullNext = do
+                if closedRef.get() or eofRef.get() then
+                    None
+                else
+                    nextFrame = match peeked.get() with
+                        Some(fr) then
+                            peeked.set(None)
+                            Some(fr)
+                        None then
+                            frameCh.receive()
+                    end
+                    match nextFrame with
+                        None then
+                            eofRef.set(true)
+                            None
+                        Some(RpcFrame.Data(raw)) then
+                            Some(decodeItem(raw))
+                        Some(RpcFrame.DomainErr(et, ej)) then
+                            domainErr.set(Some((et, ej)))
+                            cancelled.set(true)
+                            eofRef.set(true)
+                            closeFrameChannel(frameCh)
+                            None
+                        Some(RpcFrame.ProtocolErr(c, m)) then
+                            remoteErr.set(Some(protocolErrToRemoteError(c, m)))
+                            cancelled.set(true)
+                            eofRef.set(true)
+                            closeFrameChannel(frameCh)
+                            None
+                        Some(RpcFrame.End) then
+                            eofRef.set(true)
+                            None
+                    end
+                end
+            end
+
+            stream: Stream<t> = Stream {
+                pullNext: pullNext,
+                closedRef: closedRef,
+                onCloseFn: do
+                    if not cancelled.get() then
+                        cancelled.set(true)
+                        closeFrameChannel(frameCh)
+                        match cancelSink with
+                            Some(cb) then cb(cid)
+                            None then ()
+                        end
+                    end
+                    match closeHook with
+                        Some(cb) then cb()
+                        None then ()
+                    end
+                end,
+            }
+            res = body(stream.reader())
+            resultOpt.set(Some(res))
+        end
+
+        cancelled.set(true)
+        closeFrameChannel(frameCh)
+        prod.cancel()
+    end
+
+    match domainErr.get() with
+        Some((et, ej)) then return RpcOpenOutcome.DomainErr(et, ej)
+        None then ()
+    end
+    match remoteErr.get() with
+        Some(re) then fail(re)
+        None then ()
+    end
+    match resultOpt.get() with
+        Some(v) then RpcOpenOutcome.Ok(v)
+        None then fail(RemoteError.StreamClosed("stream ended before producing result"))
+    end
+end
+
+-- Acquire an owned affine `Stream<t>` handle that auto-closes deterministically at scope exit.
+export fn invokeAcquireStream<t>(
+    cfg: RpcClientConfig,
+    callCounter: Ref<Int>,
+    service: String,
+    method: String,
+    payloadJson: String,
+    decodeItem: (String) -> t ! {Fail<RemoteError>},
+    onDomainErr: (String, String) -> Unit ! {Fail<RemoteError> | e},
+) -> Stream<t> ! {Async, Fail<RemoteError> | e}
+    items: Ref<List<t>> = Ref.new([])
+    domErr = invokeCallbackStream(
+        cfg,
+        callCounter,
+        service,
+        method,
+        payloadJson,
+        decodeItem,
+        do |item|
+            items.set(items.get().push(item))
+        end,
+    )
+    match domErr with
+        Some((et, ej)) then onDomainErr(et, ej)
+        None then ()
+    end
+    collected = items.get()
+    cursor = Ref.new(0)
+    eofRef = Ref.new(false)
+    closedRef = Ref.new(false)
+    closeHook = cfg.onStreamClose
+    Stream {
+        pullNext: do
+            if closedRef.get() or eofRef.get() then
+                None
+            else
+                idx = cursor.get()
+                if idx >= collected.len() then
+                    eofRef.set(true)
+                    None
+                else
+                    cursor.set(idx + 1)
+                    Some(collected[idx])
+                end
+            end
+        end,
+        closedRef: closedRef,
+        onCloseFn: do
+            match closeHook with
+                Some(cb) then cb()
+                None then ()
+            end
+        end,
+    }
+end
+
+-- ============================================================================
+-- 8. DEPRECATED Legacy Compatibility Exports (Kept Temporarily for Wave 2 Migration)
+--    New code MUST use `#rpc.service`, `rpc.serve`, `rpc.RemoteError`, and `rpc.Stream<t>`.
+-- ============================================================================
+
+-- DEPRECATED: use `rpc.RemoteError` / `http.RemoteError`
+export type TransportError = http.TransportError
+-- DEPRECATED: use `rpc.RetryConfig`
+export type RetryPolicy = http.RetryPolicy
+-- DEPRECATED: use `schema.SchemaError`
+export type WireDecodeError = http.WireDecodeError
+-- DEPRECATED: use `#derive(schema.Codec)` + `#rpc.service`
+export type JsonCodec<t> = http.JsonCodec<t>
+
+-- DEPRECATED
 export enum RpcRetryError
     NonIdempotentWithoutKey(String)
 end
 
+-- DEPRECATED: use `rpc.RpcRequest`
 export struct RpcRequestMeta
     callId: String
     idempotencyKey: Option<http.IdempotencyKey> = None
@@ -39,10 +1539,7 @@ export struct RpcRequestMeta
     headers: Map<String, String> = [:]
 end
 
--- ============================================================================
--- 2. Procedure Descriptors: Unary RpcCall & Server-Streaming RpcStream
--- ============================================================================
-
+-- DEPRECATED: use `#rpc.service`
 export struct RpcCall<req, res, err>
     method: String
     idempotency: RpcIdempotency
@@ -52,6 +1549,7 @@ export struct RpcCall<req, res, err>
     defaultTimeoutMs: Int = 5000
 end
 
+-- DEPRECATED
 export fn unaryCall<req, res, err>(
     method: String,
     idempotency: RpcIdempotency,
@@ -68,6 +1566,7 @@ export fn unaryCall<req, res, err>(
     }
 end
 
+-- DEPRECATED: use `#rpc.stream` inside `#rpc.service`
 export struct RpcStream<req, item, err>
     method: String
     idempotency: RpcIdempotency = RpcIdempotency.Idempotent
@@ -77,6 +1576,7 @@ export struct RpcStream<req, item, err>
     bufferSize: Int = 16
 end
 
+-- DEPRECATED
 export fn streamCall<req, item, err>(
     method: String,
     reqCodec: http.JsonCodec<req>,
@@ -91,10 +1591,7 @@ export fn streamCall<req, item, err>(
     }
 end
 
--- ============================================================================
--- 3. Wire Framing (JSON-RPC / NDJSON Envelopes)
--- ============================================================================
-
+-- DEPRECATED: use `rpc.RpcFrame`
 export enum WireFrame
     Request(callId: String, method: String, payloadJson: String, idempotencyKey: Option<String>)
     Ok(callId: String, valueJson: String)
@@ -105,6 +1602,7 @@ export enum WireFrame
     StreamEnd(callId: String)
 end
 
+-- DEPRECATED
 export fn encodeFrame(frame: WireFrame) -> String
     match frame with
         WireFrame.Request(cid, method, payloadJson, idemKey) then
@@ -134,6 +1632,7 @@ export fn encodeFrame(frame: WireFrame) -> String
     end
 end
 
+-- DEPRECATED
 export fn decodeFrame(raw: String) -> WireFrame ! {Fail<http.WireDecodeError>}
     trimmed = raw.trim()
     if trimmed.len() < 2 or trimmed.slice(0, 1) != "\{" then
@@ -171,6 +1670,7 @@ export fn decodeFrame(raw: String) -> WireFrame ! {Fail<http.WireDecodeError>}
     end
 end
 
+-- DEPRECATED
 export fn encodeNdjson(frames: List<WireFrame>) -> String
     lines: List<String> = []
     for f in frames do
@@ -179,6 +1679,7 @@ export fn encodeNdjson(frames: List<WireFrame>) -> String
     if lines.isEmpty() then "" else lines.join("\n") ++ "\n" end
 end
 
+-- DEPRECATED
 export fn decodeNdjson(raw: String) -> List<WireFrame> ! {Fail<http.WireDecodeError>}
     out: List<WireFrame> = []
     for line in raw.split("\n") do
@@ -191,15 +1692,13 @@ export fn decodeNdjson(raw: String) -> List<WireFrame> ! {Fail<http.WireDecodeEr
     out
 end
 
--- ============================================================================
--- 4. Typed Outcomes, Stream Chunks & RpcClient
--- ============================================================================
-
+-- DEPRECATED
 export enum RpcOutcome<res, err>
     Ok(res)
     DomainErr(err)
 end
 
+-- DEPRECATED
 export enum StreamChunk<item, err>
     Item(item)
     DomainErr(err)
@@ -207,6 +1706,7 @@ export enum StreamChunk<item, err>
     End
 end
 
+-- DEPRECATED
 export type UnaryTransportFn = (String, String, RpcRequestMeta) -> String ! {Fail<http.TransportError>}
 export type StreamTransportFn = (
     String,
@@ -217,6 +1717,7 @@ export type StreamTransportFn = (
 ) -> Unit ! {Async}
 export type CancelSinkFn = (String) -> Unit
 
+-- DEPRECATED
 export struct RpcClient
     unaryTransport: UnaryTransportFn
     streamTransport: Option<StreamTransportFn> = None
@@ -224,6 +1725,7 @@ export struct RpcClient
     nextCallId: Ref<Int>
 end
 
+-- DEPRECATED
 export fn RpcClient.new(unaryTransport: UnaryTransportFn) -> RpcClient
     RpcClient {
         unaryTransport: unaryTransport,
@@ -271,7 +1773,11 @@ fn decodeWireFrameOrTransport(raw: String) -> WireFrame ! {Fail<http.TransportEr
     end
 end
 
--- Execute a single unary RPC call (no automatic retry).
+fn closeChunkChannel<item, err>(ch: Channel<StreamChunk<item, err>>)
+    ch.close()
+end
+
+-- DEPRECATED
 export fn RpcClient.call<req, res, err>(
     self: RpcClient,
     spec: RpcCall<req, res, err>,
@@ -295,15 +1801,13 @@ export fn RpcClient.call<req, res, err>(
             e = decodeRpcPayload("RPC domain error", errJson, spec.errCodec)
             RpcOutcome.DomainErr(e)
         WireFrame.Defect(_, msg) then
-            -- Remote bugs/defects NEVER impersonate domain errors
             fail(http.TransportError.Reset("remote defect: " ++ msg))
         _ then
             fail(http.TransportError.DecodeError("unexpected frame kind in unary RPC reply"))
     end
 end
 
--- Execute a unary RPC call with explicit idempotency-guarded retry policy!
--- REFUSES to auto-retry NonIdempotent calls unless an explicit IdempotencyKey is supplied.
+-- DEPRECATED
 export fn callWithRetry<req, res, err>(
     client: RpcClient,
     spec: RpcCall<req, res, err>,
@@ -333,7 +1837,7 @@ export fn callWithRetry<req, res, err>(
     end
 end
 
--- Convenience wrapper for keyed mutating RPC retries (statically requires IdempotencyKey).
+-- DEPRECATED
 export fn callKeyedWithRetry<req, res, err>(
     client: RpcClient,
     spec: RpcCall<req, res, err>,
@@ -344,9 +1848,7 @@ export fn callKeyedWithRetry<req, res, err>(
     http.executeWithKey(policy, key, (ik, _) => client.call(spec, payload, Some(ik)))
 end
 
--- Run a server-streaming RPC into `outCh`, bound to Async.signal() and Async.onCancel!
--- Cancelling the enclosing fiber/scope sends a Cancel frame, signals the producer to stop,
--- and closes `outCh` deterministically.
+-- DEPRECATED
 export fn RpcClient.runStream<req, item, err>(
     self: RpcClient,
     spec: RpcStream<req, item, err>,
@@ -354,7 +1856,6 @@ export fn RpcClient.runStream<req, item, err>(
     outCh: Channel<StreamChunk<item, err>>,
 ) -> Unit ! {Async}
     cid = allocCallId(self.nextCallId)
-    -- Materialize scope AbortSignal so cancellation propagates across host & web boundaries
     _sig = Async.signal()
     cancelled = Ref.new(false)
     cancelSink = self.onCancelNotify
@@ -365,12 +1866,12 @@ export fn RpcClient.runStream<req, item, err>(
                 Some(notify) then notify(cid)
                 None then ()
             end
-            outCh.close()
+            closeChunkChannel(outCh)
         end
     end
     defer do
         unsub()
-        outCh.close()
+        closeChunkChannel(outCh)
     end
 
     match self.streamTransport with
@@ -387,7 +1888,7 @@ export fn RpcClient.runStream<req, item, err>(
             Async.scope do
                 _prod = Async.spawn do
                     streamFn(spec.method, reqJson, meta, rawCh, cancelled)
-                    rawCh.close()
+                    closeStrChannel(rawCh)
                 end
                 for rawLine in rawCh do
                     if cancelled.get() then
@@ -500,10 +2001,7 @@ export fn RpcClient.runStream<req, item, err>(
     end
 end
 
--- ============================================================================
--- 5. RpcServer & Configurable Fault-Injecting InProcessRpcTransport
--- ============================================================================
-
+-- DEPRECATED
 export type RawUnaryHandler = (String, RpcRequestMeta) -> WireFrame
 export type RawStreamHandler = (
     String,
@@ -512,19 +2010,23 @@ export type RawStreamHandler = (
     Ref<Bool>,
 ) -> Unit ! {Async}
 
+-- DEPRECATED
 export struct StreamHandlerBox
     run: RawStreamHandler
 end
 
+-- DEPRECATED
 export struct RpcServer
     unaryHandlers: Map<String, RawUnaryHandler> = [:]
     streamHandlers: Map<String, StreamHandlerBox> = [:]
 end
 
+-- DEPRECATED
 export fn RpcServer.new() -> RpcServer
     RpcServer {}
 end
 
+-- DEPRECATED
 export fn RpcServer.registerUnary<req, res, err>(
     self: RpcServer,
     spec: RpcCall<req, res, err>,
@@ -553,6 +2055,7 @@ export fn RpcServer.registerUnary<req, res, err>(
     { ...self, unaryHandlers: self.unaryHandlers.set(spec.method, rawFn) }
 end
 
+-- DEPRECATED
 export type StreamEmitter<item> = (item) -> Unit ! {Async}
 export type StreamHandlerFn<req, item, err> = (
     req,
@@ -605,6 +2108,7 @@ fn makeRawStreamHandler<req, item, err>(
     end
 end
 
+-- DEPRECATED
 export fn RpcServer.registerStream<req, item, err>(
     self: RpcServer,
     spec: RpcStream<req, item, err>,
@@ -614,18 +2118,18 @@ export fn RpcServer.registerStream<req, item, err>(
     { ...self, streamHandlers: self.streamHandlers.set(spec.method, StreamHandlerBox { run: rawFn }) }
 end
 
+-- DEPRECATED
 export enum RpcFault
-    -- Executes & commits on server, THEN drops the reply -> TransportError.UnknownOutcome!
     DropReplyAfterCommit(String)
     Timeout(Int)
     Reset(String)
     Unreachable(String)
     Overloaded(Int)
-    -- Delivers the exact same request frame TWICE (at-least-once network replay)!
     DuplicateDelivery
     CorruptReply(String)
 end
 
+-- DEPRECATED
 export struct InProcessRpcTransport
     server: RpcServer
     faultQueue: Ref<List<RpcFault>>
@@ -635,6 +2139,7 @@ export struct InProcessRpcTransport
     framesLog: Ref<List<WireFrame>>
 end
 
+-- DEPRECATED
 export fn InProcessRpcTransport.new(server: RpcServer) -> InProcessRpcTransport
     InProcessRpcTransport {
         server: server,
@@ -646,26 +2151,32 @@ export fn InProcessRpcTransport.new(server: RpcServer) -> InProcessRpcTransport
     }
 end
 
+-- DEPRECATED
 export fn InProcessRpcTransport.injectFault(self: InProcessRpcTransport, fault: RpcFault)
     self.faultQueue.set(self.faultQueue.get().push(fault))
 end
 
+-- DEPRECATED
 export fn InProcessRpcTransport.injectFaults(self: InProcessRpcTransport, faults: List<RpcFault>)
     self.faultQueue.set(self.faultQueue.get() ++ faults)
 end
 
+-- DEPRECATED
 export fn InProcessRpcTransport.totalCalls(self: InProcessRpcTransport) -> Int
     self.callCount.get()
 end
 
+-- DEPRECATED
 export fn InProcessRpcTransport.serverExecCount(self: InProcessRpcTransport) -> Int
     self.serverExecs.get()
 end
 
+-- DEPRECATED
 export fn InProcessRpcTransport.cancelledCallIds(self: InProcessRpcTransport) -> List<String>
     self.cancelledCalls.get()
 end
 
+-- DEPRECATED
 export fn InProcessRpcTransport.recordedFrames(self: InProcessRpcTransport) -> List<WireFrame>
     self.framesLog.get()
 end
@@ -681,6 +2192,11 @@ fn popRpcFault(q: Ref<List<RpcFault>>) -> Option<RpcFault>
     end
 end
 
+fn closeWireFrameChannel(ch: Channel<WireFrame>)
+    ch.close()
+end
+
+-- DEPRECATED
 export fn InProcessRpcTransport.client(self: InProcessRpcTransport) -> RpcClient
     srv = self.server
     fq = self.faultQueue
@@ -720,7 +2236,6 @@ export fn InProcessRpcTransport.client(self: InProcessRpcTransport) -> RpcClient
                 match srv.unaryHandlers.get(method) with
                     None then fail(http.TransportError.Unreachable("unknown RPC method: " ++ method))
                     Some(h) then
-                        -- At-least-once delivery: deliver the same request twice to server!
                         execs.set(execs.get() + 1)
                         _ = h(reqJson, meta)
                         execs.set(execs.get() + 1)
@@ -753,7 +2268,7 @@ export fn InProcessRpcTransport.client(self: InProcessRpcTransport) -> RpcClient
                 Async.scope do
                     _producer = Async.spawn do
                         box.run(reqJson, meta, frameCh, cancelled)
-                        frameCh.close()
+                        closeWireFrameChannel(frameCh)
                     end
                     for fr in frameCh do
                         if cancelled.get() then

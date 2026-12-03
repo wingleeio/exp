@@ -1,0 +1,153 @@
+-- exp/ui/primitive/helpers: Pure, stateless class, state-attribute, data-attribute,
+-- ID-sanitization, and style-merging helpers for custom EXP UI primitives.
+-- 100% pure EXP: zero web_dom, zero runtime descriptors.
+import ui = "exp/ui"
+
+-- ============================================================================
+-- Deterministic ID-Segment Sanitization (safe for aria-controls / aria-labelledby)
+-- ============================================================================
+
+export fn idPart(raw: String) -> String
+    if raw.lenChars() == 0 then return "" end
+    needsClean = raw.contains(" ") or
+        raw.contains("\t") or
+        raw.contains("\n") or
+        raw.contains("\r") or
+        raw.contains("%")
+    if not needsClean then return raw end
+    out = raw.replace("%", "_")
+    out = out.replace(" ", "_")
+    out = out.replace("\t", "_")
+    out = out.replace("\n", "_")
+    out.replace("\r", "_")
+end
+
+-- ============================================================================
+-- Class, State Attribute, Data Attribute & Style Merging Helpers
+-- ============================================================================
+
+export fn cx(classes: List<String>) -> String
+    out: List<String> = []
+    for c in classes do
+        t = c.trim()
+        if t.len() > 0 then out = out.push(t) end
+    end
+    out.join(" ")
+end
+
+export fn cxIf(cond: Bool, className: String) -> String
+    if cond then className else "" end
+end
+
+export fn stateAttr(active: Bool, whenTrue: String, whenFalse: String) -> String
+    if active then whenTrue else whenFalse end
+end
+
+export fn openState(open: Bool) -> String
+    if open then "open" else "closed" end
+end
+
+export fn checkedState(checked: Bool) -> String
+    if checked then "checked" else "unchecked" end
+end
+
+export fn activeState(active: Bool) -> String
+    if active then "active" else "inactive" end
+end
+
+export fn boolAttr(b: Bool) -> String
+    if b then "true" else "false" end
+end
+
+export fn dataAttrs(entries: List<(String, String)>) -> List<(String, String)>
+    out: List<(String, String)> = []
+    for (k, v) in entries do
+        tk = k.trim()
+        if tk.len() > 0 then
+            key = if tk.startsWith("data-") then tk else "data-{tk}" end
+            out = out.push((key, v))
+        end
+    end
+    out
+end
+
+export fn dataFlag(name: String, on: Bool) -> List<(String, String)>
+    if not on or name.len() == 0 then return [] end
+    key = if name.startsWith("data-") then name else "data-{name}" end
+    [(key, "")]
+end
+
+export fn openAttrs(open: Bool) -> List<(String, String)>
+    if open then
+        [("data-open", ""), ("data-state", "open")]
+    else
+        [("data-closed", ""), ("data-state", "closed")]
+    end
+end
+
+export fn checkedAttrs(checked: Bool) -> List<(String, String)>
+    if checked then
+        [("data-checked", ""), ("data-state", "checked")]
+    else
+        [("data-unchecked", ""), ("data-state", "unchecked")]
+    end
+end
+
+export fn mergeAttrs(
+    base: List<(String, String)>,
+    extra: List<(String, String)>,
+) -> List<(String, String)>
+    if extra.len() == 0 then return base end
+    if base.len() == 0 then return extra end
+    out = base
+    for (ek, ev) in extra do
+        replaced = false
+        next: List<(String, String)> = []
+        for (bk, bv) in out do
+            if bk == ek then
+                mergedVal = if ek == "class" then cx([bv, ev]) else ev end
+                next = next.push((bk, mergedVal))
+                replaced = true
+            else
+                next = next.push((bk, bv))
+            end
+        end
+        if not replaced then next = next.push((ek, ev)) end
+        out = next
+    end
+    out
+end
+
+fn pickStr(base: String, over: String) -> String
+    if over.len() > 0 then over else base end
+end
+
+export fn mergeStyles(base: ui.StyleProps, over: ui.StyleProps) -> ui.StyleProps
+    {
+        display: pickStr(base.display, over.display),
+        color: pickStr(base.color, over.color),
+        background: pickStr(base.background, over.background),
+        padding: pickStr(base.padding, over.padding),
+        margin: pickStr(base.margin, over.margin),
+        gap: pickStr(base.gap, over.gap),
+        width: pickStr(base.width, over.width),
+        height: pickStr(base.height, over.height),
+        opacity: if over.opacity != 1.0 then over.opacity else base.opacity end,
+        flexDirection: pickStr(base.flexDirection, over.flexDirection),
+        alignItems: pickStr(base.alignItems, over.alignItems),
+        justifyContent: pickStr(base.justifyContent, over.justifyContent),
+        fontSize: pickStr(base.fontSize, over.fontSize),
+        fontWeight: pickStr(base.fontWeight, over.fontWeight),
+        borderRadius: pickStr(base.borderRadius, over.borderRadius),
+        border: pickStr(base.border, over.border),
+        transform: pickStr(base.transform, over.transform),
+        position: pickStr(base.position, over.position),
+        top: pickStr(base.top, over.top),
+        left: pickStr(base.left, over.left),
+        right: pickStr(base.right, over.right),
+        bottom: pickStr(base.bottom, over.bottom),
+        overflow: pickStr(base.overflow, over.overflow),
+        cursor: pickStr(base.cursor, over.cursor),
+        pointerEvents: pickStr(base.pointerEvents, over.pointerEvents),
+    }
+end

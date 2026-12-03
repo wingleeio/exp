@@ -23,7 +23,7 @@ entry_api_validate_module :: proc "contextless" (req_ptr, req_len, out_len_ptr: 
 // Attribute & Path Parsing Helpers
 // ============================================================================
 
-@(private = "file")
+@(private = "package")
 Route_Attr_Info :: struct {
 	found:       bool,
 	method:      string, // "GET", "POST", "PUT", "PATCH", "DELETE"
@@ -49,7 +49,7 @@ Fail_Ref :: struct {
 	span:       m.Span,
 }
 
-@(private = "file")
+@(private = "package")
 Effect_Op_View :: struct {
 	ref:          m.Node_Ref,
 	name:         string,
@@ -60,7 +60,7 @@ Effect_Op_View :: struct {
 	span:         m.Span,
 }
 
-@(private = "file")
+@(private = "package")
 Effect_Decl_View :: struct {
 	ref:         m.Node_Ref,
 	name:        string,
@@ -70,7 +70,7 @@ Effect_Decl_View :: struct {
 	span:        m.Span,
 }
 
-@(private = "file")
+@(private = "package")
 parse_effect_decl :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> (Effect_Decl_View, bool) {
 	if !m.ast_valid(ctx, ref) || m.ast_kind(ctx, ref) != .Effect_Decl {
 		return {}, false
@@ -163,7 +163,7 @@ unescape_exp_str :: proc(raw: string, alloc := context.allocator) -> string {
 	return string(out[:])
 }
 
-@(private = "file")
+@(private = "package")
 extract_first_quoted :: proc(ctx: ^m.Context, raw: string) -> (string, bool) {
 	// Support triple-single-quote raw strings '''...''' or normal "..."
 	if idx := strings.index(raw, "'''"); idx >= 0 {
@@ -195,7 +195,7 @@ extract_first_quoted :: proc(ctx: ^m.Context, raw: string) -> (string, bool) {
 	return "", false
 }
 
-@(private = "file")
+@(private = "package")
 extract_named_quoted :: proc(ctx: ^m.Context, raw: string, key: string) -> (string, bool) {
 	needle := strings.concatenate({key, ":"}, ctx.arena)
 	idx := strings.index(raw, needle)
@@ -205,7 +205,7 @@ extract_named_quoted :: proc(ctx: ^m.Context, raw: string, key: string) -> (stri
 	return extract_first_quoted(ctx, raw[idx + len(needle):])
 }
 
-@(private = "file")
+@(private = "package")
 extract_named_int_with_span :: proc(
 	ctx: ^m.Context,
 	raw: string,
@@ -243,13 +243,13 @@ extract_named_int_with_span :: proc(
 	return v, sp, true
 }
 
-@(private = "file")
+@(private = "package")
 extract_named_int :: proc(ctx: ^m.Context, raw: string, key: string) -> (i64, bool) {
 	v, _, ok := extract_named_int_with_span(ctx, raw, {}, key)
 	return v, ok
 }
 
-@(private = "file")
+@(private = "package")
 parse_leading_int :: proc(s: string) -> (i64, bool) {
 	i := 0
 	if i < len(s) && s[i] == '-' {
@@ -266,7 +266,7 @@ parse_leading_int :: proc(s: string) -> (i64, bool) {
 	return v, ok
 }
 
-@(private = "file")
+@(private = "package")
 extract_first_int :: proc(raw: string) -> (i64, bool) {
 	// Skip attr name up to '('
 	p := strings.index_byte(raw, '(')
@@ -283,7 +283,7 @@ extract_first_int :: proc(raw: string) -> (i64, bool) {
 	return 0, false
 }
 
-@(private = "file")
+@(private = "package")
 attr_short_name :: proc(name: string) -> string {
 	dot := strings.last_index_byte(name, '.')
 	if dot >= 0 && dot + 1 < len(name) {
@@ -292,7 +292,7 @@ attr_short_name :: proc(name: string) -> string {
 	return name
 }
 
-@(private = "file")
+@(private = "package")
 method_from_attr_name :: proc(name: string) -> (string, bool) {
 	short := attr_short_name(name)
 	if short == "get" {
@@ -313,7 +313,7 @@ method_from_attr_name :: proc(name: string) -> (string, bool) {
 	return "", false
 }
 
-@(private = "file")
+@(private = "package")
 method_exp_ctor :: proc(method: string) -> string {
 	if method == "GET" {
 		return "exp_http_rt.Method.Get"
@@ -330,7 +330,7 @@ method_exp_ctor :: proc(method: string) -> string {
 	return "exp_http_rt.Method.Delete"
 }
 
-@(private = "file")
+@(private = "package")
 parse_route_member_attr :: proc(ctx: ^m.Context, ma: m.Member_Attr) -> Route_Attr_Info {
 	meth, ok := method_from_attr_name(ma.attr_name)
 	if !ok {
@@ -434,7 +434,7 @@ extract_group_prefix :: proc(ctx: ^m.Context, attrs: []m.Node_Ref) -> (prefix: s
 	return prefix, has_group, group_auth
 }
 
-@(private = "file")
+@(private = "package")
 join_and_normalize_path :: proc(ctx: ^m.Context, prefix: string, path: string) -> (joined: string, normalized: string) {
 	segs := make([dynamic]string, ctx.arena)
 	norm := make([dynamic]string, ctx.arena)
@@ -456,6 +456,10 @@ join_and_normalize_path :: proc(ctx: ^m.Context, prefix: string, path: string) -
 				} else {
 					append(&norm, "{}")
 				}
+			} else if len(p) >= 2 && p[0] == ':' {
+				append(&norm, "{}")
+			} else if len(p) >= 2 && p[0] == '*' {
+				append(&norm, "{*}")
 			} else {
 				append(&norm, p)
 			}
@@ -469,37 +473,19 @@ join_and_normalize_path :: proc(ctx: ^m.Context, prefix: string, path: string) -
 	return j, n
 }
 
-@(private = "file")
+@(private = "package")
 extract_path_params :: proc(ctx: ^m.Context, path: string) -> []string {
 	out := make([dynamic]string, ctx.arena)
-	s := path
-	if q := strings.index_byte(s, '?'); q >= 0 {
-		s = s[:q]
-	}
-	i := 0
-	for i < len(s) {
-		if s[i] == '{' {
-			end := i + 1
-			for end < len(s) && s[end] != '}' {
-				end += 1
-			}
-			if end < len(s) && end > i + 1 {
-				name := s[i + 1 : end]
-				if len(name) > 1 && name[0] == '*' {
-					name = name[1:]
-				}
-				copied, _ := strings.clone(name, ctx.arena)
-				append(&out, copied)
-				i = end + 1
-				continue
-			}
+	for seg in parse_path_segments(ctx, path) {
+		if seg.kind == .Param || seg.kind == .Wildcard {
+			copied, _ := strings.clone(seg.text, ctx.arena)
+			append(&out, copied)
 		}
-		i += 1
 	}
 	return out[:]
 }
 
-@(private = "file")
+@(private = "package")
 slice_contains_str :: proc(xs: []string, needle: string) -> bool {
 	for x in xs {
 		if x == needle {
@@ -513,7 +499,7 @@ slice_contains_str :: proc(xs: []string, needle: string) -> bool {
 // Fail<ErrType> Extraction from Effect Row AST
 // ============================================================================
 
-@(private = "file")
+@(private = "package")
 type_ref_full_name :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> string {
 	if !m.ast_valid(ctx, ref) {
 		return ""
@@ -903,7 +889,7 @@ collect_local_enums :: proc(ctx: ^m.Context) -> []Local_Enum_Info {
 	return out[:]
 }
 
-@(private = "file")
+@(private = "package")
 validate_status_range :: proc(ctx: ^m.Context, status: i64, sp: m.Span) {
 	if status < 100 || status > 599 {
 		tmp: [32]u8
@@ -1016,13 +1002,13 @@ validate_op_error_statuses :: proc(
 		if has_ti && ti.kind != "enum" {
 			continue
 		}
-		// Collect type-level status mappings from sema_type_info attrs (works even for imported enums!)
+		// Collect type-level AND ctor-level status mappings from sema_type_info (works cross-module!)
 		ti_default_status := false
 		ti_mapped := make([dynamic]string, ctx.arena)
 		if has_ti {
 			for a in ti.attrs {
 				short := attr_short_name(a.name)
-				if short == "status" {
+				if short == "status" || short == "httpStatus" {
 					ti_default_status = true
 				} else if short == "error_status" {
 					if vn, vok := extract_named_quoted(ctx, a.raw_args, "variant"); vok {
@@ -1030,6 +1016,12 @@ validate_op_error_statuses :: proc(
 					} else if vn2, v2ok := extract_first_quoted(ctx, a.raw_args); v2ok {
 						append(&ti_mapped, vn2)
 					}
+				}
+			}
+			for c in ti.ctors {
+				if st, ok := extract_http_status_from_attrs(ctx, c.attrs); ok {
+					validate_status_range(ctx, st, fr.span)
+					append(&ti_mapped, c.name)
 				}
 			}
 		}
@@ -1235,11 +1227,93 @@ validate_endpoint_spec_calls :: proc(ctx: ^m.Context) {
 }
 
 @(private = "file")
+validate_error_enum_http_statuses :: proc(
+	ctx: ^m.Context,
+	owner_label: string,
+	err_type_src: string,
+	restricted: []string,
+	sp: m.Span,
+) {
+	if len(err_type_src) == 0 ||
+	   err_type_src == "TransportError" ||
+	   err_type_src == "RemoteError" ||
+	   strings.has_suffix(err_type_src, ".RemoteError") ||
+	   strings.has_suffix(err_type_src, ".TransportError") {
+		return
+	}
+	ti, has_ti := m.sema_type_info(ctx, err_type_src)
+	if !has_ti || ti.kind != "enum" {
+		return
+	}
+	enum_st, has_enum_default := extract_http_status_from_attrs(ctx, ti.attrs)
+	if has_enum_default {
+		validate_status_range(ctx, enum_st, sp)
+		return
+	}
+	for c in ti.ctors {
+		if len(restricted) > 0 && !slice_contains_str(restricted, c.name) {
+			continue
+		}
+		if st, ok := extract_http_status_from_attrs(ctx, c.attrs); ok {
+			validate_status_range(ctx, st, sp)
+		} else {
+			msg := strings.concatenate(
+				{
+					"error variant '",
+					err_type_src,
+					".",
+					c.name,
+					"' referenced by ",
+					owner_label,
+					" has no #schema.httpStatus(code) annotation",
+				},
+				ctx.arena,
+			)
+			m.emit_error(ctx, "api/missing-error-status", sp, msg)
+		}
+	}
+}
+
+@(private = "file")
 handle_api_validate_module :: proc(ctx: ^m.Context) {
 	local_enums := collect_local_enums(ctx)
 	seen_routes := make([dynamic]string, ctx.arena)
 
-	// 1. Validate all #api.group / #api.server effects and their operations
+	// 0. Validate all new `#http.api(...)` effects (cross-module `#schema.httpStatus`,
+	//    cross-effect route collisions, group error enums)
+	for eff_ref in m.ast_find_all_kind(ctx, .Effect_Decl) {
+		spec, is_new_api := parse_http_api_effect(ctx, eff_ref, false)
+		if !is_new_api {
+			continue
+		}
+		// Validate every group's declared error enums have `#schema.httpStatus` on all ctors
+		for g in spec.groups {
+			for et in g.err_types {
+				label := strings.concatenate({"group '", g.name, "' of #http.api '", spec.effect_name, "'"}, ctx.arena)
+				validate_error_enum_http_statuses(ctx, label, et, nil, spec.span)
+			}
+		}
+		// Validate every op's cross-effect route uniqueness & `#schema.httpStatus` on Fail<E>
+		for op in spec.ops {
+			_, norm := join_and_normalize_path(ctx, spec.prefix, op.path)
+			route_key := strings.concatenate({op.method, " ", norm}, ctx.arena)
+			if slice_contains_str(seen_routes[:], route_key) {
+				msg := strings.concatenate(
+					{"duplicate route registration for ", route_key, " on operation '", op.name, "'"},
+					ctx.arena,
+				)
+				m.emit_error(ctx, "api/duplicate-route", op.route_attr_span, msg)
+			} else {
+				append(&seen_routes, route_key)
+			}
+			for f in op.fails {
+				label := strings.concatenate({"operation '", spec.effect_name, ".", op.name, "'"}, ctx.arena)
+				validate_error_enum_http_statuses(ctx, label, f.type_src, f.restricted, f.span)
+			}
+		}
+	}
+
+	// 1. Validate all legacy #api.group / #api.server effects and their operations
 	for eff_ref in m.ast_find_all_kind(ctx, .Effect_Decl) {
 		ev, ok := parse_effect_decl(ctx, eff_ref)
 		if !ok {

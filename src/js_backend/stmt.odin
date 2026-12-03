@@ -1437,6 +1437,30 @@ stmt_step_loop_for_range :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32)
 }
 
 @(private = "file")
+can_inline_for_each_local :: proc(
+	em: ^Js_Emitter,
+	loc: core_ir.Local_Id,
+	iter_loc: core_ir.Local_Id,
+) -> bool {
+	if loc == iter_loc || int(loc) >= len(em.mod.locals) {
+		return false
+	}
+	if em.mod.locals[u32(loc)].is_mutated {
+		return false
+	}
+	if int(loc) < len(em.local_mutated) && em.local_mutated[u32(loc)] {
+		return false
+	}
+	if int(loc) < len(em.local_hoisted) && em.local_hoisted[u32(loc)] {
+		return false
+	}
+	if int(loc) < len(em.local_inline_rhs) && em.local_inline_rhs[u32(loc)] != base.INVALID_CORE {
+		return false
+	}
+	return true
+}
+
+@(private = "file")
 emit_for_each_coll :: proc(
 	em: ^Js_Emitter,
 	coll_id: base.Core_Id,
@@ -1445,7 +1469,7 @@ emit_for_each_coll :: proc(
 ) -> bool {
 	if em.mod.ops[u32(coll_id)] == .Local_Get {
 		loc := core_ir.Local_Id(em.mod.data[u32(coll_id)].a)
-		if loc != iter_loc && !em.mod.locals[u32(loc)].is_mutated {
+		if can_inline_for_each_local(em, loc, iter_loc) {
 			return js_local_name(em, loc)
 		}
 	}
@@ -1523,7 +1547,7 @@ stmt_step_loop_for_each :: proc(em: ^Js_Emitter, frame: ^Stmt_Frame, top: ^u32) 
 		inline_coll := false
 		if mod.ops[u32(coll_id)] == .Local_Get {
 			loc := core_ir.Local_Id(mod.data[u32(coll_id)].a)
-			inline_coll = loc != iter_loc && !mod.locals[u32(loc)].is_mutated
+			inline_coll = can_inline_for_each_local(em, loc, iter_loc)
 		}
 		if !inline_coll {
 			t_c, pushed, ok := hoist_child_or_temp(em, top, coll_id)

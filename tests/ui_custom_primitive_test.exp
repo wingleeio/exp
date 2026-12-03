@@ -1,0 +1,1364 @@
+-- Comprehensive Test Suite for exp/ui/primitive (EXP Custom Primitive Authoring SDK).
+-- Proves EXP-idiomatic authoring ergonomics with 3 realistic custom compound components:
+--   1. Stepper (multi-step wizard: ids, strState, rovingList, slot/part, exposeAgent, StepperScope)
+--   2. DisclosureCard (expandable card: disclosure, PresenceMachine, async dismiss + Async.onCancel, asTag substitution, DisclosureCardScope)
+--   3. SecretReveal (privacy-enforcing control: boolState, sensitive: true -> strict [REDACTED] in snapshotJson & traceJson, SecretRevealScope)
+-- Plus tests for prim.selection, prim.overlay + openAsync, prim.renderPart, style/attr/handler helpers,
+-- zero-alloc lazy fast paths when untracked, and 3-target parity (Headless T0, SSR, Native Aether).
+import ui = "exp/ui"
+import ssr = "exp/ui/ssr"
+import ae = "exp/ui/aether"
+import "exp/ui/debug"
+import "exp/ui/agent"
+import kit = "exp/ui/kit/common"
+import prim = "exp/ui/primitive"
+import testing = "exp/ui/testing"
+
+-- ============================================================================
+-- Custom Component 1: Stepper (Compound Multi-Step Wizard, ~55 lines!)
+-- ============================================================================
+
+struct StepperController
+    ids: prim.PartIds
+    valueState: prim.ControlledString
+    roving: prim.RovingList
+    disabled: ui.Signal<Bool>
+    mut label: String
+end
+
+fn stepperController(
+    id: String,
+    defaultValue: String,
+    value: Option<() -> String>,
+    bind: Option<ui.Signal<String>>,
+    onValueChange: (String, prim.ChangeDetails) -> Unit,
+    orientation: prim.Orientation,
+    dir: prim.Direction,
+    loopNav: Bool,
+    disabled: Bool,
+    label: String,
+) -> StepperController
+    StepperController {
+        ids: prim.idsWith(id, "stepper"),
+        valueState: prim.strState {
+            defaultValue: defaultValue,
+            value: value,
+            bind: bind,
+            onValueChange: onValueChange,
+        },
+        roving: prim.rovingList { orientation: orientation, dir: dir, loop: loopNav },
+        disabled: ui.signal(disabled),
+        label: label,
+    }
+end
+
+fn StepperController.value(self) -> String
+    self.valueState.get()
+end
+
+fn StepperController.isSelected(self, step: String) -> Bool
+    step.len() > 0 and self.valueState.get() == step
+end
+
+fn StepperController.triggerId(self, step: String) -> String
+    self.ids.item("step", step)
+end
+
+fn StepperController.panelId(self, step: String) -> String
+    self.ids.item("panel", step)
+end
+
+fn StepperController.trySelect(self, step: String, source: prim.InputSource) -> Bool
+    if self.disabled.peek() or self.roving.isDisabled(step) then return false end
+    if not self.valueState.request(step, "step-select", source) then return false end
+    _ = self.roving.setActiveValue(step)
+    prim.notifyAgent(self.ids.root, "stepChange", self.valueState.peek())
+    true
+end
+
+fn StepperController.select(self, step: String)
+    _ = self.trySelect(step, prim.sourceMouse())
+end
+
+fn StepperController.next(self, source: prim.InputSource) -> Bool
+    match self.roving.nextValue(self.valueState.peek()) with
+        Some(v) then self.trySelect(v, source)
+        None then false
+    end
+end
+
+fn StepperController.prev(self, source: prim.InputSource) -> Bool
+    match self.roving.prevValue(self.valueState.peek()) with
+        Some(v) then self.trySelect(v, source)
+        None then false
+    end
+end
+
+fn StepperController.onKey(self, step: String, ev: prim.KeyEvent) -> Bool
+    if self.disabled.peek() then return false end
+    if ev.key == "Enter" or ev.key == " " then
+        ev.preventDefault()
+        return self.trySelect(step, prim.sourceKeyboard())
+    end
+    match self.roving.onKey(ev) with
+        Some(nextStep) then self.trySelect(nextStep, prim.sourceKeyboard())
+        None then false
+    end
+end
+
+effect StepperScope
+    controller() -> StepperController
+end
+
+handler StepperScopeHandler(ctrl: StepperController): StepperScope
+    fn controller() => ctrl
+end
+
+type StepperRootProps = {
+    id: String = ""
+    controller: Option<StepperController> = None
+    defaultValue: String = ""
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, prim.ChangeDetails) -> Unit = prim.noopChangeStr
+    orientation: prim.Orientation = prim.horizontal()
+    dir: prim.Direction = prim.ltr()
+    loop: Bool = true
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+fn StepperRoot(props: StepperRootProps, children: () -> Unit ! {Ui, StepperScope | e}) ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then existing
+        None then
+            stepperController(
+                props.id,
+                props.defaultValue,
+                props.value,
+                props.bind,
+                props.onValueChange,
+                props.orientation,
+                props.dir,
+                props.loop,
+                props.disabled,
+                props.ariaLabel,
+            )
+    end
+    prim.slot {
+        name: "stepper",
+        slot: "root",
+        id: ctrl.ids.root,
+        class: props.class,
+        orientation: ctrl.roving.orientationName(),
+        dir: ctrl.roving.dirName(),
+        disabled: ctrl.disabled.get(),
+        use handle StepperScopeHandler(ctrl)
+        children()
+    }
+    prim.exposeAgent do
+        {
+            id: ctrl.ids.root,
+            component: "stepper",
+            label: ctrl.label,
+            role: "tablist",
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                ["value": ctrl.valueState.peek(), "stepCount": "{ctrl.roving.count()}"]
+            end,
+            actions: [
+                prim.action1("select", "Select a step by value", "value"),
+                prim.action0("next", "Advance to the next enabled step"),
+                prim.action0("prev", "Move to the previous enabled step"),
+            ],
+            perform: do |req|
+                if req.action == "select" then
+                    target = prim.argOr(req, 0, "")
+                    if ctrl.trySelect(target, req.source) then
+                        prim.agentOk(ctrl.valueState.peek())
+                    else
+                        prim.agentCancelled()
+                    end
+                else if req.action == "next" then
+                    if ctrl.next(req.source) then
+                        prim.agentOk(ctrl.valueState.peek())
+                    else
+                        prim.agentCancelled()
+                    end
+                else if req.action == "prev" then
+                    if ctrl.prev(req.source) then
+                        prim.agentOk(ctrl.valueState.peek())
+                    else
+                        prim.agentCancelled()
+                    end
+                else
+                    prim.agentError("unknown stepper action: {req.action}")
+                end
+            end,
+        }
+    end
+end
+
+type StepperListProps = {
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+fn StepperList(
+    props: StepperListProps,
+    children: () -> Unit ! {Ui, StepperScope | e},
+) ! {Ui, StepperScope | e}
+    ctrl = StepperScope.controller()
+    prim.part {
+        name: "stepper",
+        slot: "list",
+        id: ctrl.ids.part("list"),
+        class: props.class,
+        role: "tablist",
+        ariaLabel: props.ariaLabel,
+        orientation: ctrl.roving.orientationName(),
+        children()
+    }
+end
+
+type StepperStepProps = {
+    value: String
+    label: String = ""
+    disabled: Bool = false
+    class: String = ""
+}
+
+fn StepperStep(
+    props: StepperStepProps,
+    children: () -> Unit ! {Ui, StepperScope | e},
+) ! {Ui, StepperScope | e}
+    ctrl = StepperScope.controller()
+    effDis = props.disabled or ctrl.disabled.get()
+    trigId = ctrl.triggerId(props.value)
+    ctrl.roving.register(props.value, trigId, props.label, effDis)
+    if ctrl.valueState.peek().len() == 0 and not effDis and not ctrl.valueState.isControlled() then
+        _ = ctrl.valueState.request(props.value, "default-first", prim.sourceProgrammatic())
+        _ = ctrl.roving.setActiveValue(props.value)
+    else if ctrl.valueState.peek() == props.value and not effDis then
+        _ = ctrl.roving.setActiveValue(props.value)
+    end
+    active = ctrl.isSelected(props.value)
+    prim.slot {
+        name: "stepper",
+        slot: "trigger",
+        tag: "button",
+        id: trigId,
+        class: prim.cx(["step-btn", prim.cxIf(active, "step-active"), props.class]),
+        role: "tab",
+        selected: active,
+        disabled: effDis,
+        controls: ctrl.panelId(props.value),
+        value: props.value,
+        tabIndex: Some(if effDis then -1 else ctrl.roving.tabIndexFor(props.value) end),
+        scopeId: ctrl.ids.root,
+        onClick: => ctrl.select(props.value),
+        onKeyDown: ev => ctrl.onKey(props.value, ev),
+        children()
+    }
+end
+
+type StepperPanelProps = {
+    value: String
+    keepMounted: Bool = false
+    class: String = ""
+}
+
+fn StepperPanel(
+    props: StepperPanelProps,
+    children: () -> Unit ! {Ui, StepperScope | e},
+) ! {Ui, StepperScope | e}
+    ctrl = StepperScope.controller()
+    active = ctrl.isSelected(props.value)
+    if not active and not props.keepMounted then return () end
+    prim.part {
+        name: "stepper",
+        slot: "panel",
+        id: ctrl.panelId(props.value),
+        class: props.class,
+        role: "tabpanel",
+        labelledBy: ctrl.triggerId(props.value),
+        selected: active,
+        hidden: not active and props.keepMounted,
+        value: props.value,
+        children()
+    }
+end
+
+-- ============================================================================
+-- Custom Component 2: DisclosureCard (Async Dismiss & Element Substitution!)
+-- ============================================================================
+
+struct DisclosureCardController
+    disc: prim.Disclosure
+    mut label: String
+end
+
+fn disclosureCardController(
+    id: String,
+    defaultOpen: Bool,
+    open: Option<() -> Bool>,
+    bind: Option<ui.Signal<Bool>>,
+    onOpenChange: (Bool, prim.ChangeDetails) -> Unit,
+    dismissible: Bool,
+    keepMounted: Bool,
+    disabled: Bool,
+    label: String,
+) -> DisclosureCardController
+    DisclosureCardController {
+        disc: prim.disclosure {
+            id: id,
+            prefix: "disclosure-card",
+            defaultOpen: defaultOpen,
+            open: open,
+            bind: bind,
+            onOpenChange: onOpenChange,
+            dismissible: dismissible,
+            keepMounted: keepMounted,
+            disabled: disabled,
+        },
+        label: label,
+    }
+end
+
+effect DisclosureCardScope
+    controller() -> DisclosureCardController
+end
+
+handler DisclosureCardScopeHandler(ctrl: DisclosureCardController): DisclosureCardScope
+    fn controller() => ctrl
+end
+
+type CardRootProps = {
+    id: String = ""
+    controller: Option<DisclosureCardController> = None
+    defaultOpen: Bool = false
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, prim.ChangeDetails) -> Unit = prim.noopChangeBool
+    dismissible: Bool = true
+    keepMounted: Bool = false
+    disabled: Bool = false
+    asTag: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+fn CardRoot(props: CardRootProps, children: () -> Unit ! {Ui, DisclosureCardScope | e}) ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then existing
+        None then
+            disclosureCardController(
+                props.id,
+                props.defaultOpen,
+                props.open,
+                props.bind,
+                props.onOpenChange,
+                props.dismissible,
+                props.keepMounted,
+                props.disabled,
+                props.ariaLabel,
+            )
+    end
+    prim.part {
+        name: "disclosure-card",
+        slot: "root",
+        tag: "div",
+        asTag: props.asTag,
+        id: ctrl.disc.id,
+        class: prim.cx(["card", prim.cxIf(ctrl.disc.isOpen(), "card-open"), props.class]),
+        open: ctrl.disc.isOpen(),
+        state: ctrl.disc.stateAttr(),
+        disabled: ctrl.disc.disabled.get(),
+        use handle DisclosureCardScopeHandler(ctrl)
+        children()
+    }
+    prim.exposeAgent do
+        {
+            id: ctrl.disc.id,
+            component: "disclosure-card",
+            label: ctrl.label,
+            role: "region",
+            disabled: ctrl.disc.disabled.peek(),
+            readState: do
+                ["open": prim.boolAttr(ctrl.disc.peekOpen()), "phase": ctrl.disc.phaseName()]
+            end,
+            actions: [
+                prim.action0("open", "Expand disclosure card"),
+                prim.action0("close", "Collapse disclosure card"),
+                prim.action0("toggle", "Toggle disclosure card"),
+            ],
+            perform: do |req|
+                if req.action == "open" then
+                    if ctrl.disc.openWith(req.source) then
+                        prim.agentOk("open")
+                    else
+                        prim.agentCancelled()
+                    end
+                else if req.action == "close" then
+                    if ctrl.disc.dismissWith(prim.dismissAgent(), req.source) then
+                        prim.agentOk("closed")
+                    else
+                        prim.agentCancelled()
+                    end
+                else if req.action == "toggle" then
+                    if ctrl.disc.toggleWith(req.source) then
+                        prim.agentOk(prim.openState(ctrl.disc.peekOpen()))
+                    else
+                        prim.agentCancelled()
+                    end
+                else
+                    prim.agentError("unknown card action: {req.action}")
+                end
+            end,
+        }
+    end
+end
+
+type CardTriggerProps = {
+    asTag: String = ""
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+fn CardTrigger(
+    props: CardTriggerProps,
+    children: () -> Unit ! {Ui, DisclosureCardScope | e},
+) ! {Ui, DisclosureCardScope | e}
+    ctrl = DisclosureCardScope.controller()
+    prim.part {
+        name: "disclosure-card",
+        slot: "trigger",
+        tag: "button",
+        asTag: props.asTag,
+        id: ctrl.disc.triggerId,
+        class: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        expanded: Some(ctrl.disc.isOpen()),
+        controls: ctrl.disc.contentId,
+        disabled: ctrl.disc.disabled.get(),
+        onClick: do
+            _ = ctrl.disc.toggle()
+        end,
+        onKeyDown: ev => ctrl.disc.onTriggerKeyDown(ev),
+        children()
+    }
+end
+
+type CardContentProps = {
+    asTag: String = ""
+    class: String = ""
+}
+
+fn CardContent(
+    props: CardContentProps,
+    children: () -> Unit ! {Ui, DisclosureCardScope | e},
+) ! {Ui, DisclosureCardScope | e}
+    ctrl = DisclosureCardScope.controller()
+    if not ctrl.disc.isMounted() then return () end
+    prim.part {
+        name: "disclosure-card",
+        slot: "content",
+        tag: "div",
+        asTag: props.asTag,
+        id: ctrl.disc.contentId,
+        class: props.class,
+        role: "region",
+        labelledBy: ctrl.disc.triggerId,
+        open: ctrl.disc.isOpen(),
+        state: ctrl.disc.stateAttr(),
+        startingStyle: ctrl.disc.isStartingStyle(),
+        endingStyle: ctrl.disc.isEndingStyle(),
+        hidden: ctrl.disc.isHidden(),
+        hiddenUntilFound: ctrl.disc.hiddenUntilFound,
+        onKeyDown: ev => ctrl.disc.onContentKeyDown(ev),
+        children()
+    }
+end
+
+-- ============================================================================
+-- Custom Component 3: SecretReveal (Strict Privacy / [REDACTED] Enforcement!)
+-- ============================================================================
+
+struct SecretRevealController
+    ids: prim.PartIds
+    secret: ui.Signal<String>
+    revealedState: prim.ControlledBool
+    disabled: ui.Signal<Bool>
+    mut label: String
+end
+
+fn secretRevealController(
+    id: String,
+    secret: String,
+    defaultRevealed: Bool,
+    revealed: Option<() -> Bool>,
+    bind: Option<ui.Signal<Bool>>,
+    onRevealedChange: (Bool, prim.ChangeDetails) -> Unit,
+    disabled: Bool,
+    label: String,
+) -> SecretRevealController
+    SecretRevealController {
+        ids: prim.idsWith(id, "secret-reveal"),
+        secret: ui.signal(secret),
+        revealedState: prim.boolState {
+            defaultValue: defaultRevealed,
+            value: revealed,
+            bind: bind,
+            onValueChange: onRevealedChange,
+        },
+        disabled: ui.signal(disabled),
+        label: label,
+    }
+end
+
+fn SecretRevealController.isRevealed(self) -> Bool
+    self.revealedState.get()
+end
+
+fn SecretRevealController.displayText(self) -> String
+    if self.isRevealed() then self.secret.get() else "••••••••••••" end
+end
+
+fn SecretRevealController.toggle(self, source: prim.InputSource) -> Bool
+    if self.disabled.peek() then return false end
+    ok = prim.toggleBool(self.revealedState, "toggle-secret", source)
+    if ok then
+        -- Even if an author accidentally logs raw secret in event detail,
+        -- AgentBridge.recordHookEvent redacts it because sensitive: true!
+        prim.notifyAgent(self.ids.root, "reveal", self.secret.peek())
+    end
+    ok
+end
+
+effect SecretRevealScope
+    controller() -> SecretRevealController
+end
+
+handler SecretRevealScopeHandler(ctrl: SecretRevealController): SecretRevealScope
+    fn controller() => ctrl
+end
+
+type SecretRootProps = {
+    id: String = ""
+    controller: Option<SecretRevealController> = None
+    secret: String = ""
+    defaultRevealed: Bool = false
+    revealed: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onRevealedChange: (Bool, prim.ChangeDetails) -> Unit = prim.noopChangeBool
+    disabled: Bool = false
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+fn SecretRoot(props: SecretRootProps, children: () -> Unit ! {Ui, SecretRevealScope | e}) ! {Ui | e}
+    ctrl = match props.controller with
+        Some(existing) then existing
+        None then
+            secretRevealController(
+                props.id,
+                props.secret,
+                props.defaultRevealed,
+                props.revealed,
+                props.bind,
+                props.onRevealedChange,
+                props.disabled,
+                props.ariaLabel,
+            )
+    end
+    prim.part {
+        name: "secret-reveal",
+        slot: "root",
+        id: ctrl.ids.root,
+        class: props.class,
+        sensitive: true,
+        state: prim.stateAttr(ctrl.isRevealed(), "revealed", "masked"),
+        disabled: ctrl.disabled.get(),
+        use handle SecretRevealScopeHandler(ctrl)
+        children()
+    }
+    prim.exposeAgent do
+        {
+            id: ctrl.ids.root,
+            component: "secret-reveal",
+            label: ctrl.label,
+            role: "region",
+            sensitive: true,
+            disabled: ctrl.disabled.peek(),
+            readState: do
+                -- Even if state returns raw secret, sensitive: true strictly enforces "[REDACTED]"!
+                ["value": ctrl.secret.peek(), "revealed": prim.boolAttr(ctrl.revealedState.peek())]
+            end,
+            actions: [prim.action0("toggle", "Toggle secret visibility")],
+            perform: do |req|
+                if req.action == "toggle" then
+                    if ctrl.toggle(req.source) then
+                        -- Even if perform returns raw secret, sensitive: true strictly redacts it!
+                        prim.agentOk(ctrl.secret.peek())
+                    else
+                        prim.agentCancelled()
+                    end
+                else
+                    prim.agentError("unknown secret action: {req.action}")
+                end
+            end,
+        }
+    end
+end
+
+type SecretValueProps = { class: String = "" }
+
+fn SecretValue(props: SecretValueProps) ! {Ui, SecretRevealScope}
+    ctrl = SecretRevealScope.controller()
+    prim.textPart(
+        {
+            name: "secret-reveal",
+            slot: "value",
+            tag: "code",
+            id: ctrl.ids.part("value"),
+            class: props.class,
+            sensitive: true,
+            state: prim.stateAttr(ctrl.isRevealed(), "revealed", "masked"),
+        },
+        ctrl.displayText(),
+    )
+end
+
+type SecretToggleProps = {
+    class: String = ""
+    ariaLabel: String = ""
+}
+
+fn SecretToggle(
+    props: SecretToggleProps,
+    children: () -> Unit ! {Ui, SecretRevealScope | e},
+) ! {Ui, SecretRevealScope | e}
+    ctrl = SecretRevealScope.controller()
+    prim.part {
+        name: "secret-reveal",
+        slot: "toggle",
+        tag: "button",
+        id: ctrl.ids.part("toggle"),
+        class: props.class,
+        role: "button",
+        ariaLabel: props.ariaLabel,
+        ariaPressed: Some(ctrl.isRevealed()),
+        controls: ctrl.ids.part("value"),
+        disabled: ctrl.disabled.get(),
+        onClick: do
+            _ = ctrl.toggle(prim.sourceMouse())
+        end,
+        onKeyDown: do |ev|
+            if ev.key == "Enter" or ev.key == " " then
+                ev.preventDefault()
+                ctrl.toggle(prim.sourceKeyboard())
+            else
+                false
+            end
+        end,
+        children()
+    }
+end
+
+-- ============================================================================
+-- Views & Cross-Target Bridges (SSR + Native Aether)
+-- ============================================================================
+
+#ui.component
+fn CheckoutStepperView(
+    stepBind: ui.Signal<String>,
+    controlledStep: ui.Signal<String>,
+    blockChange: Ref<Bool>,
+) ! {Ui}
+    StepperRoot {
+        id: "checkout-wizard",
+        ariaLabel: "Checkout Wizard",
+        bind: Some(stepBind),
+        StepperList {
+            ariaLabel: "Steps",
+            StepperStep { value: "account", label: "Account", "Account" }
+            StepperStep { value: "locked", label: "Locked", disabled: true, "Locked" }
+            StepperStep { value: "shipping", label: "Shipping", "Shipping" }
+            StepperStep { value: "confirm", label: "Confirm", "Confirm" }
+        }
+        StepperPanel { value: "account", "Account Details" }
+        StepperPanel { value: "shipping", "Shipping Address" }
+        StepperPanel { value: "confirm", "Review & Pay" }
+    }
+    StepperRoot {
+        id: "guarded-wizard",
+        ariaLabel: "Guarded Wizard",
+        value: Some(=> controlledStep.get()),
+        onValueChange: do |next, details|
+            if blockChange.get() then details.cancel() else controlledStep.set(next) end
+        end,
+        StepperList {
+            StepperStep { value: "s1", label: "Step 1", "Step 1" }
+            StepperStep { value: "s2", label: "Step 2", "Step 2" }
+        }
+        StepperPanel { value: "s1", "First Guarded Panel" }
+        StepperPanel { value: "s2", "Second Guarded Panel" }
+    }
+end
+
+#ui.component
+fn DisclosureCardView(ctrl: DisclosureCardController) ! {Ui}
+    CardRoot {
+        controller: Some(ctrl),
+        asTag: "article",
+        class: "billing-card",
+        ariaLabel: "Billing Details",
+        CardTrigger { asTag: "a", "Toggle Billing" }
+        CardContent { asTag: "section", "Invoice #4021 — Paid" }
+    }
+end
+
+#ui.component
+fn SecretRevealView(ctrl: SecretRevealController) ! {Ui}
+    SecretRoot {
+        controller: Some(ctrl),
+        SecretValue { class: "api-key" }
+        SecretToggle { ariaLabel: "Reveal API Key", "Reveal" }
+    }
+end
+
+handler SsrUiBridge: Ui
+    fn emitOpen(tag, cls, eid)
+        ssr.writeRaw("<" ++ tag)
+        if eid.len() > 0 then ssr.writeRaw(" id=\"" ++ ssr.escapeHtml(eid) ++ "\"") end
+        if cls.len() > 0 then ssr.writeRaw(" class=\"" ++ ssr.escapeHtml(cls) ++ "\"") end
+        ssr.writeRaw(">")
+    end
+    fn emitText(txt) => ssr.writeEscaped(txt)
+    fn emitClose(tag) => ssr.writeRaw("</" ++ tag ++ ">")
+end
+
+handler AetherUiBridge: Ui
+    stack: Ref<List<Int>> = Ref.new([])
+    fn emitOpen(tag, _cls, _eid)
+        parent = match stack.get().get(stack.get().len() - 1) with
+            Some(p) then p
+            None then 0
+        end
+        nid = if tag == "button" then
+            ae.allocButton(parent, ae.defaultStyle(), "")
+        else
+            ae.allocContainer(parent, ae.defaultStyle())
+        end
+        stack.set(stack.get().push(nid))
+    end
+    fn emitText(txt)
+        parent = match stack.get().get(stack.get().len() - 1) with
+            Some(p) then p
+            None then 0
+        end
+        _ = ae.allocText(parent, ae.defaultStyle(), txt)
+    end
+    fn emitClose(_tag)
+        cur = stack.get()
+        if cur.len() > 0 then stack.set(cur.slice(0, cur.len() - 1)) end
+    end
+end
+
+-- ============================================================================
+-- TEST 1: Custom Stepper (Keyboard Nav, Disabled Skip, Controlled/Bind, Cancel, Agent)
+-- ============================================================================
+
+test(
+    "1. Custom Stepper: roving keyboard nav skipping disabled, bind/controlled/cancel, ARIA & AgentBridge",
+) do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do
+        session.dispose()
+    end
+
+    stepBind = ui.signal("account")
+    controlledStep = ui.signal("s1")
+    blockChange = Ref.new(true)
+
+    session.mount(
+        do |hUi|
+            use handle hUi
+            CheckoutStepperView(stepBind, controlledStep, blockChange)
+        end,
+    )
+
+    -- Initial ARIA & data-state on Stepper
+    session.assertAria("Account", "role", "tab")
+    session.assertAria("Account", "aria-selected", "true")
+    session.assertAria("Account", "data-state", "active")
+    session.assertAria("Account", "aria-controls", "checkout-wizard-panel-account")
+    session.assertAria("Account", "data-slot", "stepper-trigger")
+    session.assertAria("Locked", "aria-disabled", "true")
+    session.assertAria("Locked", "data-disabled", "")
+    session.assertAria("Shipping", "aria-selected", "false")
+    session.assertAria("Shipping", "data-state", "inactive")
+    assert(session.debugHost().tree().contains("Account Details"))
+    assert(not session.debugHost().tree().contains("Shipping Address"))
+
+    -- ArrowRight from Account SKIPS disabled "Locked" and lands on "Shipping"!
+    assert(session.focusById("checkout-wizard-step-account"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(stepBind.get(), "shipping")
+    session.assertFocused("checkout-wizard-step-shipping")
+    session.rerender()
+    session.assertAria("Shipping", "aria-selected", "true")
+    session.assertAria("Shipping", "data-state", "active")
+    assert(session.debugHost().tree().contains("Shipping Address"))
+
+    -- End jumps to "Confirm"; Home jumps back to "Account"
+    assert(session.pressKey("End"))
+    assertEq(stepBind.get(), "confirm")
+    session.assertFocused("checkout-wizard-step-confirm")
+    assert(session.pressKey("Home"))
+    assertEq(stepBind.get(), "account")
+    session.assertFocused("checkout-wizard-step-account")
+
+    -- Typeahead "c" jumps straight to "Confirm"
+    assert(session.pressKey("c"))
+    assertEq(stepBind.get(), "confirm")
+
+    -- Two-way bind: programmatic signal mutation updates stepper snapshot & view
+    stepBind.set("shipping")
+    session.rerender()
+    assertEq(
+        session.bridge.snapshotOf("checkout-wizard").unwrap().state.get("value"),
+        Some("shipping"),
+    )
+
+    -- AgentBridge semantic actions ("next", "prev", "select")
+    assert(session.act([{ ref: "checkout-wizard", action: "next" }]).ok)
+    assertEq(stepBind.get(), "confirm")
+    assert(session.act([{ ref: "checkout-wizard", action: "prev" }]).ok)
+    assertEq(stepBind.get(), "shipping")
+    assert(session.act([{ ref: "checkout-wizard", action: "select", args: ["account"] }]).ok)
+    assertEq(stepBind.get(), "account")
+
+    -- Controlled getter + details.cancel() blocks transition until allowed
+    blocked = session.act([{ ref: "guarded-wizard", action: "select", args: ["s2"] }])
+    assert(not blocked.ok)
+    assert(blocked.results[0].cancelled)
+    assertEq(controlledStep.get(), "s1")
+
+    blockChange.set(false)
+    assert(session.act([{ ref: "guarded-wizard", action: "select", args: ["s2"] }]).ok)
+    assertEq(controlledStep.get(), "s2")
+end
+
+-- ============================================================================
+-- TEST 2: Custom DisclosureCard (PresenceMachine, Element Substitution, Async Dismiss, Agent)
+-- ============================================================================
+
+test(
+    "2. Custom DisclosureCard: element substitution (asTag), PresenceMachine, Escape & Async.onCancel dismiss, AgentBridge",
+) do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do
+        session.dispose()
+    end
+
+    ctrl = disclosureCardController(
+        "billing-card",
+        false,
+        None,
+        None,
+        prim.noopChangeBool,
+        true,
+        false,
+        false,
+        "Billing Details",
+    )
+
+    session.mount(
+        do |hUi|
+            use handle hUi
+            DisclosureCardView(ctrl)
+        end,
+    )
+
+    -- Element substitution: root rendered as <article>, trigger rendered as <a> (NO type="button"!)
+    assertEq(session.parts[0].attrs.tag, "article")
+    assertEq(session.parts[1].attrs.tag, "a")
+    assertEq(session.getAria("Toggle Billing", "type"), None)
+    session.assertAria("Toggle Billing", "aria-expanded", "false")
+    session.assertAria("Toggle Billing", "data-state", "closed")
+    assert(not ctrl.disc.isMounted())
+    assert(not session.debugHost().tree().contains("Invoice #4021"))
+
+    -- Click trigger -> opens via PresenceMachine (Entering -> flushFrames -> Open)
+    assert(session.clickByLabel("Toggle Billing"))
+    assert(ctrl.disc.isOpen())
+    assert(ctrl.disc.isStartingStyle())
+    _ = session.flushFrames()
+    assert(not ctrl.disc.isStartingStyle())
+    assertEq(ctrl.disc.phaseName(), "open")
+
+    session.rerender()
+    session.assertAria("Toggle Billing", "aria-expanded", "true")
+    session.assertAria("Toggle Billing", "data-state", "open")
+    assertEq(session.parts[2].attrs.tag, "section")
+    session.assertAria("billing-card-content", "aria-labelledby", "billing-card-trigger")
+    assert(session.debugHost().tree().contains("Invoice #4021"))
+
+    -- Escape key dismisses disclosure card cleanly
+    assert(session.focusById("billing-card-trigger"))
+    assert(session.pressKey("Escape"))
+    assert(not ctrl.disc.isOpen())
+    assert(not ctrl.disc.isMounted())
+
+    -- AgentBridge actions ("open", "close", "toggle")
+    assert(session.act([{ ref: "billing-card", action: "open" }]).ok)
+    assert(ctrl.disc.isOpen())
+    assert(session.act([{ ref: "billing-card", action: "close" }]).ok)
+    assert(not ctrl.disc.isOpen())
+    assert(session.act([{ ref: "billing-card", action: "toggle" }]).ok)
+    assert(ctrl.disc.isOpen())
+    assert(session.act([{ ref: "billing-card", action: "close" }]).ok)
+
+    -- Async dismiss + Async.scope cancellation auto-closes openAsync() cleanly!
+    Async.scope do
+        f = Async.spawn do
+            _ = ctrl.disc.openAsync()
+            ()
+        end
+        Async.sleep(5)
+        assert(ctrl.disc.isOpen())
+        f.cancel()
+    end
+    assert(not ctrl.disc.isOpen())
+end
+
+-- ============================================================================
+-- TEST 3: Custom SecretReveal (Strict [REDACTED] Privacy Across Snapshot & Trace!)
+-- ============================================================================
+
+test(
+    "3. Custom SecretReveal: sensitive: true enforces [REDACTED] across snapshotJson, traceJson & events",
+) do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do
+        session.dispose()
+    end
+
+    secretVal = "sk_live_super_secret_999"
+    ctrl = secretRevealController(
+        "api-secret",
+        secretVal,
+        false,
+        None,
+        None,
+        prim.noopChangeBool,
+        false,
+        "Production API Key",
+    )
+
+    session.mount(
+        do |hUi|
+            use handle hUi
+            SecretRevealView(ctrl)
+        end,
+    )
+
+    -- Masked in UI initially; data-sensitive present
+    session.assertAria("api-secret", "data-sensitive", "")
+    session.assertAria("api-secret", "data-state", "masked")
+    assert(not session.debugHost().tree().contains(secretVal))
+
+    -- Snapshot strictly masks ALL state values to "[REDACTED]" — ZERO secret leakage!
+    snap0 = session.snapshotJson()
+    assert(snap0.contains("\"sensitive\":true"))
+    assert(snap0.contains("[REDACTED]"))
+    assert(not snap0.contains(secretVal))
+
+    -- Agent toggle action reveals in UI, yet snapshotJson, traceJson, AND hook events NEVER leak secret!
+    res = session.act([{ ref: "api-secret", action: "toggle" }])
+    assert(res.ok)
+    assert(ctrl.isRevealed())
+    assertEq(res.results[0].value, "[REDACTED]")
+
+    snap1 = session.snapshotJson()
+    trace1 = session.bridge.traceJson()
+    assert(not snap1.contains(secretVal))
+    assert(not trace1.contains(secretVal))
+    assert(trace1.contains("[REDACTED]"))
+    for ev in session.bridge.events do
+        assert(not ev.detail.contains(secretVal))
+    end
+
+    -- UI itself shows the revealed secret to the human user after rerender
+    session.rerender()
+    session.assertAria("api-secret", "data-state", "revealed")
+    assert(session.debugHost().tree().contains(secretVal))
+end
+
+-- ============================================================================
+-- TEST 4: prim.selection, prim.overlay + openAsync, prim.renderPart & Style/Attr Helpers
+-- ============================================================================
+
+test(
+    "4. Composable behaviors: prim.selection (range + cancel), prim.overlay (openAsync + reposition), prim.renderPart & helpers",
+) do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do
+        session.dispose()
+    end
+    session.activateHosts()
+
+    -- A. prim.selection: multiple + range selection + details.cancel() + typeahead
+    cancelSel = Ref.new(false)
+    sel = prim.selection {
+        mode: prim.multipleSelection(),
+        onSelectedChange: do |_next, details|
+            if cancelSel.get() then details.cancel() end
+        end,
+    }
+    sel.register("a", "Alpha", false)
+    sel.register("b", "Beta", false)
+    sel.register("c", "Gamma", true)
+    sel.register("d", "Delta", false)
+
+    assert(sel.select("a", prim.sourceMouse()))
+    assertEq(sel.selected(), ["a"])
+    -- Range a..d skips disabled "c"
+    assert(sel.selectRange("d", prim.sourceKeyboard()))
+    assertEq(sel.selected(), ["a", "b", "d"])
+
+    cancelSel.set(true)
+    assert(not sel.clear(prim.sourceProgrammatic()))
+    assertEq(sel.selected(), ["a", "b", "d"])
+
+    -- B. prim.overlay: reposition + resolve + Async.onCancel auto-dismiss
+    session.setViewport(800.0, 600.0)
+    session.setRect("anchor-btn", prim.rect(100.0, 80.0, 120.0, 32.0))
+    ov: prim.Overlay<String, Int> = prim.overlay { id: "confirm-ov", modal: true }
+    pos = ov.reposition("anchor-btn", prim.size(200.0, 100.0)).unwrap()
+    assertEq(pos.x, 100.0)
+    assert(pos.y > 110.0)
+
+    -- Async resolve path
+    resolvedVal = Ref.new(0)
+    Async.scope do
+        f = Async.spawn do
+            out = ov.openAsync(Some("delete-item"))
+            match out with
+                prim.OverlayOutcome.Resolved(v) then resolvedVal.set(v)
+                prim.OverlayOutcome.Dismissed(_) then resolvedVal.set(-1)
+            end
+        end
+        Async.sleep(5)
+        assert(ov.isOpen())
+        assert(ov.resolve(42))
+        f.join()
+    end
+    assertEq(resolvedVal.get(), 42)
+    assert(not ov.isOpen())
+
+    -- Async cancel path
+    Async.scope do
+        f = Async.spawn do
+            _ = ov.openAsync(Some("will-cancel"))
+            ()
+        end
+        Async.sleep(5)
+        assert(ov.isOpen())
+        f.cancel()
+    end
+    assert(not ov.isOpen())
+
+    -- C. Helpers: cx, stateAttr, boolAttr, dataAttrs, mergeAttrs, mergeStyles, idPart, composeKeyDown
+    assertEq(prim.cx(["btn", "", prim.cxIf(true, "active"), "  px-2  "]), "btn active px-2")
+    assertEq(prim.stateAttr(true, "open", "closed"), "open")
+    assertEq(prim.boolAttr(false), "false")
+    assertEq(prim.idPart("billing info%2"), "billing_info_2")
+    dAttrs = prim.dataAttrs([("slot", "chip"), ("data-tone", "warn")])
+    assertEq(dAttrs, [("data-slot", "chip"), ("data-tone", "warn")])
+    merged = prim.mergeAttrs(
+        [("class", "a"), ("role", "button")],
+        [("class", "b"), ("role", "tab")],
+    )
+    assertEq(merged, [("class", "a b"), ("role", "tab")])
+    stMerged = prim.mergeStyles({ width: "100px", opacity: 0.5 }, { height: "40px" })
+    assertEq(stMerged.width, "100px")
+    assertEq(stMerged.height, "40px")
+    assertEq(stMerged.opacity, 0.5)
+
+    -- User-first composeKeyDown skips primitive handler when user calls ev.preventDefault()
+    builtInCalled = Ref.new(false)
+    composed = prim.composeKeyDown(
+        do |ev|
+            ev.preventDefault()
+            false
+        end,
+        do |_ev|
+            builtInCalled.set(true)
+            true
+        end,
+    )
+    assert(composed(prim.simpleKeyEvent("Enter")))
+    assert(not builtInCalled.get())
+
+    -- D. prim.renderPart full custom wrapper substitution
+    renderedHtml = ssr.renderToString(
+        do
+            use handle SsrUiBridge
+            prim.renderPart(
+                {
+                    name: "badge",
+                    slot: "root",
+                    tag: "span",
+                    id: "b1",
+                    class: "pill",
+                    state: "active",
+                },
+                do |ctx, renderChildren|
+                    Ui.emitOpen("figure", ctx.className ++ " custom-wrap", ctx.id)
+                    renderChildren()
+                    Ui.emitClose("figure")
+                end,
+                do Ui.emitText("Custom Wrapper") end,
+            )
+        end,
+    )
+    assert(
+        renderedHtml.contains(
+            "<figure id=\"b1\" class=\"exp-badge-root pill custom-wrap\">Custom Wrapper</figure>",
+        ),
+    )
+end
+
+-- ============================================================================
+-- TEST 5: Zero-Allocation Fast Path When Untracked & 3-Target Parity (T0, SSR, Aether)
+-- ============================================================================
+
+test(
+    "5. Zero-alloc lazy fast path when untracked & cross-target parity across Headless T0, SSR, and Aether",
+) do
+    kit.resetKitIds()
+
+    -- Verify zero-alloc lazy agent registration: when no AgentHook is active,
+    -- prim.exposeAgent NEVER invokes its builder closure!
+    assert(not prim.hasAgentHook())
+    assert(not kit.needsPartTracking())
+    agentSpecBuilt = Ref.new(false)
+    prim.exposeAgent do
+        agentSpecBuilt.set(true)
+        { id: "never-built", component: "noop" }
+    end
+    assert(not agentSpecBuilt.get())
+
+    -- Prepare all 3 custom components with shared reactive state
+    stepBind = ui.signal("shipping")
+    controlledStep = ui.signal("s1")
+    blockChange = Ref.new(false)
+    cardCtrl = disclosureCardController(
+        "parity-card",
+        true,
+        None,
+        None,
+        prim.noopChangeBool,
+        true,
+        false,
+        false,
+        "Billing",
+    )
+    secCtrl = secretRevealController(
+        "parity-secret",
+        "tok_hidden_777",
+        false,
+        None,
+        None,
+        prim.noopChangeBool,
+        false,
+        "Token",
+    )
+
+    -- 1. SSR (untracked fast path: !kit.needsPartTracking() and !prim.hasAgentHook())
+    ssrHtml = ssr.renderToString(
+        do
+            use handle SsrUiBridge
+            CheckoutStepperView(stepBind, controlledStep, blockChange)
+            DisclosureCardView(cardCtrl)
+            SecretRevealView(secCtrl)
+        end,
+    )
+
+    -- 2. Native Aether Scene Graph (untracked fast path!)
+    aeScene = ae.mountAether(
+        do
+            use handle AetherUiBridge
+            CheckoutStepperView(stepBind, controlledStep, blockChange)
+            DisclosureCardView(cardCtrl)
+            SecretRevealView(secCtrl)
+        end,
+    )
+    aeDump = ae.dumpScene(aeScene)
+
+    -- 3. Headless T0 (tracked testing session!)
+    session = testing.createSession()
+    defer do
+        session.dispose()
+    end
+    session.mount(
+        do |hUi|
+            use handle hUi
+            CheckoutStepperView(stepBind, controlledStep, blockChange)
+            DisclosureCardView(cardCtrl)
+            SecretRevealView(secCtrl)
+        end,
+    )
+    headlessTree = session.debugHost().tree()
+
+    -- Verify observable content parity across ALL 3 targets (Headless T0, SSR, Native Aether)!
+    for token in [
+        "Account",
+        "Shipping",
+        "Confirm",
+        "Shipping Address",
+        "Toggle Billing",
+        "Invoice #4021",
+        "••••••••••••",
+        "Reveal",
+    ] do
+        assert(ssrHtml.contains(token))
+        assert(aeDump.contains(token))
+        assert(headlessTree.contains(token))
+    end
+    -- Masked secret is absent on ALL 3 targets; substituted tags appear in SSR!
+    assert(not ssrHtml.contains("tok_hidden_777"))
+    assert(not aeDump.contains("tok_hidden_777"))
+    assert(not headlessTree.contains("tok_hidden_777"))
+    assert(ssrHtml.contains("<article id=\"parity-card\""))
+    assert(ssrHtml.contains("<section id=\"parity-card-content\""))
+end
+
+-- ============================================================================
+-- TEST 6: Nested Scope Isolation, RTL Roving, Live Part & Typed State Variants
+-- ============================================================================
+
+#ui.component
+fn NestedSteppersView(
+    outerStep: ui.Signal<String>,
+    innerStep: ui.Signal<String>,
+    liveFlag: ui.Signal<Bool>,
+) ! {Ui}
+    StepperRoot {
+        id: "outer-wiz",
+        bind: Some(outerStep),
+        StepperList {
+            StepperStep { value: "o1", label: "Outer 1", "Outer 1" }
+            StepperStep { value: "o2", label: "Outer 2", "Outer 2" }
+        }
+        StepperPanel {
+            value: "o1",
+            StepperRoot {
+                id: "inner-rtl-wiz",
+                dir: prim.rtl(),
+                bind: Some(innerStep),
+                StepperList {
+                    StepperStep { value: "i1", label: "Inner 1", "Inner 1" }
+                    StepperStep { value: "i2", label: "Inner 2", "Inner 2" }
+                }
+                StepperPanel { value: "i1", "Inner Panel 1" }
+                StepperPanel { value: "i2", "Inner Panel 2" }
+            }
+        }
+        StepperPanel { value: "o2", "Outer Panel 2" }
+    }
+    prim.livePart(
+        do
+            {
+                name: "live-switch",
+                slot: "control",
+                tag: "button",
+                id: "live-sw",
+                role: "switch",
+                checked: liveFlag.get(),
+                onClick: => liveFlag.update(b => not b),
+            }
+        end,
+        do Ui.emitText("Live Switch") end,
+    )
+    prim.voidSlot {
+        name: "divider",
+        slot: "line",
+        tag: "hr",
+        id: "sep-1",
+        role: "separator",
+        orientation: "horizontal",
+    }
+end
+
+test(
+    "6. Nested lexical scope isolation, RTL roving nav, livePart reactive ARIA, voidSlot & typed states",
+) do
+    kit.resetKitIds()
+    session = testing.createSession()
+    defer do
+        session.dispose()
+    end
+
+    outerStep = ui.signal("o1")
+    innerStep = ui.signal("i1")
+    liveFlag = ui.signal(false)
+
+    session.mount(
+        do |hUi|
+            use handle hUi
+            NestedSteppersView(outerStep, innerStep, liveFlag)
+        end,
+    )
+
+    -- RTL inner stepper: ArrowLeft moves forward (i1 -> i2), leaving outerStep untouched at "o1"!
+    assert(session.focusById("inner-rtl-wiz-step-i1"))
+    assert(session.pressKey("ArrowLeft"))
+    assertEq(innerStep.get(), "i2")
+    assertEq(outerStep.get(), "o1")
+
+    -- Outer stepper: ArrowRight moves o1 -> o2, leaving innerStep untouched at "i2"!
+    assert(session.focusById("outer-wiz-step-o1"))
+    assert(session.pressKey("ArrowRight"))
+    assertEq(outerStep.get(), "o2")
+    assertEq(innerStep.get(), "i2")
+
+    -- prim.livePart updates aria-checked & data-state IMMEDIATELY on click without session.rerender()!
+    session.assertAria("Live Switch", "role", "switch")
+    session.assertAria("Live Switch", "aria-checked", "false")
+    session.assertAria("Live Switch", "data-state", "unchecked")
+    assert(session.clickByLabel("Live Switch"))
+    session.assertAria("Live Switch", "aria-checked", "true")
+    session.assertAria("Live Switch", "data-state", "checked")
+
+    -- prim.voidSlot emits separator + aria-orientation
+    session.assertAria("sep-1", "role", "separator")
+    session.assertAria("sep-1", "aria-orientation", "horizontal")
+    session.assertAria("sep-1", "data-slot", "divider-line")
+
+    -- Typed state variants: generic prim.state, intState, floatState, optStrState
+    genSt: prim.State<Int> = prim.state { defaultValue: 10 }
+    assertEq(genSt.get(), 10)
+    assert(genSt.set(25))
+    assertEq(genSt.get(), 25)
+
+    intSt = prim.intState { defaultValue: 3 }
+    assert(intSt.set(7))
+    assertEq(intSt.get(), 7)
+
+    fltSt = prim.floatState { defaultValue: 1.5 }
+    assert(fltSt.set(2.5))
+    assertEq(fltSt.get(), 2.5)
+
+    optSt = prim.optStrState { defaultValue: None }
+    assert(optSt.set(Some("ok")))
+    assertEq(optSt.get(), Some("ok"))
+end

@@ -1,0 +1,11 @@
+-- feature: p2.eff.handlers
+-- expect-error: E0078
+-- expect-error: unknown group 'admin'
+
+import http = "exp/http"
+
+#http.api("/items")
+export effect BadGroupItems
+    #http.delete("/:id", group: "admin")
+    remove(id: String) -> Unit ! {Async}
+end

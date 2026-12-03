@@ -16,12 +16,17 @@
 --      delivery and a dead-letter cap.
 
 import http = "exp/http"
+import rpc = "exp/rpc"
+import cf = "exp/runtime/workerd"
+import col = "std/web/collections"
 
--- Shared HTTP wire/retry type re-exports (so #durable.export_class needs no duplicate exp/http import)
+-- Shared HTTP & RPC wire/retry type re-exports (so #durable.export_class needs no duplicate imports)
 export type JsonCodec<t> = http.JsonCodec<t>
 export type TransportError = http.TransportError
 export type IdempotencyKey = http.IdempotencyKey
 export type RetryPolicy = http.RetryPolicy
+export type RpcTransport = rpc.RpcTransport
+export type RemoteError = rpc.RemoteError
 
 -- ============================================================================
 -- 1. Compile-Time Macro (#durable.export_class)
@@ -1123,115 +1128,545 @@ export fn classifyCfTransportError(errMessage: String) -> http.TransportError
     end
 end
 
--- Zero-overhead Cloudflare Workers Durable Object opaque host types & bindings
-#extern(js, type: "DurableObjectId")
-export type CfDurableObjectId
+-- Classify raw Cloudflare Workers RPC thrown error messages into crisp `rpc.RemoteError`.
+export fn classifyCfRemoteError(errMessage: String) -> rpc.RemoteError
+    low = errMessage.toLower()
+    if low.contains("timeout") or low.contains("timed out") or low.contains("deadline") then
+        rpc.RemoteError.Timeout(0)
+    else if low.contains("cancel") or low.contains("abort") then
+        rpc.RemoteError.Cancelled(errMessage)
+    else if low.contains("network") or low.contains("disconnected") or low.contains("lost") then
+        rpc.RemoteError.UnknownOutcome(errMessage)
+    else if low.contains("evict") or low.contains("restarted") or low.contains("code was updated") then
+        rpc.RemoteError.ServerError("durable object evicted/restarted: " ++ errMessage)
+    else if low.contains("overload") or low.contains("rate limit") or low.contains("too many") then
+        rpc.RemoteError.ServerError("overloaded: " ++ errMessage)
+    else
+        rpc.RemoteError.Network(errMessage)
+    end
+end
 
-#extern(js, type: "SqlStorage")
-export type CfSqlStorage
-
-#extern(js, type: "DurableObjectStorage")
-export type CfDurableObjectStorage
-
-#extern(js, type: "DurableObjectState")
-export type CfDurableObjectState
-
-#extern(js, type: "DurableObjectStub")
-export type CfDurableObjectStub
-
-#extern(js, type: "DurableObjectNamespace")
-export type CfDurableObjectNamespace
+-- Deduplicated Cloudflare Workers Durable Object host types imported from `exp/runtime/workerd`!
+export type CfDurableObjectId = cf.DurableObjectId
+export type CfSqlStorage = cf.SqlStorage
+export type CfDurableObjectStorage = cf.DurableObjectStorage
+export type CfDurableObjectState = cf.DurableObjectState
+export type CfDurableObjectStub = cf.DurableObjectStub
+export type CfDurableObjectNamespace = cf.DurableObjectNamespace
+export type CfWebSocket = cf.CfWebSocket
 
 -- Transparent aliases so module-qualified lookups resolve regardless of import order with exp/runtime/workerd
-export type DoStub = CfDurableObjectStub
-export type DoNamespace = CfDurableObjectNamespace
-
-#extern(js, type: "WebSocket")
-export type CfWebSocket
+export type DoStub = cf.DurableObjectStub
+export type DoNamespace = cf.DurableObjectNamespace
 
 #extern(js, type: "CfEnv")
 export type CfEnv
 
-#extern(js, get: "id", raw: true)
-export fn CfDurableObjectState.id(self) -> CfDurableObjectId
+-- Local extension traits legally adding typed convenience methods to deduplicated `exp/runtime/workerd` types
+export trait CfDoStorageExt
+    fn getStr(self, key: String) -> Option<String> ! {Async}
+    fn putStr(self, key: String, val: String) -> Unit ! {Async}
+    fn deleteKey(self, key: String) -> Bool ! {Async}
+    fn setAlarm(self, epochMs: Int) -> Unit ! {Async}
+    fn getAlarm(self) -> Option<Int> ! {Async}
+    fn deleteAlarm(self) -> Unit ! {Async}
+    fn sql(self) -> CfSqlStorage
 end
 
-#extern(js, get: "storage", raw: true)
-export fn CfDurableObjectState.storage(self) -> CfDurableObjectStorage
+export trait CfDoStateExt
+    fn id(self) -> CfDurableObjectId
+    fn storage(self) -> CfDurableObjectStorage
 end
 
-#extern(js, method: "acceptWebSocket", raw: true)
-export fn CfDurableObjectState.acceptWebSocket(self, ws: CfWebSocket, tags: List<String>)
+export trait CfDoNamespaceExt
+    fn idFromName(self, name: String) -> CfDurableObjectId
+    fn get(self, id: CfDurableObjectId) -> CfDurableObjectStub
 end
 
-#extern(js, method: "toString", raw: true)
-export fn CfDurableObjectId.toString(self) -> String
-end
-
-#extern(js, method: "idFromName", raw: true)
-export fn CfDurableObjectNamespace.idFromName(self, name: String) -> CfDurableObjectId
-end
-
-#extern(js, method: "get", raw: true)
-export fn CfDurableObjectNamespace.get(self, id: CfDurableObjectId) -> CfDurableObjectStub
-end
-
-#extern(js, get: "sql", raw: true)
-export fn CfDurableObjectStorage.sql(self) -> CfSqlStorage
-end
-
-#extern(js, method: "get", async: true, raw: true, null_none: true)
-export fn CfDurableObjectStorage.getStr(self, key: String) -> Option<String> ! {Async}
-end
-
-#extern(js, method: "put", async: true, raw: true)
-export fn CfDurableObjectStorage.putStr(self, key: String, val: String) -> Unit ! {Async}
-end
-
-#extern(js, method: "delete", async: true, raw: true)
-export fn CfDurableObjectStorage.deleteKey(self, key: String) -> Bool ! {Async}
-end
-
-#extern(js, method: "setAlarm", async: true, raw: true)
-export fn CfDurableObjectStorage.setAlarm(self, epochMs: Int) -> Unit ! {Async}
-end
-
-#extern(js, method: "getAlarm", async: true, raw: true, null_none: true)
-export fn CfDurableObjectStorage.getAlarm(self) -> Option<Int> ! {Async}
-end
-
-#extern(js, method: "deleteAlarm", async: true, raw: true)
-export fn CfDurableObjectStorage.deleteAlarm(self) -> Unit ! {Async}
-end
-
-#extern(js, method: "serializeAttachment", raw: true)
-export fn CfWebSocket.serializeAttachment(self, attachment: String)
-end
-
-#extern(js, method: "deserializeAttachment", raw: true, null_none: true)
-export fn CfWebSocket.deserializeAttachment(self) -> Option<String>
-end
-
-#extern(js, method: "send", raw: true)
-export fn CfWebSocket.sendText(self, payload: String)
-end
-
-#extern(js, method: "close", raw: true)
-export fn CfWebSocket.closeSocket(self, code: Int, reason: String)
+export trait CfWebSocketExt
+    fn sendText(self, payload: String) -> Unit
+    fn closeSocket(self, code: Int, reason: String) -> Unit
 end
 
 export enum CfRpcJsError
     Error(String)
 end
 
--- Invoke a JSON-envelope RPC method `invokeJson(method, payloadJson)` on a Cloudflare DO stub,
--- mapping JS thrown errors cleanly to typed TransportError.
+export trait CfDoStubRpcExt
+    fn rawInvokeJson(self, method: String, payloadJson: String) -> String ! {Async, Fail<CfRpcJsError>}
+    fn rawInvokeRpc(
+        self,
+        service: String,
+        method: String,
+        payloadJson: String,
+        headersJson: String,
+        idempotencyKey: Option<String>,
+    ) -> String ! {Async, Fail<CfRpcJsError>}
+end
+
+-- Thin typed convenience methods attached to deduplicated `exp/runtime/workerd` types
+#extern(js, get: "id", raw: true)
+export fn cf.DurableObjectState.id(self) -> CfDurableObjectId
+end
+
+#extern(js, get: "storage", raw: true)
+export fn cf.DurableObjectState.storage(self) -> CfDurableObjectStorage
+end
+
+#extern(js, method: "idFromName", raw: true)
+export fn cf.DurableObjectNamespace.idFromName(self, name: String) -> CfDurableObjectId
+end
+
+#extern(js, method: "get", raw: true)
+export fn cf.DurableObjectNamespace.get(self, id: CfDurableObjectId) -> CfDurableObjectStub
+end
+
+#extern(js, get: "sql", raw: true)
+export fn cf.DurableObjectStorage.sql(self) -> CfSqlStorage
+end
+
+#extern(js, method: "get", async: true, raw: true, null_none: true)
+export fn cf.DurableObjectStorage.getStr(self, key: String) -> Option<String> ! {Async}
+end
+
+#extern(js, method: "put", async: true, raw: true)
+export fn cf.DurableObjectStorage.putStr(self, key: String, val: String) -> Unit ! {Async}
+end
+
+#extern(js, method: "delete", async: true, raw: true)
+export fn cf.DurableObjectStorage.deleteKey(self, key: String) -> Bool ! {Async}
+end
+
+#extern(js, method: "setAlarm", async: true, raw: true)
+export fn cf.DurableObjectStorage.setAlarm(self, epochMs: Int) -> Unit ! {Async}
+end
+
+#extern(js, method: "getAlarm", async: true, raw: true, null_none: true)
+export fn cf.DurableObjectStorage.getAlarm(self) -> Option<Int> ! {Async}
+end
+
+#extern(js, method: "deleteAlarm", async: true, raw: true)
+export fn cf.DurableObjectStorage.deleteAlarm(self) -> Unit ! {Async}
+end
+
+#extern(js, method: "send", raw: true)
+export fn cf.CfWebSocket.sendText(self, payload: String)
+end
+
+#extern(js, method: "close", raw: true)
+export fn cf.CfWebSocket.closeSocket(self, code: Int, reason: String)
+end
+
+export fn getCfStubByName(ns: CfDurableObjectNamespace, name: String) -> CfDurableObjectStub
+    id = ns.idFromName(name)
+    ns.get(id)
+end
+
+#extern(js, method: "exec", raw: true, variadic: true)
+fn cfSqlExecStrParams(sql: CfSqlStorage, query: String, bindings: List<String>) -> cf.SqlStorageCursor
+end
+
+#extern(js, global: "String", raw: true)
+fn jsAnyToString(v: col.JsAny) -> String
+end
+
+#extern(js, global: "Math.trunc", raw: true)
+fn floatToInt(x: Float) -> Int
+end
+
+-- Invoke a legacy JSON-envelope RPC method `invokeJson(method, payloadJson)` on a Cloudflare DO stub.
 #extern(js, method: "invokeJson", async: true, throws: CfRpcJsError)
-export fn CfDurableObjectStub.rawInvokeJson(
+export fn cf.DurableObjectStub.rawInvokeJson(
     self,
     method: String,
     payloadJson: String,
 ) -> String ! {Async, Fail<CfRpcJsError>}
+end
+
+-- Invoke a `#rpc.service` framed RPC method `invokeRpc(...)` on a Cloudflare DO stub.
+#extern(js, method: "invokeRpc", async: true, throws: CfRpcJsError)
+export fn cf.DurableObjectStub.rawInvokeRpc(
+    self,
+    service: String,
+    method: String,
+    payloadJson: String,
+    headersJson: String,
+    idempotencyKey: Option<String>,
+) -> String ! {Async, Fail<CfRpcJsError>}
+end
+
+-- ============================================================================
+-- 4b. Native Cloudflare Workers Effect Handlers (`CfDoStorage`, `CfDoSql`,
+--     `CfDoAlarms`, `CfDoSockets`, `CfDoClock`)
+--     Allows ONE SINGLE portable actor handler to run identically under
+--     `durable.TestNamespace` / `RpcTestNamespace` in tests AND on Cloudflare Workers!
+-- ============================================================================
+
+fn cfRecordTxUndo(
+    storage: CfDurableObjectStorage,
+    txUndo: Ref<List<Map<String, Option<String>>>>,
+    key: String,
+) -> Unit ! {Async}
+    stack = txUndo.get()
+    if stack.isEmpty() then
+        return ()
+    end
+    topIdx = stack.len() - 1
+    top = stack[topIdx]
+    if not top.contains(key) then
+        prev = storage.getStr(key)
+        txUndo.set(stack.set(topIdx, top.set(key, prev)))
+    end
+end
+
+export handler CfDoStorage(storage: CfDurableObjectStorage): DoStorage
+    txUndo: Ref<List<Map<String, Option<String>>>> = Ref.new([])
+    nextTxId = Ref.new(0)
+
+    fn get(key) => storage.getStr(key)
+    fn put(key, val)
+        cfRecordTxUndo(storage, txUndo, key)
+        storage.putStr(key, val)
+    end
+    fn delete(key)
+        cfRecordTxUndo(storage, txUndo, key)
+        storage.deleteKey(key)
+    end
+    fn listPrefix(prefix)
+        opts = col.newJsObject()
+        opts.setProp("prefix", prefix)
+        mp: col.MutMap<String, String> = storage.list(Some(opts))
+        out: Ref<List<(String, String)>> = Ref.new([])
+        mp.forEach(do |v, k|
+            out.set(out.get().push((k, v)))
+        end)
+        out.get()
+    end
+    fn beginTx()
+        id = nextTxId.get() + 1
+        nextTxId.set(id)
+        txUndo.set(txUndo.get().push([:]))
+        id
+    end
+    fn commitTx(_)
+        st = txUndo.get()
+        if not st.isEmpty() then
+            txUndo.set(st.slice(0, st.len() - 1))
+        end
+    end
+    fn rollbackTx(_)
+        st = txUndo.get()
+        if not st.isEmpty() then
+            undo = st[st.len() - 1]
+            txUndo.set(st.slice(0, st.len() - 1))
+            for (k, prevOpt) in undo.entries() do
+                match prevOpt with
+                    Some(oldVal) then storage.putStr(k, oldVal)
+                    None then
+                        _ = storage.deleteKey(k)
+                        ()
+                end
+            end
+        end
+    end
+end
+
+export handler CfDoSql(sql: CfSqlStorage): DoSql
+    fn exec(query, params)
+        cursor = if params.isEmpty() then
+            sql.exec(query)
+        else
+            cfSqlExecStrParams(sql, query, params)
+        end
+        cursor.rowsWritten()
+    end
+    fn query(query, params)
+        cursor = if params.isEmpty() then
+            sql.exec(query)
+        else
+            cfSqlExecStrParams(sql, query, params)
+        end
+        cols = cursor.columnNames()
+        colCount = cols.length()
+        rowsArr = cursor.toArray()
+        rowCount = rowsArr.length()
+        out: List<List<String>> = []
+        ri = 0
+        while ri < rowCount do
+            rowObj = rowsArr.at(ri)
+            rowVals: List<String> = []
+            ci = 0
+            while ci < colCount do
+                cname = cols.at(ci)
+                rowVals = rowVals.push(jsAnyToString(rowObj.getProp(cname)))
+                ci = ci + 1
+            end
+            out = out.push(rowVals)
+            ri = ri + 1
+        end
+        out
+    end
+end
+
+export handler CfDoAlarms(storage: CfDurableObjectStorage): DoAlarms
+    fn setAlarmAt(epochMs) => storage.setAlarm(epochMs)
+    fn setAlarmAfter(delayMs)
+        d = if delayMs < 0 then 0 else delayMs end
+        storage.setAlarm(floatToInt(col.dateNow()) + d)
+    end
+    fn getAlarm() => storage.getAlarm()
+    fn deleteAlarm() => storage.deleteAlarm()
+end
+
+fn encodeCfWsAttachment(socketId: String, attachment: String) -> String
+    "__sid:" ++ socketId ++ "|" ++ attachment
+end
+
+fn parseCfWsAttachment(raw: String) -> Option<(String, String)>
+    if not raw.startsWith("__sid:") then
+        return None
+    end
+    rest = raw.slice(6, raw.len())
+    match rest.indexOf("|") with
+        None then None
+        Some(sep) then Some((rest.slice(0, sep), rest.slice(sep + 1, rest.len())))
+    end
+end
+
+fn findCfSocketById(ctx: CfDurableObjectState, socketId: String) -> Option<CfWebSocket>
+    arr = ctx.getWebSockets()
+    n = arr.length()
+    i = 0
+    while i < n do
+        ws = arr.at(i)
+        attOpt: Option<String> = ws.deserializeAttachment()
+        match attOpt with
+            Some(raw) then
+                match parseCfWsAttachment(raw) with
+                    Some((sid, _)) then
+                        if sid == socketId then
+                            return Some(ws)
+                        end
+                    None then ()
+                end
+            None then ()
+        end
+        i = i + 1
+    end
+    None
+end
+
+export handler CfDoSockets(ctx: CfDurableObjectState): DoSockets
+    localAttachments: Ref<Map<String, String>> = Ref.new([:])
+
+    fn accept(socketId, _tag, attachment)
+        localAttachments.set(localAttachments.get().set(socketId, attachment))
+    end
+    fn send(socketId, payload)
+        match findCfSocketById(ctx, socketId) with
+            Some(ws) then
+                ws.sendText(payload)
+                true
+            None then false
+        end
+    end
+    fn broadcast(tagOpt, payload)
+        arr = match tagOpt with
+            Some(tag) then ctx.getWebSocketsByTag(tag)
+            None then ctx.getWebSockets()
+        end
+        n = arr.length()
+        i = 0
+        while i < n do
+            arr.at(i).sendText(payload)
+            i = i + 1
+        end
+        n
+    end
+    fn close(socketId, code, reason)
+        match findCfSocketById(ctx, socketId) with
+            Some(ws) then ws.closeSocket(code, reason)
+            None then ()
+        end
+    end
+    fn count(tagOpt)
+        match tagOpt with
+            Some(tag) then ctx.getWebSocketsByTag(tag).length()
+            None then ctx.getWebSockets().length()
+        end
+    end
+    fn getAttachment(socketId)
+        match findCfSocketById(ctx, socketId) with
+            Some(ws) then
+                attOpt: Option<String> = ws.deserializeAttachment()
+                match attOpt with
+                    Some(raw) then
+                        match parseCfWsAttachment(raw) with
+                            Some((_, att)) then Some(att)
+                            None then Some(raw)
+                        end
+                    None then localAttachments.get().get(socketId)
+                end
+            None then localAttachments.get().get(socketId)
+        end
+    end
+end
+
+export handler CfDoClock: DoClock
+    fn nowMs() => floatToInt(col.dateNow())
+end
+
+-- Helper to accept a real Cloudflare WebSocket with hibernatable socketId + attachment encoding
+export fn acceptCfWebSocket(
+    ctx: CfDurableObjectState,
+    ws: CfWebSocket,
+    socketId: String,
+    tag: String,
+    attachment: String,
+)
+    ctx.acceptWebSocketTags(ws, [tag])
+    ws.serializeAttachment(encodeCfWsAttachment(socketId, attachment))
+end
+
+export fn cfStorageHandler(storage: CfDurableObjectStorage) -> Handler<DoStorage> ! {Async}
+    CfDoStorage(storage)
+end
+
+export fn cfSqlHandler(sql: CfSqlStorage) -> Handler<DoSql>
+    CfDoSql(sql)
+end
+
+export fn cfAlarmsHandler(storage: CfDurableObjectStorage) -> Handler<DoAlarms> ! {Async}
+    CfDoAlarms(storage)
+end
+
+export fn cfSocketsHandler(ctx: CfDurableObjectState) -> Handler<DoSockets>
+    CfDoSockets(ctx)
+end
+
+export fn cfClockHandler() -> Handler<DoClock>
+    CfDoClock
+end
+
+-- ============================================================================
+-- 4c. `#durable.export_class` <-> `#rpc.service` Zero-Ceremony Bridge
+--     ZERO manual `JsonCodec` records! ZERO manual `RpcEnvelope` unwrapping!
+-- ============================================================================
+
+-- Wrap a Cloudflare Durable Object stub as an interchangeable `rpc.RpcTransport`.
+-- Plug directly into `#rpc.service` generated `<service>.rpcClient(rpc.RpcClientConfig { transport: Some(durable.doStubTransport(stub)), ... })`!
+export fn doStubTransport(stub: CfDurableObjectStub) -> rpc.RpcTransport
+    rpc.RpcTransport {
+        kind: rpc.RpcTransportKind.DurableObject,
+        invokeStream: do |req, sendFrame|
+            idemStr = match req.idempotencyKey with
+                Some(k) then Some(k.value())
+                None then None
+            end
+            rawNdjson = handle
+                stub.rawInvokeRpc(
+                    req.service,
+                    req.method,
+                    req.payloadJson,
+                    rpc.encodeStringMapJson(req.headers),
+                    idemStr,
+                )
+            with
+                fail(CfRpcJsError.Error(msg)) => fail(classifyCfRemoteError(msg))
+            end
+            frames = rpc.decodeRpcFramesNdjson(rawNdjson)
+            for fr in frames do
+                sendFrame(fr)
+            end
+        end,
+    }
+end
+
+-- Dispatch a `#rpc.service` `MountedRpcService` inside a Cloudflare DO `invokeRpc` method.
+export fn dispatchRpcOnCfState(
+    _state: CfDurableObjectState,
+    service: rpc.MountedRpcService,
+    method: String,
+    payloadJson: String,
+    headersJson: String,
+    idempotencyKey: Option<String>,
+) -> String ! {Async}
+    idemOpt = match idempotencyKey with
+        Some(k) then Some(http.IdempotencyKey(k))
+        None then None
+    end
+    req = rpc.RpcRequest {
+        service: service.service,
+        method: method,
+        payloadJson: payloadJson,
+        headers: rpc.decodeStringMapJson(headersJson),
+        idempotencyKey: idemOpt,
+    }
+    service.dispatchToNdjson(req)
+end
+
+-- Dispatch an open-row `#rpc.service` handler (`<svc>.rpcOpenHandler { ... }`) on a Cloudflare
+-- Durable Object with ALL 5 native Cloudflare DO effect handlers (`CfDoStorage`, `CfDoSql`,
+-- `CfDoAlarms`, `CfDoSockets`, `CfDoClock`) installed automatically!
+export fn dispatchOpenRpcOnCfState(
+    state: CfDurableObjectState,
+    serviceName: String,
+    method: String,
+    payloadJson: String,
+    headersJson: String,
+    idempotencyKey: Option<String>,
+    openHandler: (rpc.RpcRequest, (rpc.RpcFrame) -> Unit ! {Async}) -> Unit ! {
+        DoStorage,
+        DoSql,
+        DoAlarms,
+        DoSockets,
+        DoClock,
+        Async,
+    },
+) -> String ! {Async}
+    storage = state.storage
+    use handle
+        CfDoStorage(storage)
+        CfDoSql(storage.sql)
+        CfDoAlarms(storage)
+        CfDoSockets(state)
+        CfDoClock
+    end
+    idemOpt = match idempotencyKey with
+        Some(k) then Some(http.IdempotencyKey(k))
+        None then None
+    end
+    req = rpc.RpcRequest {
+        service: serviceName,
+        method: method,
+        payloadJson: payloadJson,
+        headers: rpc.decodeStringMapJson(headersJson),
+        idempotencyKey: idemOpt,
+    }
+    frames: Ref<List<rpc.RpcFrame>> = Ref.new([])
+    openHandler(
+        req,
+        do |fr|
+            frames.set(frames.get().push(fr))
+        end,
+    )
+    rpc.encodeRpcFramesNdjson(frames.get())
+end
+
+-- Execute a portable alarm body on a Cloudflare Durable Object with all 5 `CfDo*` handlers installed!
+export fn runAlarmOnCfState(
+    state: CfDurableObjectState,
+    onAlarm: () -> Unit ! {DoStorage, DoSql, DoAlarms, DoSockets, DoClock, Async},
+) -> Unit ! {Async}
+    storage = state.storage
+    use handle
+        CfDoStorage(storage)
+        CfDoSql(storage.sql)
+        CfDoAlarms(storage)
+        CfDoSockets(state)
+        CfDoClock
+    end
+    onAlarm()
 end
 
 export fn callCfStub<req, res, err>(
@@ -1894,5 +2329,222 @@ export fn TestNamespace.socketCount<s, req, res, err>(
                 end
             end
             n
+    end
+end
+
+-- ============================================================================
+-- 6. Unified `#rpc.service`-Powered `RpcTestNamespace<s>`
+--    Runs ONE single portable actor handler through `#rpc.service` wire framing
+--    with eviction, turn serialization, virtual clock, alarms, and fault injection!
+-- ============================================================================
+
+export struct RpcActorSpec<s>
+    init: (DoEnv) -> s
+    serviceFor: (DoEnv, s) -> rpc.MountedRpcService
+    onAlarm: (DoEnv, s) -> Unit ! {Async}
+end
+
+export fn rpcActorSpec<s>(
+    init: (DoEnv) -> s,
+    serviceFor: (DoEnv, s) -> rpc.MountedRpcService,
+    onAlarm: (DoEnv, s) -> Unit ! {Async},
+) -> RpcActorSpec<s>
+    RpcActorSpec { init: init, serviceFor: serviceFor, onAlarm: onAlarm }
+end
+
+export struct RpcTestNamespace<s>
+    spec: RpcActorSpec<s>
+    clockMs: Ref<Int>
+    actors: Ref<Map<String, ActorInstance<s>>>
+end
+
+export fn RpcTestNamespace.new<s>(spec: RpcActorSpec<s>) -> RpcTestNamespace<s>
+    RpcTestNamespace {
+        spec: spec,
+        clockMs: Ref.new(1000),
+        actors: Ref.new([:]),
+    }
+end
+
+export fn RpcTestNamespace.withStartTime<s>(
+    spec: RpcActorSpec<s>,
+    startEpochMs: Int,
+) -> RpcTestNamespace<s>
+    RpcTestNamespace {
+        spec: spec,
+        clockMs: Ref.new(startEpochMs),
+        actors: Ref.new([:]),
+    }
+end
+
+fn getOrCreateRpcActor<s>(ns: RpcTestNamespace<s>, actorId: String) -> ActorInstance<s>
+    cur = ns.actors.get()
+    match cur.get(actorId) with
+        Some(inst) then inst
+        None then
+            fresh = newActorInstance(actorId, ns.clockMs)
+            ns.actors.set(cur.set(actorId, fresh))
+            fresh
+    end
+end
+
+fn wakeRpcActorIfEvicted<s>(ns: RpcTestNamespace<s>, inst: ActorInstance<s>) -> s
+    match inst.ephemeral.get() with
+        Some(st) then st
+        None then
+            inst.coldStarts.set(inst.coldStarts.get() + 1)
+            st = ns.spec.init(inst.env)
+            inst.ephemeral.set(Some(st))
+            st
+    end
+end
+
+fn executeRpcActorTurn<s>(
+    ns: RpcTestNamespace<s>,
+    inst: ActorInstance<s>,
+    req: rpc.RpcRequest,
+    sendFrame: (rpc.RpcFrame) -> Unit ! {Async},
+) -> Unit ! {Async, Fail<rpc.RemoteError>}
+    assert(not inst.inTurn.get())
+    inst.inTurn.set(true)
+    defer inst.inTurn.set(false)
+    inst.turnCount.set(inst.turnCount.get() + 1)
+    st = wakeRpcActorIfEvicted(ns, inst)
+    mounted = ns.spec.serviceFor(inst.env, st)
+    if req.service != mounted.service then
+        fail(rpc.RemoteError.ProtocolIncompatible("unknown RPC service: " ++ req.service))
+    end
+    mounted.handleFrame(req, sendFrame)
+end
+
+-- Create an interchangeable `rpc.RpcTransport` targeting `actorId` in `RpcTestNamespace`.
+-- Plug directly into `#rpc.service` generated `rpcClient(rpc.RpcClientConfig { transport: Some(ns.transportFor("id")), ... })`!
+export fn RpcTestNamespace.transportFor<s>(
+    self: RpcTestNamespace<s>,
+    actorId: String,
+) -> rpc.RpcTransport
+    rpc.RpcTransport {
+        kind: rpc.RpcTransportKind.DurableObject,
+        invokeStream: do |req, sendFrame|
+            inst = getOrCreateRpcActor(self, actorId)
+            match popActorFault(inst) with
+                None then
+                    executeRpcActorTurn(self, inst, req, sendFrame)
+                Some(Fault.Timeout(ms)) then
+                    fail(rpc.RemoteError.Timeout(ms))
+                Some(Fault.Reset(detail)) then
+                    fail(rpc.RemoteError.Network(detail))
+                Some(Fault.Overloaded(ms)) then
+                    fail(rpc.RemoteError.ServerError("overloaded: retry after " ++ show(ms) ++ "ms"))
+                Some(Fault.Evicted(detail)) then
+                    -- Real eviction: wipes ephemeral memory while retaining durable storage!
+                    inst.ephemeral.set(None)
+                    fail(rpc.RemoteError.ServerError("evicted: " ++ detail))
+                Some(Fault.DropReplyAfterCommit(detail)) then
+                    -- Real partial failure: commits mutation on actor, THEN drops response!
+                    executeRpcActorTurn(self, inst, req, do |_| () end)
+                    fail(rpc.RemoteError.UnknownOutcome(detail))
+                Some(Fault.DuplicateAlarm) then
+                    inst.dupNextAlarm.set(true)
+                    executeRpcActorTurn(self, inst, req, sendFrame)
+            end
+        end,
+    }
+end
+
+export fn RpcTestNamespace.evict<s>(self: RpcTestNamespace<s>, actorId: String)
+    inst = getOrCreateRpcActor(self, actorId)
+    inst.ephemeral.set(None)
+end
+
+export fn RpcTestNamespace.injectNextFault<s>(
+    self: RpcTestNamespace<s>,
+    actorId: String,
+    fault: Fault,
+)
+    inst = getOrCreateRpcActor(self, actorId)
+    match fault with
+        Fault.DuplicateAlarm then inst.dupNextAlarm.set(true)
+        _ then inst.callFaults.set(inst.callFaults.get().push(fault))
+    end
+end
+
+fn runSingleRpcAlarmTurn<s>(ns: RpcTestNamespace<s>, inst: ActorInstance<s>) -> Unit ! {Async}
+    assert(not inst.inTurn.get())
+    inst.inTurn.set(true)
+    defer inst.inTurn.set(false)
+    inst.turnCount.set(inst.turnCount.get() + 1)
+    inst.alarmFires.set(inst.alarmFires.get() + 1)
+    st = wakeRpcActorIfEvicted(ns, inst)
+    ns.spec.onAlarm(inst.env, st)
+end
+
+export fn RpcTestNamespace.advanceTimeMs<s>(
+    self: RpcTestNamespace<s>,
+    deltaMs: Int,
+) -> Int ! {Async}
+    d = if deltaMs < 0 then 0 else deltaMs end
+    self.clockMs.set(self.clockMs.get() + d)
+    now = self.clockMs.get()
+    fired = 0
+    for (_, inst) in self.actors.get().entries() do
+        match inst.env.alarmAtMs.get() with
+            Some(dueAt) then
+                if dueAt <= now then
+                    inst.env.alarmAtMs.set(None)
+                    runSingleRpcAlarmTurn(self, inst)
+                    fired = fired + 1
+                    if inst.dupNextAlarm.get() then
+                        inst.dupNextAlarm.set(false)
+                        runSingleRpcAlarmTurn(self, inst)
+                        fired = fired + 1
+                    end
+                end
+            None then ()
+        end
+    end
+    fired
+end
+
+export fn RpcTestNamespace.nowMs<s>(self: RpcTestNamespace<s>) -> Int
+    self.clockMs.get()
+end
+
+export fn RpcTestNamespace.isResident<s>(self: RpcTestNamespace<s>, actorId: String) -> Bool
+    match self.actors.get().get(actorId) with
+        None then false
+        Some(inst) then inst.ephemeral.get().isSome()
+    end
+end
+
+export fn RpcTestNamespace.coldStarts<s>(self: RpcTestNamespace<s>, actorId: String) -> Int
+    match self.actors.get().get(actorId) with
+        None then 0
+        Some(inst) then inst.coldStarts.get()
+    end
+end
+
+export fn RpcTestNamespace.turnCount<s>(self: RpcTestNamespace<s>, actorId: String) -> Int
+    match self.actors.get().get(actorId) with
+        None then 0
+        Some(inst) then inst.turnCount.get()
+    end
+end
+
+export fn RpcTestNamespace.alarmFires<s>(self: RpcTestNamespace<s>, actorId: String) -> Int
+    match self.actors.get().get(actorId) with
+        None then 0
+        Some(inst) then inst.alarmFires.get()
+    end
+end
+
+export fn RpcTestNamespace.inspectKv<s>(
+    self: RpcTestNamespace<s>,
+    actorId: String,
+    key: String,
+) -> Option<String>
+    match self.actors.get().get(actorId) with
+        None then None
+        Some(inst) then inst.env.kv.get().get(key)
     end
 end

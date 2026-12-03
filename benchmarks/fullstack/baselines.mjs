@@ -8,6 +8,7 @@
 
 const SLUG_RE = /^[a-z0-9-]{3,40}$/;
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ISO_INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 
 function decodeProjectCreateJs(raw) {
   const obj = JSON.parse(raw);
@@ -22,6 +23,10 @@ function decodeProjectCreateJs(raw) {
   if (typeof slug !== "string" || !SLUG_RE.test(slug)) {
     throw new Error("invalid slug");
   }
+  const description = obj.description !== undefined ? obj.description : null;
+  if (description !== null && (typeof description !== "string" || description.length > 200)) {
+    throw new Error("invalid description");
+  }
   const region = obj.region !== undefined ? obj.region : "iad";
   if (typeof region !== "string") {
     throw new Error("invalid region");
@@ -30,11 +35,15 @@ function decodeProjectCreateJs(raw) {
   if (typeof autoDeploy !== "boolean") {
     throw new Error("invalid autoDeploy");
   }
+  const maxInstances = obj.maxInstances !== undefined ? obj.maxInstances : 1;
+  if (typeof maxInstances !== "number" || !Number.isInteger(maxInstances) || maxInstances < 1 || maxInstances > 100) {
+    throw new Error("invalid maxInstances");
+  }
   const webhookSecret = obj.webhookSecret;
   if (typeof webhookSecret !== "string" || webhookSecret.length < 8) {
     throw new Error("invalid webhookSecret");
   }
-  return { name, slug, region, autoDeploy, webhookSecret };
+  return { name, slug, description, region, autoDeploy, maxInstances, webhookSecret };
 }
 
 function decodeProjectJsonJs(raw) {
@@ -54,6 +63,10 @@ function decodeProjectJsonJs(raw) {
   if (typeof slug !== "string" || !SLUG_RE.test(slug)) {
     throw new Error("invalid slug");
   }
+  const description = obj.description !== undefined ? obj.description : null;
+  if (description !== null && (typeof description !== "string" || description.length > 200)) {
+    throw new Error("invalid description");
+  }
   const region = obj.region !== undefined ? obj.region : "iad";
   if (typeof region !== "string") {
     throw new Error("invalid region");
@@ -62,16 +75,25 @@ function decodeProjectJsonJs(raw) {
   if (typeof autoDeploy !== "boolean") {
     throw new Error("invalid autoDeploy");
   }
+  const maxInstances = obj.maxInstances !== undefined ? obj.maxInstances : 1;
+  if (typeof maxInstances !== "number" || !Number.isInteger(maxInstances) || maxInstances < 1 || maxInstances > 100) {
+    throw new Error("invalid maxInstances");
+  }
   const createdAt = obj.createdAt;
   if (typeof createdAt !== "string") {
     throw new Error("invalid createdAt");
   }
-  return { id, name, slug, region, autoDeploy, createdAt };
+  const updatedAt = obj.updatedAt !== undefined ? obj.updatedAt : null;
+  if (updatedAt !== null && (typeof updatedAt !== "string" || !ISO_INSTANT_RE.test(updatedAt))) {
+    throw new Error("invalid updatedAt");
+  }
+  return { id, name, slug, description, region, autoDeploy, maxInstances, createdAt, updatedAt };
 }
 
 export function benchSchemaBaselineJs(iters) {
-  const rawCreate = '{"name":"Edge Billing","slug":"edge-billing","region":"fra","autoDeploy":true,"webhookSecret":"whsec_live_benchmark_001"}';
+  const rawCreate = '{"name":"Edge Billing","slug":"edge-billing","description":"Primary gateway","region":"fra","autoDeploy":true,"maxInstances":8,"webhookSecret":"whsec_live_benchmark_001"}';
   const pid = "550e8400-e29b-41d4-a716-446655440000";
+  const ts = "2023-11-14T22:13:20Z";
   let acc = 0;
   for (let i = 0; i < iters; i++) {
     const c = decodeProjectCreateJs(rawCreate);
@@ -79,9 +101,12 @@ export function benchSchemaBaselineJs(iters) {
       id: pid,
       name: c.name,
       slug: c.slug,
+      description: c.description,
       region: c.region,
       autoDeploy: c.autoDeploy,
+      maxInstances: c.maxInstances,
       createdAt: "2026-12-03T00:00:00Z",
+      updatedAt: ts,
     };
     const encoded = JSON.stringify(pj);
     const dec = decodeProjectJsonJs(encoded);
@@ -91,84 +116,70 @@ export function benchSchemaBaselineJs(iters) {
 }
 
 // ============================================================================
-// Workload 2: HTTP Router Dispatch (GET /projects/{id} + POST /projects + AuthGuard)
+// Workload 2: Static `#http.api` Router Dispatch (`GET /projects/:id` + `POST /projects` + Auth)
 // ============================================================================
 
-function verifyBearerJs(req, requiredScopes) {
+function verifySessionAuthJs(req) {
   const auth = req.headers.get("authorization");
-  if (!auth || auth.length < 7 || auth.slice(0, 7).toLowerCase() !== "bearer ") {
+  if (auth !== "Bearer tok-projects-writer") {
     return { ok: false, status: 401 };
   }
-  const tok = auth.slice(7).trim();
-  if (tok !== "tok-projects-writer") {
-    return { ok: false, status: 401 };
-  }
-  const principal = {
-    subject: "user-ada",
-    roles: ["admin"],
-    scopes: ["projects:read", "projects:write"],
-  };
-  for (let i = 0; i < requiredScopes.length; i++) {
-    if (!principal.scopes.includes(requiredScopes[i])) {
-      return { ok: false, status: 403 };
-    }
-  }
-  return { ok: true, principal };
+  return { ok: true, user: { id: "user-ada", role: "admin" } };
 }
 
-function createRouterBaselineJs() {
-  const routes = [
-    {
-      method: "GET",
-      segments: ["projects", "{id}"],
-      handler(req, params) {
-        return {
-          status: 200,
-          body: `{"id":${JSON.stringify(params.id)},"ok":true}`,
-        };
-      },
-    },
-    {
-      method: "POST",
-      segments: ["projects"],
-      handler(req) {
-        const auth = verifyBearerJs(req, ["projects:write"]);
-        if (!auth.ok) {
-          return { status: auth.status, body: '{"error":"unauthorized"}' };
-        }
-        return {
-          status: 201,
-          body: `{"by":${JSON.stringify(auth.principal.subject)},"bytes":${req.body.length}}`,
-        };
-      },
-    },
-  ];
+function createStaticApiRouterJs() {
+  const sampleId = "550e8400-e29b-41d4-a716-446655440000";
+  const sampleSlug = "edge-app";
+  const ts = "2023-11-14T22:13:20Z";
 
-  return function handleRequest(req) {
-    const path = req.path;
-    const parts = path.split("/").filter(Boolean);
-    for (let i = 0; i < routes.length; i++) {
-      const r = routes[i];
-      if (r.method !== req.method || r.segments.length !== parts.length) continue;
-      let matched = true;
-      const params = {};
-      for (let j = 0; j < parts.length; j++) {
-        const seg = r.segments[j];
-        if (seg.charCodeAt(0) === 123 && seg.charCodeAt(seg.length - 1) === 125) {
-          params[seg.slice(1, -1)] = parts[j];
-        } else if (seg !== parts[j]) {
-          matched = false;
-          break;
-        }
+  return async function handleRequest(req) {
+    const p = req.path;
+    if (p === "/projects" || p === "/projects/") {
+      if (req.method === "POST") {
+        const auth = verifySessionAuthJs(req);
+        if (!auth.ok) return { status: auth.status, body: '{"tag":"Unauthenticated"}' };
+        if (auth.user.role !== "admin") return { status: 403, body: '{"tag":"Forbidden"}' };
+        const body = decodeProjectCreateJs(req.body);
+        const pub = {
+          id: sampleId,
+          name: body.name,
+          slug: body.slug,
+          description: body.description,
+          region: body.region,
+          autoDeploy: body.autoDeploy,
+          maxInstances: body.maxInstances,
+          createdAt: "2026-12-03T00:00:00Z",
+          updatedAt: ts,
+        };
+        return { status: 201, body: JSON.stringify(pub) };
       }
-      if (matched) return r.handler(req, params);
+      return { status: 405, body: '{"error":"method_not_allowed"}' };
+    }
+    if (p.startsWith("/projects/")) {
+      const id = p.slice(10);
+      if (req.method === "GET" && id.indexOf("/") === -1) {
+        if (!UUID_V4_RE.test(id)) return { status: 400, body: '{"error":"validation_failed"}' };
+        const pub = {
+          id,
+          name: "Edge",
+          slug: sampleSlug,
+          description: null,
+          region: "iad",
+          autoDeploy: true,
+          maxInstances: 1,
+          createdAt: "2026-12-03T00:00:00Z",
+          updatedAt: ts,
+        };
+        return { status: 200, body: JSON.stringify(pub) };
+      }
+      return { status: 405, body: '{"error":"method_not_allowed"}' };
     }
     return { status: 404, body: '{"error":"not_found"}' };
   };
 }
 
-export function benchHttpRouterBaselineJs(iters) {
-  const dispatch = createRouterBaselineJs();
+export async function benchHttpRouterBaselineJs(iters) {
+  const dispatch = createStaticApiRouterJs();
   const getReq = {
     method: "GET",
     path: "/projects/550e8400-e29b-41d4-a716-446655440000",
@@ -180,19 +191,19 @@ export function benchHttpRouterBaselineJs(iters) {
     method: "POST",
     path: "/projects",
     headers: postHeaders,
-    body: '{"name":"Edge","slug":"edge-app"}',
+    body: '{"name":"Edge","slug":"edge-app","region":"iad","autoDeploy":true,"webhookSecret":"whsec_bench_0001"}',
   };
   let acc = 0;
   for (let i = 0; i < iters; i++) {
-    const r1 = dispatch(getReq);
-    const r2 = dispatch(postReq);
+    const r1 = await dispatch(getReq);
+    const r2 = await dispatch(postReq);
     acc += r1.status + r1.body.length + r2.status + r2.body.length;
   }
   return acc;
 }
 
 // ============================================================================
-// Workload 3: Durable Object RPC Envelope Wrap/Unwrap + IdempotencyStore Hit
+// Workload 3: Unified `#rpc.service` Frame Encode/Decode + `IdempotencyStore` Hit
 // ============================================================================
 
 export function benchDurableBaselineJs(iters) {
@@ -208,10 +219,10 @@ export function benchDurableBaselineJs(iters) {
 
   let acc = 0;
   for (let i = 0; i < iters; i++) {
-    // Wrap + unwrap RPC envelope
-    const wrapped = `{"ok":true,"v":${payloadJson}}`;
-    const env = JSON.parse(wrapped);
-    const valStr = env.ok ? JSON.stringify(env.v) : "";
+    // Encode + decode unified `#rpc.service` RpcFrame.Data
+    const encoded = `{"k":"d","p":${payloadJson}}`;
+    const frame = JSON.parse(encoded);
+    const valStr = frame.k === "d" ? JSON.stringify(frame.p) : "";
 
     // IdempotencyStore lookup + decode + TTL check
     const rawRec = kv.get(prefix + key);

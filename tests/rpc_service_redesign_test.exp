@@ -1,0 +1,970 @@
+-- Comprehensive test suite for FS3:
+--   1. `#rpc.service("deployments", groups: { admin: [AuthError] })` with unary (`start`, `status`,
+--      `cancel`) + polymorphic `#rpc.stream` (`logs`)
+--   2. Declarative mixed-entry `rpc.serve { port: 8080, rpc.mount(rpcHandler { ... }) }`
+--      and `rpc.buildDispatcher`
+--   3. Producer using `use line = Runner.logs(id)` + Consumer callback
+--      `DeploymentsRpc.logs(id) do |line| Console.write(line) end` + `Async.scope`
+--      concurrent streams + timeout cancellation & deterministic `defer` cleanup +
+--      scoped pull stream `use lines = DeploymentsRpc.openLogs(id)` (with early-exit cancellation)
+--      + return-polymorphic `withLogs(id)` + affine `acquireLogs(id)`
+--   4. In-process `testClient` & `testClientWith` round-trip, typed `DeployError` / `AuthError`
+--      preservation, constructor-level error subtraction, `rpc.RemoteError` fault injection
+--      (`Timeout`, `NetworkError`, `DropReplyAfterCommit` -> `UnknownOutcome`, `CancelStreamAfter`),
+--      required `IdempotencyKey` retries, non-idempotent retry refusal, and interchangeable
+--      HTTP & WebSocket transport adapters
+--   5. Unified portable `exp/durable` actor running through `#rpc.service` over
+--      `durable.RpcTestNamespace` (verifying `IdempotencyStore`, `Versioned<T>` CAS,
+--      `TransactionalOutbox` + `DuplicateAlarm`, `evict()` cold restart, and ZERO `JsonCodec`
+--      or `RpcEnvelope` boilerplate) + compile-check of `CfDoStorage`/`CfDoSql`/`CfDoAlarms`/
+--      `CfDoSockets`/`CfDoClock` + `#durable.export_class` + `dispatchOpenRpcOnCfState` + `rpcTransport()`!
+
+import http = "exp/http"
+import rpc = "exp/rpc"
+import schema = "exp/schema"
+import durable = "exp/durable"
+
+-- ============================================================================
+-- 1. Service 1: `#rpc.service("deployments", groups: { admin: [AuthError] })`
+-- ============================================================================
+
+#derive(schema.Codec)
+#schema.pattern("^dep_[a-z0-9_]+$")
+export type DeploymentId = distinct String
+
+#derive(schema.Codec)
+export enum DeployError
+    NotFound(id: String)
+    AlreadyRunning(id: String)
+    StreamBroken(reason: String)
+end
+
+#derive(schema.Codec)
+export enum AuthError
+    Unauthenticated
+    Forbidden(reason: String)
+end
+
+#derive(schema.Codec)
+export enum DeploymentState
+    Pending
+    Running
+    Succeeded
+    Cancelled
+end
+
+export effect Auth
+    currentRole() -> String ! {Async}
+end
+
+export effect Console
+    write(line: String) -> Unit
+end
+
+export effect Runner
+    stateOf(id: DeploymentId) -> Option<DeploymentState> ! {Async}
+    setState(id: DeploymentId, st: DeploymentState) -> Unit ! {Async}
+    logs(id: DeploymentId, onLine: (String) -> Unit ! {Async | e}) -> Unit ! {Async | e}
+end
+
+#rpc.service("deployments", groups: { admin: [AuthError] })
+export effect Deployments
+    #rpc.unary
+    #rpc.nonIdempotent(keyRequired: true)
+    start(id: DeploymentId, image: String) -> DeploymentState ! {Async, Fail<DeployError>}
+
+    #rpc.unary
+    #rpc.idempotent
+    status(id: DeploymentId) -> DeploymentState ! {Async, Fail<DeployError>}
+
+    #rpc.unary
+    #rpc.nonIdempotent
+    triggerBuild(id: DeploymentId) -> Int ! {Async, Fail<DeployError>}
+
+    #rpc.unary(group: "admin")
+    #rpc.idempotent
+    cancel(id: DeploymentId) -> Unit ! {Auth, Async, Fail<DeployError>, Fail<AuthError>}
+
+    #rpc.stream
+    logs(id: DeploymentId, emit: (String) -> Unit ! {Async | e}) -> Unit ! {Async, Fail<DeployError> | e}
+end
+
+-- Application-defined Auth handler (zero auth baked into exp/rpc!)
+export handler HeaderAuth(req: rpc.RpcRequest): Auth
+    role = match req.headers.get("authorization") with
+        Some(hdr) then
+            if hdr == "Bearer tok-admin" then
+                "admin"
+            else if hdr == "Bearer tok-viewer" then
+                "viewer"
+            else
+                fail(AuthError.Unauthenticated)
+            end
+        None then fail(AuthError.Unauthenticated)
+    end
+    fn currentRole() => role
+end
+
+-- Ordinary business handler: ZERO RPC framing, ZERO JsonCodec, ZERO Channel!
+export handler LiveDeployments(buildCounter: Ref<Int>, seenStartKeys: Ref<Map<String, DeploymentState>>, reqKey: Option<http.IdempotencyKey>): Deployments
+    fn start(id, _image)
+        match reqKey with
+            Some(k) then
+                match seenStartKeys.get().get(k.value()) with
+                    Some(cached) then return cached
+                    None then ()
+                end
+            None then ()
+        end
+        match Runner.stateOf(id) with
+            Some(DeploymentState.Running) then fail(DeployError.AlreadyRunning(id.value()))
+            _ then
+                Runner.setState(id, DeploymentState.Running)
+                match reqKey with
+                    Some(k) then seenStartKeys.set(seenStartKeys.get().set(k.value(), DeploymentState.Running))
+                    None then ()
+                end
+                DeploymentState.Running
+        end
+    end
+
+    fn status(id)
+        match Runner.stateOf(id) with
+            Some(st) then st
+            None then fail(DeployError.NotFound(id.value()))
+        end
+    end
+
+    fn triggerBuild(id)
+        match Runner.stateOf(id) with
+            None then fail(DeployError.NotFound(id.value()))
+            Some(_) then
+                n = buildCounter.get() + 1
+                buildCounter.set(n)
+                n
+        end
+    end
+
+    fn cancel(id)
+        role = Auth.currentRole()
+        if role != "admin" then
+            fail(AuthError.Forbidden("admin role required"))
+        end
+        match Runner.stateOf(id) with
+            None then fail(DeployError.NotFound(id.value()))
+            Some(_) then
+                Runner.setState(id, DeploymentState.Cancelled)
+                ()
+        end
+    end
+
+    fn logs(id, emit)
+        match Runner.stateOf(id) with
+            None then fail(DeployError.NotFound(id.value()))
+            Some(_) then
+                -- Producer uses `use` directly on `Effect.op`!
+                use line = Runner.logs(id)
+                emit("[" ++ id.value() ++ "] " ++ line)
+        end
+    end
+end
+
+export struct RunnerState
+    states: Ref<Map<String, DeploymentState>>
+    slowIds: Map<String, Bool>
+    cleanups: Ref<Int>
+    buildCounter: Ref<Int>
+    startKeys: Ref<Map<String, DeploymentState>>
+end
+
+export handler TestRunner(state: RunnerState): Runner
+    fn stateOf(id) => state.states.get().get(id.value())
+    fn setState(id, st) => state.states.set(state.states.get().set(id.value(), st))
+
+    fn logs(id, onLine)
+        defer state.cleanups.set(state.cleanups.get() + 1)
+        isSlow = state.slowIds.get(id.value()).unwrapOr(false)
+        if isSlow then
+            onLine("booting slow job")
+            Async.sleep(40.ms())
+            onLine("step 1")
+            Async.sleep(200.ms())
+            onLine("step 2 (must be cancelled before emitting)")
+        else
+            onLine("pulling image")
+            Async.sleep(5.ms())
+            onLine("container ready")
+            Async.sleep(5.ms())
+            onLine("healthy")
+        end
+    end
+end
+
+export handler RecordingConsole(buf: Ref<List<String>>): Console
+    fn write(line) => buf.set(buf.get().push(line))
+end
+
+fn makeDeploymentsService(rstate: RunnerState) -> rpc.MountedRpcService
+    rpcHandler {
+        default: do |req, route|
+            use handle TestRunner(rstate), LiveDeployments(rstate.buildCounter, rstate.startKeys, req.idempotencyKey)
+            dispatchDefault(route)
+        end,
+        admin: do |req, route|
+            use handle TestRunner(rstate), HeaderAuth(req), LiveDeployments(rstate.buildCounter, rstate.startKeys, req.idempotencyKey)
+            dispatchAdmin(route)
+        end,
+    }
+end
+
+fn makeDeploymentsServer(rstate: RunnerState) -> rpc.RpcDispatcher ! {Async}
+    rpc.serve {
+        port: 8080,
+        rpc.mount(makeDeploymentsService(rstate))
+    }
+end
+
+fn newRunnerState(initial: Map<String, DeploymentState>, slowIds: Map<String, Bool>) -> RunnerState
+    RunnerState {
+        states: Ref.new(initial),
+        slowIds: slowIds,
+        cleanups: Ref.new(0),
+        buildCounter: Ref.new(0),
+        startKeys: Ref.new([:]),
+    }
+end
+
+-- ============================================================================
+-- 2. Service 2: Unified Portable Durable Actor (`#rpc.service` + `exp/durable`)
+--    ZERO `JsonCodec` records! ZERO `RpcEnvelope` unwrapping!
+--    ONE portable actor handler runs identically on `RpcTestNamespace` AND Cloudflare Workers!
+-- ============================================================================
+
+#derive(schema.Codec)
+export enum ProjectActorError
+    NotFound(id: String)
+    SlugTaken(slug: String)
+    VersionConflict(expected: Int, actual: Int)
+end
+
+#derive(schema.Codec)
+export struct StoredProject
+    id: String
+    name: String
+    slug: String
+end
+
+#derive(schema.Codec)
+export struct ProjectSnapshot
+    id: String
+    name: String
+    slug: String
+    version: Int
+    replayed: Bool = false
+    ephemeralHits: Int = 0
+    auditCount: Int = 0
+    outboxPending: Int = 0
+end
+
+#rpc.service("projects_actor", prefix: true)
+export effect ProjectsActor
+    #rpc.unary
+    #rpc.nonIdempotent(keyRequired: true)
+    create(id: String, name: String, slug: String) -> ProjectSnapshot ! {DoStorage, DoSql, DoAlarms, DoClock, Async, Fail<ProjectActorError>}
+
+    #rpc.unary
+    #rpc.idempotent
+    get(id: String) -> ProjectSnapshot ! {DoStorage, DoSql, Async, Fail<ProjectActorError>}
+
+    #rpc.unary
+    #rpc.idempotent
+    rename(id: String, newName: String, expectedVersion: Int) -> ProjectSnapshot ! {DoStorage, DoSql, Async, Fail<ProjectActorError>}
+end
+
+export struct ActorEphemeral
+    -- Strictly ephemeral: wiped on DO eviction / cold restart!
+    hotCache: Ref<Map<String, StoredProject>>
+    cacheHits: Ref<Int>
+end
+
+fn decodeStoredProjectWire(raw: String) -> StoredProject ! {Fail<http.WireDecodeError>}
+    match schema.tryDecode(do StoredProject.decodeJson(raw) end) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(err) then fail(http.WireDecodeError.InvalidFormat(err.format()))
+    end
+end
+
+fn decodeSnapshotWire(raw: String) -> ProjectSnapshot ! {Fail<http.WireDecodeError>}
+    match schema.tryDecode(do ProjectSnapshot.decodeJson(raw) end) with
+        schema.DecodeStep.OkVal(v) then v
+        schema.DecodeStep.ErrVal(err) then fail(http.WireDecodeError.InvalidFormat(err.format()))
+    end
+end
+
+-- ONE SINGLE PORTABLE ACTOR HANDLER: runs identically under MemDo* (RpcTestNamespace)
+-- AND CfDo* (Cloudflare Workers `#durable.export_class`)!
+export handler LiveProjectsActor(eph: ActorEphemeral, reqKey: Option<http.IdempotencyKey>): ProjectsActor
+    idemStore = durable.IdempotencyStore.withPrefix("__actor_idem:")
+    outbox = durable.TransactionalOutbox.withConfig("__actor_outbox:", 3, 200)
+
+    fn create(id, name, slug)
+        now = DoClock.nowMs()
+        effKey = match reqKey with
+            Some(k) then k
+            None then http.IdempotencyKey("auto:" ++ id)
+        end
+        (snap, wasReplayed) = handle
+            durable.runIdempotent(
+                idemStore,
+                effKey,
+                60000,
+                now,
+                (s: ProjectSnapshot) => s.encodeWireJson(),
+                decodeSnapshotWire,
+                do
+                    slugKey = "slug:" ++ slug
+                    if DoStorage.get(slugKey).isSome() then
+                        fail(ProjectActorError.SlugTaken(slug))
+                    end
+                    proj = StoredProject { id: id, name: name, slug: slug }
+                    ver = handle
+                        durable.initVersioned("proj:" ++ id, proj, (p: StoredProject) => p.encodeWireJson())
+                    with
+                        fail(_) => fail(ProjectActorError.VersionConflict(0, 1))
+                    end
+                    DoStorage.put(slugKey, id)
+                    _ = DoSql.exec("CREATE TABLE IF NOT EXISTS actor_audit (kind TEXT, pid TEXT)", [])
+                    _ = DoSql.exec("INSERT INTO actor_audit VALUES (?, ?)", ["created", id])
+                    outbox.enqueue("evt-" ++ id, "project.created", proj.encodeWireJson(), now)
+                    eph.hotCache.set(eph.hotCache.get().set(id, proj))
+                    audits = DoSql.query("SELECT * FROM actor_audit", []).len()
+                    ProjectSnapshot {
+                        id: id,
+                        name: name,
+                        slug: slug,
+                        version: ver.version,
+                        replayed: false,
+                        ephemeralHits: eph.cacheHits.get(),
+                        auditCount: audits,
+                        outboxPending: outbox.pendingCount(),
+                    }
+                end,
+            )
+        with
+            fail(http.WireDecodeError.InvalidJson(_)) => fail(ProjectActorError.NotFound(id))
+            fail(http.WireDecodeError.MissingField(_)) => fail(ProjectActorError.NotFound(id))
+            fail(http.WireDecodeError.InvalidFormat(_)) => fail(ProjectActorError.NotFound(id))
+            fail(http.WireDecodeError.UnexpectedStatus(_, _)) => fail(ProjectActorError.NotFound(id))
+        end
+        { ...snap, replayed: wasReplayed }
+    end
+
+    fn get(id)
+        verOpt = handle
+            durable.loadVersioned("proj:" ++ id, decodeStoredProjectWire)
+        with
+            fail(http.WireDecodeError.InvalidJson(_)) => None
+            fail(http.WireDecodeError.MissingField(_)) => None
+            fail(http.WireDecodeError.InvalidFormat(_)) => None
+            fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+        end
+        match verOpt with
+            None then fail(ProjectActorError.NotFound(id))
+            Some(ver) then
+                if eph.hotCache.get().contains(id) then
+                    eph.cacheHits.set(eph.cacheHits.get() + 1)
+                else
+                    eph.hotCache.set(eph.hotCache.get().set(id, ver.value))
+                end
+                audits = DoSql.query("SELECT * FROM actor_audit", []).len()
+                ProjectSnapshot {
+                    id: ver.value.id,
+                    name: ver.value.name,
+                    slug: ver.value.slug,
+                    version: ver.version,
+                    replayed: false,
+                    ephemeralHits: eph.cacheHits.get(),
+                    auditCount: audits,
+                    outboxPending: outbox.pendingCount(),
+                }
+        end
+    end
+
+    fn rename(id, newName, expectedVersion)
+        verOpt = handle
+            durable.loadVersioned("proj:" ++ id, decodeStoredProjectWire)
+        with
+            fail(http.WireDecodeError.InvalidJson(_)) => None
+            fail(http.WireDecodeError.MissingField(_)) => None
+            fail(http.WireDecodeError.InvalidFormat(_)) => None
+            fail(http.WireDecodeError.UnexpectedStatus(_, _)) => None
+        end
+        match verOpt with
+            None then fail(ProjectActorError.NotFound(id))
+            Some(cur) then
+                updated = { ...cur.value, name: newName }
+                nextVer = handle
+                    durable.casPut("proj:" ++ id, expectedVersion, updated, (p: StoredProject) => p.encodeWireJson())
+                with
+                    fail(_) => fail(ProjectActorError.VersionConflict(expectedVersion, cur.version))
+                end
+                eph.hotCache.set(eph.hotCache.get().set(id, updated))
+                audits = DoSql.query("SELECT * FROM actor_audit", []).len()
+                ProjectSnapshot {
+                    id: updated.id,
+                    name: updated.name,
+                    slug: updated.slug,
+                    version: nextVer.version,
+                    replayed: false,
+                    ephemeralHits: eph.cacheHits.get(),
+                    auditCount: audits,
+                    outboxPending: outbox.pendingCount(),
+                }
+        end
+    end
+end
+
+-- ============================================================================
+-- 3. Compile-Check of Cloudflare Workers Native Handlers + `#durable.export_class`
+--    Mounts the EXACT SAME `LiveProjectsActor` via `dispatchOpenRpcOnCfState`!
+-- ============================================================================
+
+export struct CfUnifiedActorState
+    ctx: durable.CfDurableObjectState
+    env: durable.CfEnv
+    eph: ActorEphemeral
+end
+
+fn cfUnifiedInit(ctx: durable.CfDurableObjectState, env: durable.CfEnv) -> CfUnifiedActorState
+    CfUnifiedActorState {
+        ctx: ctx,
+        env: env,
+        eph: ActorEphemeral { hotCache: Ref.new([:]), cacheHits: Ref.new(0) },
+    }
+end
+
+fn cfUnifiedInvokeRpc(
+    st: CfUnifiedActorState,
+    _svc: String,
+    method: String,
+    payloadJson: String,
+    headersJson: String,
+    idemKey: Option<String>,
+) -> String ! {Async}
+    durable.dispatchOpenRpcOnCfState(
+        st.ctx,
+        "projects_actor",
+        method,
+        payloadJson,
+        headersJson,
+        idemKey,
+        projectsActorRpcOpenHandler {
+            default: do |req, route|
+                use handle LiveProjectsActor(st.eph, req.idempotencyKey)
+                dispatchProjectsActorDefault(route)
+            end,
+        },
+    )
+end
+
+fn cfUnifiedAlarm(st: CfUnifiedActorState) -> Unit ! {Async}
+    outbox = durable.TransactionalOutbox.withConfig("__actor_outbox:", 3, 200)
+    durable.runAlarmOnCfState(st.ctx, do
+        _ = outbox.flush(do |_entry| None end)
+        ()
+    end)
+end
+
+#durable.export_class(name: "UnifiedProjectsDO")
+export fn unifiedProjectsDoClass()
+    {
+        __init: cfUnifiedInit,
+        invokeRpc: cfUnifiedInvokeRpc,
+        alarm: cfUnifiedAlarm,
+    }
+end
+
+-- Compile-check worker client calling `UnifiedProjectsDOStub.rpcTransport()` with ZERO JsonCodec/RpcEnvelope!
+export fn callUnifiedCfActor(
+    ns: durable.CfDurableObjectNamespace,
+    actorId: String,
+    id: String,
+    name: String,
+    slug: String,
+    key: http.IdempotencyKey,
+) -> ProjectSnapshot ! {Async, Fail<ProjectActorError>, Fail<rpc.RemoteError>}
+    stub = UnifiedProjectsDOStub.fromNamespace(ns, actorId)
+    use handle projectsActorRpcClient(rpc.RpcClientConfig {
+        url: "do://UnifiedProjectsDO/" ++ actorId,
+        transport: Some(stub.rpcTransport()),
+        retry: rpc.RetryConfig { attempts: 3, backoff: 25.ms() },
+    })
+    ProjectsActorRpc.create(id, name, slug, key)
+end
+
+-- ============================================================================
+-- 4. Runnable Tests (T0 + JS verified!)
+-- ============================================================================
+
+test("1. #rpc.service unary + #rpc.stream + mixed-entry rpc.serve + ambient Console + use Runner.logs") do
+    rstate = newRunnerState(["dep_1": DeploymentState.Pending], [:])
+    server = makeDeploymentsServer(rstate)
+    assertEq(server.port, 8080)
+    assertEq(server.serviceNames(), ["deployments"])
+
+    printed: Ref<List<String>> = Ref.new([])
+    use handle
+        RecordingConsole(printed)
+        rpcClient(rpc.RpcClientConfig {
+            url: "inproc://deployments",
+            prepare: Some(do |req| { ...req, headers: req.headers.set("authorization", "Bearer tok-admin") } end),
+            transport: Some(server.asTransport()),
+        })
+    end
+
+    -- Start deployment (statically requires IdempotencyKey!)
+    started = handle
+        DeploymentsRpc.start(DeploymentId("dep_1"), "ghcr.io/app:v1", rpc.idempotencyKey("k-start-1"))
+    with
+        fail(_) => panic("start must succeed")
+    end
+    assertEq(started, DeploymentState.Running)
+
+    -- Status unary round-trip
+    st = handle
+        DeploymentsRpc.status(DeploymentId("dep_1"))
+    with
+        fail(_) => panic("status must succeed")
+    end
+    assertEq(st, DeploymentState.Running)
+
+    -- Polymorphic callback streaming with ambient `Console.write` + producer `use line = Runner.logs(id)`!
+    handle
+        DeploymentsRpc.logs(DeploymentId("dep_1")) do |line|
+            Console.write(line)
+        end
+    with
+        fail(_) => panic("logs stream must succeed")
+    end
+    assertEq(printed.get(), [
+        "[dep_1] pulling image",
+        "[dep_1] container ready",
+        "[dep_1] healthy",
+    ])
+    assertEq(rstate.cleanups.get(), 1)
+
+    -- Group-authenticated `admin` call succeeds with admin token
+    handle
+        DeploymentsRpc.cancel(DeploymentId("dep_1"))
+    with
+        fail(_) => panic("admin cancel must succeed")
+    end
+    st2 = handle
+        DeploymentsRpc.status(DeploymentId("dep_1"))
+    with
+        fail(_) => panic("status after cancel must succeed")
+    end
+    assertEq(st2, DeploymentState.Cancelled)
+end
+
+test("2. Async.scope concurrent streams + timeout cancellation + scoped openLogs early-exit cleanup + withLogs + acquireLogs") do
+    rstate = newRunnerState(
+        [
+            "dep_a": DeploymentState.Running,
+            "dep_b": DeploymentState.Running,
+            "dep_slow": DeploymentState.Running,
+        ],
+        ["dep_slow": true],
+    )
+    mounted = makeDeploymentsService(rstate)
+    streamCloses = Ref.new(0)
+
+    use handle rpcClient(rpc.RpcClientConfig {
+        url: "inproc://deployments",
+        transport: Some(rpc.inProcessTransport(mounted)),
+        bufferSize: 4,
+        onStreamClose: Some(do streamCloses.set(streamCloses.get() + 1) end),
+    })
+
+    -- Concurrent streams inside `Async.scope`
+    outA: Ref<List<String>> = Ref.new([])
+    outB: Ref<List<String>> = Ref.new([])
+    pair = handle
+        Async.scope do
+            f1 = Async.spawn do
+                DeploymentsRpc.logs(DeploymentId("dep_a")) do |line|
+                    outA.set(outA.get().push(line))
+                end
+                outA.get().len()
+            end
+            f2 = Async.spawn do
+                DeploymentsRpc.logs(DeploymentId("dep_b")) do |line|
+                    outB.set(outB.get().push(line))
+                end
+                outB.get().len()
+            end
+            (f1.join(), f2.join())
+        end
+    with
+        fail(_) => panic("concurrent streams must succeed")
+    end
+    assertEq(pair, (3, 3))
+    assertEq(rstate.cleanups.get(), 2)
+
+    -- Timeout cancellation on slow stream unwinds producer & executes `defer` cleanup deterministically!
+    timedOut = handle
+        Async.timeout(70.ms(), do
+            DeploymentsRpc.logs(DeploymentId("dep_slow")) do |_line|
+                ()
+            end
+            "finished"
+        end)
+    with
+        fail(_) => Some("err")
+    end
+    assertEq(timedOut, None)
+    assertEq(rstate.cleanups.get(), 3)
+
+    -- Scoped `use lines = DeploymentsRpc.openLogs(id)` with EARLY EXIT cancels slow producer & cleans up!
+    firstSlow = Ref.new("")
+    handle
+        use lines = DeploymentsRpc.openLogs(DeploymentId("dep_slow"))
+        firstSlow.set(lines.next().unwrapOr(""))
+        ()
+    with
+        fail(_) => panic("openLogs early exit must succeed")
+    end
+    assertEq(firstSlow.get(), "[dep_slow] booting slow job")
+    assertEq(rstate.cleanups.get(), 4)
+    assertEq(streamCloses.get(), 1)
+
+    -- Return-polymorphic `use lines = withLogs(id)` auto-closes affine `rpc.Stream<String>`!
+    twoLines = handle
+        use lines = withLogs(DeploymentId("dep_a"))
+        lines.take(2)
+    with
+        fail(_) => panic("withLogs must succeed")
+    end
+    assertEq(twoLines, ["[dep_a] pulling image", "[dep_a] container ready"])
+    assertEq(streamCloses.get(), 2)
+
+    -- Direct affine `stream = DeploymentsRpc.acquireLogs(id)` auto-closes on scope exit!
+    collected: Ref<List<String>> = Ref.new([])
+    handle
+        stream = DeploymentsRpc.acquireLogs(DeploymentId("dep_b"))
+        stream.forEach do |line|
+            collected.set(collected.get().push(line))
+        end
+    with
+        fail(_) => panic("acquireLogs must succeed")
+    end
+    assertEq(collected.get().len(), 3)
+    assertEq(streamCloses.get(), 3)
+
+    -- Initial domain error surfaces BEFORE scoped body executes!
+    missingTag = handle
+        use lines = withLogs(DeploymentId("dep_ghost"))
+        _ = lines.next()
+        "unexpected"
+    with
+        fail(DeployError.NotFound(mid)) => "missing:" ++ mid
+        fail(_) => "other"
+    end
+    assertEq(missingTag, "missing:dep_ghost")
+end
+
+test("3. testClient, typed DeployError/AuthError + constructor subtraction, FaultInjector retries & non-idempotent refusal") do
+    rstate = newRunnerState(["dep_1": DeploymentState.Pending], [:])
+    mounted = makeDeploymentsService(rstate)
+
+    -- 3a. Zero-config `testClient(mounted)` preserves typed `DeployError.NotFound` & `AuthError.Unauthenticated`
+    use handle testClient(mounted)
+    nf = handle
+        _ = DeploymentsRpc.status(DeploymentId("dep_missing"))
+        "ok"
+    with
+        fail(DeployError.NotFound(mid)) => "nf:" ++ mid
+        fail(_) => "other"
+    end
+    assertEq(nf, "nf:dep_missing")
+
+    -- Missing auth header on admin group raises typed `AuthError.Unauthenticated`
+    unauth = handle
+        DeploymentsRpc.cancel(DeploymentId("dep_1"))
+        "ok"
+    with
+        fail(AuthError.Unauthenticated) => "401"
+        fail(_) => "other"
+    end
+    assertEq(unauth, "401")
+
+    -- Viewer token on admin group raises typed `AuthError.Forbidden` (constructor subtraction!)
+    viewerMounted = rpcClient(rpc.RpcClientConfig {
+        url: "inproc://deployments",
+        prepare: Some(do |req| { ...req, headers: req.headers.set("authorization", "Bearer tok-viewer") } end),
+        transport: Some(rpc.inProcessTransport(mounted)),
+    })
+    forb = handle
+        use handle viewerMounted
+        DeploymentsRpc.cancel(DeploymentId("dep_1"))
+        "ok"
+    with
+        fail(AuthError.Forbidden(reason)) => "403:" ++ reason
+        fail(_) => "other"
+    end
+    assertEq(forb, "403:admin role required")
+
+    -- 3b. Fault injection + automatic idempotent retries (`Timeout` + `NetworkError` recover cleanly)
+    faults = rpc.FaultInjector.new([
+        rpc.RpcFaultAction.Timeout(100),
+        rpc.RpcFaultAction.NetworkError("reset by peer"),
+    ])
+    use handle testClientWith(mounted, faults, rpc.RetryConfig { attempts: 3, backoff: 5.ms() })
+    st = handle
+        DeploymentsRpc.status(DeploymentId("dep_1"))
+    with
+        fail(_) => panic("idempotent status should recover after 2 transient faults")
+    end
+    assertEq(st, DeploymentState.Pending)
+    assertEq(faults.totalAttempts(), 3)
+    assertEq(faults.serverExecCount(), 1)
+
+    -- 3c. Non-idempotent `triggerBuild` WITHOUT key REFUSES auto-retry (`RemoteError.ProtocolIncompatible`)!
+    refused = handle
+        _ = DeploymentsRpc.triggerBuild(DeploymentId("dep_1"))
+        "ok"
+    with
+        fail(rpc.RemoteError.ProtocolIncompatible(msg)) =>
+            if msg.contains("non-idempotent") then "refused" else "other-proto" end
+        fail(_) => "other"
+    end
+    assertEq(refused, "refused")
+    assertEq(rstate.buildCounter.get(), 0)
+
+    -- 3d. `DropReplyAfterCommit` -> server commits, client gets `UnknownOutcome` (with attempts: 1),
+    --     then safe keyed replay with same `IdempotencyKey` succeeds without double-starting!
+    dropFaults = rpc.FaultInjector.new([rpc.RpcFaultAction.DropReplyAfterCommit("reply lost")])
+    singleClient = testClientWith(mounted, dropFaults, rpc.noRetryConfig())
+    gotUnknown = handle
+        use handle singleClient
+        _ = DeploymentsRpc.start(DeploymentId("dep_1"), "app:v2", rpc.idempotencyKey("k-drop-1"))
+        "ok"
+    with
+        fail(rpc.RemoteError.UnknownOutcome(d)) => "unknown:" ++ d
+        fail(_) => "other"
+    end
+    assertEq(gotUnknown, "unknown:reply lost")
+    assertEq(dropFaults.serverExecCount(), 1)
+    -- Replay with the SAME IdempotencyKey succeeds from idempotency cache (NOT AlreadyRunning!)
+    replayed = handle
+        use handle singleClient
+        DeploymentsRpc.start(DeploymentId("dep_1"), "app:v2", rpc.idempotencyKey("k-drop-1"))
+    with
+        fail(_) => panic("keyed replay must return cached Running state")
+    end
+    assertEq(replayed, DeploymentState.Running)
+end
+
+test("4. Interchangeable HTTP & WebSocket transports + rpc.buildDispatcher + wire validation") do
+    rstate = newRunnerState(["dep_wire": DeploymentState.Succeeded], [:])
+    disp = rpc.buildDispatcher do
+        rpc.mount(makeDeploymentsService(rstate))
+    end
+
+    -- 4a. HTTP transport adapter round-trip
+    httpCalls = Ref.new(0)
+    ht = rpc.httpTransport(
+        "https://rpc.example.com",
+        do |hreq|
+            httpCalls.set(httpCalls.get() + 1)
+            -- Extract service & method from `/deployments/status`
+            parts = hreq.path.split("/")
+            svc = parts[parts.len() - 2]
+            meth = parts[parts.len() - 1]
+            ndjson = disp.dispatchToNdjson(rpc.RpcRequest {
+                service: svc,
+                method: meth,
+                payloadJson: hreq.body,
+                idempotencyKey: hreq.idempotencyKey(),
+            })
+            http.textResponse(200, ndjson)
+        end,
+    )
+    use handle rpcClient(rpc.RpcClientConfig {
+        url: "https://rpc.example.com",
+        transport: Some(ht),
+    })
+    stHttp = handle
+        DeploymentsRpc.status(DeploymentId("dep_wire"))
+    with
+        fail(_) => panic("HTTP transport status must succeed")
+    end
+    assertEq(stHttp, DeploymentState.Succeeded)
+    assertEq(httpCalls.get(), 1)
+
+    -- 4b. WebSocket transport adapter round-trip (streaming!)
+    ws = rpc.webSocketTransport(
+        do |rawReqJson, onRawFrame|
+            req = rpc.decodeRpcRequestJson(rawReqJson)
+            disp.dispatch(
+                req,
+                do |fr|
+                    onRawFrame(rpc.encodeRpcFrame(fr))
+                end,
+            )
+        end,
+        None,
+    )
+    wsLines: Ref<List<String>> = Ref.new([])
+    handle
+        use handle rpcClient(rpc.RpcClientConfig {
+            url: "wss://rpc.example.com/rpc",
+            transport: Some(ws),
+        })
+        DeploymentsRpc.logs(DeploymentId("dep_wire")) do |line|
+            wsLines.set(wsLines.get().push(line))
+        end
+    with
+        fail(_) => panic("WebSocket transport logs must succeed")
+    end
+    assertEq(wsLines.get().len(), 3)
+    assertEq(wsLines.get()[0], "[dep_wire] pulling image")
+
+    -- 4c. Wire schema validation rejects malformed untrusted payload (`{"id":"INVALID-ID"}`) at server decode boundary!
+    badWireNdjson = disp.dispatchToNdjson(rpc.RpcRequest {
+        service: "deployments",
+        method: "status",
+        payloadJson: "\{\"id\":\"INVALID-ID\"\}",
+    })
+    badFrames = handle
+        rpc.decodeRpcFramesNdjson(badWireNdjson)
+    with
+        fail(_) => panic("wire error frame must decode cleanly")
+    end
+    assertEq(badFrames.len(), 1)
+    match badFrames[0] with
+        rpc.RpcFrame.ProtocolErr(code, _) then assertEq(code, "invalid_params")
+        _ then assert(false)
+    end
+end
+
+test("5. Unified portable exp/durable actor over #rpc.service + RpcTestNamespace (IdempotencyStore, CAS, Outbox, evict)") do
+    deliveredEvents: Ref<List<String>> = Ref.new([])
+    outboxCfg = durable.TransactionalOutbox.withConfig("__actor_outbox:", 3, 200)
+
+    spec = durable.rpcActorSpec(
+        do |_env|
+            ActorEphemeral { hotCache: Ref.new([:]), cacheHits: Ref.new(0) }
+        end,
+        do |env, eph|
+            projectsActorRpcHandler {
+                default: do |req, route|
+                    use handle
+                        durable.MemDoStorage(env)
+                        durable.MemDoSql(env)
+                        durable.MemDoAlarms(env)
+                        durable.MemDoSockets(env)
+                        durable.MemDoClock(env)
+                        LiveProjectsActor(eph, req.idempotencyKey)
+                    end
+                    dispatchProjectsActorDefault(route)
+                end,
+            }
+        end,
+        do |env, _eph|
+            use handle durable.MemDoStorage(env), durable.MemDoAlarms(env)
+            _ = outboxCfg.flush(do |entry|
+                deliveredEvents.set(deliveredEvents.get().push(entry.eventId ++ ":" ++ entry.topic))
+                None
+            end)
+            ()
+        end,
+    )
+
+    ns = durable.RpcTestNamespace.withStartTime(spec, 5000)
+
+    -- Inject `DropReplyAfterCommit` on first create: server commits durably, reply is lost ->
+    -- automatic keyed retry replays cached snapshot (`replayed == true`) with ZERO duplicate row!
+    ns.injectNextFault("ws-1", durable.Fault.DropReplyAfterCommit("link dropped after commit"))
+
+    use handle projectsActorRpcClient(rpc.RpcClientConfig {
+        url: "do://UnifiedProjectsDO/ws-1",
+        transport: Some(ns.transportFor("ws-1")),
+        retry: rpc.RetryConfig { attempts: 3, backoff: 5.ms() },
+    })
+
+    created = handle
+        ProjectsActorRpc.create("prj_1", "Alpha", "alpha", rpc.idempotencyKey("k-create-1"))
+    with
+        fail(_) => panic("keyed create must recover via IdempotencyStore replay")
+    end
+    assertEq(created.id, "prj_1")
+    assertEq(created.name, "Alpha")
+    assertEq(created.version, 1)
+    assertEq(created.replayed, true)
+    assertEq(created.auditCount, 1)
+    assertEq(created.outboxPending, 1)
+
+    -- Hot read hits ephemeral cache
+    hot = handle
+        ProjectsActorRpc.get("prj_1")
+    with
+        fail(_) => panic("get must succeed")
+    end
+    assertEq(hot.ephemeralHits, 1)
+
+    -- Evict actor: wipes ephemeral hotCache while preserving durable DoStorage + DoSql + Outbox!
+    ns.evict("ws-1")
+    assertEq(ns.isResident("ws-1"), false)
+
+    -- Cold read wakes actor, reloads from durable storage (`ephemeralHits == 0`, `coldStarts == 2`)
+    cold = handle
+        ProjectsActorRpc.get("prj_1")
+    with
+        fail(_) => panic("get after evict must succeed")
+    end
+    assertEq(cold.name, "Alpha")
+    assertEq(cold.ephemeralHits, 0)
+    assertEq(cold.auditCount, 1)
+    assertEq(ns.coldStarts("ws-1"), 2)
+
+    -- Duplicate slug raises typed `ProjectActorError.SlugTaken` (strictly separate from RemoteError!)
+    slugTaken = handle
+        _ = ProjectsActorRpc.create("prj_2", "Other", "alpha", rpc.idempotencyKey("k-create-2"))
+        "ok"
+    with
+        fail(ProjectActorError.SlugTaken(s)) => "taken:" ++ s
+        fail(_) => "other"
+    end
+    assertEq(slugTaken, "taken:alpha")
+
+    -- Optimistic CAS rename succeeds on expectedVersion == 1 -> version 2
+    renamed = handle
+        ProjectsActorRpc.rename("prj_1", "Alpha Renamed", 1)
+    with
+        fail(_) => panic("CAS rename with version 1 must succeed")
+    end
+    assertEq(renamed.name, "Alpha Renamed")
+    assertEq(renamed.version, 2)
+
+    -- Stale CAS rename with expectedVersion == 1 fails with typed `ProjectActorError.VersionConflict(1, 2)`!
+    casConflict = handle
+        _ = ProjectsActorRpc.rename("prj_1", "Stale Write", 1)
+        "ok"
+    with
+        fail(ProjectActorError.VersionConflict(exp, act)) => "conflict:" ++ show(exp) ++ "!=" ++ show(act)
+        fail(_) => "other"
+    end
+    assertEq(casConflict, "conflict:1!=2")
+
+    -- TransactionalOutbox flush via alarm() under `DuplicateAlarm` fault delivers event EXACTLY ONCE!
+    ns.injectNextFault("ws-1", durable.Fault.DuplicateAlarm)
+    _ = handle
+        ProjectsActorRpc.get("prj_1")
+    with
+        fail(_) => panic("arm duplicate alarm")
+    end
+    fired = ns.advanceTimeMs(100)
+    assertEq(fired, 2)
+    assertEq(deliveredEvents.get(), ["evt-prj_1:project.created"])
+end

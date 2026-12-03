@@ -1,16 +1,17 @@
 -- worker.exp: Real Cloudflare Workers Entrypoint compiled to ES2022 JS (`dist/worker.mjs`).
--- Demonstrates compile-time #cf.env(wrangler: "wrangler.jsonc") validation,
--- AuthGuard enforcement, exp/schema validation, KV caching, wire-safe DO RPC envelopes,
--- default Worker export (`export default ...`), AND Durable Object class re-export
--- (`export class ProjectStoreDO extends DurableObject`).
+-- Pure idiomatic EXP:
+--   - `#cf.env(wrangler: "wrangler.jsonc")` compile-time binding validation
+--   - Ordinary `SessionAuth(req)` + `WorkerProjects(env, ...)` handlers (ZERO manual router!)
+--   - Calls `ProjectStoreDO` via `stub.rpcTransport()` + generated `ProjectStoreRpc`
+--   - Mounts generated `projects.httpHandler` inside `http.buildHandler` / `cf.worker`!
 
-import platform = "exp/platform"
 import cf = "exp/runtime/workerd"
 import http = "exp/http"
+import rpc = "exp/rpc"
 import durable = "exp/durable"
 import schema = "exp/schema"
 import shared = "./shared"
-import apiContract = "./api"
+import projects = "./api"
 import projectDo = "./project_do"
 
 -- ============================================================================
@@ -25,277 +26,181 @@ export struct Env
     appEnv: String
 end
 
-fn callProjectDo<req, res>(
+-- ============================================================================
+-- 2. Application Auth & Store-Backed Projects Handlers (Zero Manual Routing!)
+-- ============================================================================
+
+export handler SessionAuth(req: http.HttpRequest): Auth
+    user = match req.header("authorization") with
+        None then fail(shared.AuthError.Unauthenticated)
+        Some(hdr) then
+            if not hdr.startsWith("Bearer ") then
+                fail(shared.AuthError.Unauthenticated)
+            else
+                tok = hdr.slice(7, hdr.len()).trim()
+                if tok == "tok-projects-writer" then
+                    shared.User { id: "user-ada", role: "admin" }
+                else if tok == "tok-projects-reader" then
+                    shared.User { id: "user-bob", role: "viewer" }
+                else
+                    fail(shared.AuthError.Unauthenticated)
+                end
+            end
+    end
+    fn currentUser() => user
+end
+
+fn runStoreRpc<a>(
     env: Env,
-    method: String,
-    payload: req,
-    reqCodec: http.JsonCodec<req>,
-    resCodec: http.JsonCodec<res>,
-) -> res ! {Async, Fail<shared.ProjectError>, Fail<http.TransportError>}
+    body: () -> a ! {ProjectStoreRpc, Async, Fail<shared.ProjectError>, Fail<rpc.RemoteError>},
+) -> a ! {Async, Fail<shared.ProjectError>}
     stub = projectDo.ProjectStoreDOStub.fromNamespace(env.projects, "workspace-default")
-    reply = stub.callJson(
-        method,
-        payload,
-        reqCodec,
-        resCodec,
-        apiContract.projectErrorCodec(),
-    )
-    match reply with
-        durable.RpcEnvelope.Ok(val) then val
-        durable.RpcEnvelope.Err(err) then fail(err)
+    use handle projectDo.rpcClient(rpc.RpcClientConfig {
+        url: "do://ProjectStoreDO/workspace-default",
+        transport: Some(stub.rpcTransport()),
+        retry: rpc.RetryConfig { attempts: 2, backoff: 10.ms() },
+    })
+    handle
+        body()
+    with
+        fail(rpc.RemoteError.Network(m)) => panic("ProjectStore DO network error: " ++ m)
+        fail(rpc.RemoteError.Timeout(ms)) => panic("ProjectStore DO timeout: " ++ show(ms))
+        fail(rpc.RemoteError.InvalidResponse(m)) => panic("ProjectStore DO invalid response: " ++ m)
+        fail(rpc.RemoteError.ProtocolIncompatible(m)) => panic("ProjectStore DO protocol error: " ++ m)
+        fail(rpc.RemoteError.ServerError(m)) => panic("ProjectStore DO server error: " ++ m)
+        fail(rpc.RemoteError.UnknownOutcome(m)) => panic("ProjectStore DO unknown outcome: " ++ m)
+        fail(rpc.RemoteError.Cancelled(m)) => panic("ProjectStore DO cancelled: " ++ m)
+        fail(rpc.RemoteError.StreamClosed(m)) => panic("ProjectStore DO stream closed: " ++ m)
+    end
+end
+
+fn requireAdmin() -> Unit ! {Auth, Async, Fail<shared.AuthError>}
+    if Auth.currentUser().role != "admin" then
+        fail(shared.AuthError.Forbidden("requires admin role"))
+    end
+end
+
+export handler WorkerProjects(
+    env: Env,
+    reqKey: Option<http.IdempotencyKey>,
+    expectedVer: Option<Int>,
+): Projects
+    fn list(query)
+        runStoreRpc(env, do ProjectStoreRpc.list(query) end)
+    end
+
+    fn get(id)
+        cacheKey = "proj:" ++ id.value()
+        match env.cache.get(cacheKey) with
+            Some(cached) then
+                match schema.tryDecode(=> shared.ProjectPublic.decodeJson(cached)) with
+                    schema.DecodeStep.OkVal(proj) then return proj
+                    schema.DecodeStep.ErrVal(_) then ()
+                end
+            None then ()
+        end
+        proj = runStoreRpc(env, do ProjectStoreRpc.get(id) end)
+        env.cache.put(cacheKey, proj.encodePublicJson())
+        proj
+    end
+
+    fn create(body)
+        requireAdmin()
+        rawUuid = Random.uuidV4()
+        newId = match schema.tryDecode(=> shared.ProjectId.parse(rawUuid)) with
+            schema.DecodeStep.OkVal(v) then v
+            schema.DecodeStep.ErrVal(_) then panic("invalid generated uuidV4")
+        end
+        idemKey = reqKey.unwrapOr(http.IdempotencyKey("auto:" ++ newId.value()))
+        created = runStoreRpc(env, do ProjectStoreRpc.create(newId, body, idemKey) end)
+        env.cache.put("proj:" ++ created.id.value(), created.encodePublicJson())
+        created
+    end
+
+    fn update(id, body)
+        requireAdmin()
+        updated = runStoreRpc(env, do ProjectStoreRpc.update(id, body, expectedVer) end)
+        env.cache.put("proj:" ++ id.value(), updated.encodePublicJson())
+        updated
+    end
+
+    fn delete(id)
+        requireAdmin()
+        runStoreRpc(env, do ProjectStoreRpc.delete(id) end)
+        env.cache.delete("proj:" ++ id.value())
     end
 end
 
 -- ============================================================================
--- 2. Request Helpers (AuthGuard + Schema Field Errors + Error Serialization)
+-- 3. Cloudflare Fetch Adapter & Mounted `#http.api` Handler
 -- ============================================================================
 
-fn extractHttpRequestForAuth(req: cf.CfRequest, pathname: String) -> http.HttpRequest
-    hdrs = http.Headers.empty()
-    cfH = req.headers()
-    match cfH.get("authorization") with
-        Some(v) then hdrs = hdrs.set("Authorization", v)
-        None then ()
-    end
-    match cfH.get("idempotency-key") with
-        Some(v) then hdrs = hdrs.set("Idempotency-Key", v)
-        None then ()
-    end
-    m = match req.method().toUpper() with
+fn parseCfMethod(m: String) -> http.Method
+    match m.toUpper() with
         "GET" then http.Method.Get
         "POST" then http.Method.Post
         "PUT" then http.Method.Put
         "PATCH" then http.Method.Patch
         "DELETE" then http.Method.Delete
+        "HEAD" then http.Method.Head
+        "OPTIONS" then http.Method.Options
         _ then http.Method.Get
     end
-    base = http.makeRequest(m, pathname, "")
-    { ...base, headers: hdrs }
 end
 
-fn checkWriteAuth(req: cf.CfRequest, pathname: String) -> Option<cf.CfResponse>
-    baseGuard = apiContract.projectsAuthGuard()
-    effGuard = {
-        ...baseGuard,
-        requiredScopes: baseGuard.requiredScopes ++ ["projects:write"],
-    }
-    hReq = extractHttpRequestForAuth(req, pathname)
-    verifier = effGuard.verifier
-    handle
-        p = verifier(hReq)
-        for role in effGuard.requiredRoles do
-            if not p.roles.contains(role) then
-                fail(http.AuthError.Forbidden("missing required role: " ++ role))
-            end
-        end
-        for scope in effGuard.requiredScopes do
-            if not p.scopes.contains(scope) then
-                fail(http.AuthError.InsufficientScope(scope))
-            end
-        end
-        None
-    with
-        fail(http.AuthError.MissingCredentials) =>
-            r = http.authErrorToResponse(http.AuthError.MissingCredentials, effGuard.realm)
-            Some(cf.jsonResponseStatus(r.status, r.body))
-        fail(http.AuthError.InvalidToken(reason)) =>
-            r = http.authErrorToResponse(http.AuthError.InvalidToken(reason), effGuard.realm)
-            Some(cf.jsonResponseStatus(r.status, r.body))
-        fail(http.AuthError.ExpiredToken) =>
-            r = http.authErrorToResponse(http.AuthError.ExpiredToken, effGuard.realm)
-            Some(cf.jsonResponseStatus(r.status, r.body))
-        fail(http.AuthError.InsufficientScope(sc)) =>
-            r = http.authErrorToResponse(http.AuthError.InsufficientScope(sc), effGuard.realm)
-            Some(cf.jsonResponseStatus(r.status, r.body))
-        fail(http.AuthError.Forbidden(reason)) =>
-            r = http.authErrorToResponse(http.AuthError.Forbidden(reason), effGuard.realm)
-            Some(cf.jsonResponseStatus(r.status, r.body))
-    end
-end
-
-fn encodeFieldErrorsJson(err: schema.SchemaError) -> String
-    fmap = err.fieldErrors()
-    parts: List<String> = []
-    for (k, v) in fmap.entries() do
-        parts = parts.push(http.jsonQuote(k) ++ ":" ++ http.jsonQuote(v))
-    end
-    "\{\"error\":\"validation_failed\",\"fieldErrors\":\{" ++ parts.join(",") ++ "\}\}"
-end
-
-fn transportErrorToCfResponse(err: http.TransportError) -> cf.CfResponse
-    msg = match err with
-        http.TransportError.Unreachable(m) then "unreachable: " ++ m
-        http.TransportError.Timeout(ms) then "timeout after " ++ show(ms) ++ "ms"
-        http.TransportError.Reset(m) then "reset: " ++ m
-        http.TransportError.Evicted(m) then "evicted: " ++ m
-        http.TransportError.Overloaded(ms) then "overloaded: retry after " ++ show(ms) ++ "ms"
-        http.TransportError.UnknownOutcome(m) then "unknown outcome: " ++ m
-        http.TransportError.DecodeError(m) then "decode error: " ++ m
-    end
-    cf.jsonResponseStatus(
-        503,
-        "\{\"error\":\"transport_error\",\"message\":" ++ http.jsonQuote(msg) ++ "\}",
-    )
-end
-
-fn handleProjectDoErrors(
-    body: () -> cf.CfResponse ! {Async, Fail<shared.ProjectError>, Fail<http.TransportError>},
-) -> cf.CfResponse ! {Async}
-    handle
-        handle
-            body()
-        with
-            fail(shared.ProjectError.NotFound(id)) =>
-                e = shared.ProjectError.NotFound(id)
-                cf.jsonResponseStatus(e.httpStatus(), e.encodeJson())
-            fail(shared.ProjectError.SlugTaken(s)) =>
-                e = shared.ProjectError.SlugTaken(s)
-                cf.jsonResponseStatus(e.httpStatus(), e.encodeJson())
-            fail(shared.ProjectError.QuotaExceeded(lim)) =>
-                e = shared.ProjectError.QuotaExceeded(lim)
-                cf.jsonResponseStatus(e.httpStatus(), e.encodeJson())
-        end
-    with
-        fail(http.TransportError.Unreachable(m)) => transportErrorToCfResponse(http.TransportError.Unreachable(m))
-        fail(http.TransportError.Timeout(ms)) => transportErrorToCfResponse(http.TransportError.Timeout(ms))
-        fail(http.TransportError.Reset(m)) => transportErrorToCfResponse(http.TransportError.Reset(m))
-        fail(http.TransportError.Evicted(m)) => transportErrorToCfResponse(http.TransportError.Evicted(m))
-        fail(http.TransportError.Overloaded(ms)) => transportErrorToCfResponse(http.TransportError.Overloaded(ms))
-        fail(http.TransportError.UnknownOutcome(m)) => transportErrorToCfResponse(http.TransportError.UnknownOutcome(m))
-        fail(http.TransportError.DecodeError(m)) => transportErrorToCfResponse(http.TransportError.DecodeError(m))
-    end
-end
-
--- ============================================================================
--- 3. Cloudflare Worker Fetch Handler
--- ============================================================================
-
-fn dispatchFetch(req: cf.CfRequest, env: Env) -> cf.CfResponse ! {Async, Clock, Random, Logger}
+fn cfToHttpRequest(req: cf.CfRequest) -> http.HttpRequest ! {Async}
     url = cf.newCfURL(req.url())
-    pathname = url.pathname()
-    method = req.method().toUpper()
+    method = parseCfMethod(req.method())
+    body = if method == http.Method.Get or method == http.Method.Head then "" else req.text() end
+    hdrs: Ref<http.Headers> = Ref.new(http.Headers.empty())
+    req.headers().forEach(do |v, k|
+        hdrs.set(hdrs.get().set(k, v))
+    end)
+    http.HttpRequest {
+        method: method,
+        path: url.pathname(),
+        query: http.parseQuery(url.search()),
+        headers: hdrs.get(),
+        body: body,
+    }
+end
 
-    if method == "GET" and pathname == "/health" then
-        return cf.jsonResponse(
-            "\{\"ok\":true,\"appEnv\":" ++ http.jsonQuote(env.appEnv) ++ "\}",
-        )
+fn httpToCfResponse(resp: http.HttpResponse) -> cf.CfResponse
+    if resp.status == 204 then
+        cf.emptyResponse(204)
+    else
+        cf.jsonResponseStatus(resp.status, resp.body)
     end
-
-    if method == "GET" and pathname == "/openapi.json" then
-        return cf.jsonResponse(apiContract.projectsOpenApi())
-    end
-
-    if method == "GET" and (pathname == "/projects" or pathname == "/projects/") then
-        return handleProjectDoErrors(do
-            list = callProjectDo(
-                env,
-                "list",
-                (),
-                http.unitJsonCodec(),
-                apiContract.projectListCodec(),
-            )
-            cf.jsonResponseStatus(200, list.encodePublicJson())
-        end)
-    end
-
-    if method == "POST" and (pathname == "/projects" or pathname == "/projects/") then
-        match checkWriteAuth(req, pathname) with
-            Some(rejectResp) then return rejectResp
-            None then ()
-        end
-        body = req.text()
-        createInput = match schema.tryDecode(=> shared.ProjectCreate.decodeJson(body)) with
-            schema.DecodeStep.OkVal(v) then v
-            schema.DecodeStep.ErrVal(err) then
-                return cf.jsonResponseStatus(400, encodeFieldErrorsJson(err))
-        end
-        newId = Random.uuidV4()
-        nowMs = Clock.nowMs()
-        idemKey = req.headers().get("idempotency-key")
-        cmd = projectDo.DoCreateCmd {
-            input: createInput,
-            idempotencyKey: idemKey,
-            projectId: newId,
-            createdAt: "2026-12-03T00:00:00Z",
-            nowMs: nowMs,
-        }
-        return handleProjectDoErrors(do
-            created = callProjectDo(
-                env,
-                "create",
-                cmd,
-                projectDo.doCreateCmdWireCodec(),
-                apiContract.projectPublicCodec(),
-            )
-            pubJson = created.encodePublicJson()
-            env.cache.put("proj:" ++ created.id.value(), pubJson)
-            cf.jsonResponseStatus(201, pubJson)
-        end)
-    end
-
-    if pathname.startsWith("/projects/") then
-        projectId = pathname.slice(10, pathname.len())
-        if method == "GET" then
-            match env.cache.get("proj:" ++ projectId) with
-                Some(cached) then return cf.jsonResponseStatus(200, cached)
-                None then ()
-            end
-            return handleProjectDoErrors(do
-                proj = callProjectDo(
-                    env,
-                    "getById",
-                    projectId,
-                    http.stringJsonCodec(),
-                    apiContract.projectPublicCodec(),
-                )
-                pubJson = proj.encodePublicJson()
-                env.cache.put("proj:" ++ projectId, pubJson)
-                cf.jsonResponseStatus(200, pubJson)
-            end)
-        end
-
-        if method == "PATCH" then
-            match checkWriteAuth(req, pathname) with
-                Some(rejectResp) then return rejectResp
-                None then ()
-            end
-            body = req.text()
-            patchInput = match schema.tryDecode(=> shared.ProjectPatch.decodeJson(body)) with
-                schema.DecodeStep.OkVal(v) then v
-                schema.DecodeStep.ErrVal(err) then
-                    return cf.jsonResponseStatus(400, encodeFieldErrorsJson(err))
-            end
-            expVer = match req.headers().get("x-expected-version") with
-                Some(vs) then vs.trim().toInt()
-                None then None
-            end
-            cmd = projectDo.DoPatchCmd {
-                id: projectId,
-                patch: patchInput,
-                expectedVersion: expVer,
-            }
-            return handleProjectDoErrors(do
-                updated = callProjectDo(
-                    env,
-                    "patch",
-                    cmd,
-                    projectDo.doPatchCmdWireCodec(),
-                    apiContract.projectPublicCodec(),
-                )
-                pubJson = updated.encodePublicJson()
-                env.cache.put("proj:" ++ projectId, pubJson)
-                cf.jsonResponseStatus(200, pubJson)
-            end)
-        end
-    end
-
-    cf.jsonResponseStatus(404, "\{\"error\":\"not_found\"\}")
 end
 
 fn handleFetch(req: cf.CfRequest, env: Env, _ctx: cf.ExecutionContext) -> cf.CfResponse ! {Async}
     rt = cf.workerdRuntime()
     use handle rt.clock, rt.random, rt.logger
-    dispatchFetch(req, env)
+
+    app = http.buildHandler(do
+        http.get("/health") do |_r|
+            http.json("\{\"ok\":true,\"appEnv\":" ++ http.jsonQuote(env.appEnv) ++ "\}")
+        end
+        http.get("/openapi.json") do |_r|
+            http.json(projects.projectsOpenApi())
+        end
+        http.mount(projects.httpHandler {
+            default: do |_r, route|
+                use handle rt.random, WorkerProjects(env, None, None)
+                projects.dispatchDefault(route)
+            end,
+            member: do |r, route|
+                expVer = match r.header("x-expected-version") with
+                    Some(vs) then vs.trim().toInt()
+                    None then None
+                end
+                use handle rt.random, SessionAuth(r), WorkerProjects(env, r.idempotencyKey(), expVer)
+                projects.dispatchMember(route)
+            end,
+        })
+    end)
+
+    httpToCfResponse(app(cfToHttpRequest(req)))
 end
 
 -- ============================================================================

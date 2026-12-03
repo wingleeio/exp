@@ -159,23 +159,26 @@ validate_decl_constraints :: proc(
 	}
 
 	// 3. Constraint-vs-type mismatch
-	has_str_c := sa.has_min_len || sa.has_max_len || sa.non_empty || sa.has_pattern || sa.is_email || sa.is_uuid_v4
+	has_len_c := sa.has_min_len || sa.has_max_len || sa.non_empty
+	has_str_only_c := sa.has_pattern || sa.is_email || sa.is_uuid_v4
 	has_num_c := sa.has_min || sa.has_max
-	if has_str_c || has_num_c {
+	if has_len_c || has_str_only_c || has_num_c {
 		uk := resolve_underlying_kind(vs, te)
 		if uk == .Int || uk == .Float || uk == .Bool {
 			if sa.has_min_len {
 				sp := sa.min_len_span if (sa.min_len_span.start != 0 || sa.min_len_span.end != 0) else fallback_span
-				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.minLen can only be applied to String types")
+				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.minLen / #schema.length can only be applied to String, List, or Map types")
 			}
 			if sa.has_max_len {
 				sp := sa.max_len_span if (sa.max_len_span.start != 0 || sa.max_len_span.end != 0) else fallback_span
-				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.maxLen can only be applied to String types")
+				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.maxLen / #schema.length can only be applied to String, List, or Map types")
 			}
 			if sa.non_empty {
 				sp := sa.non_empty_span if (sa.non_empty_span.start != 0 || sa.non_empty_span.end != 0) else fallback_span
-				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.nonEmpty can only be applied to String types")
+				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.nonEmpty can only be applied to String, List, or Map types")
 			}
+		}
+		if uk == .Int || uk == .Float || uk == .Bool || uk == .List || uk == .Map {
 			if sa.has_pattern {
 				sp := sa.pattern_span if (sa.pattern_span.start != 0 || sa.pattern_span.end != 0) else fallback_span
 				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.pattern can only be applied to String types")
@@ -189,14 +192,14 @@ validate_decl_constraints :: proc(
 				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.uuidV4 can only be applied to String types")
 			}
 		}
-		if uk == .String || uk == .Bool {
+		if uk == .String || uk == .Bool || uk == .List || uk == .Map {
 			if sa.has_min {
 				sp := sa.min_span if (sa.min_span.start != 0 || sa.min_span.end != 0) else fallback_span
-				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.min can only be applied to Int or Float types")
+				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.min / #schema.range can only be applied to Int or Float types")
 			}
 			if sa.has_max {
 				sp := sa.max_span if (sa.max_span.start != 0 || sa.max_span.end != 0) else fallback_span
-				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.max can only be applied to Int or Float types")
+				m.emit_error(ctx, "schema/invalid-constraint-type", sp, "#schema.max / #schema.range can only be applied to Int or Float types")
 			}
 		}
 	}
@@ -226,6 +229,7 @@ unwrap_literal_wrappers :: proc(ctx: ^m.Context, ref: m.Node_Ref) -> m.Node_Ref 
 		}
 		cn := cv.callee_name
 		if cn == "Some" || strings.has_suffix(cn, ".Some") ||
+			cn == "Patch.Set" || strings.has_suffix(cn, ".Patch.Set") ||
 			cn == "Secret.wrap" || strings.has_suffix(cn, ".Secret.wrap") ||
 			cn == "Secret.fromDb" || strings.has_suffix(cn, ".Secret.fromDb") ||
 			cn == "Secret.fromPrivate" || strings.has_suffix(cn, ".Secret.fromPrivate") ||
@@ -373,6 +377,43 @@ validate_literal_against_attrs :: proc(
 				m.Fix_Edit{span = sp, replacement = bound_str},
 			)
 		}
+		return
+	}
+
+	// List / Map literal collection length checks
+	vk := m.ast_kind(ctx, val_ref)
+	if vk == .List_Lit || vk == .Map_Lit {
+		cnt := i64(len(m.ast_children(ctx, val_ref)))
+		if sa.non_empty && cnt == 0 {
+			m.emit_error(
+				ctx,
+				"schema/min-len",
+				sp,
+				strings.concatenate({label, " violates #schema.nonEmpty"}, ctx.arena),
+			)
+		}
+		if sa.has_min_len && cnt < sa.min_len {
+			m.emit_error(
+				ctx,
+				"schema/min-len",
+				sp,
+				strings.concatenate(
+					{label, " has ", format_int_bound(ctx, cnt), " entries, fewer than #schema.minLen(", format_int_bound(ctx, sa.min_len), ")"},
+					ctx.arena,
+				),
+			)
+		}
+		if sa.has_max_len && cnt > sa.max_len {
+			m.emit_error(
+				ctx,
+				"schema/max-len",
+				sp,
+				strings.concatenate(
+					{label, " has ", format_int_bound(ctx, cnt), " entries, exceeding #schema.maxLen(", format_int_bound(ctx, sa.max_len), ")"},
+					ctx.arena,
+				),
+			)
+		}
 	}
 }
 
@@ -425,21 +466,45 @@ validate_single_type_decl :: proc(vs: ^Validate_State, td_ref: m.Node_Ref) {
 	}
 	if ev, ok := m.ast_enum_decl(ctx, td_ref); ok {
 		for c in ev.ctors {
-			if len(c.member_attrs) == 0 {
-				continue
+			if len(c.member_attrs) > 0 {
+				ca := parse_member_schema_attrs(ctx, c.member_attrs)
+				if ca.has_http_status && (ca.http_status < 100 || ca.http_status > 599) {
+					hsp := ca.http_status_span if (ca.http_status_span.start != 0 || ca.http_status_span.end != 0) else c.span
+					m.emit_error(
+						ctx,
+						"schema/invalid-http-status",
+						hsp,
+						strings.concatenate(
+							{"#schema.httpStatus(", format_int_bound(ctx, ca.http_status), ") must be between 100 and 599"},
+							ctx.arena,
+						),
+					)
+				}
+				if len(c.payloads) == 1 && has_any_refinement_attr(&ca) {
+					pref := c.payloads[0]
+					ty_ref := pref
+					if m.ast_kind(ctx, pref) == .Field_Decl {
+						fch := m.ast_children(ctx, pref)
+						if len(fch) >= 1 { ty_ref = fch[0] }
+					}
+					te := parse_field_type_expr(ctx, ty_ref)
+					validate_decl_constraints(vs, &ca, te, c.span, type_is_secret(te, &ca))
+				}
 			}
-			ca := parse_member_schema_attrs(ctx, c.member_attrs)
-			if ca.has_http_status && (ca.http_status < 100 || ca.http_status > 599) {
-				hsp := ca.http_status_span if (ca.http_status_span.start != 0 || ca.http_status_span.end != 0) else c.span
-				m.emit_error(
-					ctx,
-					"schema/invalid-http-status",
-					hsp,
-					strings.concatenate(
-						{"#schema.httpStatus(", format_int_bound(ctx, ca.http_status), ") must be between 100 and 599"},
-						ctx.arena,
-					),
-				)
+			for pref in c.payloads {
+				if m.ast_kind(ctx, pref) != .Field_Decl {
+					continue
+				}
+				pma := m.ast_member_attrs(ctx, pref)
+				if len(pma) == 0 {
+					continue
+				}
+				pa := parse_member_schema_attrs(ctx, pma)
+				fch := m.ast_children(ctx, pref)
+				ty_ref := fch[0] if len(fch) >= 1 else m.INVALID_NODE_REF
+				te := parse_field_type_expr(ctx, ty_ref)
+				is_sec := type_is_secret(te, &pa)
+				validate_decl_constraints(vs, &pa, te, m.ast_span(ctx, pref), is_sec)
 			}
 		}
 		return
@@ -454,11 +519,37 @@ validate_single_type_decl :: proc(vs: ^Validate_State, td_ref: m.Node_Ref) {
 	}
 }
 
+@(private = "file")
+Pending_Distinct_Call :: struct {
+	call_span:   m.Span,
+	callee_name: string,
+	arg_ref:     m.Node_Ref,
+	ti:          m.Type_Info_View,
+}
+
+@(private = "file")
+is_static_literal_expr :: proc(ctx: ^m.Context, raw_ref: m.Node_Ref) -> bool {
+	val_ref := unwrap_literal_wrappers(ctx, raw_ref)
+	if !m.ast_valid(ctx, val_ref) {
+		return false
+	}
+	vk := m.ast_kind(ctx, val_ref)
+	if vk == .Lit_String || vk == .Lit_Int || vk == .Lit_Float || vk == .Lit_Bool || vk == .List_Lit || vk == .Map_Lit {
+		return true
+	}
+	if _, ok := m.sema_is_const_expr(ctx, val_ref); ok {
+		return true
+	}
+	return false
+}
+
 handle_schema_validate_module :: proc(ctx: ^m.Context) {
 	user_end := u32(len(ctx.target_source))
 	if marker_idx := strings.index(ctx.target_source, GENERATED_MARKER); marker_idx >= 0 {
 		user_end = u32(marker_idx)
 	}
+	is_schema_pkg := strings.contains(ctx.target_module_path, "exp_schema") ||
+		(len(ctx.macro_module_path) > 0 && ctx.target_module_path == ctx.macro_module_path)
 	vs := Validate_State{
 		ctx              = ctx,
 		user_end         = user_end,
@@ -466,15 +557,27 @@ handle_schema_validate_module :: proc(ctx: ^m.Context) {
 		visited_rec_lits = make([dynamic]m.Node_Ref, 0, 32, ctx.arena),
 	}
 
-	// Single linear pass collecting user-range Type_Decl, Call, and Record_Lit nodes
+	// Single linear pass collecting user-range Type_Decl, Call, Record_Lit, and Field_Access nodes
 	rec_lits := make([dynamic]m.Node_Ref, 0, 32, ctx.arena)
+	local_distinct_names := make([dynamic]string, 0, 16, ctx.arena)
+	pending_distinct_calls := make([dynamic]Pending_Distinct_Call, 0, 16, ctx.arena)
 	for n, idx in ctx.nodes {
 		if n.span.start >= user_end {
 			continue
 		}
 		ref := m.Node_Ref(idx)
 		if n.kind == .Type_Decl {
+			if dv, dok := ast_distinct_decl(ctx, ref); dok {
+				append(&local_distinct_names, dv.name)
+			}
 			validate_single_type_decl(&vs, ref)
+		} else if !is_schema_pkg && (n.kind == .Field_Access || n.kind == .Field_Accessor || n.kind == .Pat_Record_Field) && n.text == "secretPayload" {
+			m.emit_error(
+				ctx,
+				"schema/direct-secret-access",
+				n.span,
+				"direct access to .secretPayload is forbidden; use .exposePrivate(), .exposeForDb(), or .exposeForWire() instead",
+			)
 		} else if n.kind == .Call {
 			cv, cok := m.ast_call(ctx, ref)
 			if !cok {
@@ -492,13 +595,62 @@ handle_schema_validate_module :: proc(ctx: ^m.Context) {
 			}
 			if ti.kind == "struct" {
 				validate_struct_args(&vs, &ti, cv.args)
-			} else if ti.kind == "distinct" && len(cv.args) == 1 && len(ti.attrs) > 0 {
-				da := parse_sema_schema_attrs(ctx, ti.attrs, cv.args[0].span)
-				validate_literal_against_attrs(&vs, cv.args[0].value, &da, ti.type_name)
+			} else if ti.kind == "distinct" && len(cv.args) == 1 && !cv.is_record_call {
+				if len(ti.attrs) > 0 {
+					da := parse_sema_schema_attrs(ctx, ti.attrs, cv.args[0].span)
+					validate_literal_against_attrs(&vs, cv.args[0].value, &da, ti.type_name)
+				}
+				if !is_schema_pkg {
+					append(&pending_distinct_calls, Pending_Distinct_Call{
+						call_span   = n.span,
+						callee_name = cv.callee_name,
+						arg_ref     = cv.args[0].value,
+						ti          = ti,
+					})
+				}
 			}
 		} else if n.kind == .Record_Lit {
 			append(&rec_lits, ref)
 		}
+	}
+
+	// Check non-literal calls to refined distinct constructors outside their defining module
+	for pc in pending_distinct_calls {
+		is_local := false
+		if !strings.contains(pc.callee_name, ".") {
+			for ln in local_distinct_names {
+				if ln == pc.callee_name {
+					is_local = true
+					break
+				}
+			}
+		}
+		if is_local {
+			continue
+		}
+		is_refined := pc.ti.type_name == "Instant" || strings.has_suffix(pc.ti.type_name, ".Instant")
+		if !is_refined && len(pc.ti.attrs) > 0 {
+			da := parse_sema_schema_attrs(ctx, pc.ti.attrs, pc.call_span)
+			is_refined = has_any_refinement_attr(&da)
+		}
+		if !is_refined {
+			continue
+		}
+		if is_static_literal_expr(ctx, pc.arg_ref) {
+			continue
+		}
+		arg_src := strings.trim_space(m.ast_node_source(ctx, pc.arg_ref))
+		rep := strings.concatenate({pc.callee_name, ".parse(", arg_src, ")"}, ctx.arena)
+		m.emit_warning(
+			ctx,
+			"schema/unchecked-refined-ctor",
+			pc.call_span,
+			strings.concatenate(
+				{"calling refined distinct constructor '", pc.callee_name, "(...)' on a non-literal expression bypasses validation; use '", pc.callee_name, ".parse(...)' or '", pc.callee_name, ".validate(...)' instead"},
+				ctx.arena,
+			),
+			m.Fix_Edit{span = pc.call_span, replacement = rep},
+		)
 	}
 
 	// Check standalone Record_Lit expressions unified with schema-annotated structs/records

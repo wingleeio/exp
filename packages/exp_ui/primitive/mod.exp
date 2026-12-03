@@ -1,0 +1,2277 @@
+-- exp/ui/primitive: Idiomatic EXP Custom Primitive Authoring SDK.
+-- Build accessible, multi-target (Web DOM, SSR, Headless T0, Native Aether C99),
+-- agent-ready compound components using ordinary EXP structs, lexical algebraic effects,
+-- mixed-entry brace calls, and portable behaviors.
+-- Single import (`import prim = "exp/ui/primitive"`): zero web_dom, zero runtime descriptors,
+-- and zero overhead when observer/agent hooks are inactive.
+import ui = "exp/ui"
+import bt = "../behaviors/types"
+import "../behaviors/hosts"
+import bf = "../behaviors/focus"
+import bo = "../behaviors/overlay"
+import bs = "../behaviors/selection"
+import bi = "../behaviors/interaction"
+import kit = "../kit/common"
+import h = "./helpers"
+
+-- ============================================================================
+-- Re-Exported Portable Types & Value Constructors
+-- ============================================================================
+
+export type InputSource = bt.InputSource
+export type DismissReason = bt.DismissReason
+export type Orientation = bt.Orientation
+export type Direction = bt.Direction
+export type Side = bt.Side
+export type Align = bt.Align
+export type Presentation = bt.Presentation
+export type InitialFocus = bt.InitialFocus
+export type FinalFocus = bt.FinalFocus
+export type PresencePhase = bt.PresencePhase
+export type AnnouncePoliteness = bt.AnnouncePoliteness
+export type Rect = bt.Rect
+export type Size = bt.Size
+export type PlacementConfig = bt.PlacementConfig
+export type PlacementResult = bt.PlacementResult
+export type SelectionMode = bs.SelectionMode
+export type SelectionItem = bs.SelectionItem
+export type DragAxis = bi.DragAxis
+export type ActionSpec = kit.ActionSpec
+export type AgentActionReq = kit.AgentActionReq
+export type AgentActionRes = kit.AgentActionRes
+
+export fn rect(left: Float, top: Float, width: Float, height: Float) -> bt.Rect
+    bt.Rect { left: left, top: top, width: width, height: height }
+end
+
+export fn size(width: Float, height: Float) -> bt.Size
+    bt.Size { width: width, height: height }
+end
+
+export fn sourceKeyboard() -> bt.InputSource
+    bt.InputSource.Keyboard
+end
+
+export fn sourceMouse() -> bt.InputSource
+    bt.InputSource.Mouse
+end
+
+export fn sourceTouch() -> bt.InputSource
+    bt.InputSource.Touch
+end
+
+export fn sourcePen() -> bt.InputSource
+    bt.InputSource.Pen
+end
+
+export fn sourceVirtual() -> bt.InputSource
+    bt.InputSource.Virtual
+end
+
+export fn sourceProgrammatic() -> bt.InputSource
+    bt.InputSource.Programmatic
+end
+
+export fn sourceAgent() -> bt.InputSource
+    bt.InputSource.Agent
+end
+
+export fn horizontal() -> bt.Orientation
+    bt.Orientation.Horizontal
+end
+
+export fn vertical() -> bt.Orientation
+    bt.Orientation.Vertical
+end
+
+export fn ltr() -> bt.Direction
+    bt.Direction.Ltr
+end
+
+export fn rtl() -> bt.Direction
+    bt.Direction.Rtl
+end
+
+export fn singleSelection() -> bs.SelectionMode
+    bs.SelectionMode.Single
+end
+
+export fn multipleSelection() -> bs.SelectionMode
+    bs.SelectionMode.Multiple
+end
+
+export fn dismissTrigger() -> bt.DismissReason
+    bt.DismissReason.TriggerPress
+end
+
+export fn dismissClose() -> bt.DismissReason
+    bt.DismissReason.ClosePress
+end
+
+export fn dismissEscape() -> bt.DismissReason
+    bt.DismissReason.EscapeKey
+end
+
+export fn dismissOutside() -> bt.DismissReason
+    bt.DismissReason.OutsidePress
+end
+
+export fn dismissFocusOut() -> bt.DismissReason
+    bt.DismissReason.FocusOut
+end
+
+export fn dismissProgrammatic() -> bt.DismissReason
+    bt.DismissReason.Programmatic
+end
+
+export fn dismissAgent() -> bt.DismissReason
+    bt.DismissReason.Agent
+end
+
+export fn presentationAuto() -> bt.Presentation
+    bt.Presentation.Auto
+end
+
+export fn presentationPopup() -> bt.Presentation
+    bt.Presentation.Popup
+end
+
+export fn presentationSheet() -> bt.Presentation
+    bt.Presentation.Sheet
+end
+
+export fn polite() -> bt.AnnouncePoliteness
+    bt.AnnouncePoliteness.Polite
+end
+
+export fn assertive() -> bt.AnnouncePoliteness
+    bt.AnnouncePoliteness.Assertive
+end
+
+-- ============================================================================
+-- Self-Contained Event & ChangeDetails Structs (methods work with single import!)
+-- ============================================================================
+
+export struct ChangeDetails
+    reason: String
+    source: bt.InputSource
+    raw: bt.ChangeDetails<String>
+end
+
+export fn ChangeDetails.cancel(self)
+    self.raw.cancel()
+end
+
+export fn ChangeDetails.isCancelled(self) -> Bool
+    self.raw.isCancelled()
+end
+
+export struct DismissDetails
+    reason: bt.DismissReason
+    source: bt.InputSource
+    raw: bt.ChangeDetails<bt.DismissReason>
+end
+
+export fn DismissDetails.cancel(self)
+    self.raw.cancel()
+end
+
+export fn DismissDetails.isCancelled(self) -> Bool
+    self.raw.isCancelled()
+end
+
+export struct KeyEvent
+    key: String
+    code: String
+    ctrl: Bool
+    meta: Bool
+    alt: Bool
+    shift: Bool
+    raw: bt.KeyEvent
+end
+
+fn wrapKeyEvent(raw: bt.KeyEvent) -> KeyEvent
+    KeyEvent {
+        key: raw.key,
+        code: raw.code,
+        ctrl: raw.ctrl,
+        meta: raw.meta,
+        alt: raw.alt,
+        shift: raw.shift,
+        raw: raw,
+    }
+end
+
+export fn keyEvent(
+    key: String,
+    code: String,
+    ctrl: Bool,
+    meta: Bool,
+    alt: Bool,
+    shift: Bool,
+) -> KeyEvent
+    wrapKeyEvent(bt.makeKeyEvent(key, code, ctrl, meta, alt, shift))
+end
+
+export fn simpleKeyEvent(key: String) -> KeyEvent
+    wrapKeyEvent(bt.simpleKeyEvent(key))
+end
+
+export fn KeyEvent.preventDefault(self)
+    self.raw.preventDefault()
+end
+
+export fn KeyEvent.isDefaultPrevented(self) -> Bool
+    self.raw.isDefaultPrevented()
+end
+
+-- ============================================================================
+-- Sentinel No-Op Defaults (single closure identity -> O(1) refEq detection)
+-- ============================================================================
+
+export noop: () -> Unit = do () end
+export noopKey: (KeyEvent) -> Bool = do |_ev: KeyEvent| false end
+export noopInput: (String) -> Unit = do |_v: String| () end
+
+export fn noopChange<t>(_v: t, _d: ChangeDetails)
+    ()
+end
+
+export fn noopChangeStr(_v: String, _d: ChangeDetails)
+    ()
+end
+
+export fn noopChangeBool(_v: Bool, _d: ChangeDetails)
+    ()
+end
+
+export fn noopChangeInt(_v: Int, _d: ChangeDetails)
+    ()
+end
+
+export fn noopChangeFloat(_v: Float, _d: ChangeDetails)
+    ()
+end
+
+export fn noopChangeListStr(_v: List<String>, _d: ChangeDetails)
+    ()
+end
+
+export fn noopChangeOptStr(_v: Option<String>, _d: ChangeDetails)
+    ()
+end
+
+export fn noopDismiss(_d: DismissDetails)
+    ()
+end
+
+-- ============================================================================
+-- Controlled / Uncontrolled / Two-Way Bound Reactive State
+-- ============================================================================
+
+export struct State<t>
+    inner: kit.ControlledState<t>
+end
+
+export type ControlledBool = State<Bool>
+export type ControlledString = State<String>
+export type ControlledInt = State<Int>
+export type ControlledFloat = State<Float>
+export type ControlledList<t> = State<List<t>>
+export type ControlledOption<t> = State<Option<t>>
+
+fn adaptChange<t>(
+    onValueChange: (t, ChangeDetails) -> Unit,
+) -> (t, bt.ChangeDetails<String>) -> Unit
+    do |next: t, raw: bt.ChangeDetails<String>|
+        onValueChange(next, ChangeDetails { reason: raw.reason, source: raw.source, raw: raw })
+    end
+end
+
+fn adaptDismiss(onDismiss: (DismissDetails) -> Unit) -> (bt.ChangeDetails<bt.DismissReason>) -> Unit
+    do |raw: bt.ChangeDetails<bt.DismissReason>|
+        onDismiss(DismissDetails { reason: raw.reason, source: raw.source, raw: raw })
+    end
+end
+
+export type StateConfig<t> = {
+    defaultValue: t
+    value: Option<() -> t> = None
+    bind: Option<ui.Signal<t>> = None
+    onValueChange: (t, ChangeDetails) -> Unit = noopChange
+}
+
+export fn state<t>(cfg: StateConfig<t>) -> State<t>
+    State {
+        inner: kit.resolveState(
+            cfg.defaultValue,
+            cfg.value,
+            cfg.bind,
+            adaptChange(cfg.onValueChange),
+        ),
+    }
+end
+
+export type BoolStateConfig = {
+    defaultValue: Bool = false
+    value: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onValueChange: (Bool, ChangeDetails) -> Unit = noopChangeBool
+}
+
+export fn boolState(cfg: BoolStateConfig) -> ControlledBool
+    State {
+        inner: kit.resolveState(
+            cfg.defaultValue,
+            cfg.value,
+            cfg.bind,
+            adaptChange(cfg.onValueChange),
+        ),
+    }
+end
+
+export type StrStateConfig = {
+    defaultValue: String = ""
+    value: Option<() -> String> = None
+    bind: Option<ui.Signal<String>> = None
+    onValueChange: (String, ChangeDetails) -> Unit = noopChangeStr
+}
+
+export fn strState(cfg: StrStateConfig) -> ControlledString
+    State {
+        inner: kit.resolveState(
+            cfg.defaultValue,
+            cfg.value,
+            cfg.bind,
+            adaptChange(cfg.onValueChange),
+        ),
+    }
+end
+
+export type IntStateConfig = {
+    defaultValue: Int = 0
+    value: Option<() -> Int> = None
+    bind: Option<ui.Signal<Int>> = None
+    onValueChange: (Int, ChangeDetails) -> Unit = noopChangeInt
+}
+
+export fn intState(cfg: IntStateConfig) -> ControlledInt
+    State {
+        inner: kit.resolveState(
+            cfg.defaultValue,
+            cfg.value,
+            cfg.bind,
+            adaptChange(cfg.onValueChange),
+        ),
+    }
+end
+
+export type FloatStateConfig = {
+    defaultValue: Float = 0.0
+    value: Option<() -> Float> = None
+    bind: Option<ui.Signal<Float>> = None
+    onValueChange: (Float, ChangeDetails) -> Unit = noopChangeFloat
+}
+
+export fn floatState(cfg: FloatStateConfig) -> ControlledFloat
+    State {
+        inner: kit.resolveState(
+            cfg.defaultValue,
+            cfg.value,
+            cfg.bind,
+            adaptChange(cfg.onValueChange),
+        ),
+    }
+end
+
+export type ListStateConfig = {
+    defaultValue: List<String> = []
+    value: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onValueChange: (List<String>, ChangeDetails) -> Unit = noopChangeListStr
+}
+
+export fn listState(cfg: ListStateConfig) -> ControlledList<String>
+    State {
+        inner: kit.resolveState(
+            cfg.defaultValue,
+            cfg.value,
+            cfg.bind,
+            adaptChange(cfg.onValueChange),
+        ),
+    }
+end
+
+export type OptStrStateConfig = {
+    defaultValue: Option<String> = None
+    value: Option<() -> Option<String>> = None
+    bind: Option<ui.Signal<Option<String>>> = None
+    onValueChange: (Option<String>, ChangeDetails) -> Unit = noopChangeOptStr
+}
+
+export fn optStrState(cfg: OptStrStateConfig) -> ControlledOption<String>
+    State {
+        inner: kit.resolveState(
+            cfg.defaultValue,
+            cfg.value,
+            cfg.bind,
+            adaptChange(cfg.onValueChange),
+        ),
+    }
+end
+
+export fn State.isControlled<t>(self) -> Bool
+    self.inner.isControlled()
+end
+
+export fn State.get<t>(self) -> t
+    self.inner.get()
+end
+
+export fn State.peek<t>(self) -> t
+    self.inner.peek()
+end
+
+export fn State.request<t>(self, next: t, reason: String, source: bt.InputSource) -> Bool
+    self.inner.request(next, reason, source)
+end
+
+export fn State.requestDismiss<t>(
+    self,
+    next: t,
+    reason: bt.DismissReason,
+    source: bt.InputSource,
+) -> Bool
+    self.inner.requestDismiss(next, reason, source)
+end
+
+export fn State.set<t>(self, next: t) -> Bool
+    self.inner.set(next)
+end
+
+export fn State.setFromAgent<t>(self, next: t, reason: String) -> Bool
+    self.inner.setFromAgent(next, reason)
+end
+
+export fn State.setFromUser<t>(self, next: t, reason: String, source: bt.InputSource) -> Bool
+    self.inner.setFromUser(next, reason, source)
+end
+
+export fn toggleBool(st: ControlledBool, reason: String, source: bt.InputSource) -> Bool
+    st.request(not st.peek(), reason, source)
+end
+
+export fn toggle(st: ControlledBool) -> Bool
+    toggleBool(st, "toggle", bt.InputSource.Mouse)
+end
+
+-- ============================================================================
+-- Class, State Attribute, Data Attribute, Style & Handler Composition Helpers
+-- ============================================================================
+
+export fn idPart(raw: String) -> String
+    h.idPart(raw)
+end
+
+export fn cx(classes: List<String>) -> String
+    h.cx(classes)
+end
+
+export fn cxIf(cond: Bool, className: String) -> String
+    h.cxIf(cond, className)
+end
+
+export fn stateAttr(active: Bool, whenTrue: String, whenFalse: String) -> String
+    h.stateAttr(active, whenTrue, whenFalse)
+end
+
+export fn openState(open: Bool) -> String
+    h.openState(open)
+end
+
+export fn checkedState(checked: Bool) -> String
+    h.checkedState(checked)
+end
+
+export fn activeState(active: Bool) -> String
+    h.activeState(active)
+end
+
+export fn boolAttr(b: Bool) -> String
+    h.boolAttr(b)
+end
+
+export fn dataAttrs(entries: List<(String, String)>) -> List<(String, String)>
+    h.dataAttrs(entries)
+end
+
+export fn dataFlag(name: String, on: Bool) -> List<(String, String)>
+    h.dataFlag(name, on)
+end
+
+export fn openAttrs(open: Bool) -> List<(String, String)>
+    h.openAttrs(open)
+end
+
+export fn checkedAttrs(checked: Bool) -> List<(String, String)>
+    h.checkedAttrs(checked)
+end
+
+export fn mergeAttrs(
+    base: List<(String, String)>,
+    extra: List<(String, String)>,
+) -> List<(String, String)>
+    h.mergeAttrs(base, extra)
+end
+
+export fn mergeStyles(base: ui.StyleProps, over: ui.StyleProps) -> ui.StyleProps
+    h.mergeStyles(base, over)
+end
+
+export fn composeClick(first: () -> Unit, second: () -> Unit) -> () -> Unit
+    if refEq(first, noop) then return second end
+    if refEq(second, noop) then return first end
+    do
+        first()
+        second()
+    end
+end
+
+-- User handler runs first; if it returns true or calls ev.preventDefault(), the built-in handler is skipped.
+export fn composeKeyDown(
+    first: (KeyEvent) -> Bool,
+    second: (KeyEvent) -> Bool,
+) -> (KeyEvent) -> Bool
+    if refEq(first, noopKey) then return second end
+    if refEq(second, noopKey) then return first end
+    do |ev: KeyEvent|
+        handled = first(ev)
+        if handled or ev.isDefaultPrevented() then true else second(ev) end
+    end
+end
+
+-- ============================================================================
+-- Zero-Boilerplate Part / Slot Rendering & Element Substitution
+-- ============================================================================
+
+export struct PartRenderContext
+    tag: String
+    slot: String
+    id: String
+    className: String
+    state: String
+    open: Bool
+    selected: Bool
+    checked: Bool
+    disabled: Bool
+    attrs: List<(String, String)>
+end
+
+export type PartProps = {
+    name: String = ""
+    slot: String = ""
+    tag: String = "div"
+    asTag: String = ""
+    id: String = ""
+    class: String = ""
+    role: String = ""
+    ariaLabel: String = ""
+    labelledBy: String = ""
+    describedBy: String = ""
+    controls: String = ""
+    expanded: Option<Bool> = None
+    selected: Bool = false
+    ariaSelected: Option<Bool> = None
+    checked: Bool = false
+    ariaChecked: String = ""
+    pressed: Bool = false
+    ariaPressed: Option<Bool> = None
+    open: Bool = false
+    disabled: Bool = false
+    highlighted: Bool = false
+    hidden: Bool = false
+    hiddenUntilFound: Bool = false
+    startingStyle: Bool = false
+    endingStyle: Bool = false
+    modal: Bool = false
+    ariaHidden: Bool = false
+    sensitive: Bool = false
+    state: String = ""
+    side: String = ""
+    align: String = ""
+    orientation: String = ""
+    dir: String = ""
+    presentation: String = ""
+    value: String = ""
+    tabIndex: Option<Int> = None
+    focusable: Option<Bool> = None
+    scopeId: String = ""
+    testId: String = ""
+    attrs: List<(String, String)> = []
+    onClick: () -> Unit = noop
+    onKeyDown: (KeyEvent) -> Bool = noopKey
+    onInput: (String) -> Unit = noopInput
+}
+
+export type SlotProps = PartProps
+
+fn resolveTag(props: PartProps) -> String
+    if props.asTag.len() > 0 then
+        props.asTag
+    else if props.tag.len() > 0 then
+        props.tag
+    else
+        "div"
+    end
+end
+
+fn resolveSlotName(name: String, slot: String) -> String
+    if name.len() > 0 and slot.len() > 0 then
+        "{name}-{slot}"
+    else if slot.len() > 0 then
+        slot
+    else
+        name
+    end
+end
+
+-- Zero-list-allocation class resolution for the untracked fast path (matches kit.partClassName exactly).
+fn resolveFastClassName(props: PartProps) -> String
+    slotName = resolveSlotName(props.name, props.slot)
+    if slotName.len() > 0 and props.class.len() > 0 then
+        "exp-{slotName} {props.class}"
+    else if slotName.len() > 0 then
+        "exp-{slotName}"
+    else
+        props.class
+    end
+end
+
+fn isSelectableRole(role: String) -> Bool
+    role == "tab" or role == "option" or role == "treeitem"
+end
+
+fn isCheckableRole(role: String) -> Bool
+    role == "checkbox" or
+        role == "switch" or
+        role == "radio" or
+        role == "menuitemcheckbox" or
+        role == "menuitemradio"
+end
+
+fn isOrientedRole(role: String) -> Bool
+    role == "tablist" or
+        role == "toolbar" or
+        role == "slider" or
+        role == "separator" or
+        role == "listbox" or
+        role == "menu" or
+        role == "menubar" or
+        role == "radiogroup" or
+        role == "scrollbar" or
+        role == "tree"
+end
+
+fn isNaturallyFocusable(tag: String, role: String) -> Bool
+    if tag == "button" or tag == "input" or tag == "select" or tag == "textarea" or tag == "a" then
+        return true
+    end
+    role == "button" or
+        role == "tab" or
+        role == "option" or
+        role == "menuitem" or
+        role == "checkbox" or
+        role == "switch" or
+        role == "radio" or
+        role == "slider" or
+        role == "textbox" or
+        role == "combobox" or
+        role == "treeitem"
+end
+
+fn hasAttrKey(xs: List<(String, String)>, key: String) -> Bool
+    for (k, _v) in xs do
+        if k == key then return true end
+    end
+    false
+end
+
+fn resolveDataState(props: PartProps, tag: String) -> String
+    if props.state.len() > 0 then return props.state end
+    match props.expanded with
+        Some(v) then return if v then "open" else "closed" end
+        None then ()
+    end
+    if props.open then return "open" end
+    if props.ariaChecked.len() > 0 or isCheckableRole(props.role) or props.checked then
+        if props.ariaChecked == "mixed" then return "indeterminate" end
+        return if props.checked then "checked" else "unchecked" end
+    end
+    match props.ariaSelected with
+        Some(v) then return if v then "active" else "inactive" end
+        None then ()
+    end
+    if isSelectableRole(props.role) or props.role == "tabpanel" or props.selected then
+        return if props.selected then "active" else "inactive" end
+    end
+    match props.ariaPressed with
+        Some(v) then return if v then "on" else "off" end
+        None then ()
+    end
+    if props.pressed then return "on" end
+    if props.controls.len() > 0 and
+        (tag == "button" or props.role == "button") and
+        props.role != "tab" then
+        return "closed"
+    end
+    ""
+end
+
+export fn buildPartAttrs(props: PartProps) -> kit.PartAttrs
+    tag = resolveTag(props)
+    slotName = resolveSlotName(props.name, props.slot)
+    dataState = resolveDataState(props, tag)
+
+    effExpanded = match props.expanded with
+        Some(v) then Some(v)
+        None then
+            if props.controls.len() > 0 and
+                (tag == "button" or props.role == "button") and
+                props.role != "tab" then
+                Some(props.open or dataState == "open")
+            else
+                None
+            end
+    end
+    effOpen = props.open or
+        dataState == "open" or
+        match effExpanded with
+            Some(v) then v
+            None then false
+        end
+
+    effSelectedOpt = match props.ariaSelected with
+        Some(v) then Some(v)
+        None then
+            if isSelectableRole(props.role) then Some(props.selected) else None end
+    end
+    effSelected = props.selected or
+        match effSelectedOpt with
+            Some(v) then v
+            None then false
+        end
+
+    effAriaChecked = if props.ariaChecked.len() > 0 then
+        props.ariaChecked
+    else if isCheckableRole(props.role) then
+        h.boolAttr(props.checked)
+    else
+        ""
+    end
+    effChecked = props.checked or effAriaChecked == "true"
+
+    effPressedOpt = match props.ariaPressed with
+        Some(v) then Some(v)
+        None then
+            if props.pressed then Some(true) else None end
+    end
+    effPressed = props.pressed or
+        match effPressedOpt with
+            Some(v) then v
+            None then false
+        end
+
+    extra: List<(String, String)> = []
+    if tag == "button" and not hasAttrKey(props.attrs, "type") then
+        extra = extra.push(("type", "button"))
+    end
+    if dataState.len() > 0 and not hasAttrKey(props.attrs, "data-state") then
+        extra = extra.push(("data-state", dataState))
+    end
+    if dataState == "closed" and not hasAttrKey(props.attrs, "data-closed") then
+        extra = extra.push(("data-closed", ""))
+    end
+    if dataState == "unchecked" and not hasAttrKey(props.attrs, "data-unchecked") then
+        extra = extra.push(("data-unchecked", ""))
+    end
+    if dataState == "indeterminate" and not hasAttrKey(props.attrs, "data-indeterminate") then
+        extra = extra.push(("data-indeterminate", ""))
+    end
+    if props.orientation.len() > 0 and
+        isOrientedRole(props.role) and
+        not hasAttrKey(props.attrs, "aria-orientation") then
+        extra = extra.push(("aria-orientation", props.orientation))
+    end
+    if props.dir.len() > 0 and not hasAttrKey(props.attrs, "dir") then
+        extra = extra.push(("dir", props.dir))
+    end
+    if props.value.len() > 0 and not hasAttrKey(props.attrs, "data-value") then
+        extra = extra.push(("data-value", props.value))
+    end
+    if props.sensitive and not hasAttrKey(props.attrs, "data-sensitive") then
+        extra = extra.push(("data-sensitive", ""))
+    end
+
+    useHidden = props.hidden
+    if props.hidden and props.hiddenUntilFound then
+        useHidden = false
+        if not hasAttrKey(props.attrs, "hidden") then
+            extra = extra.push(("hidden", "until-found"))
+        end
+    end
+
+    for pair in props.attrs do
+        extra = extra.push(pair)
+    end
+
+    kit.PartAttrs {
+        tag: tag,
+        slot: slotName,
+        id: props.id,
+        className: props.class,
+        role: props.role,
+        ariaLabel: props.ariaLabel,
+        ariaLabelledBy: props.labelledBy,
+        ariaDescribedBy: props.describedBy,
+        ariaControls: props.controls,
+        ariaExpanded: effExpanded,
+        ariaSelected: effSelectedOpt,
+        ariaChecked: effAriaChecked,
+        ariaPressed: effPressedOpt,
+        ariaDisabled: props.disabled,
+        ariaModal: props.modal,
+        ariaHidden: props.ariaHidden,
+        tabIndex: props.tabIndex,
+        open: effOpen,
+        disabled: props.disabled,
+        pressed: effPressed,
+        selected: effSelected,
+        highlighted: props.highlighted,
+        checked: effChecked,
+        startingStyle: props.startingStyle,
+        endingStyle: props.endingStyle,
+        hidden: useHidden,
+        side: props.side,
+        align: props.align,
+        orientation: props.orientation,
+        presentation: props.presentation,
+        testId: props.testId,
+        extraAttrs: extra,
+    }
+end
+
+fn buildPartCallbacks(
+    props: PartProps,
+    readAttrsOpt: Option<() -> kit.PartAttrs>,
+) -> kit.PartCallbacks
+    tag = resolveTag(props)
+    clickOpt = if refEq(props.onClick, noop) then None else Some(props.onClick) end
+    keyOpt = if refEq(props.onKeyDown, noopKey) then
+        None
+    else
+        userKey = props.onKeyDown
+        Some(do |rawEv: bt.KeyEvent| userKey(wrapKeyEvent(rawEv)) end)
+    end
+    inputOpt = if refEq(props.onInput, noopInput) then None else Some(props.onInput) end
+    isFocus = match props.focusable with
+        Some(f) then f and not props.disabled
+        None then
+            not props.disabled and
+                (props.tabIndex.isSome() or isNaturallyFocusable(tag, props.role))
+    end
+    kit.PartCallbacks {
+        onClick: clickOpt,
+        onKeyDown: keyOpt,
+        onInput: inputOpt,
+        readAttrs: readAttrsOpt,
+        focusable: isFocus,
+        scopeId: props.scopeId,
+    }
+end
+
+export fn buildRenderContext(props: PartProps) -> PartRenderContext
+    attrs = buildPartAttrs(props)
+    PartRenderContext {
+        tag: attrs.tag,
+        slot: attrs.slot,
+        id: attrs.id,
+        className: kit.partClassName(attrs),
+        state: resolveDataState(props, attrs.tag),
+        open: attrs.open,
+        selected: attrs.selected,
+        checked: attrs.checked,
+        disabled: attrs.disabled,
+        attrs: kit.partSemanticAttrs(attrs),
+    }
+end
+
+-- Emits a compound primitive part with children.
+-- Fast path (!kit.needsPartTracking()): ZERO PartAttrs / PartCallbacks / List allocations!
+export fn part(props: PartProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    if not kit.needsPartTracking() then
+        tag = resolveTag(props)
+        Ui.emitOpen(tag, resolveFastClassName(props), props.id)
+        children()
+        Ui.emitClose(tag)
+        return ()
+    end
+    kit.emitPartLazy(buildPartAttrs(props), do buildPartCallbacks(props, None) end, children)
+end
+
+export fn voidPart(props: PartProps) ! {Ui}
+    if not kit.needsPartTracking() then
+        tag = resolveTag(props)
+        Ui.emitOpen(tag, resolveFastClassName(props), props.id)
+        Ui.emitClose(tag)
+        return ()
+    end
+    kit.emitVoidLazy(buildPartAttrs(props), do buildPartCallbacks(props, None) end)
+end
+
+export fn textPart(props: PartProps, text: String) ! {Ui}
+    if not kit.needsPartTracking() and not kit.hasTextCapture() then
+        tag = if props.asTag.len() > 0 then
+            props.asTag
+        else if props.tag.len() > 0 then
+            props.tag
+        else
+            "span"
+        end
+        Ui.emitOpen(tag, resolveFastClassName(props), props.id)
+        Ui.emitText(text)
+        Ui.emitClose(tag)
+        return ()
+    end
+    kit.emitPartText(buildPartAttrs(props), text)
+end
+
+-- Live reactive part: zero-alloc fast path when untracked; live readAttrs when tracked.
+export fn livePart(build: () -> PartProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    props = build()
+    if not kit.needsPartTracking() then
+        tag = resolveTag(props)
+        Ui.emitOpen(tag, resolveFastClassName(props), props.id)
+        children()
+        Ui.emitClose(tag)
+        return ()
+    end
+    kit.emitPartLazy(
+        buildPartAttrs(props),
+        do buildPartCallbacks(props, Some(do buildPartAttrs(build()) end)) end,
+        children,
+    )
+end
+
+export fn liveVoidPart(build: () -> PartProps) ! {Ui}
+    props = build()
+    if not kit.needsPartTracking() then
+        tag = resolveTag(props)
+        Ui.emitOpen(tag, resolveFastClassName(props), props.id)
+        Ui.emitClose(tag)
+        return ()
+    end
+    kit.emitVoidLazy(
+        buildPartAttrs(props),
+        do buildPartCallbacks(props, Some(do buildPartAttrs(build()) end)) end,
+    )
+end
+
+-- Full effect-polymorphic element substitution hook for custom wrapper rendering.
+export fn renderPart(
+    props: PartProps,
+    renderFn: (PartRenderContext, () -> Unit ! {Ui | e}) -> Unit ! {Ui | e},
+    children: () -> Unit ! {Ui | e},
+) ! {Ui | e}
+    ctx = buildRenderContext(props)
+    renderFn(ctx, children)
+end
+
+-- Ergonomic slot aliases (`prim.slot { ..., children() }` & `prim.voidSlot { ... }`)
+export fn slot(props: SlotProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    part(props, children)
+end
+
+export fn voidSlot(props: SlotProps) ! {Ui}
+    voidPart(props)
+end
+
+export fn textSlot(props: SlotProps, text: String) ! {Ui}
+    textPart(props, text)
+end
+
+export fn liveSlot(build: () -> SlotProps, children: () -> Unit ! {Ui | e}) ! {Ui | e}
+    livePart(build, children)
+end
+
+export fn liveVoidSlot(build: () -> SlotProps) ! {Ui}
+    liveVoidPart(build)
+end
+
+export fn renderSlot(
+    props: SlotProps,
+    renderFn: (PartRenderContext, () -> Unit ! {Ui | e}) -> Unit ! {Ui | e},
+    children: () -> Unit ! {Ui | e},
+) ! {Ui | e}
+    renderPart(props, renderFn, children)
+end
+
+-- ============================================================================
+-- Deterministic SSR-Safe Part IDs (`prim.ids`, `prim.idsWith`)
+-- ============================================================================
+
+export struct PartIds
+    root: String
+end
+
+export fn ids(prefix: String) -> PartIds
+    PartIds { root: kit.nextKitId(prefix) }
+end
+
+export fn idsWith(explicitId: String, prefix: String) -> PartIds
+    rid = if explicitId.len() > 0 then explicitId else kit.nextKitId(prefix) end
+    PartIds { root: rid }
+end
+
+export fn PartIds.rootId(self) -> String
+    self.root
+end
+
+export fn PartIds.part(self, partName: String) -> String
+    clean = h.idPart(partName)
+    if clean.len() > 0 then "{self.root}-{clean}" else self.root end
+end
+
+export fn PartIds.item(self, partName: String, key: String) -> String
+    p = h.idPart(partName)
+    k = h.idPart(key)
+    if p.len() > 0 and k.len() > 0 then
+        "{self.root}-{p}-{k}"
+    else if k.len() > 0 then
+        "{self.root}-{k}"
+    else
+        self.part(partName)
+    end
+end
+
+-- ============================================================================
+-- Composable Disclosure (`prim.disclosure`)
+-- Open/closed controlled state + PresenceMachine + DismissController + openAsync!
+-- ============================================================================
+
+export type DisclosureConfig = {
+    id: String = ""
+    prefix: String = "disclosure"
+    defaultOpen: Bool = false
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, ChangeDetails) -> Unit = noopChangeBool
+    onDismissAttempt: (DismissDetails) -> Unit = noopDismiss
+    keepMounted: Bool = false
+    hiddenUntilFound: Bool = false
+    dismissible: Bool = true
+    closeOnEscape: Bool = true
+    closeOnOutsidePress: Bool = false
+    disabled: Bool = false
+}
+
+export struct Disclosure
+    ids: PartIds
+    id: String
+    triggerId: String
+    contentId: String
+    openState: ControlledBool
+    presence: bo.PresenceMachine
+    dismissCtrl: bo.DismissController
+    keepMounted: Bool
+    hiddenUntilFound: Bool
+    disabled: ui.Signal<Bool>
+    mut pendingWaiter: Option<Channel<Bool>>
+    mut lastDismissReason: bt.DismissReason
+end
+
+export fn disclosure(cfg: DisclosureConfig) -> Disclosure
+    pids = idsWith(cfg.id, cfg.prefix)
+    trigId = pids.part("trigger")
+    contId = pids.part("content")
+    openSt = boolState {
+        defaultValue: cfg.defaultOpen,
+        value: cfg.open,
+        bind: cfg.bind,
+        onValueChange: cfg.onOpenChange,
+    }
+    stayMounted = cfg.keepMounted or cfg.hiddenUntilFound
+    pres = bo.createPresence(contId, cfg.defaultOpen, stayMounted)
+    dctrl = bo.createDismissController(
+        cfg.dismissible,
+        do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
+        Some(adaptDismiss(cfg.onDismissAttempt)),
+    )
+    dctrl.setCloseOnEscape(cfg.closeOnEscape)
+    dctrl.setCloseOnOutsidePress(cfg.closeOnOutsidePress)
+    Disclosure {
+        ids: pids,
+        id: pids.root,
+        triggerId: trigId,
+        contentId: contId,
+        openState: openSt,
+        presence: pres,
+        dismissCtrl: dctrl,
+        keepMounted: cfg.keepMounted,
+        hiddenUntilFound: cfg.hiddenUntilFound,
+        disabled: ui.signal(cfg.disabled),
+        pendingWaiter: None,
+        lastDismissReason: bt.DismissReason.Programmatic,
+    }
+end
+
+fn wakeDisclosureWaiter(d: Disclosure)
+    match d.pendingWaiter with
+        Some(ch) then
+            d.pendingWaiter = None
+            ch.close()
+        None then ()
+    end
+end
+
+fn setPresenceWithHosts(pres: bo.PresenceMachine, open: Bool)
+    use handle kit.activeOverlayHost(), kit.activeTimerHost()
+    pres.setOpen(open)
+end
+
+export fn Disclosure.isOpen(self) -> Bool
+    self.openState.get()
+end
+
+export fn Disclosure.peekOpen(self) -> Bool
+    self.openState.peek()
+end
+
+export fn Disclosure.isMounted(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn Disclosure.isHidden(self) -> Bool
+    not self.isOpen() and (self.keepMounted or self.hiddenUntilFound)
+end
+
+export fn Disclosure.isStartingStyle(self) -> Bool
+    self.presence.isStartingStyle()
+end
+
+export fn Disclosure.isEndingStyle(self) -> Bool
+    self.presence.isEndingStyle()
+end
+
+export fn Disclosure.stateAttr(self) -> String
+    if self.isOpen() then "open" else "closed" end
+end
+
+export fn Disclosure.phaseName(self) -> String
+    bt.presencePhaseName(self.presence.phase.peek())
+end
+
+export fn Disclosure.setDismissible(self, v: Bool)
+    self.dismissCtrl.setDismissible(v)
+end
+
+export fn Disclosure.setDisabled(self, v: Bool)
+    self.disabled.set(v)
+end
+
+export fn Disclosure.openWith(self, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then return false end
+    if self.openState.peek() then return true end
+    if not self.openState.request(true, "open", source) then return false end
+    setPresenceWithHosts(self.presence, true)
+    kit.notifyAgentEvent(self.id, "open", bt.inputSourceName(source))
+    true
+end
+
+export fn Disclosure.open(self) -> Bool
+    self.openWith(bt.InputSource.Programmatic)
+end
+
+export fn Disclosure.dismissWith(self, reason: bt.DismissReason, source: bt.InputSource) -> Bool
+    if self.disabled.peek() then return false end
+    if not self.openState.peek() then return true end
+    if not self.dismissCtrl.attemptDismiss(reason, source) then return false end
+    if not self.openState.requestDismiss(false, reason, source) then return false end
+    self.lastDismissReason = reason
+    setPresenceWithHosts(self.presence, false)
+    wakeDisclosureWaiter(self)
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+export fn Disclosure.dismiss(self) -> Bool
+    self.dismissWith(bt.DismissReason.Programmatic, bt.InputSource.Programmatic)
+end
+
+-- Module-level close helper (`.close` is reserved for affine resources in EXP)
+export fn closeDisclosure(d: Disclosure) -> Bool
+    d.dismiss()
+end
+
+export fn Disclosure.toggleWith(self, source: bt.InputSource) -> Bool
+    if self.openState.peek() then
+        self.dismissWith(bt.DismissReason.TriggerPress, source)
+    else
+        self.openWith(source)
+    end
+end
+
+export fn Disclosure.toggle(self) -> Bool
+    self.toggleWith(bt.InputSource.Mouse)
+end
+
+export fn Disclosure.revealFromFind(self) -> Bool
+    if self.disabled.peek() or not self.hiddenUntilFound then return false end
+    if not self.openState.request(true, "beforematch", bt.InputSource.Virtual) then return false end
+    self.presence.openImmediate()
+    kit.notifyAgentEvent(self.id, "open", "beforematch")
+    true
+end
+
+export fn Disclosure.onTriggerKeyDown(self, ev: KeyEvent) -> Bool
+    if self.disabled.peek() or ev.ctrl or ev.meta or ev.alt then return false end
+    if ev.key == "Enter" or ev.key == " " then
+        ev.preventDefault()
+        return self.toggleWith(bt.InputSource.Keyboard)
+    end
+    if ev.key == "Escape" and self.openState.peek() and not ev.isDefaultPrevented() then
+        if self.dismissWith(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+    end
+    false
+end
+
+export fn Disclosure.onContentKeyDown(self, ev: KeyEvent) -> Bool
+    if not self.openState.peek() or ev.key != "Escape" or ev.isDefaultPrevented() then
+        return false
+    end
+    if self.dismissWith(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+        ev.preventDefault()
+        return true
+    end
+    false
+end
+
+export fn Disclosure.onOutsidePress(self, source: bt.InputSource) -> Bool
+    if not self.openState.peek() then return false end
+    self.dismissWith(bt.DismissReason.OutsidePress, source)
+end
+
+-- Opens the disclosure and suspends until dismissed; automatically closes on Async.scope cancellation!
+export fn Disclosure.openAsync(self) -> bt.DismissReason ! {Async}
+    ch: Channel<Bool> = Channel.new()
+    self.lastDismissReason = bt.DismissReason.Programmatic
+    self.pendingWaiter = Some(ch)
+    if not self.openWith(bt.InputSource.Programmatic) then
+        self.pendingWaiter = None
+        return bt.DismissReason.Programmatic
+    end
+    unsub = Async.onCancel do
+        if self.openState.peek() then
+            _ = self.dismissWith(bt.DismissReason.Programmatic, bt.InputSource.Programmatic)
+        end
+        self.pendingWaiter = None
+        ch.close()
+    end
+    defer do
+        unsub()
+        self.pendingWaiter = None
+    end
+    _ = ch.receive()
+    self.lastDismissReason
+end
+
+-- ============================================================================
+-- Composable Roving List (`prim.rovingList`)
+-- Single tab stop, Arrow/Home/End, RTL mirroring, disabled skip & typeahead!
+-- ============================================================================
+
+export struct RovingListEntry
+    value: String
+    id: String
+    label: String
+    disabled: Bool
+end
+
+export type RovingListConfig = {
+    orientation: bt.Orientation = bt.Orientation.Horizontal
+    dir: bt.Direction = bt.Direction.Ltr
+    loop: Bool = true
+    typeahead: Bool = true
+    typeaheadTimeoutMs: Int = 500
+}
+
+export struct RovingList
+    roving: bf.RovingFocus
+    typeahead: bs.TypeaheadBuffer
+    typeaheadEnabled: Bool
+    orientation: bt.Orientation
+    dir: bt.Direction
+    mut entries: List<RovingListEntry>
+end
+
+fn rovingEntriesToItems(xs: List<RovingListEntry>) -> List<bf.RovingItem>
+    out: List<bf.RovingItem> = []
+    for e in xs do
+        out = out.push(bf.rovingItem(e.id, e.disabled))
+    end
+    out
+end
+
+export fn rovingList(cfg: RovingListConfig) -> RovingList
+    RovingList {
+        roving: bf.createRovingFocus(cfg.orientation, cfg.dir, cfg.loop, []),
+        typeahead: bs.createTypeahead(cfg.typeaheadTimeoutMs),
+        typeaheadEnabled: cfg.typeahead,
+        orientation: cfg.orientation,
+        dir: cfg.dir,
+        entries: [],
+    }
+end
+
+export fn RovingList.clear(self)
+    self.entries = []
+    self.roving.setItems([])
+end
+
+export fn RovingList.setEntries(self, next: List<RovingListEntry>)
+    self.entries = next
+    self.roving.setItems(rovingEntriesToItems(next))
+end
+
+export fn RovingList.register(self, value: String, id: String, label: String, disabled: Bool)
+    effLabel = if label.len() > 0 then label else value end
+    entry = RovingListEntry { value: value, id: id, label: effLabel, disabled: disabled }
+    next: List<RovingListEntry> = []
+    found = false
+    for ex in self.entries do
+        if ex.value == value then
+            next = next.push(entry)
+            found = true
+        else
+            next = next.push(ex)
+        end
+    end
+    if not found then next = next.push(entry) end
+    self.entries = next
+    self.roving.setItems(rovingEntriesToItems(next))
+end
+
+export fn RovingList.count(self) -> Int
+    self.entries.len()
+end
+
+export fn RovingList.values(self) -> List<String>
+    out: List<String> = []
+    for e in self.entries do
+        out = out.push(e.value)
+    end
+    out
+end
+
+export fn RovingList.enabledValues(self) -> List<String>
+    out: List<String> = []
+    for e in self.entries do
+        if not e.disabled then out = out.push(e.value) end
+    end
+    out
+end
+
+export fn RovingList.findId(self, value: String) -> Option<String>
+    for e in self.entries do
+        if e.value == value then return Some(e.id) end
+    end
+    None
+end
+
+export fn RovingList.findValueById(self, id: String) -> Option<String>
+    for e in self.entries do
+        if e.id == id then return Some(e.value) end
+    end
+    None
+end
+
+export fn RovingList.isDisabled(self, value: String) -> Bool
+    for e in self.entries do
+        if e.value == value then return e.disabled end
+    end
+    true
+end
+
+export fn RovingList.setActiveValue(self, value: String) -> Bool
+    match self.findId(value) with
+        Some(id) then self.roving.setActive(id)
+        None then false
+    end
+end
+
+export fn RovingList.activeId(self) -> Option<String>
+    self.roving.activeId.get()
+end
+
+export fn RovingList.activeValue(self) -> Option<String>
+    match self.roving.activeId.get() with
+        Some(id) then self.findValueById(id)
+        None then None
+    end
+end
+
+export fn RovingList.tabIndexFor(self, value: String) -> Int
+    match self.findId(value) with
+        Some(id) then self.roving.tabIndexFor(id)
+        None then -1
+    end
+end
+
+export fn RovingList.firstEnabledValue(self) -> Option<String>
+    for e in self.entries do
+        if not e.disabled then return Some(e.value) end
+    end
+    None
+end
+
+export fn RovingList.lastEnabledValue(self) -> Option<String>
+    i = self.entries.len() - 1
+    while i >= 0 do
+        match self.entries.get(i) with
+            Some(e) then
+                if not e.disabled then return Some(e.value) end
+            None then ()
+        end
+        i = i - 1
+    end
+    None
+end
+
+fn findEntryIndex(entries: List<RovingListEntry>, value: String) -> Int
+    n = entries.len()
+    for i in 0..n do
+        match entries.get(i) with
+            Some(e) then
+                if e.value == value then return i end
+            None then ()
+        end
+    end
+    -1
+end
+
+fn stepEnabledValue(self: RovingList, currentValue: String, step: Int) -> Option<String>
+    n = self.entries.len()
+    if n == 0 then return None end
+    start = findEntryIndex(self.entries, currentValue)
+    idx = if start < 0 then (if step > 0 then -1 else n end) else start end
+    tries = 0
+    while tries < n do
+        idx = idx + step
+        if idx < 0 then
+            if self.roving.loop then idx = n - 1 else return None end
+        else if idx >= n then
+            if self.roving.loop then idx = 0 else return None end
+        end
+        tries = tries + 1
+        match self.entries.get(idx) with
+            Some(e) then
+                if not e.disabled then return Some(e.value) end
+            None then ()
+        end
+    end
+    None
+end
+
+export fn RovingList.nextValue(self, currentValue: String) -> Option<String>
+    stepEnabledValue(self, currentValue, 1)
+end
+
+export fn RovingList.prevValue(self, currentValue: String) -> Option<String>
+    stepEnabledValue(self, currentValue, -1)
+end
+
+export fn RovingList.onKey(self, ev: KeyEvent) -> Option<String>
+    moved = do
+        use handle kit.activeFocusHost()
+        self.roving.handleKeyAndFocus(ev.raw)
+    end()
+    match moved with
+        Some(nextId) then return self.findValueById(nextId)
+        None then ()
+    end
+
+    if self.typeaheadEnabled and bs.isTypeaheadKey(ev.raw, self.typeahead.isActive()) then
+        enabled: List<RovingListEntry> = []
+        labels: List<String> = []
+        curIdx = -1
+        curActive = self.roving.activeId.peek()
+        for e in self.entries do
+            if not e.disabled then
+                idx = enabled.len()
+                enabled = enabled.push(e)
+                labels = labels.push(e.label)
+                match curActive with
+                    Some(cid) then
+                        if cid == e.id then curIdx = idx end
+                    None then ()
+                end
+            end
+        end
+        matchedIdx = do
+            use handle kit.activeTimerHost()
+            self.typeahead.pushChar(ev.key, labels, curIdx)
+        end()
+        match matchedIdx with
+            Some(mi) then
+                match enabled.get(mi) with
+                    Some(hit) then
+                        ev.preventDefault()
+                        _ = do
+                            use handle kit.activeFocusHost()
+                            self.roving.focusItem(hit.id)
+                        end()
+                        return Some(hit.value)
+                    None then ()
+                end
+            None then ()
+        end
+    end
+    None
+end
+
+export fn RovingList.orientationName(self) -> String
+    bt.orientationName(self.orientation)
+end
+
+export fn RovingList.dirName(self) -> String
+    bt.directionName(self.dir)
+end
+
+-- ============================================================================
+-- Composable Selection (`prim.selection`)
+-- Single / Multiple / Shift-range selection + ControlledState + details.cancel()!
+-- ============================================================================
+
+export type SelectionConfig = {
+    mode: bs.SelectionMode = bs.SelectionMode.Single
+    defaultSelected: List<String> = []
+    selected: Option<() -> List<String>> = None
+    bind: Option<ui.Signal<List<String>>> = None
+    onSelectedChange: (List<String>, ChangeDetails) -> Unit = noopChangeListStr
+    items: List<bs.SelectionItem> = []
+    loop: Bool = true
+}
+
+export struct Selection
+    model: bs.SelectionModel
+    state: ControlledList<String>
+    typeahead: bs.TypeaheadBuffer
+end
+
+export fn selection(cfg: SelectionConfig) -> Selection
+    st = listState {
+        defaultValue: cfg.defaultSelected,
+        value: cfg.selected,
+        bind: cfg.bind,
+        onValueChange: cfg.onSelectedChange,
+    }
+    m = bs.createSelectionModel(cfg.mode, cfg.items, st.peek(), cfg.loop)
+    Selection { model: m, state: st, typeahead: bs.defaultTypeahead() }
+end
+
+fn strListHas(xs: List<String>, needle: String) -> Bool
+    for x in xs do
+        if x == needle then return true end
+    end
+    false
+end
+
+fn strListWithout(xs: List<String>, needle: String) -> List<String>
+    out: List<String> = []
+    for x in xs do
+        if x != needle then out = out.push(x) end
+    end
+    out
+end
+
+fn findSelItemIdx(xs: List<bs.SelectionItem>, id: String) -> Int
+    n = xs.len()
+    for i in 0..n do
+        match xs.get(i) with
+            Some(it) then
+                if it.id == id then return i end
+            None then ()
+        end
+    end
+    -1
+end
+
+fn isSelItemEnabled(xs: List<bs.SelectionItem>, id: String) -> Bool
+    for it in xs do
+        if it.id == id then return not it.disabled end
+    end
+    false
+end
+
+export fn Selection.setItems(self, items: List<bs.SelectionItem>)
+    self.model.setItems(items)
+end
+
+export fn Selection.register(self, id: String, label: String, disabled: Bool)
+    cur = self.model.items.peek()
+    item = bs.selectionItem(id, if label.len() > 0 then label else id end, disabled)
+    next: List<bs.SelectionItem> = []
+    found = false
+    for ex in cur do
+        if ex.id == id then
+            next = next.push(item)
+            found = true
+        else
+            next = next.push(ex)
+        end
+    end
+    if not found then next = next.push(item) end
+    self.model.setItems(next)
+end
+
+export fn Selection.selected(self) -> List<String>
+    self.state.get()
+end
+
+export fn Selection.peekSelected(self) -> List<String>
+    self.state.peek()
+end
+
+export fn Selection.firstSelected(self) -> Option<String>
+    self.state.get().get(0)
+end
+
+export fn Selection.isSelected(self, id: String) -> Bool
+    strListHas(self.state.get(), id)
+end
+
+export fn Selection.isHighlighted(self, id: String) -> Bool
+    self.model.isHighlighted(id)
+end
+
+export fn Selection.highlighted(self) -> Option<String>
+    self.model.highlighted.get()
+end
+
+export fn Selection.highlight(self, id: Option<String>)
+    self.model.highlight(id)
+end
+
+export fn Selection.moveNext(self) -> Option<String>
+    self.model.moveNext()
+end
+
+export fn Selection.movePrev(self) -> Option<String>
+    self.model.movePrev()
+end
+
+export fn Selection.moveFirst(self) -> Option<String>
+    self.model.moveFirst()
+end
+
+export fn Selection.moveLast(self) -> Option<String>
+    self.model.moveLast()
+end
+
+fn commitSelection(
+    self: Selection,
+    next: List<String>,
+    reason: String,
+    source: bt.InputSource,
+) -> Bool
+    if not self.state.request(next, reason, source) then return false end
+    self.model.selected.setForce(self.state.peek())
+    true
+end
+
+export fn Selection.select(self, id: String, source: bt.InputSource) -> Bool
+    if not isSelItemEnabled(self.model.items.peek(), id) then return false end
+    cur = self.state.peek()
+    next = match self.model.mode with
+        bs.SelectionMode.Single then [id]
+        bs.SelectionMode.Multiple then
+            if strListHas(cur, id) then cur else cur.push(id) end
+    end
+    if not commitSelection(self, next, "select", source) then return false end
+    self.model.highlighted.set(Some(id))
+    self.model.anchorId = Some(id)
+    true
+end
+
+export fn Selection.toggle(self, id: String, source: bt.InputSource) -> Bool
+    if not isSelItemEnabled(self.model.items.peek(), id) then return false end
+    cur = self.state.peek()
+    next = match self.model.mode with
+        bs.SelectionMode.Single then
+            if strListHas(cur, id) then [] else [id] end
+        bs.SelectionMode.Multiple then
+            if strListHas(cur, id) then strListWithout(cur, id) else cur.push(id) end
+    end
+    if not commitSelection(self, next, "toggle", source) then return false end
+    self.model.highlighted.set(Some(id))
+    self.model.anchorId = Some(id)
+    true
+end
+
+export fn Selection.selectRange(self, toId: String, source: bt.InputSource) -> Bool
+    xs = self.model.items.peek()
+    if not isSelItemEnabled(xs, toId) then return false end
+    if self.model.mode == bs.SelectionMode.Single then return self.select(toId, source) end
+    toIdx = findSelItemIdx(xs, toId)
+    if toIdx < 0 then return false end
+    anchorOpt = match self.model.anchorId with
+        Some(a) then Some(a)
+        None then self.model.highlighted.peek()
+    end
+    fromIdx = match anchorOpt with
+        Some(a) then
+            fi = findSelItemIdx(xs, a)
+            if fi >= 0 then fi else toIdx end
+        None then toIdx
+    end
+    lo = if fromIdx <= toIdx then fromIdx else toIdx end
+    hi = if fromIdx <= toIdx then toIdx else fromIdx end
+    next: List<String> = []
+    for i in lo..=hi do
+        match xs.get(i) with
+            Some(it) then
+                if not it.disabled then next = next.push(it.id) end
+            None then ()
+        end
+    end
+    if not commitSelection(self, next, "range-select", source) then return false end
+    self.model.highlighted.set(Some(toId))
+    if self.model.anchorId.isNone() then self.model.anchorId = Some(toId) end
+    true
+end
+
+export fn Selection.selectAll(self, source: bt.InputSource) -> Bool
+    if self.model.mode == bs.SelectionMode.Single then return false end
+    next: List<String> = []
+    for it in self.model.items.peek() do
+        if not it.disabled then next = next.push(it.id) end
+    end
+    commitSelection(self, next, "select-all", source)
+end
+
+export fn Selection.clear(self, source: bt.InputSource) -> Bool
+    if not commitSelection(self, [], "clear", source) then return false end
+    self.model.anchorId = None
+    true
+end
+
+export fn Selection.onKey(self, ev: KeyEvent) -> Bool
+    if ev.ctrl or ev.meta or ev.alt then return false end
+    if ev.key == "ArrowDown" then
+        ev.preventDefault()
+        moved = self.moveNext()
+        if ev.shift then
+            match moved with
+                Some(id) then _ = self.selectRange(id, bt.InputSource.Keyboard)
+                None then ()
+            end
+        end
+        return moved.isSome()
+    end
+    if ev.key == "ArrowUp" then
+        ev.preventDefault()
+        moved = self.movePrev()
+        if ev.shift then
+            match moved with
+                Some(id) then _ = self.selectRange(id, bt.InputSource.Keyboard)
+                None then ()
+            end
+        end
+        return moved.isSome()
+    end
+    if ev.key == "Home" then
+        ev.preventDefault()
+        return self.moveFirst().isSome()
+    end
+    if ev.key == "End" then
+        ev.preventDefault()
+        return self.moveLast().isSome()
+    end
+    if ev.key == "Enter" or ev.key == " " then
+        match self.model.highlighted.peek() with
+            Some(hid) then
+                ev.preventDefault()
+                return match self.model.mode with
+                    bs.SelectionMode.Single then self.select(hid, bt.InputSource.Keyboard)
+                    bs.SelectionMode.Multiple then self.toggle(hid, bt.InputSource.Keyboard)
+                end
+            None then return false
+        end
+    end
+    if bs.isTypeaheadKey(ev.raw, self.typeahead.isActive()) then
+        enabled: List<bs.SelectionItem> = []
+        labels: List<String> = []
+        curIdx = -1
+        curHi = self.model.highlighted.peek()
+        for it in self.model.items.peek() do
+            if not it.disabled then
+                idx = enabled.len()
+                enabled = enabled.push(it)
+                labels = labels.push(it.label)
+                match curHi with
+                    Some(hi) then
+                        if hi == it.id then curIdx = idx end
+                    None then ()
+                end
+            end
+        end
+        hit = do
+            use handle kit.activeTimerHost()
+            self.typeahead.pushChar(ev.key, labels, curIdx)
+        end()
+        match hit with
+            Some(mi) then
+                match enabled.get(mi) with
+                    Some(it) then
+                        ev.preventDefault()
+                        self.model.highlighted.set(Some(it.id))
+                        return true
+                    None then ()
+                end
+            None then ()
+        end
+    end
+    false
+end
+
+-- ============================================================================
+-- Composable Overlay (`prim.overlay`)
+-- Dismiss + FocusScope trap + Placement solver + Presentation + openAsync!
+-- ============================================================================
+
+export enum OverlayOutcome<r>
+    Resolved(value: r)
+    Dismissed(reason: bt.DismissReason)
+end
+
+export type OverlayConfig = {
+    id: String = ""
+    prefix: String = "overlay"
+    defaultOpen: Bool = false
+    open: Option<() -> Bool> = None
+    bind: Option<ui.Signal<Bool>> = None
+    onOpenChange: (Bool, ChangeDetails) -> Unit = noopChangeBool
+    onDismissAttempt: (DismissDetails) -> Unit = noopDismiss
+    modal: Bool = true
+    trapFocus: Bool = true
+    dismissible: Bool = true
+    keepMounted: Bool = false
+    presentation: bt.Presentation = bt.Presentation.Auto
+    placement: bt.PlacementConfig = bt.defaultPlacementConfig()
+    initialFocus: bt.InitialFocus = bt.InitialFocus.AutoFocus
+    finalFocus: bt.FinalFocus = bt.FinalFocus.RestoreFocus
+    autofocusId: Option<String> = None
+    parentReturnId: Option<String> = None
+    fallbackIds: List<String> = []
+}
+
+export struct Overlay<p, r>
+    ids: PartIds
+    id: String
+    triggerId: String
+    contentId: String
+    titleId: String
+    descriptionId: String
+    openState: ControlledBool
+    presence: bo.PresenceMachine
+    focusScope: bf.FocusScope
+    dismissCtrl: bo.DismissController
+    modal: Bool
+    presentationPref: bt.Presentation
+    placementCfg: bt.PlacementConfig
+    payload: ui.Signal<Option<p>>
+    position: ui.Signal<Option<bt.PlacementResult>>
+    mut resolvedPresentation: bt.Presentation
+    mut focusableIds: List<String>
+    mut pendingWaiter: Option<Channel<Bool>>
+    mut pendingOutcome: Option<OverlayOutcome<r>>
+end
+
+export fn overlay<p, r>(cfg: OverlayConfig) -> Overlay<p, r>
+    pids = idsWith(cfg.id, cfg.prefix)
+    cid = pids.part("content")
+    openSt = boolState {
+        defaultValue: cfg.defaultOpen,
+        value: cfg.open,
+        bind: cfg.bind,
+        onValueChange: cfg.onOpenChange,
+    }
+    pres = bo.createPresence(cid, cfg.defaultOpen, cfg.keepMounted)
+    fscope = bf.createFocusScope {
+        scopeId: pids.root,
+        contentId: cid,
+        triggerId: None,
+        parentReturnId: cfg.parentReturnId,
+        fallbackIds: cfg.fallbackIds,
+        autofocusId: cfg.autofocusId,
+        focusableIds: [],
+        modal: cfg.modal,
+        trapFocus: cfg.trapFocus or cfg.modal,
+        initialFocus: cfg.initialFocus,
+        finalFocus: cfg.finalFocus,
+    }
+    dctrl = bo.createDismissController(
+        cfg.dismissible,
+        do |_d: bt.ChangeDetails<bt.DismissReason>| () end,
+        Some(adaptDismiss(cfg.onDismissAttempt)),
+    )
+    Overlay {
+        ids: pids,
+        id: pids.root,
+        triggerId: pids.part("trigger"),
+        contentId: cid,
+        titleId: pids.part("title"),
+        descriptionId: pids.part("description"),
+        openState: openSt,
+        presence: pres,
+        focusScope: fscope,
+        dismissCtrl: dctrl,
+        modal: cfg.modal,
+        presentationPref: cfg.presentation,
+        placementCfg: cfg.placement,
+        payload: ui.signal(None),
+        position: ui.signal(None),
+        resolvedPresentation: cfg.presentation,
+        focusableIds: [],
+        pendingWaiter: None,
+        pendingOutcome: None,
+    }
+end
+
+export fn Overlay.isOpen<p, r>(self) -> Bool
+    self.openState.get()
+end
+
+export fn Overlay.peekOpen<p, r>(self) -> Bool
+    self.openState.peek()
+end
+
+export fn Overlay.isMounted<p, r>(self) -> Bool
+    self.presence.isMounted() or self.openState.get()
+end
+
+export fn Overlay.isStartingStyle<p, r>(self) -> Bool
+    self.presence.isStartingStyle()
+end
+
+export fn Overlay.isEndingStyle<p, r>(self) -> Bool
+    self.presence.isEndingStyle()
+end
+
+export fn Overlay.setDismissible<p, r>(self, v: Bool)
+    self.dismissCtrl.setDismissible(v)
+end
+
+export fn Overlay.registerTrigger<p, r>(self, id: String)
+    if id.len() > 0 then self.focusScope.setTriggerId(Some(id)) end
+end
+
+export fn Overlay.registerFocusable<p, r>(self, fid: String)
+    if fid.len() == 0 or strListHas(self.focusableIds, fid) then return () end
+    self.focusableIds = self.focusableIds.push(fid)
+    self.focusScope.setFocusableIds(self.focusableIds)
+end
+
+export fn Overlay.reposition<p, r>(
+    self,
+    anchorId: String,
+    contentSize: bt.Size,
+) -> Option<bt.PlacementResult>
+    res = do
+        use handle kit.activeOverlayHost()
+        match OverlayHost.measureRect(anchorId) with
+            Some(anchorRect) then
+                vp = OverlayHost.viewportSize()
+                Some(bo.solvePosition(anchorRect, contentSize, vp, self.placementCfg))
+            None then None
+        end
+    end()
+    self.position.setForce(res)
+    res
+end
+
+export fn Overlay.open<p, r>(self, payload: Option<p>, source: bt.InputSource) -> Bool
+    self.payload.setForce(payload)
+    reason = if source == bt.InputSource.Agent then
+        "agent"
+    else if source == bt.InputSource.Programmatic then
+        "programmatic"
+    else
+        "trigger-press"
+    end
+    if not self.openState.request(true, reason, source) then return false end
+    openedByCtrl = source == bt.InputSource.Programmatic
+    do
+        use handle
+            kit.activeFocusHost()
+            kit.activeOverlayHost()
+            kit.activeMediaHost()
+            kit.activeTimerHost()
+        end
+        self.resolvedPresentation = bo.resolvePresentationFromHost(self.presentationPref)
+        OverlayHost.presentTopLayer(self.contentId, self.modal)
+        self.presence.setOpen(true)
+        _ = self.focusScope.activateWithMode(source, openedByCtrl)
+    end()
+    kit.notifyAgentEvent(self.id, "open", bt.inputSourceName(source))
+    true
+end
+
+export fn Overlay.dismiss<p, r>(self, reason: bt.DismissReason, source: bt.InputSource) -> Bool
+    if not self.openState.peek() then return false end
+    if not self.dismissCtrl.attemptDismiss(reason, source) then return false end
+    if not self.openState.requestDismiss(false, reason, source) then return false end
+    do
+        use handle kit.activeFocusHost(), kit.activeOverlayHost(), kit.activeTimerHost()
+        self.presence.setOpen(false)
+        OverlayHost.dismissTopLayer(self.contentId)
+        _ = self.focusScope.deactivate(reason)
+    end()
+    if self.pendingOutcome.isNone() then
+        self.pendingOutcome = Some(OverlayOutcome.Dismissed(reason: reason))
+    end
+    match self.pendingWaiter with
+        Some(ch) then
+            self.pendingWaiter = None
+            ch.close()
+        None then ()
+    end
+    kit.notifyAgentEvent(self.id, "close", bt.dismissReasonName(reason))
+    true
+end
+
+export fn Overlay.resolve<p, r>(self, value: r) -> Bool
+    self.pendingOutcome = Some(OverlayOutcome.Resolved(value: value))
+    closed = self.dismiss(bt.DismissReason.ClosePress, bt.InputSource.Programmatic)
+    if not closed then
+        match self.pendingWaiter with
+            Some(ch) then
+                self.pendingWaiter = None
+                ch.close()
+            None then ()
+        end
+    end
+    closed
+end
+
+-- Suspends until resolved or dismissed; automatically closes on Async.scope cancellation!
+export fn Overlay.openAsync<p, r>(self, payload: Option<p>) -> OverlayOutcome<r> ! {Async}
+    ch: Channel<Bool> = Channel.new()
+    self.pendingOutcome = None
+    self.pendingWaiter = Some(ch)
+    if not self.open(payload, bt.InputSource.Programmatic) then
+        self.pendingWaiter = None
+        return OverlayOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+    unsub = Async.onCancel do
+        if self.openState.peek() then
+            _ = self.dismiss(bt.DismissReason.Programmatic, bt.InputSource.Programmatic)
+        end
+        self.pendingWaiter = None
+        ch.close()
+    end
+    defer do
+        unsub()
+        self.pendingWaiter = None
+    end
+    _ = ch.receive()
+    match self.pendingOutcome with
+        Some(out) then out
+        None then OverlayOutcome.Dismissed(reason: bt.DismissReason.Programmatic)
+    end
+end
+
+export fn Overlay.onKeyDown<p, r>(self, ev: KeyEvent) -> Bool
+    if not self.openState.peek() then return false end
+    if ev.key == "Tab" then
+        return do
+            use handle kit.activeFocusHost()
+            self.focusScope.handleKeyDown(ev.raw)
+        end()
+    end
+    if ev.key == "Escape" and not ev.isDefaultPrevented() then
+        if self.dismiss(bt.DismissReason.EscapeKey, bt.InputSource.Keyboard) then
+            ev.preventDefault()
+            return true
+        end
+    end
+    false
+end
+
+export fn Overlay.onOutsidePress<p, r>(self, source: bt.InputSource) -> Bool
+    self.dismiss(bt.DismissReason.OutsidePress, source)
+end
+
+-- ============================================================================
+-- Thin Ergonomic Helpers for Remaining Portable exp/ui/behaviors Machines
+-- ============================================================================
+
+export fn focusScope(cfg: bf.FocusScopeConfig) -> bf.FocusScope
+    bf.createFocusScope(cfg)
+end
+
+export fn presence(surfaceId: String, initialOpen: Bool, keepMounted: Bool) -> bo.PresenceMachine
+    bo.createPresence(surfaceId, initialOpen, keepMounted)
+end
+
+export fn typeahead(timeoutMs: Int) -> bs.TypeaheadBuffer
+    bs.createTypeahead(timeoutMs)
+end
+
+export fn solvePosition(
+    anchor: bt.Rect,
+    content: bt.Size,
+    viewport: bt.Size,
+    cfg: bt.PlacementConfig,
+) -> bt.PlacementResult
+    bo.solvePosition(anchor, content, viewport, cfg)
+end
+
+export fn drag(axis: bi.DragAxis) -> bi.DragState
+    bi.createDragState(axis)
+end
+
+export fn undo<v>(initial: v, limit: Int) -> bi.UndoHistory<v>
+    bi.createUndoHistory(initial, limit)
+end
+
+export fn matchesShortcut(raw: String, ev: KeyEvent, isMac: Bool) -> Bool
+    bi.matchesShortcut(raw, ev.raw, isMac)
+end
+
+export fn announce(message: String, politeness: bt.AnnouncePoliteness)
+    use handle kit.activeAnnouncerHost()
+    AnnouncerHost.announce(message, politeness)
+end
+
+-- ============================================================================
+-- Declarative, Lazy, Zero-Alloc, Privacy-Enforcing Semantic Agent Integration
+-- ============================================================================
+
+fn emptyAgentState() -> Map<String, String>
+    [:]
+end
+
+fn defaultUnknownAction(req: kit.AgentActionReq) -> kit.AgentActionRes
+    kit.agentError("unknown action: {req.action}")
+end
+
+export type AgentSpec = {
+    id: String
+    component: String
+    label: String = ""
+    role: String = ""
+    sensitive: Bool = false
+    disabled: Bool = false
+    readState: () -> Map<String, String> = emptyAgentState
+    actions: List<kit.ActionSpec> = []
+    perform: (kit.AgentActionReq) -> kit.AgentActionRes = defaultUnknownAction
+}
+
+export fn hasAgentHook() -> Bool
+    kit.hasAgentHook()
+end
+
+export fn action(name: String, description: String, paramNames: List<String>) -> kit.ActionSpec
+    kit.ActionSpec { name: name, description: description, paramNames: paramNames }
+end
+
+export fn action0(name: String, description: String) -> kit.ActionSpec
+    kit.ActionSpec { name: name, description: description, paramNames: [] }
+end
+
+export fn action1(name: String, description: String, paramName: String) -> kit.ActionSpec
+    kit.ActionSpec { name: name, description: description, paramNames: [paramName] }
+end
+
+export fn agentOk(value: String) -> kit.AgentActionRes
+    kit.agentOk(value)
+end
+
+export fn agentCancelled() -> kit.AgentActionRes
+    kit.agentCancelled()
+end
+
+export fn agentError(message: String) -> kit.AgentActionRes
+    kit.agentError(message)
+end
+
+export fn arg(req: kit.AgentActionReq, index: Int) -> Option<String>
+    req.args.get(index)
+end
+
+export fn argOr(req: kit.AgentActionReq, index: Int, fallback: String) -> String
+    match req.args.get(index) with
+        Some(v) then v
+        None then fallback
+    end
+end
+
+-- Lazily exposes a custom primitive to AgentBridge, WebMCP, and exp/ui/testing.
+-- Zero-allocation fast path when no AgentHook is active (!kit.hasAgentHook())!
+-- Enforces strict "[REDACTED]" masking whenever sensitive: true is set.
+export fn exposeAgent(makeSpec: () -> AgentSpec)
+    if not kit.hasAgentHook() then return () end
+    spec = makeSpec()
+    rawRead = spec.readState
+    rawPerform = spec.perform
+    isSens = spec.sensitive
+    isDis = spec.disabled
+    comp = spec.component
+
+    safeRead = if isSens then
+        do
+            raw = rawRead()
+            masked: Map<String, String> = [:]
+            for (k, _v) in raw do
+                masked = masked.set(k, "[REDACTED]")
+            end
+            masked
+        end
+    else
+        rawRead
+    end
+
+    safePerform = do |req: kit.AgentActionReq|
+        if isDis then
+            kit.agentError("{comp} is disabled")
+        else
+            res = rawPerform(req)
+            if isSens and res.ok and res.value.len() > 0 then kit.agentOk("[REDACTED]") else res end
+        end
+    end
+
+    kit.registerPrimitiveNode(
+        kit.PrimitiveNodeInfo {
+            id: spec.id,
+            component: spec.component,
+            label: spec.label,
+            role: spec.role,
+            sensitive: isSens,
+            disabled: isDis,
+            readState: safeRead,
+            actions: spec.actions,
+            perform: safePerform,
+        },
+    )
+end
+
+export fn unexposeAgent(id: String)
+    kit.unregisterPrimitiveNode(id)
+end
+
+export fn notifyAgent(nodeId: String, eventName: String, detail: String)
+    kit.notifyAgentEvent(nodeId, eventName, detail)
+end

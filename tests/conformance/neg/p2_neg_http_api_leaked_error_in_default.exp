@@ -1,0 +1,34 @@
+-- feature: p2.eff.handlers
+-- expect-error: E0046
+
+import http = "exp/http"
+import schema = "exp/schema"
+
+#derive(schema.Codec)
+export enum AuthError
+    #schema.httpStatus(401)
+    Unauthenticated
+end
+
+#http.api("/items", groups: { member: [AuthError] })
+export effect ItemsApi
+    #http.get("/")
+    list() -> String ! {Async}
+
+    #http.post("/", group: "member")
+    create(body: String) -> String ! {Async, Fail<AuthError>}
+end
+
+export fn leakedAuthInDefault() -> http.Server ! {Async}
+    http.serve {
+        port: 3000,
+        http.mount(httpHandler {
+            default: do |_req, _route|
+                fail(AuthError.Unauthenticated)
+            end,
+            member: do |_req, _route|
+                fail(AuthError.Unauthenticated)
+            end,
+        })
+    }
+end

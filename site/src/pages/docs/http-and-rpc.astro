@@ -4,287 +4,673 @@ import CodeBlock from "../../components/CodeBlock.astro";
 import Callout from "../../components/Callout.astro";
 
 const headings = [
-  { id: "api-group", text: "Declarative #api.group & OpenAPI 3.1", depth: 2 as const },
-  { id: "auth-guard", text: "Trusted server-side AuthGuard", depth: 2 as const },
-  { id: "transport-vs-domain", text: "TransportError vs domain Fail<E>", depth: 2 as const },
-  { id: "streaming-rpc", text: "Unary & Channel-streamed RPC", depth: 2 as const },
-  { id: "retry-discipline", text: "Explicit IdempotencyKey retry discipline", depth: 2 as const },
+  { id: "declarative-http", text: "Declarative http.serve (zero macros)", depth: 2 as const },
+  { id: "http-api-contract", text: "Typed #http.api contracts & real OpenAPI 3.1", depth: 2 as const },
+  { id: "auth-and-handlers", text: "Application-defined Auth, handlers & use handle middleware", depth: 2 as const },
+  { id: "client-errors-retries", text: "ProjectsHttp client, error subtraction & FaultInjector", depth: 2 as const },
+  { id: "rpc-services", text: "#rpc.service, live #rpc.stream & affine rpc.Stream<T>", depth: 2 as const },
 ];
 
-const apiGroupSnippet = String.raw`import http = "exp/http"
-import api = "exp/http/api"
-import shared = "./shared"
+const lowLevelServeSnippet = String.raw`import http = "exp/http"
 
--- Compile-time checked route templates, path params, error variants & statuses
-#api.group(prefix: "/projects")
-export effect ProjectsApi
-    #api.get("/", status: 200)
-    list() -> shared.ProjectList
-
-    #api.get("/\{id\}", status: 200)
-    #api.error_status(variant: "NotFound", status: 404)
-    getById(id: String) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
-
-    #api.post("/", status: 201)
-    #api.non_idempotent()
-    #api.auth("projects:write")
-    #api.error_status(variant: "SlugTaken", status: 409)
-    #api.error_status(variant: "QuotaExceeded", status: 429)
-    create(body: shared.ProjectCreate) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
-
-    #api.patch("/\{id\}", status: 200)
-    #api.non_idempotent()
-    #api.auth("projects:write")
-    #api.error_status(variant: "NotFound", status: 404)
-    #api.error_status(variant: "SlugTaken", status: 409)
-    patch(id: String, body: shared.ProjectPatch) -> shared.ProjectPublic ! {Fail<shared.ProjectError>}
-end
-
--- Generate a complete OpenAPI 3.1.0 document directly from ProjectsApi_spec()
-export fn projectsOpenApi() -> String
-    api.generateOpenApi(
-        api.ApiSpec {
-            title: "EXP Full-Stack Projects API",
-            version: "1.0.0",
-            description: "End-to-end typed project management API",
-            groups: [ProjectsApi_spec()],
-        },
-    )
-end`;
-
-const authGuardSnippet = String.raw`-- Enforced on the server independently of client types or TypedEndpoint signatures
-export fn projectsAuthGuard() -> http.AuthGuard
-    http.AuthGuard {
-        verifier: http.bearerVerifier(do |tok|
-            if tok == "tok-projects-writer" then
-                http.Principal {
-                    subject: "user-ada",
-                    roles: ["admin"],
-                    scopes: ["projects:read", "projects:write"],
-                }
-            else if tok == "tok-projects-reader" then
-                http.Principal {
-                    subject: "user-bob",
-                    roles: ["viewer"],
-                    scopes: ["projects:read"],
-                }
-            else
-                fail(http.AuthError.InvalidToken("unknown or revoked bearer token"))
-            end
-        end),
-        realm: "projects",
+-- Zero macros: declarative mixed-entry brace call + lexical HttpRoutes scope.
+-- Closed ! {Async} route callbacks prevent unhandled effects or HttpRoutes
+-- from escaping (compile-time E0046), and emit 404/405 automatically!
+export fn buildHealthServer() -> http.Server ! {Async}
+    http.serve {
+        port: 3000,
+        http.get("/health") do |_req|
+            http.json("\{\"healthy\":true\}")
+        end
+        http.get("/ping") do |_req|
+            http.text("pong")
+        end
     }
 end
 
--- Registering an authenticated route injects the verified Principal lexically
-server = api.ApiServer.new()
-    .withPrefix("/projects")
-    .withAuth(projectsAuthGuard())
-    .registerAuthed(createProjectEndpoint(), do |body, _params, idemKey, principal|
-        use handle http.withPrincipal(principal)
-        -- CurrentUser.subject() is available only inside verified handlers!
-        createProjectForCaller(CurrentUser.subject(), body, idemKey)
-    end)`;
-
-const rpcStreamSnippet = String.raw`import rpc = "exp/rpc"
-import http = "exp/http"
-
--- 1. Declare unary & server-streaming descriptors with explicit idempotency
-createSpec = rpc.unaryCall(
-    "projects.create",
-    rpc.RpcIdempotency.NonIdempotent,
-    projectCreateWireCodec(),
-    projectPublicCodec(),
-    projectErrorCodec(),
-)
-
-eventsSpec = rpc.streamCall(
-    "projects.watchLogs",
-    http.stringJsonCodec(),
-    http.stringJsonCodec(),
-    projectErrorCodec(),
-)
-
--- 2. Stream into a bounded Channel bound to Async.signal() & Async.onCancel()
-export fn watchDeployLogs(client: rpc.RpcClient, projectId: String) -> Unit ! {Async}
-    outCh: Channel<rpc.StreamChunk<String, shared.ProjectError>> = Channel.bounded(16)
-    Async.scope do
-        _stream = Async.spawn do
-            -- Cancelling the enclosing Async.scope emits WireFrame.Cancel(callId)
-            -- and closes outCh deterministically via defer!
-            client.runStream(eventsSpec, projectId, outCh)
+-- Build a standalone (HttpRequest) -> HttpResponse ! {Async} handler for Workers, Bun, or Node
+export fn buildReadyHandler() -> http.AsyncRouteHandler ! {Async}
+    http.buildHandler(do
+        http.get("/ready") do |_req|
+            http.text("ready")
         end
-
-        for chunk in outCh do
-            match chunk with
-                rpc.StreamChunk.Item(line) then print(line)
-                rpc.StreamChunk.DomainErr(err) then fail(err)
-                rpc.StreamChunk.TransportErr(terr) then handleTransport(terr)
-                rpc.StreamChunk.Done then break
-            end
-        end
-    end
+    end)
 end`;
 
-const retrySnippet = String.raw`import rpc = "exp/rpc"
-import http = "exp/http"
+const httpApiContractSnippet = String.raw`import http = "exp/http"
+import schema = "exp/schema"
 
-policy = http.RetryPolicy { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500 }
+#derive(schema.Codec)
+#schema.uuidV4
+export type ProjectId = distinct String
 
--- 1. callWithRetry REFUSES to auto-retry NonIdempotent RPCs without an IdempotencyKey!
---    Raises Fail<rpc.RpcRetryError.NonIdempotentWithoutKey(...)> before touching the wire.
-_ = rpc.callWithRetry(client, createSpec, createBody, None, policy)
+#derive(schema.Codec)
+#schema.pattern("^[a-z0-9-]{3,40}$")
+export type ProjectSlug = distinct String
 
--- 2. callKeyedWithRetry statically requires an explicit http.IdempotencyKey so the
---    server's IdempotencyStore can safely replay committed results after UnknownOutcome.
-idemKey = http.IdempotencyKey("create-edge-billing-001")
-outcome = rpc.callKeyedWithRetry(client, createSpec, createBody, idemKey, policy)`;
+#derive(schema.Codec)
+export enum ProjectError
+    #schema.httpStatus(404)
+    NotFound(id: String)
+    #schema.httpStatus(409)
+    SlugTaken(slug: String)
+    #schema.httpStatus(429)
+    QuotaExceeded(limit: Int)
+end
+
+#derive(schema.Codec)
+export enum AuthError
+    #schema.httpStatus(401)
+    Unauthenticated
+    #schema.httpStatus(403)
+    Forbidden(reason: String)
+end
+
+#derive(schema.Codec)
+export struct ProjectQuery
+    region: Option<String> = None
+    limit: Int = 20
+end
+
+#derive(schema.Codec)
+export struct ProjectPublic
+    id: ProjectId
+    name: String
+    slug: ProjectSlug
+    region: String
+end
+
+#derive(schema.Codec)
+export struct ProjectCreate
+    #schema.length(1, 40)
+    name: String
+    slug: ProjectSlug
+    region: String = "iad"
+end
+
+#derive(schema.Codec)
+export struct ProjectPatch
+    name: Option<String> = None
+    region: Option<String> = None
+end
+
+export struct User
+    id: String
+    role: String
+end
+
+-- Application-defined Auth capability (zero auth baked into exp/http!)
+export effect Auth
+    currentUser() -> User ! {Async}
+end
+
+-- Single-line ops, cross-module #schema.httpStatus, explicit group error sets,
+-- required Idempotency-Key on create, and zero manual wire codecs!
+#http.api("/projects", groups: { member: [AuthError] })
+export effect Projects
+    #http.get("/")
+    list(query: ProjectQuery) -> List<ProjectPublic> ! {Async, Fail<ProjectError>}
+
+    #http.get("/:id")
+    get(id: ProjectId) -> ProjectPublic ! {Async, Fail<ProjectError>}
+
+    #http.post("/", group: "member", status: 201, idempotency: "required")
+    create(body: ProjectCreate) -> ProjectPublic ! {Auth, Async, Fail<ProjectError>, Fail<AuthError>}
+
+    #http.patch("/:id", group: "member")
+    update(id: ProjectId, body: ProjectPatch) -> ProjectPublic ! {Auth, Async, Fail<ProjectError>, Fail<AuthError>}
+
+    #http.delete("/:id", group: "member")
+    delete(id: ProjectId) -> Unit ! {Auth, Async, Fail<ProjectError>, Fail<AuthError>}
+end
+
+-- Emits real OpenAPI 3.1.0 JSON embedding Type.jsonSchema() constraints & #schema.httpStatus codes!
+export fn projectsOpenApiSpec() -> String
+    openApi("Projects API", "1.0.0")
+end`;
+
+const authHandlersMountSnippet = String.raw`-- Auth handlers are ordinary EXP handlers — swap SessionAuth for DeviceAuth in tests or HSM/mTLS!
+export effect Sessions
+    lookup(token: String) -> Option<User> ! {Async}
+end
+
+export handler SessionAuth(req: http.HttpRequest): Auth
+    user = match req.header("authorization") with
+        None then fail(AuthError.Unauthenticated)
+        Some(hdr) then
+            if not hdr.startsWith("Bearer ") then
+                fail(AuthError.Unauthenticated)
+            else
+                tok = hdr.slice(7, hdr.len()).trim()
+                match Sessions.lookup(tok) with
+                    Some(u) then u
+                    None then fail(AuthError.Unauthenticated)
+                end
+            end
+    end
+    fn currentUser() => user
+end
+
+export handler DeviceAuth(identity: User): Auth
+    fn currentUser() => identity
+end
+
+-- Business logic is an ordinary handler with ZERO HTTP imports!
+export handler LiveProjects(items: Ref<List<ProjectPublic>>): Projects
+    fn list(query)
+        all = items.get()
+        match query.region with
+            None then all
+            Some(r) then all.filter(p => p.region == r)
+        end
+    end
+
+    fn get(id)
+        for p in items.get() do
+            if p.id.value() == id.value() then
+                return p
+            end
+        end
+        fail(ProjectError.NotFound(id.value()))
+    end
+
+    fn create(body)
+        actor = Auth.currentUser()
+        if actor.role != "admin" then
+            fail(AuthError.Forbidden("requires admin role"))
+        end
+        for p in items.get() do
+            if p.slug.value() == body.slug.value() then
+                fail(ProjectError.SlugTaken(body.slug.value()))
+            end
+        end
+        created = ProjectPublic {
+            id: ProjectId("550e8400-e29b-41d4-a716-446655440000"),
+            name: body.name,
+            slug: body.slug,
+            region: body.region,
+        }
+        items.set(items.get().push(created))
+        created
+    end
+
+    fn update(id, body)
+        actor = Auth.currentUser()
+        if actor.role != "admin" then
+            fail(AuthError.Forbidden("requires admin role"))
+        end
+        cur = items.get()
+        for p in cur do
+            if p.id.value() == id.value() then
+                return { ...p, name: body.name.unwrapOr(p.name), region: body.region.unwrapOr(p.region) }
+            end
+        end
+        fail(ProjectError.NotFound(id.value()))
+    end
+
+    fn delete(id)
+        actor = Auth.currentUser()
+        if actor.role != "admin" then
+            fail(AuthError.Forbidden("requires admin role"))
+        end
+        kept = items.get().filter(p => p.id.value() != id.value())
+        if kept.len() == items.get().len() then
+            fail(ProjectError.NotFound(id.value()))
+        end
+        items.set(kept)
+    end
+end
+
+-- Mount generated httpHandler inside http.serve — middleware is just ordinary use handle blocks!
+export fn buildProjectsServer(
+    items: Ref<List<ProjectPublic>>,
+    sessions: Handler<Sessions>,
+) -> http.Server ! {Async}
+    http.serve {
+        port: 3000,
+        http.get("/health") do |_req|
+            http.json("\{\"healthy\":true\}")
+        end
+        http.mount(httpHandler {
+            default: do |_req, route|
+                use handle LiveProjects(items)
+                dispatchDefault(route)
+            end,
+            member: do |req, route|
+                use handle sessions, SessionAuth(req), LiveProjects(items)
+                dispatchMember(route)
+            end,
+        })
+    }
+end`;
+
+const clientAndSubtractionSnippet = String.raw`-- Constructor-level error subtraction: handle 401 Unauthenticated locally while
+-- keeping 403 Forbidden statically visible in the return effect row!
+export fn createWithUnauthFallback(
+    body: ProjectCreate,
+    key: http.IdempotencyKey,
+) -> Option<ProjectPublic> ! {
+    ProjectsHttp,
+    Async,
+    Fail<ProjectError>,
+    Fail<AuthError[Forbidden]>,
+    Fail<http.RemoteError>,
+}
+    handle
+        Some(ProjectsHttp.create(body, key))
+    with
+        fail(AuthError.Unauthenticated) => None
+    end
+end
+
+export fn callLiveAndTestClients(srv: http.Server, body: ProjectCreate) ! {Async}
+    -- 1. Live / custom transport client using generated httpClient { baseUrl, prepare, retry, send }
+    use handle httpClient {
+        baseUrl: "https://api.example.com",
+        prepare: do |req| req.withHeader("Authorization", "Bearer tok-admin") end,
+        retry: { attempts: 3, backoff: 10.ms() },
+        send: Some(srv.transport()),
+    }
+
+    -- create statically requires http.IdempotencyKey because of idempotency: "required"!
+    _created = handle
+        ProjectsHttp.create(body, http.IdempotencyKey("idem-create-1"))
+    with
+        fail(_) => panic("expected create to succeed")
+    end
+
+    -- 2. Deterministic FaultInjector with generated testClientWith(...)
+    faults = http.FaultInjector.new([
+        http.FaultAction.TransientTimeout,
+        http.FaultAction.TransientTimeout,
+    ])
+    _listed = handle
+        use handle testClientWith(srv.asMounted(), {
+            retry: { attempts: 3, backoff: 10.ms() },
+            faults: Some(faults),
+        })
+        ProjectsHttp.list(ProjectQuery {})
+    with
+        fail(_) => panic("idempotent GET retries across transient timeouts")
+    end
+    assertEq(faults.attempts(), 3)
+end`;
+
+const rpcServiceSnippet = String.raw`import rpc = "exp/rpc"
+import schema = "exp/schema"
+
+#derive(schema.Codec)
+#schema.pattern("^dep_[a-z0-9_]+$")
+export type DeploymentId = distinct String
+
+#derive(schema.Codec)
+export enum DeployError
+    NotFound(id: String)
+    AlreadyRunning(id: String)
+end
+
+#derive(schema.Codec)
+export enum DeploymentState
+    Pending
+    Running
+    Succeeded
+    Cancelled
+end
+
+export effect Console
+    write(line: String) -> Unit
+end
+
+export effect Runner
+    stateOf(id: DeploymentId) -> Option<DeploymentState> ! {Async}
+    setState(id: DeploymentId, st: DeploymentState) -> Unit ! {Async}
+    logs(id: DeploymentId, onLine: (String) -> Unit ! {Async | e}) -> Unit ! {Async | e}
+end
+
+#rpc.service("deployments")
+export effect Deployments
+    #rpc.unary
+    #rpc.nonIdempotent(keyRequired: true)
+    start(id: DeploymentId, image: String) -> DeploymentState ! {Async, Fail<DeployError>}
+
+    #rpc.unary
+    #rpc.idempotent
+    status(id: DeploymentId) -> DeploymentState ! {Async, Fail<DeployError>}
+
+    #rpc.stream
+    logs(id: DeploymentId, emit: (String) -> Unit ! {Async | e}) -> Unit ! {Async, Fail<DeployError> | e}
+end
+
+-- Ordinary producer handler: uses 'use line = Runner.logs(id)' directly — ZERO manual queue or framing boilerplate!
+export handler LiveDeployments: Deployments
+    fn start(id, _image)
+        match Runner.stateOf(id) with
+            Some(DeploymentState.Running) then fail(DeployError.AlreadyRunning(id.value()))
+            _ then
+                Runner.setState(id, DeploymentState.Running)
+                DeploymentState.Running
+        end
+    end
+
+    fn status(id)
+        match Runner.stateOf(id) with
+            Some(st) then st
+            None then fail(DeployError.NotFound(id.value()))
+        end
+    end
+
+    fn logs(id, emit)
+        match Runner.stateOf(id) with
+            None then fail(DeployError.NotFound(id.value()))
+            Some(_) then
+                use line = Runner.logs(id)
+                emit("[" ++ id.value() ++ "] " ++ line)
+        end
+    end
+end
+
+-- Declarative mixed-entry RPC server (identical philosophy to http.serve!)
+export fn buildRpcServer(runner: Handler<Runner>) -> rpc.RpcDispatcher ! {Async}
+    rpc.serve {
+        port: 8080,
+        rpc.mount(rpcHandler {
+            default: do |_req, route|
+                use handle runner, LiveDeployments
+                dispatchDefault(route)
+            end,
+        })
+    }
+end`;
+
+const rpcStreamConsumersSnippet = String.raw`import rpc = "exp/rpc"
+import dep = "./deployments"
+
+-- Scoped pull stream: returning after lines.take(2) cancels the remote producer & runs defer cleanup!
+export fn readFirstTwoLogs(
+    id: dep.DeploymentId,
+) -> List<String> ! {DeploymentsRpc, Async, Fail<dep.DeployError>, Fail<rpc.RemoteError>}
+    use lines = dep.withLogs(id)
+    lines.take(2)
+end
+
+-- Four ergonomic streaming consumption modes generated by #rpc.service + #rpc.stream:
+export fn consumeDeploymentStreams(
+    server: rpc.RpcDispatcher,
+    idA: dep.DeploymentId,
+    idB: dep.DeploymentId,
+) ! {Console, Async, Fail<dep.DeployError>, Fail<rpc.RemoteError>}
+    use handle dep.rpcClient(rpc.RpcClientConfig {
+        url: "inproc://deployments",
+        transport: Some(server.asTransport()),
+        bufferSize: 16,
+    })
+
+    -- 1. Polymorphic callback streaming (ambient Console.write runs on caller fiber!)
+    DeploymentsRpc.logs(idA) do |line|
+        Console.write(line)
+    end
+
+    -- 2. Concurrent streams inside Async.scope with structured timeout cancellation
+    _ = Async.timeout(500.ms(), do
+        Async.scope do
+            f1 = Async.spawn do
+                DeploymentsRpc.logs(idA) do |line| Console.write(line) end
+            end
+            f2 = Async.spawn do
+                DeploymentsRpc.logs(idB) do |line| Console.write(line) end
+            end
+            f1.join()
+            f2.join()
+        end
+    end)
+
+    -- 3. Scoped pull stream with early-exit cancellation
+    for l in readFirstTwoLogs(idA) do
+        Console.write(l)
+    end
+
+    -- 4. Owned affine rpc.Stream<String>: auto-closes on scope exit, Fail, or return (E0050 escape-safe!)
+    stream = DeploymentsRpc.acquireLogs(idB)
+    stream.forEach do |line|
+        Console.write(line)
+    end
+end`;
 ---
 
 <DocsLayout
   title="HTTP APIs, Auth & RPC"
-  description="Declarative #api.group contracts, OpenAPI 3.1.0 emission, server-side AuthGuard, explicit TransportError separation, Channel-streamed RPC, and idempotency-guarded retries."
+  description="Declarative http.serve, #http.api typed contracts with real OpenAPI 3.1, application-defined Auth handlers, ProjectsHttp with error subtraction and FaultInjector, and #rpc.service with live #rpc.stream streaming."
   domain="fullstack"
   headings={headings}
   wide={true}
 >
   <p>
-    <code>exp/http</code>, <code>exp/http/api</code>, and <code>exp/rpc</code> treat network
-    boundaries as explicit algebraic effect boundaries rather than pretending remote procedures are
-    local function calls. Route contracts, authentication scopes, wire codecs, and retry safety are
-    declared once and enforced by the compiler and server runtime.
+    <code>exp/http</code> and <code>exp/rpc</code> build directly on EXP's mixed-entry brace calls,
+    lexical algebraic effects, and affine resources. Routes, auth, middleware, and business logic
+    are ordinary EXP functions and handlers &mdash; while <code>#http.api</code> and{" "}
+    <code>#rpc.service</code> eliminate manual wire codecs, route parsing, and framing ceremony at
+    compile time.
   </p>
 
-  <h2 id="api-group">Declarative <code>#api.group</code> &amp; OpenAPI 3.1.0</h2>
+  <h2 id="declarative-http">Declarative <code>http.serve</code> (zero macros)</h2>
   <p>
-    Annotating an <code>effect</code> with <code>#api.group(prefix: "...")</code> validates path
-    templates against parameter names, verifies every <code>#api.error_status</code> variant exists
-    on the declared <code>Fail&lt;E&gt;</code> enum, and generates <code>ProjectsApi_spec()</code>{" "}
-    at compile time. Passing that spec to <code>api.generateOpenApi(...)</code> emits a complete
-    OpenAPI 3.1.0 specification including bearer scopes, <code>x-idempotent</code> metadata, and
-    error status codes.
-  </p>
-
-  <CodeBlock code={apiGroupSnippet} lang="exp" title="examples/fullstack_slice/api.exp" />
-
-  <p>
-    Both <code>ApiServer</code> and typed clients (<code>TestApiClient</code> or live{" "}
-    <code>HttpClient</code> transports) share the exact same <code>TypedEndpoint&lt;Req, Res, Err&gt;</code>{" "}
-    descriptors &mdash; guaranteeing that request codecs (Policy 5: Wire), response codecs (Policy 2:
-    Public), and error status mappings never drift out of sync.
-  </p>
-
-  <h2 id="auth-guard">Trusted server-side <code>AuthGuard</code></h2>
-  <p>
-    Client-side types are never a security boundary. Even if a caller holds a valid{" "}
-    <code>TypedEndpoint&lt;ProjectCreate, ProjectPublic, ProjectError&gt;</code>, every route marked{" "}
-    <code>requiresAuth: true</code> is verified by the server's <code>http.AuthGuard</code> before
-    the handler or Durable Object is ever invoked:
+    Start with zero macros when you just need endpoints or health checks.{" "}
+    <code>http.serve &#123; port: 3000, ... &#125;</code> and <code>http.buildHandler</code> supply
+    a lexical <code>HttpRoutes</code> scope to their trailing statements &mdash; the exact same
+    mixed-entry pattern used by EXP UI:
   </p>
 
   <ul>
     <li>
-      Missing or stripped credentials (such as <code>HttpFault.StripAuth</code>) return{" "}
-      <strong>401 Unauthorized</strong> with a <code>WWW-Authenticate</code> realm challenge.
+      <strong>Closed <code>! &#123;Async&#125;</code> route callbacks</strong> guarantee that zero
+      unhandled application effects or errors can escape into a long-lived server, and statically
+      prevent capturing <code>HttpRoutes</code> inside a request handler (<code>E0046</code>).
     </li>
     <li>
-      Authenticated principals lacking a required role or scope (e.g. a reader token without{" "}
-      <code>"projects:write"</code>) return <strong>403 Forbidden</strong> &mdash; with zero
-      Durable Object turns executed.
+      <strong>Automatic HTTP semantics</strong> return <code>404 Not Found</code> on unknown paths
+      and <code>405 Method Not Allowed</code> with an <code>Allow</code> header on wrong methods.
     </li>
     <li>
-      Verified handlers install <code>use handle http.withPrincipal(principal)</code> to expose{" "}
-      <code>CurrentUser</code> lexically to downstream business logic and trace spans.
+      Need to inherit ambient outer handlers without closing the row? Use open-row{" "}
+      <code>http.serveHandler &#123; port: 4000, handler: mounted.handle &#125;</code> or{" "}
+      <code>http.runWithHandler</code>.
     </li>
   </ul>
 
-  <CodeBlock code={authGuardSnippet} lang="exp" title="Server-side AuthGuard & lexical CurrentUser" />
+  <CodeBlock
+    code={lowLevelServeSnippet}
+    lang="exp"
+    title="Zero-macro declarative http.serve & standalone http.buildHandler"
+  />
 
-  <h2 id="transport-vs-domain">Explicit <code>TransportError</code> vs domain <code>Fail&lt;E&gt;</code></h2>
+  <h2 id="http-api-contract">Typed <code>#http.api</code> contracts &amp; real OpenAPI 3.1</h2>
   <p>
-    A classic RPC failure mode is collapsing network drops, timeouts, and domain rejections into one
-    catch-all exception. In <code>exp/http</code>, <code>exp/rpc</code>, and <code>exp/durable</code>,
-    typed domain outcomes (<code>Fail&lt;ProjectError&gt;</code> / <code>RpcOutcome.DomainErr</code>)
-    are strictly orthogonal to <code>Fail&lt;http.TransportError&gt;</code>:
+    For typed REST APIs, annotate an ordinary <code>effect</code> with{" "}
+    <code>#http.api("/projects", groups: &#123; member: [AuthError] &#125;)</code>. Every operation
+    is a single-line route attribute (<code>#http.get</code>, <code>#http.post</code>,{" "}
+    <code>#http.patch</code>, <code>#http.put</code>, <code>#http.delete</code>):
+  </p>
+
+  <ul>
+    <li>
+      <strong>Cross-module <code>#schema.httpStatus(code)</code>:</strong> error status codes live
+      once on your domain error enum (<code>NotFound -&gt; 404</code>, <code>SlugTaken -&gt; 409</code>,{" "}
+      <code>QuotaExceeded -&gt; 429</code>, <code>Unauthenticated -&gt; 401</code>,{" "}
+      <code>Forbidden -&gt; 403</code>) &mdash; never repeated on every endpoint!
+    </li>
+    <li>
+      <strong><code>idempotency: "required"</code>:</strong> statically adds an{" "}
+      <code>http.IdempotencyKey</code> argument to the generated client operation (sent as the{" "}
+      <code>Idempotency-Key</code> header) so callers cannot accidentally retry an unkeyed create.
+    </li>
+    <li>
+      <strong>Multi-API modules:</strong> pass <code>namespace: "ping"</code> (e.g.{" "}
+      <code>#http.api("/v2/ping", namespace: "ping")</code>) to host multiple APIs in one module
+      with zero symbol collisions.
+    </li>
+    <li>
+      <strong>Real OpenAPI 3.1.0:</strong> the generated <code>openApi("Projects API", "1.0.0")</code>{" "}
+      function emits valid JSON embedding every type's actual <code>Type.jsonSchema()</code>{" "}
+      constraints (<code>minLength</code>, <code>maxLength</code>, <code>pattern</code>,{" "}
+      <code>required</code>), path/query parameters, <code>Idempotency-Key</code> headers, and error
+      status codes.
+    </li>
+  </ul>
+
+  <CodeBlock
+    code={httpApiContractSnippet}
+    lang="exp"
+    title="Typed #http.api contract with cross-module #schema.httpStatus & OpenAPI 3.1"
+  />
+
+  <h2 id="auth-and-handlers">Application-defined <code>Auth</code>, handlers &amp; <code>use handle</code> middleware</h2>
+  <p>
+    <code>exp/http</code> intentionally bakes in <strong>zero authentication abstractions</strong>.
+    Define your own <code>effect Auth</code> with whatever identity type your domain needs, write
+    ordinary handlers (<code>SessionAuth(req)</code> for bearer tokens, <code>DeviceAuth(id)</code>{" "}
+    for mTLS/HSM/tests), and keep business logic completely free of HTTP imports:
+  </p>
+
+  <ul>
+    <li>
+      <strong>Tier-1 unit testing without HTTP:</strong> test <code>LiveProjects</code> directly
+      with <code>use handle DeviceAuth(admin), LiveProjects(items)</code> &mdash; zero sockets, zero
+      serialization.
+    </li>
+    <li>
+      <strong>Group-scoped auth:</strong> only <code>member</code> routes declare{" "}
+      <code>Auth</code> in their effect row, so <code>list</code> and <code>get</code> never require
+      an <code>Auth</code> handler at all.
+    </li>
+    <li>
+      <strong>Middleware is just <code>use handle</code>:</strong> install logging, tracing, rate
+      limits, session stores, and <code>SessionAuth(req)</code> inside <code>httpHandler</code>{" "}
+      group blocks before calling <code>dispatchDefault(route)</code> /{" "}
+      <code>dispatchMember(route)</code>.
+    </li>
+  </ul>
+
+  <CodeBlock
+    code={authHandlersMountSnippet}
+    lang="exp"
+    title="Ordinary Auth & business handlers mounted via http.mount(httpHandler { ... })"
+  />
+
+  <h2 id="client-errors-retries"><code>ProjectsHttp</code> client, error subtraction &amp; <code>FaultInjector</code></h2>
+  <p>
+    <code>#http.api</code> generates a typed remote effect (<code>ProjectsHttp</code>) alongside{" "}
+    <code>httpClient &#123; baseUrl, prepare, retry, send &#125;</code> and zero-socket{" "}
+    <code>testClient</code> / <code>testClientWith</code> handlers. Because domain errors remain
+    ordinary EXP <code>Fail&lt;E&gt;</code> effects, callers can subtract individual constructors
+    (such as handling <code>AuthError.Unauthenticated</code> locally while leaving{" "}
+    <code>Fail&lt;AuthError[Forbidden]&gt;</code> in the signature) while keeping network faults
+    strictly orthogonal in <code>Fail&lt;http.RemoteError&gt;</code>:
   </p>
 
   <div class="docs-table-wrap">
     <table>
       <thead>
         <tr>
-          <th><code>TransportError</code> Variant</th>
+          <th><code>http.RemoteError</code> Variant</th>
           <th>Meaning on the Wire</th>
-          <th>Safe to Retry Blindly?</th>
+          <th>Retry Discipline</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td><code>Unreachable(msg)</code></td>
-          <td>Connection refused or DNS failure before the server received the request.</td>
-          <td>Safe for idempotent calls; safe with key for mutations.</td>
+          <td><code>Network(msg)</code> / <code>Timeout(ms)</code></td>
+          <td>Connection failed or timed out mid-flight.</td>
+          <td>Auto-retries idempotent ops or keyed mutations; never unkeyed mutations.</td>
         </tr>
         <tr>
           <td><code>Overloaded(retryAfterMs)</code></td>
-          <td>Explicit backpressure (HTTP 429 / 503 with retry hint) before execution.</td>
-          <td>Safe after backoff delay.</td>
-        </tr>
-        <tr>
-          <td><code>Evicted(msg)</code></td>
-          <td>Remote Durable Object evicted before committing the turn.</td>
-          <td>Safe for idempotent calls or keyed mutations.</td>
-        </tr>
-        <tr>
-          <td><code>Timeout(ms)</code> / <code>Reset(msg)</code></td>
-          <td>Connection timed out or reset mid-flight; server execution state is uncertain.</td>
-          <td><strong>Only</strong> if idempotent or carrying an <code>IdempotencyKey</code>.</td>
+          <td>Backpressure (503 / Retry-After) before execution (note: domain <code>#schema.httpStatus(429)</code> stays typed <code>Fail&lt;ProjectError&gt;</code>!).</td>
+          <td>Auto-retries after backoff when <code>retryOnOverloaded: true</code>.</td>
         </tr>
         <tr>
           <td><code>UnknownOutcome(msg)</code></td>
-          <td>Reply dropped <strong>after</strong> the request left the client (e.g. <code>DropReplyAfterCommit</code>).</td>
-          <td><strong>Never</strong> without a durable <code>IdempotencyKey</code>.</td>
+          <td>Reply dropped <strong>after</strong> the server committed (e.g. <code>FaultAction.DropReplyAfterCommit</code>).</td>
+          <td>Replays safely <strong>only</strong> with an <code>IdempotencyKey</code>; otherwise surfaces immediately.</td>
         </tr>
         <tr>
-          <td><code>DecodeError(msg)</code></td>
-          <td>Corrupt JSON/NDJSON wire frame or incompatible protocol envelope.</td>
-          <td>No &mdash; indicates framing or version mismatch.</td>
+          <td><code>NonIdempotentRetryRefused(msg)</code></td>
+          <td>Caller configured <code>attempts &gt; 1</code> for a non-idempotent request without an <code>IdempotencyKey</code>.</td>
+          <td>Refused before touching the wire so mutations cannot silently duplicate.</td>
+        </tr>
+        <tr>
+          <td><code>ValidationFailed(status, msg)</code> / <code>InvalidResponse(msg)</code></td>
+          <td>400 schema validation failure or corrupt response body (<code>CorruptBody</code>).</td>
+          <td>Never retried.</td>
+        </tr>
+        <tr>
+          <td><code>ServerError(status, msg)</code> / <code>ProtocolIncompatible(msg)</code> / <code>Cancelled</code></td>
+          <td>Unhandled 5xx, route/version mismatch, or structured <code>Async.scope</code> cancellation.</td>
+          <td>5xx retries safely if idempotent/keyed; protocol mismatch and cancellation never retry.</td>
         </tr>
       </tbody>
     </table>
   </div>
 
-  <h2 id="streaming-rpc">Unary &amp; <code>Channel</code>-streamed RPC (<code>exp/rpc</code>)</h2>
+  <CodeBlock
+    code={clientAndSubtractionSnippet}
+    lang="exp"
+    title="Generated ProjectsHttp, constructor error subtraction & deterministic FaultInjector"
+  />
+
+  <h2 id="rpc-services"><code>#rpc.service</code>, live <code>#rpc.stream</code> &amp; affine <code>rpc.Stream&lt;T&gt;</code></h2>
   <p>
-    <code>exp/rpc</code> frames both unary calls and server-streaming procedures over explicit
-    JSON-RPC / NDJSON <code>WireFrame</code> messages. Calling <code>client.runStream(...)</code>{" "}
-    pipes typed <code>StreamChunk&lt;Item, Err&gt;</code> values into a bounded <code>Channel</code>{" "}
-    wired directly to <code>Async.signal()</code> and <code>Async.onCancel</code>: cancelling the
-    enclosing <code>Async.scope</code> immediately transmits <code>WireFrame.Cancel(callId)</code>{" "}
-    to the producer and closes the channel deterministically.
+    For internal service-to-service calls, live log/event streams, and Cloudflare Durable Object
+    actors, annotate an <code>effect</code> with{" "}
+    <code>#rpc.service("deployments", groups: ...)</code>. Operations declare{" "}
+    <code>#rpc.unary</code> or <code>#rpc.stream</code> plus explicit{" "}
+    <code>#rpc.idempotent</code> / <code>#rpc.nonIdempotent(keyRequired: true)</code> safety:
   </p>
 
-  <CodeBlock code={rpcStreamSnippet} lang="exp" title="Unary descriptors & cancellable Channel streaming" />
+  <ul>
+    <li>
+      <strong>Zero framing or queue ceremony:</strong> producers write ordinary{" "}
+      <code>use line = Runner.logs(id)</code> + <code>emit(...)</code> inside an ordinary handler,
+      and servers mount with declarative{" "}
+      <code>rpc.serve &#123; port: 8080, rpc.mount(rpcHandler &#123; ... &#125;) &#125;</code>.
+    </li>
+    <li>
+      <strong>Live bounded-buffer streaming with structured cancellation:</strong> consume streams
+      via callback (<code>DeploymentsRpc.logs(id) do |line| ... end</code>), scoped pull reader (
+      <code>use lines = DeploymentsRpc.openLogs(id)</code> or return-polymorphic{" "}
+      <code>use lines = withLogs(id)</code>), or owned affine <code>rpc.Stream&lt;T&gt;</code> (
+      <code>DeploymentsRpc.acquireLogs(id)</code>). Early exit, <code>Async.timeout</code>, or{" "}
+      <code>Async.scope</code> cancellation tears down the producer and executes its{" "}
+      <code>defer</code> cleanup deterministically.
+    </li>
+    <li>
+      <strong>Interchangeable transports:</strong> plug the exact same generated{" "}
+      <code>rpcClient</code> into <code>rpc.inProcessTransport</code>,{" "}
+      <code>server.asTransport()</code>, <code>rpc.httpTransport</code>,{" "}
+      <code>rpc.webSocketTransport</code>, or a Durable Object's <code>stub.rpcTransport()</code>{" "}
+      &mdash; plus <code>testClient</code> / <code>testClientWith(mounted, faults, retryCfg)</code>{" "}
+      with deterministic <code>rpc.FaultInjector</code> (<code>Timeout</code>,{" "}
+      <code>NetworkError</code>, <code>DropReplyAfterCommit</code>, <code>CancelStreamAfter</code>).
+    </li>
+  </ul>
 
-  <p>
-    In tests, <code>rpc.InProcessRpcTransport.new(server)</code> executes the exact same NDJSON
-    frame encoder/decoder in memory with programmable fault injection (<code>injectFault</code>,{" "}
-    <code>recordedFrames()</code>, and <code>cancelledCallIds()</code>) inside <code>exp test</code>.
-  </p>
+  <CodeBlock
+    code={rpcServiceSnippet}
+    lang="exp"
+    title="#rpc.service contract, producer with use Runner.logs, and declarative rpc.serve"
+  />
 
-  <h2 id="retry-discipline">Explicit <code>IdempotencyKey</code> retry discipline</h2>
-  <p>
-    Every <code>RpcCall</code> and <code>TypedEndpoint</code> declares{" "}
-    <code>Idempotent</code> or <code>NonIdempotent</code>. Retrying a mutating endpoint after{" "}
-    <code>UnknownOutcome</code> without an idempotency key causes duplicate charges and duplicate
-    rows &mdash; so <code>exp/rpc</code> refuses to do it silently:
-  </p>
+  <CodeBlock
+    code={rpcStreamConsumersSnippet}
+    lang="exp"
+    title="Callback streaming, Async.scope concurrency, scoped withLogs & affine rpc.Stream<T>"
+  />
 
-  <CodeBlock code={retrySnippet} lang="exp" title="Idempotency-enforced retries in exp/rpc" />
-
-  <Callout tone="effect" title="Next: Persist Idempotency Keys & State in Durable Objects">
+  <Callout tone="effect" title="Next: Run #rpc.service Actors Inside Durable Objects">
     <p>
-      Read <a href="/docs/durable-objects">Durable Objects &amp; Consistency</a> to see how{" "}
-      <code>IdempotencyStore</code>, <code>Versioned&lt;T&gt;</code> CAS, and{" "}
-      <code>TransactionalOutbox</code> handle replays, evictions, and alarms atomically.
+      Read <a href="/docs/durable-objects">Durable Objects &amp; Consistency</a> to see how a
+      single portable <code>#rpc.service</code> actor runs identically under{" "}
+      <code>durable.RpcTestNamespace</code> and native Cloudflare Workers <code>CfDo*</code>{" "}
+      handlers with zero manual wire envelopes.
     </p>
   </Callout>
 </DocsLayout>
